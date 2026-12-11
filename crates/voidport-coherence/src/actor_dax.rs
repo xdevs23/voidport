@@ -12,7 +12,7 @@ use voidport_proto::ops::dax::WindowAccess;
 use crate::actor::{CoherenceActor, ReleaseOp};
 use crate::dax::{SlotStage, WindowSlot};
 use crate::lease::LeaseState;
-use crate::msg::{CoherenceMsg, Ctx, DaxMapDone, Key, SlotKey, send_to};
+use crate::msg::{CoherenceMsg, Ctx, DaxMapDone, Key, OrphanUnmapGuard, SlotKey, send_to};
 use crate::recalls::TrackedItem;
 use crate::store::{SharedFd, ignore_bool, put_map};
 use crate::types::{
@@ -88,12 +88,16 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         req: DaxMapRequest,
         reply: Reply<Result<(), CoherenceError>>,
     ) {
-        if let Ok(f) = self.dax.file_mut(file)
-            && try_reserve_deque(&mut f.parked_maps, 1).is_ok()
-        {
-            f.parked_maps.push_back((req, reply));
-        } else {
-            tracing::error!("OOM parking DAX map");
+        let reserved = self
+            .dax
+            .file_mut(file)
+            .and_then(|f| try_reserve_deque(&mut f.parked_maps, 1).map(|()| f));
+        match reserved {
+            Ok(f) => f.parked_maps.push_back((req, reply)),
+            Err(oom) => {
+                tracing::error!(error = %oom, "OOM parking DAX map");
+                reply.send(Err(CoherenceError::Oom(oom)));
+            }
         }
     }
 
@@ -187,10 +191,11 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             self.untrack_if_no_dax(key);
             return reply.send(Err(CoherenceError::Oom(oom)));
         }
-        let (pool, backend, weak) = (
+        let (pool, backend, weak, orphan_tx) = (
             self.pool.clone(),
             Arc::clone(&self.dax_backend),
             ctx.weak_self(),
+            self.dax.orphan_unmap_tx.clone(),
         );
         let (len, file_offset, writable, handle_cached) = (
             req.len,
@@ -201,6 +206,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         ctx.spawn(async move {
             let result =
                 run_dax_map(pool, backend, fd, slot, (key.1, file_offset, len, writable)).await;
+            let orphan_guard = result
+                .is_ok()
+                .then(|| OrphanUnmapGuard::new(slot, len, orphan_tx));
             send_to(
                 &weak,
                 CoherenceMsg::DaxMapFinished(DaxMapDone {
@@ -213,6 +221,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     writable,
                     result,
                     reply,
+                    orphan_guard,
                 }),
             );
         });
@@ -303,7 +312,10 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             .ok_or(CoherenceError::Errno(Errno::BADF))
     }
 
-    pub(crate) fn handle_dax_map_finished(&mut self, done: DaxMapDone, ctx: &mut Ctx) {
+    pub(crate) fn handle_dax_map_finished(&mut self, mut done: DaxMapDone, ctx: &mut Ctx) {
+        if let Some(guard) = done.orphan_guard.take() {
+            guard.disarm();
+        }
         let outcome = match done.result {
             Ok(()) => self.complete_dax_map(&done, ctx),
             Err(err) => {
@@ -311,6 +323,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     self.dax
                         .finish_map(done.slot, done.range_id, done.op_id, false),
                 );
+                self.drain_pending_write_give_ups(done.key, ctx);
                 Err(err)
             }
         };
@@ -349,17 +362,18 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             self.dax.remove_slot(done.slot, done.range_id);
         }
         self.dax.unmaps_in_flight += 1;
-        let (backend, weak, slot, len) = (
+        let (backend, weak, slot, len, key) = (
             Arc::clone(&self.dax_backend),
             ctx.weak_self(),
             done.slot,
             done.len,
+            done.key,
         );
         ctx.spawn(async move {
             if let Err(e) = backend.unmap_region(slot.0, slot.1, len).await {
                 tracing::debug!(error = %e, "orphan DAX unmap failed");
             }
-            send_to(&weak, CoherenceMsg::OrphanUnmapDone);
+            send_to(&weak, CoherenceMsg::OrphanUnmapDone(key));
         });
         Err(err)
     }
@@ -397,9 +411,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if stage != SlotStage::Mapped {
             return reply.send(Err(CoherenceError::Recalling));
         }
-        if try_reserve_map(&mut self.dax.pending_unmaps, 1).is_err() {
-            tracing::error!("OOM tracking pending unmap reply");
-            return;
+        if let Err(oom) = try_reserve_map(&mut self.dax.pending_unmaps, 1) {
+            tracing::error!(error = %oom, "OOM tracking pending unmap reply");
+            return reply.send(Err(CoherenceError::Oom(oom)));
         }
         put_map(&mut self.dax.pending_unmaps, range_id, reply);
         self.unmap_matching(|s| s.range_id == range_id, ctx);
@@ -467,27 +481,29 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         } else {
             self.dax.remove_slot(slot, range_id);
             self.untrack_if_no_dax(key);
-            if !self.dax.has_slot_matching(key.1, |s| {
-                s.key.0 == key.0 && s.access == WindowAccess::ReadWrite
-            }) {
-                for fd in self
-                    .leases
-                    .pending_write_give_ups
-                    .remove(&key)
-                    .unwrap_or_default()
-                {
-                    self.release_host_fd(fd, ReleaseOp::GiveUpLease, None, None, ctx);
-                }
-            }
-            if outcome.is_ok() {
-                self.advance_cuts(key.1, ctx);
-            }
+            self.drain_pending_write_give_ups(key, ctx);
+            self.advance_cuts(key.1, ctx);
         }
         if let Some(r) = pending_reply {
             r.send(outcome);
         }
         self.dax.drain_disconnect_waiters();
         self.advance_stop(ctx);
+    }
+
+    pub(crate) fn drain_pending_write_give_ups(&mut self, key: Key, ctx: &mut Ctx) {
+        if !self.dax.has_slot_matching(key.1, |s| {
+            s.key.0 == key.0 && s.access == WindowAccess::ReadWrite
+        }) {
+            for fd in self
+                .leases
+                .pending_write_give_ups
+                .remove(&key)
+                .unwrap_or_default()
+            {
+                self.release_host_fd(fd, ReleaseOp::GiveUpLease, None, None, ctx);
+            }
+        }
     }
 
     pub(crate) fn untrack_if_no_dax(&mut self, k: Key) {

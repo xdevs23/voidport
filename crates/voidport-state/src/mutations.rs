@@ -368,9 +368,10 @@ pub(crate) async fn run_listener_remove(
         .iter()
         .position(|h| *h == config)
         .ok_or_else(|| internal("bound listener missing from state document"))?;
+    let previous_document = document.clone();
     drop(document.server.listeners.remove(idx));
 
-    let warning = persist_on_pool(&io, document.clone(), state_file).await?;
+    let warning = persist_on_pool(&io, document.clone(), state_file.clone()).await?;
     let reply = match bridge
         .close_listener(endpoint.clone())
         .await
@@ -382,7 +383,19 @@ pub(crate) async fn run_listener_remove(
             }
             Ok(Reply::Done {})
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            if matches!(bridge.lookup_listener_config(endpoint).await, Ok(None)) {
+                Err(error)
+            } else {
+                if let Err(rb_err) = persist_on_pool(&io, previous_document, state_file).await {
+                    tracing::error!(
+                        %rb_err,
+                        "failed to roll back state file after listener close error"
+                    );
+                }
+                return Err(error);
+            }
+        }
     };
     Ok(Box::new(CommittedMutation {
         document,

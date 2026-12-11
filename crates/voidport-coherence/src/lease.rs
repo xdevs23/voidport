@@ -52,6 +52,7 @@ pub(crate) enum OpeningPrev {
         fd: Option<SharedFd>,
         access: OFlags,
         failed: Option<Errno>,
+        host_blocked: bool,
     },
 }
 
@@ -109,6 +110,7 @@ pub(crate) enum LeaseState {
         fd: Option<SharedFd>,
         access: OFlags,
         failed: Option<Errno>,
+        host_blocked: bool,
     },
 }
 

@@ -318,7 +318,17 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if let Some(entry) = self.lease_mut(key) {
             let prev = match std::mem::replace(&mut entry.state, Ls::Closed) {
                 Ls::Open { fd, access } => OpeningPrev::Open { fd, access },
-                Ls::Waiting { fd, access, failed } => OpeningPrev::Waiting { fd, access, failed },
+                Ls::Waiting {
+                    fd,
+                    access,
+                    failed,
+                    host_blocked,
+                } => OpeningPrev::Waiting {
+                    fd,
+                    access,
+                    failed,
+                    host_blocked,
+                },
                 _ => OpeningPrev::Closed,
             };
             entry.state = Ls::Opening { op, prev };
@@ -454,7 +464,12 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);
                 }
             }
-            OpeningPrev::Waiting { fd, access, failed } => {
+            OpeningPrev::Waiting {
+                fd,
+                access,
+                failed,
+                host_blocked,
+            } => {
                 if handles == 0 {
                     self.drop_waiting_watch(k);
                     if let Some(fd) = fd {
@@ -463,7 +478,12 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 } else if cached > 0 || has_pf {
                     drain = fd.is_some() || failed.is_some();
                     if let Some(e) = self.lease_mut(k) {
-                        e.state = Ls::Waiting { fd, access, failed };
+                        e.state = Ls::Waiting {
+                            fd,
+                            access,
+                            failed,
+                            host_blocked,
+                        };
                     }
                     if failed.is_none() {
                         if let Err(errno) = self.install_watch(k) {
@@ -543,7 +563,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     &e.state,
                     !e.parked_io.is_empty(),
                     e.has_page_fill_waiters(),
-                    e.parked_io.iter().any(|io| io.for_lock),
+                    e.parked_io
+                        .iter()
+                        .any(|io| io.for_lock || (!io.cached && !io.for_page_fill)),
                 )
             }) {
                 Some(

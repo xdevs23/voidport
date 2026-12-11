@@ -86,7 +86,7 @@ pub(crate) struct RecordWaiter {
 }
 
 impl RecordWaiter {
-    pub(super) fn is_dead(&self) -> bool {
+    pub(crate) fn is_dead(&self) -> bool {
         self.released.is_released() || self.reply.is_closed()
     }
 

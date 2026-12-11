@@ -251,12 +251,23 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         self.advance_stop(ctx);
     }
 
+    pub(crate) fn clear_host_blocked(&mut self, identity: HostIdentity) {
+        for session in self.leases.inner.sessions_on(identity) {
+            if let Some(entry) = self.lease_mut((session, identity))
+                && let Ls::Waiting { host_blocked, .. } = &mut entry.state
+            {
+                *host_blocked = false;
+            }
+        }
+    }
+
     pub(crate) fn enter_waiting_state(
         &mut self,
         k: Key,
         fd: Option<SharedFd>,
         access: OFlags,
         retry: WaitingRetry,
+        host_blocked: bool,
         ctx: &mut Ctx,
     ) {
         if let Some(e) = self.lease_mut(k) {
@@ -264,6 +275,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 fd,
                 access,
                 failed: None,
+                host_blocked,
             };
         }
         let installed_fresh = match self.install_watch(k) {
@@ -284,6 +296,11 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             WaitingRetry::None => false,
         };
         if should_retry && !self.has_sibling_waiters(k.1, k.0) && !self.is_stopping() {
+            if let Some(e) = self.lease_mut(k)
+                && let Ls::Waiting { host_blocked, .. } = &mut e.state
+            {
+                *host_blocked = false;
+            }
             self.try_recover_waiting(k, ctx);
         }
     }
@@ -351,6 +368,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 fd,
                 access,
                 failed: None,
+                ..
             } = &e.state
             else {
                 return None;
@@ -390,6 +408,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     }
 
     pub(crate) fn handle_inotify_events(&mut self, closed: &Closed, ctx: &mut Ctx) {
+        let mut lost_ids = Vec::new();
         if !closed.lost.is_empty() {
             if let Some(closes) = self.closes_mut() {
                 closes.drop_lost(&closed.lost);
@@ -397,16 +416,58 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             for watch in &closed.lost {
                 if let Some(id) = self.leases.by_watch.remove(watch) {
                     del_map(&mut self.leases.watch_of, &id);
+                    if !lost_ids.contains(&id) {
+                        lost_ids.push(id);
+                    }
                 }
             }
         }
+        for &id in &lost_ids {
+            let waiters = self
+                .leases
+                .watch_waiters
+                .get(&id)
+                .map_or(&[][..], SessionSet::as_slice)
+                .to_vec();
+            for s in waiters {
+                let k = (s, id);
+                if self
+                    .lease(k)
+                    .is_some_and(|e| matches!(e.state, Ls::Waiting { failed: None, .. }))
+                    && let Err(errno) = self.install_watch(k)
+                {
+                    if let Some(e) = self.lease_mut(k)
+                        && let Ls::Waiting { failed, .. } = &mut e.state
+                    {
+                        *failed = Some(errno);
+                    }
+                    self.drain_parked_io(k, ctx);
+                    self.drain_parked_dax_maps(id, ctx);
+                    continue;
+                }
+                if let Some(e) = self.lease_mut(k) {
+                    if matches!(e.state, Ls::Acquiring { .. }) {
+                        e.retry_waiting = true;
+                    } else if let Ls::Waiting { host_blocked, .. } = &mut e.state {
+                        *host_blocked = false;
+                    }
+                }
+                self.try_recover_waiting(k, ctx);
+            }
+        }
         let ids: Vec<HostIdentity> = if closed.overflowed {
-            self.leases.watch_waiters.keys().copied().collect()
+            self.leases
+                .watch_waiters
+                .keys()
+                .copied()
+                .filter(|id| !lost_ids.contains(id))
+                .collect()
         } else {
             closed
                 .changed
                 .iter()
                 .filter_map(|w| self.leases.by_watch.get(w).copied())
+                .filter(|id| !lost_ids.contains(id))
                 .collect()
         };
         for id in ids {
@@ -417,10 +478,12 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 .map_or(&[][..], SessionSet::as_slice)
                 .to_vec();
             for s in waiters {
-                if let Some(e) = self.lease_mut((s, id))
-                    && matches!(e.state, Ls::Acquiring { .. })
-                {
-                    e.retry_waiting = true;
+                if let Some(e) = self.lease_mut((s, id)) {
+                    if matches!(e.state, Ls::Acquiring { .. }) {
+                        e.retry_waiting = true;
+                    } else if let Ls::Waiting { host_blocked, .. } = &mut e.state {
+                        *host_blocked = false;
+                    }
                 }
                 self.try_recover_waiting((s, id), ctx);
             }

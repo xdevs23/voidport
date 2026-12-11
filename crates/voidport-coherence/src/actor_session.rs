@@ -168,6 +168,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 }
                 e.fail_cached_parked_io(CoherenceError::Errno(Errno::IO));
             }
+            self.drain_parked_io((s, id), ctx);
         }
         self.fail_session_parked_dax_maps(s, CoherenceError::Errno(Errno::NODEV));
         self.park_evict(evict_id, remaining, 0, EvictKind::Relinquish(reply), ctx);
@@ -518,8 +519,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if self.stop != StopPhase::Draining {
             return;
         }
-        let busy = self.dax.total_maps_in_flight > 0
-            || self.dax.unmaps_in_flight > 0
+        let busy = self.dax.unmaps_in_flight > 0
             || self.break_opens_in_flight > 0
             || self.host_releases_in_flight > 0
             || !self.lingering.is_empty()

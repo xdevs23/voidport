@@ -6,7 +6,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use voidport_control::{Listener, ListenerInfo, SessionSummary};
+use voidport_control::{Listener, ListenerInfo, NamespaceName, SessionSummary};
 use voidport_linux_limits::LIMITS;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::Frame;
@@ -472,11 +472,16 @@ impl RuntimeBridge for DataPlane {
                 }
             }
             RuntimeEvent::NamespaceDeleted(name) => {
-                self.metadata.remove_namespace(name.clone());
                 if let MeshBridge::Primary(coord) = &self.mesh {
                     coord.notify_namespace_deleted(name);
                 }
             }
         }
+    }
+
+    fn retire_namespace(&self, name: NamespaceName) -> BridgeFuture<'_, ()> {
+        Box::pin(async move {
+            self.metadata.remove_namespace_and_wait(name).await;
+        })
     }
 }

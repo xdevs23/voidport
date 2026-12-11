@@ -386,11 +386,13 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
             M::EndServerWrite(id) => {
                 self.delegations.dec_server_writer(id);
+                self.clear_host_blocked(id);
                 self.wake_identity(id, ctx);
             }
             M::EndCut(file) => self.handle_end_cut(file, ctx),
             M::GiveWayClosed(k) => self.handle_give_way_closed(k, ctx),
             M::DeferredFdClosed(id) => {
+                self.clear_host_blocked(id);
                 self.wake_identity(id, ctx);
                 self.advance_stop(ctx);
             }
@@ -438,8 +440,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             M::DaxUnmapFinished(slot, rid, op, k, res) => {
                 self.handle_dax_unmap_finished(slot, rid, op, k, res, ctx);
             }
-            M::OrphanUnmapDone => {
+            M::OrphanUnmapDone(key) => {
                 self.dax.unmaps_in_flight = self.dax.unmaps_in_flight.saturating_sub(1);
+                self.drain_pending_write_give_ups(key, ctx);
                 self.advance_stop(ctx);
             }
             M::StopFlushed => {
@@ -477,5 +480,18 @@ impl<N: NoticeSink, D: DaxWindowBackend> Actor for CoherenceActor<N, D> {
             self.shrink_sparse_stores();
         }
         ready(ok)
+    }
+
+    fn on_stop(&mut self, ctx: &mut Ctx) -> impl Future<Output = ()> + Send {
+        self.recalls.cancel_all_timers();
+        drop(std::mem::take(&mut self.lingering));
+        async move {
+            ctx.join_children().await;
+            while let Ok((slot, len)) = self.dax.orphan_unmap_rx.try_recv() {
+                if let Err(e) = self.dax_backend.unmap_region(slot.0, slot.1, len).await {
+                    tracing::debug!(error = %e, "orphan DAX unmap on stop failed");
+                }
+            }
+        }
     }
 }

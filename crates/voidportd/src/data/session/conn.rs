@@ -74,6 +74,7 @@ pub(super) struct ConnectionSlot {
     pub(super) close_tx: watch::Sender<bool>,
     pub(super) ended_tx: watch::Sender<bool>,
     pub(super) last_read: Option<u64>,
+    pub(super) completed_watermark: Option<u64>,
     pub(super) in_flight_settled: HashSet<u64>,
     pub(super) kept_replies: HashMap<u64, Arc<[u8]>>,
     pub(super) not_started: HashSet<u64>,

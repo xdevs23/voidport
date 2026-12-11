@@ -142,7 +142,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     } else {
                         WaitingRetry::OnFreshWatch
                     };
-                    self.enter_waiting_state(k, Some(fd), access, retry, ctx);
+                    self.enter_waiting_state(k, Some(fd), access, retry, true, ctx);
+                    self.drain_parked_io(k, ctx);
+                    self.maybe_start_direct_flip(k, ctx);
                     self.wake_identity_except(k.1, Some(k.0), ctx);
                 } else {
                     self.drop_waiting_watch(k);
@@ -345,9 +347,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         let action = match &entry.state {
             Ls::Open { fd: None, access }
             | Ls::Waiting {
-                fd: None,
-                access,
-                failed: None,
+                fd: None, access, ..
             } if entry.handles > 0 => ParkedIoAction::Reopen(*access),
             Ls::Open {
                 fd: Some(fd),
@@ -355,7 +355,13 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             } if for_page_fill && self.wants_lease(k) => {
                 ParkedIoAction::TakeLease(Arc::clone(fd), *access)
             }
-            Ls::Waiting { failed: None, .. } => ParkedIoAction::RecoverWaiting,
+            Ls::Waiting {
+                failed: None,
+                host_blocked,
+                ..
+            } if cached || for_page_fill || (!*host_blocked && self.wants_lease(k)) => {
+                ParkedIoAction::RecoverWaiting
+            }
             _ => ParkedIoAction::None,
         };
         if let Some(e) = self.lease_mut(k) {
@@ -651,6 +657,12 @@ fn ready_io_fd(
         Ls::Open {
             fd: Some(fd),
             access,
+        } if !cached && !for_page_fill => Some(Ok((Arc::clone(fd), *access))),
+        Ls::Waiting {
+            fd: Some(fd),
+            access,
+            host_blocked: true,
+            ..
         } if !cached && !for_page_fill => Some(Ok((Arc::clone(fd), *access))),
         Ls::Open { .. } if cached => Some(Err(CoherenceError::Errno(Errno::IO))),
         Ls::Waiting {

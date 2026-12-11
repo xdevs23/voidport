@@ -159,6 +159,12 @@ impl SessionRecalls {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OpenRecallError {
+    Disconnected,
+    Oom,
+}
+
 #[derive(Default)]
 pub(crate) struct RecallsState {
     sessions: HashMap<SessionId, SessionRecalls>,
@@ -270,8 +276,13 @@ impl RecallsState {
         sink: &N,
         ctx: &mut Ctx,
         weak: WeakActorHandle<CoherenceMsg>,
-    ) -> Result<u64, OomError> {
-        let e = self.entry_mut(spec.session)?;
+    ) -> Result<u64, OpenRecallError> {
+        if self.disconnected.contains(&spec.session) {
+            return Err(OpenRecallError::Disconnected);
+        }
+        let e = self
+            .entry_mut(spec.session)
+            .map_err(|_| OpenRecallError::Oom)?;
         e.last_recall_id = e.last_recall_id.wrapping_add(1).max(1);
         let recall_id = e.last_recall_id;
         let notice = RecallNotice {
@@ -361,6 +372,14 @@ impl RecallsState {
         for e in self.sessions.values_mut() {
             for (_, reply) in e.renew_waiters.drain(..) {
                 reply.send(Err(CoherenceError::Stopping));
+            }
+        }
+    }
+
+    pub(crate) fn cancel_all_timers(&mut self) {
+        for e in self.sessions.values_mut() {
+            for o in e.open.values_mut() {
+                drop(o.cancel.take());
             }
         }
     }

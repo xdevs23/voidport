@@ -228,6 +228,16 @@ fn end_the_sleep(_info: &libc::siginfo_t) {
     }
 }
 
+fn retry_replace_fd(mut dup_once: impl FnMut() -> Result<(), libc::c_int>) -> bool {
+    loop {
+        match dup_once() {
+            Ok(()) => return true,
+            Err(libc::EINTR | libc::EBUSY) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
 fn handle_sleep_interrupt() {
     let sleeping = SLEEPING.with(|slot| slot.load(Ordering::SeqCst));
     // SAFETY: `SLEEPING` is set only by `Armed::arm` on this thread to a stack-allocated
@@ -241,10 +251,18 @@ fn handle_sleep_interrupt() {
     if !unsafe { &*sleeping.interrupt }.ended() {
         return;
     }
-    // SAFETY: `dup3` is async-signal-safe (signal-safety(7)). Both fds are valid and distinct:
-    // `refusing` is a process-lifetime `O_PATH` fd and `descriptor` is owned by the sleeping frame
-    // until after `Armed::drop` clears `SLEEPING`.
-    if unsafe { libc::dup3(sleeping.refusing, sleeping.descriptor, libc::O_CLOEXEC) } < 0 {
+    let replaced = retry_replace_fd(|| {
+        // SAFETY: `dup3` and `__errno_location` are async-signal-safe (signal-safety(7)).
+        // Both fds are valid and distinct: `refusing` is a process-lifetime `O_PATH` fd and
+        // `descriptor` is owned by the sleeping frame until after `Armed::drop` clears `SLEEPING`.
+        if unsafe { libc::dup3(sleeping.refusing, sleeping.descriptor, libc::O_CLOEXEC) } < 0 {
+            // SAFETY: `__errno_location` returns the valid `errno` cell for the current thread.
+            Err(unsafe { *libc::__errno_location() })
+        } else {
+            Ok(())
+        }
+    });
+    if !replaced {
         sleeping.unreplaced.store(true, Ordering::SeqCst);
     }
 }
@@ -329,4 +347,34 @@ pub(crate) fn send_signal(thread: Pid) -> Result<(), Errno> {
         )
     };
     if ret < 0 { Err(last_errno()) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_replace_fd;
+
+    #[test]
+    fn retry_replace_fd_retries_eintr_and_ebusy_until_success() {
+        let mut sequence =
+            [Err(libc::EINTR), Err(libc::EBUSY), Err(libc::EINTR), Ok(())].into_iter();
+        let mut calls = 0usize;
+        let replaced = retry_replace_fd(|| {
+            calls += 1;
+            sequence.next().unwrap_or(Err(libc::EIO))
+        });
+        assert!(replaced);
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn retry_replace_fd_stops_on_permanent_error() {
+        let mut sequence = [Err(libc::EBUSY), Err(libc::EBADF), Ok(())].into_iter();
+        let mut calls = 0usize;
+        let replaced = retry_replace_fd(|| {
+            calls += 1;
+            sequence.next().unwrap_or(Ok(()))
+        });
+        assert!(!replaced);
+        assert_eq!(calls, 2);
+    }
 }

@@ -65,7 +65,7 @@ impl<B: HostLockBackend> LockActor<B> {
                     continue;
                 }
                 for waiter in &other_entry.records.parked_server {
-                    if waiter.owner != curr {
+                    if waiter.owner != curr || waiter.is_dead() {
                         continue;
                     }
                     for blocker in

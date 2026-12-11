@@ -839,8 +839,8 @@ fn a_cached_handle_reads_once_the_host_writer_has_closed_the_file() {
     let read = send_read(&mut guest, cached, 7);
     // A private mapping of the uncached handle would read into the pages the
     // cached handle reads from, so its reads wait too.
-    let beside = send_read(&mut guest, uncached, 7);
-    let joining = send_read(&mut guest, joined, 7);
+    let beside = send_page_cache_read(&mut guest, uncached, 7);
+    let joining = send_page_cache_read(&mut guest, joined, 7);
     guest.assert_getattr_answered(ROOT);
 
     drop(writer);

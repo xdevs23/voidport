@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use voidport_actor::{OomError, Reply, try_push_vec, try_reserve_map};
 use voidport_host::HostIdentity;
 use voidport_proto::ops::dax::WindowAccess;
@@ -89,12 +89,15 @@ pub(crate) struct DaxState {
     pub(crate) files: HashMap<HostIdentity, DaxFileState>,
     pub(crate) pending_unmaps: HashMap<u64, Reply<Result<(), CoherenceError>>>,
     pub(crate) disconnect_waiters: Vec<DisconnectWaiter>,
+    pub(crate) orphan_unmap_tx: mpsc::UnboundedSender<(SlotKey, u64)>,
+    pub(crate) orphan_unmap_rx: mpsc::UnboundedReceiver<(SlotKey, u64)>,
     mapped_files: HashSet<HostIdentity>,
     mapped_files_tx: watch::Sender<Arc<HashSet<HostIdentity>>>,
 }
 
 impl DaxState {
     pub(crate) fn new(mapped_files_tx: watch::Sender<Arc<HashSet<HostIdentity>>>) -> Self {
+        let (orphan_unmap_tx, orphan_unmap_rx) = mpsc::unbounded_channel();
         Self {
             page_size: u64::try_from(rustix::param::page_size()).unwrap_or(1),
             next_id: 0,
@@ -104,6 +107,8 @@ impl DaxState {
             files: HashMap::new(),
             pending_unmaps: HashMap::new(),
             disconnect_waiters: Vec::new(),
+            orphan_unmap_tx,
+            orphan_unmap_rx,
             mapped_files: HashSet::new(),
             mapped_files_tx,
         }
@@ -338,6 +343,7 @@ impl DaxState {
             for &(slot, rid) in &f.range_keys {
                 if let Some(s) = self.ranges.get(&slot)
                     && s.range_id == rid
+                    && !matches!(s.stage, SlotStage::Unmapping { .. })
                     && s.file_range.end > from
                     && !out.iter().any(|&(sid, _)| sid == s.key.0)
                 {
@@ -351,7 +357,7 @@ impl DaxState {
     pub(crate) fn unique_file_sessions(&self) -> Vec<(Key, u64)> {
         let mut out: Vec<(Key, u64)> = Vec::new();
         for s in self.ranges.values() {
-            if !out.iter().any(|&(k, _)| k == s.key) {
+            if s.stage == SlotStage::Mapped && !out.iter().any(|&(k, _)| k == s.key) {
                 out.push((s.key, s.node_id));
             }
         }

@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 use tokio::sync::{mpsc, oneshot, watch};
-use voidport_actor::{Actor, ActorContext, Control, Reply, try_reserve_map, try_vec_with_capacity};
+use voidport_actor::{
+    Actor, ActorContext, Control, PressureLevel, Reply, try_reserve_map, try_vec_with_capacity,
+};
 use voidport_coherence::CoherenceHandle;
 use voidport_control::{NamespaceName, SessionSummary};
 use voidport_locks::{LockHandle, SessionId};
@@ -22,7 +24,7 @@ use super::{CancelTarget, OpenHandle};
 use crate::data::descriptor_budget::{DescriptorBudget, PinId};
 use crate::data::ids::{Generations, IdSpace};
 use crate::data::node::{NamespaceReconcile, NodeEntry, NodeSnapshot, NodeTable};
-use crate::data::{ResultTraceExt as _, put_map, shrink_map_if_sparse};
+use crate::data::{ResultTraceExt as _, put_map, shrink_map_if_sparse, shrink_set_if_sparse};
 use crate::reclaim::ReleaseSignal;
 
 pub(super) struct SessionActor {
@@ -127,6 +129,7 @@ impl SessionActor {
                 close_tx,
                 ended_tx,
                 last_read: None,
+                completed_watermark: None,
                 in_flight_settled: HashSet::new(),
                 kept_replies: HashMap::new(),
                 not_started: HashSet::new(),
@@ -274,6 +277,7 @@ impl SessionActor {
                 shrink_map_if_sparse(&mut self.connections);
             }
         }
+        self.clear_connection_cancels(connection_id);
         if self.subscriber_conn == Some(connection_id) || self.open_conns == 0 {
             self.stop_share_task(false);
         }
@@ -348,6 +352,9 @@ impl SessionActor {
     }
 
     fn handle_namespace_update(&mut self, next: &Arc<Namespace>) -> NamespaceReconcile {
+        if self.current_ns.as_deref() == Some(next.as_ref()) {
+            return NamespaceReconcile::default();
+        }
         let old = self.current_ns.replace(Arc::clone(next));
         drop(self.ns_tx.send_replace(Arc::clone(next)));
         if self.mutability == Mutability::Immutable {
@@ -617,6 +624,21 @@ impl Actor for SessionActor {
         std::future::ready(Control::Continue)
     }
 
+    fn on_reclaim(
+        &mut self,
+        _level: PressureLevel,
+        _ctx: &mut ActorContext<Self::Message>,
+    ) -> impl Future<Output = bool> + Send {
+        let before = self.in_flight_cancels.len();
+        self.in_flight_cancels
+            .retain(|_, target| !target.is_closed());
+        let freed = self.in_flight_cancels.len() < before;
+        shrink_map_if_sparse(&mut self.in_flight_cancels);
+        shrink_set_if_sparse(&mut self.pending_cancels);
+        shrink_map_if_sparse(&mut self.connections);
+        std::future::ready(freed)
+    }
+
     fn on_stop(
         &mut self,
         _ctx: &mut ActorContext<Self::Message>,
@@ -627,5 +649,332 @@ impl Actor for SessionActor {
             self.releases.notify();
         }
         std::future::ready(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::fd::{AsFd as _, OwnedFd};
+    use std::path::Path;
+
+    use voidport_actor::{IoPool, ManualPressure, MemoryCoordinator};
+    use voidport_host::HostAttr;
+    use voidport_rules::{EffectiveMode, Resolution};
+    use voidport_state::{Environment, StateDocument, build_namespace};
+    use voidport_transport::Transport;
+
+    use super::super::SessionHandle;
+    use super::*;
+    use crate::data::descriptor_budget::{DescriptorLimit, PinSpec, Placement};
+    use crate::data::ino::InoHold;
+    use crate::data::node::{NodeBacking, NodeKey, ROOT_NODE_ID};
+
+    fn build_ns(dir: &Path, sub_mode: &str) -> Result<Arc<Namespace>, Box<dyn std::error::Error>> {
+        let toml = format!(
+            "[[namespaces]]\nname = \"plain\"\n\n[[namespaces.rules]]\npath = \"/tree\"\ntarget = {:?}\nmode = \"rw\"\n\n[[namespaces.rules]]\npath = \"/tree/sub\"\nmode = {:?}\n",
+            dir.to_string_lossy(),
+            sub_mode
+        );
+        let doc = StateDocument::from_toml(&toml)?;
+        let spec = doc
+            .namespaces
+            .first()
+            .ok_or("missing namespace in test document")?;
+        Ok(Arc::new(build_namespace(
+            spec,
+            &Environment::for_state_file(&dir.join("state.toml")),
+        )?))
+    }
+
+    fn synth_root(subpath: &NamespacePath) -> NodeEntry {
+        NodeEntry {
+            id: ROOT_NODE_ID,
+            ino: 1,
+            nlookup: 1,
+            path: subpath.clone(),
+            backing: NodeBacking::Synthesized {
+                _ino_hold: InoHold::Host(1),
+            },
+            given_names: None,
+            indexed: true,
+            unnamed: false,
+        }
+    }
+
+    struct TestSessionEnv {
+        namespace: Arc<Namespace>,
+        privileged_rx: watch::Receiver<Arc<crate::data::metadata::PrivilegedMap>>,
+        budget: DescriptorBudget,
+        releases: ReleaseSignal,
+        memory: voidport_actor::MemoryHandle,
+    }
+
+    fn spawn_test_session(
+        id: u64,
+        mutability: Mutability,
+        subpath: &NamespacePath,
+        env: &TestSessionEnv,
+    ) -> Result<
+        (
+            SessionHandle,
+            voidport_actor::ActorRunner,
+            AttachedConnection,
+        ),
+        Errno,
+    > {
+        SessionHandle::spawn_with_connection(
+            SessionInit {
+                id,
+                token: format!("tok-{id}"),
+                peer: Peer::new(Transport::Unix, format!("p{id}")),
+                name: env.namespace.name().clone(),
+                subpath: subpath.clone(),
+                namespace: Arc::clone(&env.namespace),
+                privileged_rx: env.privileged_rx.clone(),
+                removed_names: RemovedNames::Ignored,
+                mutability,
+                root: synth_root(subpath),
+                budget: env.budget.clone(),
+                releases: env.releases.clone(),
+            },
+            &env.memory,
+        )
+    }
+
+    async fn intern_test_file(
+        session: &SessionHandle,
+        budget: &DescriptorBudget,
+        ns: &Namespace,
+        inner_path: NamespacePath,
+        file_path: &Path,
+    ) -> Result<(NodeSnapshot, voidport_host::NodeIdentity), Box<dyn std::error::Error>> {
+        let Resolution::HostBacked { backing, mode } = ns.rules().resolve_path(&inner_path) else {
+            return Err("expected host-backed resolution".into());
+        };
+        assert_eq!(mode, EffectiveMode::Immutable);
+        let fd: OwnedFd = File::open(file_path)?.into();
+        let identity = HostAttr::of(fd.as_fd())?.node_identity();
+        let pin = budget
+            .install(PinSpec {
+                fd,
+                placement: Placement {
+                    path: inner_path.clone(),
+                    backing: backing.clone(),
+                },
+                host_path: backing,
+                identity,
+                immutable_fingerprint: None,
+            })
+            .await?;
+        let snap = session
+            .intern(BatchInternItem {
+                key: NodeKey::of(&inner_path, identity.host_identity(), mode),
+                path: inner_path,
+                ino: 42,
+                backing: NodeBacking::Host {
+                    pin,
+                    identity,
+                    mode,
+                    _ino_hold: InoHold::Host(42),
+                },
+                host_path: None,
+                given: None,
+            })
+            .await?;
+        Ok((snap, identity))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn namespace_update_preserves_unchanged_immutable_session_and_closes_on_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("session-ns-update");
+        let sub_dir = dir.path().join("sub");
+        std::fs::create_dir(&sub_dir)?;
+        let inner_file = sub_dir.join("inner.txt");
+        drop(File::create(&inner_file)?);
+
+        let initial_ns = build_ns(dir.path(), "immutable")?;
+        let identical_ns = build_ns(dir.path(), "immutable")?;
+        let changed_ns = build_ns(dir.path(), "ro")?;
+
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (releases, rel_rx) = ReleaseSignal::new();
+        let (budget, budget_runner) = DescriptorBudget::spawn(
+            None,
+            DescriptorLimit::reached(32),
+            io_pool.clone(),
+            &memory,
+            releases.clone(),
+        );
+        let (priv_tx, priv_rx) = watch::channel(Arc::new(HashMap::new()));
+        let subpath = NamespacePath::parse("/tree/sub")?;
+
+        let env = TestSessionEnv {
+            namespace: Arc::clone(&initial_ns),
+            privileged_rx: priv_rx,
+            budget: budget.clone(),
+            releases,
+            memory,
+        };
+        let (immut_handle, immut_runner, immut_conn) =
+            spawn_test_session(1, Mutability::Immutable, &subpath, &env)?;
+        let (mut_handle, mut_runner, mut_conn) =
+            spawn_test_session(2, Mutability::Mutable, &subpath, &env)?;
+
+        let (interned, identity) = intern_test_file(
+            &mut_handle,
+            &budget,
+            &initial_ns,
+            NamespacePath::parse("/tree/sub/inner.txt")?,
+            &inner_file,
+        )
+        .await?;
+        assert_eq!(interned.mode, Some(EffectiveMode::Immutable));
+
+        let noop_rec = immut_handle.enqueue_namespace_updated(identical_ns).await?;
+        assert_eq!(noop_rec.retire_delegations, Vec::new());
+        assert_eq!(noop_rec.retire_immutable, Vec::new());
+        assert!(!*immut_conn.close.borrow());
+        let extra = immut_handle.attach_connection().await?;
+        assert!(!immut_handle.detach_connection(extra.connection_id).await);
+
+        let immut_rec = immut_handle
+            .enqueue_namespace_updated(Arc::clone(&changed_ns))
+            .await?;
+        assert_eq!(immut_rec.retire_delegations, Vec::new());
+        assert!(*immut_conn.close.borrow());
+        assert_eq!(
+            immut_handle.attach_connection().await.err(),
+            Some(Errno::NOENT)
+        );
+
+        let mut_rec = mut_handle.enqueue_namespace_updated(changed_ns).await?;
+        assert!(!*mut_conn.close.borrow());
+        assert_eq!(mut_rec.retire_immutable, vec![identity.host_identity()]);
+        assert_eq!(mut_rec.retire_delegations, vec![identity.host_identity()]);
+        let updated_node = mut_handle.node(interned.id).await?;
+        assert_eq!(updated_node.mode, Some(EffectiveMode::Ro));
+
+        immut_handle.teardown(None, None).await;
+        mut_handle.teardown(None, None).await;
+        immut_runner.stop().await?;
+        mut_runner.stop().await?;
+        budget_runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        drop((pressure, rel_rx, priv_tx));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_cancels_for_completed_requests_do_not_leak_pending_cancels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("session-pending-cancels");
+        let ns = build_ns(dir.path(), "rw")?;
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (releases, rel_rx) = ReleaseSignal::new();
+        let (budget, budget_runner) = DescriptorBudget::spawn(
+            None,
+            DescriptorLimit::reached(32),
+            io_pool.clone(),
+            &memory,
+            releases.clone(),
+        );
+        let (priv_tx, priv_rx) = watch::channel(Arc::new(HashMap::new()));
+        let subpath = NamespacePath::parse("/tree")?;
+        let (ns_tx, _ns_rx) = watch::channel(Arc::clone(&ns));
+        let (tomb_tx, _tomb_rx) = watch::channel(false);
+        let (notices, ack_rx) = NoticePump::new();
+        let mut actor = SessionActor::new(
+            SessionInit {
+                id: 99,
+                token: "tok-cancel".to_owned(),
+                peer: Peer::new(Transport::Unix, "p99".to_owned()),
+                name: ns.name().clone(),
+                subpath: subpath.clone(),
+                namespace: ns,
+                privileged_rx: priv_rx,
+                removed_names: RemovedNames::Ignored,
+                mutability: Mutability::Mutable,
+                root: synth_root(&subpath),
+                budget,
+                releases,
+            },
+            ns_tx,
+            tomb_tx,
+            notices,
+            ack_rx,
+        )?;
+        let attached = actor.attach_slot()?;
+        let cid = attached.connection_id;
+        let reply: Arc<[u8]> = Arc::from([]);
+
+        for req_id in 1..=100 {
+            actor.on_record_read(cid, req_id, true);
+            let (target, _rx, _flag) = CancelTarget::new(None);
+            actor.on_register_cancel(cid, req_id, target);
+            actor.on_unregister_cancel(cid, req_id);
+            actor.on_keep_reply(cid, req_id, Arc::clone(&reply), false);
+            actor.on_cancel_request(cid, req_id);
+        }
+        assert!(actor.pending_cancels.is_empty());
+
+        for req_id in 1..=100 {
+            actor.on_cancel_request(cid, req_id);
+        }
+        assert!(actor.pending_cancels.is_empty());
+
+        for req_id in 101..=150 {
+            actor.on_record_read(cid, req_id, true);
+            actor.on_cancel_request(cid, req_id);
+            actor.on_keep_reply(cid, req_id, Arc::clone(&reply), false);
+        }
+        assert!(actor.pending_cancels.is_empty());
+
+        for req_id in 151..=200 {
+            actor.on_record_read(cid, req_id, false);
+            let (target, _rx, _flag) = CancelTarget::new(None);
+            actor.on_register_cancel(cid, req_id, target);
+            actor.on_unregister_cancel(cid, req_id);
+            actor.on_cancel_request(cid, req_id);
+        }
+        assert!(actor.pending_cancels.is_empty());
+
+        actor.on_record_read(cid, 201, false);
+        actor.on_cancel_request(cid, 201);
+        actor.on_record_read(cid, 202, true);
+        actor.on_keep_reply(cid, 202, Arc::clone(&reply), false);
+        let (ra_target, ra_rx) = CancelTarget::for_readahead(7);
+        actor.on_register_cancel(cid, 201, ra_target);
+        assert!(*ra_rx.borrow());
+        assert!(actor.pending_cancels.is_empty());
+
+        actor.on_record_read(cid, 203, false);
+        actor.on_cancel_request(cid, 203);
+        actor.on_record_read(cid, 204, true);
+        actor.on_keep_reply(cid, 204, Arc::clone(&reply), false);
+        actor.on_record_read(cid, 205, true);
+        actor.on_keep_reply(cid, 205, Arc::clone(&reply), false);
+        assert!(actor.pending_cancels.is_empty());
+
+        actor.on_cancel_connection(cid);
+        actor.on_cancel_request(cid, 999);
+        assert!(actor.pending_cancels.is_empty());
+
+        for (_, mut slot) in actor.connections.drain() {
+            if let Some(runner) = slot.queue_runner.take() {
+                runner.stop().await?;
+            }
+        }
+        budget_runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        drop((pressure, rel_rx, priv_tx));
+        Ok(())
     }
 }

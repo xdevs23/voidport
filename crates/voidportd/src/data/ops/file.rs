@@ -258,7 +258,8 @@ async fn truncate_opened_regular(
     ctx: &OpCtx<'_>,
     host_id: voidport_host::HostIdentity,
     cached: bool,
-) -> Result<(), Errno> {
+    read_mode: bool,
+) -> Result<Option<u32>, Errno> {
     let sid = ctx.session.coherence_session();
     let guard = ctx
         .plane
@@ -266,14 +267,22 @@ async fn truncate_opened_regular(
         .acquire_io(sid, host_id, cached, false, DirectMode::Any)
         .await
         .map_err(CoherenceError::to_errno)?;
-    ctx.plane
+    let cut = ctx.plane.begin_cut(host_id, 0).await?;
+    let result = ctx
+        .plane
         .io_pool
         .spawn(move || {
             let fd = guard.as_fd().ok_or(Errno::BADF)?;
-            ftruncate(fd, FileOffset::ZERO)
+            let before = read_mode
+                .then(|| HostAttr::of(fd).map(|a| a.host_mode()))
+                .transpose()?;
+            ftruncate(fd, FileOffset::ZERO)?;
+            Ok(before)
         })
         .await
-        .map_err(|_| Errno::IO)?
+        .map_err(|_| Errno::IO)?;
+    drop(cut);
+    result
 }
 
 async fn open_and_install_file(
@@ -285,23 +294,6 @@ async fn open_and_install_file(
     let will_trunc = args.identity.kind == FileKind::Regular
         && args.flags.contains(OFlags::TRUNC)
         && created.is_none();
-    let cut = if will_trunc {
-        Some(ctx.plane.begin_cut(host_id, 0).await?)
-    } else {
-        None
-    };
-    let mode_before = if will_trunc && !ctx.session.privileged(args.namespace).is_masked() {
-        let pfd = Arc::clone(&args.pinned);
-        Some(
-            ctx.plane
-                .io_pool
-                .spawn(move || HostAttr::of(pfd.as_fd()).map(|a| a.host_mode()))
-                .await
-                .map_err(|_| Errno::IO)??,
-        )
-    } else {
-        None
-    };
 
     ctx.plane
         .locks
@@ -322,10 +314,18 @@ async fn open_and_install_file(
     let cached = !matches!(pages, Pages::Uncached);
     let close_coh = (args.identity.kind == FileKind::Regular).then_some(cached);
 
-    if will_trunc && let Err(err) = truncate_opened_regular(ctx, host_id, cached).await {
-        rollback_file_open(ctx, args.identity, close_coh).await;
-        return Err(err);
-    }
+    let mode_before = if will_trunc {
+        let read_mode = !ctx.session.privileged(args.namespace).is_masked();
+        match truncate_opened_regular(ctx, host_id, cached, read_mode).await {
+            Ok(before) => before,
+            Err(err) => {
+                rollback_file_open(ctx, args.identity, close_coh).await;
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
 
     if let Some(before) = mode_before
         && let Err(err) =
@@ -335,7 +335,6 @@ async fn open_and_install_file(
         rollback_file_open(ctx, args.identity, close_coh).await;
         return Err(err);
     }
-    drop(cut);
 
     let pin_fd = own_fd.is_some().then_some(args.pinned);
     let data = FileHandleData {

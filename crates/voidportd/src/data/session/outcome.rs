@@ -29,7 +29,10 @@ impl SessionActor {
             .connections
             .get(&connection_id)
             .is_some_and(|slot| slot.open && !slot.closing);
-        if conn_closed || self.pending_cancels.remove(&(connection_id, request_id)) {
+        if conn_closed {
+            target.trigger();
+        } else if self.pending_cancels.remove(&(connection_id, request_id)) {
+            shrink_set_if_sparse(&mut self.pending_cancels);
             target.trigger();
         } else {
             put_map(
@@ -43,6 +46,12 @@ impl SessionActor {
     pub(super) fn on_unregister_cancel(&mut self, connection_id: u64, request_id: u64) {
         del_map(&mut self.in_flight_cancels, &(connection_id, request_id));
         del_set(&mut self.pending_cancels, &(connection_id, request_id));
+        if let Some(slot) = self.connections.get_mut(&connection_id) {
+            slot.completed_watermark = Some(
+                slot.completed_watermark
+                    .map_or(request_id, |prev| prev.max(request_id)),
+            );
+        }
         shrink_map_if_sparse(&mut self.in_flight_cancels);
         shrink_set_if_sparse(&mut self.pending_cancels);
     }
@@ -51,15 +60,27 @@ impl SessionActor {
         if let Some(target) = self.in_flight_cancels.remove(&(connection_id, request_id)) {
             target.trigger();
             shrink_map_if_sparse(&mut self.in_flight_cancels);
-        } else {
+            return;
+        }
+        let Some(slot) = self
+            .connections
+            .get(&connection_id)
+            .filter(|slot| slot.open && !slot.closing)
+        else {
+            return;
+        };
+        let completed = slot.kept_replies.contains_key(&request_id)
+            || slot.not_started.contains(&request_id)
+            || (!slot.in_flight_settled.contains(&request_id)
+                && slot
+                    .completed_watermark
+                    .is_some_and(|done| request_id <= done));
+        if !completed {
             put_set(&mut self.pending_cancels, (connection_id, request_id));
         }
     }
 
-    pub(super) fn on_cancel_connection(&mut self, connection_id: u64) {
-        if let Some(slot) = self.connections.get_mut(&connection_id) {
-            slot.closing = true;
-        }
+    pub(super) fn clear_connection_cancels(&mut self, connection_id: u64) {
         let keys: Vec<(u64, u64)> = self
             .in_flight_cancels
             .keys()
@@ -75,6 +96,13 @@ impl SessionActor {
             .retain(|(cid, _)| *cid != connection_id);
         shrink_map_if_sparse(&mut self.in_flight_cancels);
         shrink_set_if_sparse(&mut self.pending_cancels);
+    }
+
+    pub(super) fn on_cancel_connection(&mut self, connection_id: u64) {
+        if let Some(slot) = self.connections.get_mut(&connection_id) {
+            slot.closing = true;
+        }
+        self.clear_connection_cancels(connection_id);
     }
 
     pub(super) fn on_cancel_all_waits(&mut self) {
@@ -183,7 +211,10 @@ impl SessionActor {
 
     pub(super) fn on_record_read(&mut self, connection_id: u64, request_id: u64, settled: bool) {
         if let Some(slot) = self.connections.get_mut(&connection_id) {
-            slot.last_read = Some(request_id);
+            slot.last_read = Some(
+                slot.last_read
+                    .map_or(request_id, |prev| prev.max(request_id)),
+            );
             slot.kept_replies.clear();
             slot.not_started.clear();
             if settled {
@@ -199,14 +230,28 @@ impl SessionActor {
         reply_bytes: Arc<[u8]>,
         is_intr: bool,
     ) {
+        del_map(&mut self.in_flight_cancels, &(connection_id, request_id));
+        del_set(&mut self.pending_cancels, &(connection_id, request_id));
         if let Some(slot) = self.connections.get_mut(&connection_id) {
             del_set(&mut slot.in_flight_settled, &request_id);
+            let prev_watermark = slot.completed_watermark;
+            slot.completed_watermark =
+                Some(prev_watermark.map_or(request_id, |prev| prev.max(request_id)));
+            if !self.pending_cancels.is_empty()
+                && let Some(prev) = prev_watermark
+            {
+                self.pending_cancels.retain(|(cid, rid)| {
+                    *cid != connection_id || *rid > prev || slot.in_flight_settled.contains(rid)
+                });
+            }
             if slot.closing && is_intr {
                 put_set(&mut slot.not_started, request_id);
             } else {
                 put_map(&mut slot.kept_replies, request_id, reply_bytes);
             }
         }
+        shrink_map_if_sparse(&mut self.in_flight_cancels);
+        shrink_set_if_sparse(&mut self.pending_cancels);
     }
 
     pub(super) fn on_wait_connection_ended(

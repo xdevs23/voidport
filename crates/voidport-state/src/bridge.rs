@@ -115,6 +115,9 @@ pub trait RuntimeBridge: Send + Sync + 'static {
     ) -> BridgeFuture<'_, Result<Option<Listener>, BridgeError>>;
     fn close_listener(&self, endpoint: String) -> BridgeFuture<'_, Result<bool, BridgeError>>;
     fn notify(&self, event: RuntimeEvent);
+    fn retire_namespace(&self, _name: NamespaceName) -> BridgeFuture<'_, ()> {
+        Box::pin(ready(()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

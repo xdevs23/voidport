@@ -8,6 +8,7 @@ use std::time::Duration;
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use rustix::process::Pid;
+use tokio::sync::mpsc;
 use voidport_actor::{ActorContext, IoPoolError, Reply, WeakActorHandle};
 use voidport_host::{Closed, Closes, HostIdentity, LeaseError, LeaseKind, Transfer};
 use voidport_session::Window;
@@ -57,6 +58,40 @@ pub(crate) struct AcceptDirectDone {
     pub(crate) result: Result<Result<Transfer, Errno>, IoPoolError>,
 }
 
+pub(crate) struct OrphanUnmapGuard {
+    slot: SlotKey,
+    len: u64,
+    tx: Option<mpsc::UnboundedSender<(SlotKey, u64)>>,
+}
+
+impl OrphanUnmapGuard {
+    pub(crate) const fn new(
+        slot: SlotKey,
+        len: u64,
+        tx: mpsc::UnboundedSender<(SlotKey, u64)>,
+    ) -> Self {
+        Self {
+            slot,
+            len,
+            tx: Some(tx),
+        }
+    }
+
+    pub(crate) fn disarm(mut self) {
+        self.tx = None;
+    }
+}
+
+impl Drop for OrphanUnmapGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take()
+            && tx.send((self.slot, self.len)).is_err()
+        {
+            tracing::trace!("orphan DAX unmap channel closed");
+        }
+    }
+}
+
 pub(crate) struct DaxMapDone {
     pub(crate) slot: SlotKey,
     pub(crate) len: u64,
@@ -67,6 +102,7 @@ pub(crate) struct DaxMapDone {
     pub(crate) writable: bool,
     pub(crate) result: Result<(), CoherenceError>,
     pub(crate) reply: Reply<Result<(), CoherenceError>>,
+    pub(crate) orphan_guard: Option<OrphanUnmapGuard>,
 }
 
 pub(crate) enum CoherenceMsg {
@@ -163,7 +199,7 @@ pub(crate) enum CoherenceMsg {
     EvictFlushed(u64),
     DaxMapFinished(DaxMapDone),
     DaxUnmapFinished(SlotKey, u64, u64, Key, Result<(), Errno>),
-    OrphanUnmapDone,
+    OrphanUnmapDone(Key),
     StopFlushed,
 }
 

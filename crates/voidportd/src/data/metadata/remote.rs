@@ -192,7 +192,12 @@ impl Actor for RemoteMetadataActor {
             MetadataMsg::PushUpdate(name, version, map) => {
                 self.handle_push_update(&name, version, map);
             }
-            MetadataMsg::RemoveNamespace(name) => self.handle_remove(&name),
+            MetadataMsg::RemoveNamespace(name, reply) => {
+                self.handle_remove(&name);
+                if let Some(reply) = reply {
+                    reply.send(());
+                }
+            }
             MetadataMsg::Op(name, op) => self.handle_op(name, op, ctx),
             MetadataMsg::FlushAll(reply) => reply.send(()),
             MetadataMsg::NamespaceOpened(..)

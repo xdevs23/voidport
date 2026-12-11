@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::future::Future;
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
-use voidport_actor::{IoPool, ManualPressure, MemoryCoordinator, PressureLevel};
+use voidport_actor::{
+    Actor, ActorContext, Control, IoPool, ManualPressure, MemoryCoordinator, PressureLevel,
+    Reply as ActorReply, spawn_actor_with_memory,
+};
 use voidport_control::{
     ErrorCode, Listener, ListenerInfo, NamespaceSpec, Reply, Request, Response,
 };
@@ -465,6 +470,255 @@ async fn ndjson_listener_refuses_buffer_growth_under_critical_memory_pressure() 
         .send(())
         .map_err(|()| "shutdown receiver dropped")?;
     server_task.await??;
+    runner.stop().await?;
+    coordinator.stop().await;
+    io.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ndjson_listener_returns_truthful_outcome_for_in_flight_mutation_during_shutdown()
+-> TestResult {
+    let dir = TempDir::new()?;
+    let (bridge, bridge_runner) = MockBridge::spawn();
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    bridge.set_bind_gate(entered_tx, release_rx)?;
+
+    let (service, runner, io, state_file) = spawn_service(&dir, bridge.clone())?;
+    assert!(!state_file.exists());
+    let sock_path = dir.path().join("control.sock");
+    let handed = HandedUnixSocket::new(sock_path.clone(), StdUnixListener::bind(&sock_path)?);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(serve(handed, service.clone(), async move {
+        drop(shutdown_rx.await);
+    }));
+
+    let stream = UnixStream::connect(&sock_path).await?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    write_half
+        .write_all(
+            b"{\"op\":\"listener-add\",\"listener\":{\"transport\":\"tcp\",\"addr\":\"127.0.0.1:9555\"}}\n",
+        )
+        .await?;
+    entered_rx.await?;
+
+    shutdown_tx
+        .send(())
+        .map_err(|()| "shutdown receiver dropped")?;
+    let stop_task = tokio::spawn(async move { runner.stop().await });
+
+    release_tx
+        .send(())
+        .map_err(|()| "bind gate release dropped")?;
+
+    let mut line = String::new();
+    assert!(reader.read_line(&mut line).await? > 0);
+    assert_eq!(
+        serde_json::from_str::<Response>(&line)?,
+        Response::ok(Reply::Listener {
+            listener: ListenerInfo::new("tcp", "127.0.0.1:9555"),
+        })
+    );
+
+    server_task.await??;
+    stop_task.await??;
+    assert_eq!(load_document(&state_file)?.server.listeners.len(), 1);
+
+    bridge_runner.stop().await?;
+    io.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_stop_fails_queued_mutations_immediately_while_in_flight_is_blocked() -> TestResult {
+    let dir = TempDir::new()?;
+    let (bridge, bridge_runner) = MockBridge::spawn();
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    bridge.set_bind_gate(entered_tx, release_rx)?;
+
+    let (service, runner, io, state_file) = spawn_service(&dir, bridge.clone())?;
+    let svc_in_flight = service.clone();
+    let addr = "127.0.0.1:9556".parse()?;
+    let in_flight_task = tokio::spawn(async move {
+        svc_in_flight
+            .request(Request::ListenerAdd {
+                listener: Listener::Tcp { addr },
+            })
+            .await
+    });
+    entered_rx.await?;
+
+    let queued_name = ns_name("queued-stop")?;
+    let mut queued_fut = std::pin::pin!(service.request(Request::NamespaceCreate {
+        namespace: NamespaceSpec::new(queued_name),
+    }));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(queued_fut.as_mut().poll(&mut cx), Poll::Pending));
+    // A FIFO read on the same actor finishes only after the earlier Mutate is queued in
+    // `pending_mutations`.
+    assert_eq!(
+        service.request(Request::NamespaceList {}).await,
+        Response::ok(Reply::NamespaceList {
+            namespaces: Vec::new()
+        })
+    );
+
+    let stop_task = tokio::spawn(async move { runner.stop().await });
+    let queued_resp = queued_fut.await;
+    assert_eq!(
+        queued_resp.as_error().map(|e| e.code),
+        Some(ErrorCode::ShuttingDown)
+    );
+
+    release_tx
+        .send(())
+        .map_err(|()| "bind gate release dropped")?;
+    assert_eq!(
+        in_flight_task.await?,
+        Response::ok(Reply::Listener {
+            listener: ListenerInfo::new("tcp", "127.0.0.1:9556"),
+        })
+    );
+    stop_task.await??;
+    assert_eq!(load_document(&state_file)?.server.listeners.len(), 1);
+
+    bridge_runner.stop().await?;
+    io.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listener_remove_close_failure_rolls_back_document_and_allows_retry() -> TestResult {
+    let dir = TempDir::new()?;
+    let (bridge, bridge_runner) = MockBridge::spawn();
+    let (service, runner, io, state_file) = spawn_service(&dir, bridge.clone())?;
+
+    let tcp = Listener::Tcp {
+        addr: "127.0.0.1:9666".parse()?,
+    };
+    assert_eq!(
+        service
+            .request(Request::ListenerAdd {
+                listener: tcp.clone()
+            })
+            .await,
+        Response::ok(Reply::Listener {
+            listener: ListenerInfo::new("tcp", "127.0.0.1:9666"),
+        })
+    );
+
+    bridge.set_fail_next_close(true)?;
+    let failed = service
+        .request(Request::ListenerRemove {
+            endpoint: "127.0.0.1:9666".to_owned(),
+        })
+        .await;
+    assert_eq!(failed.as_error().map(|e| e.code), Some(ErrorCode::Internal));
+    assert_eq!(
+        load_document(&state_file)?.server.listeners,
+        vec![tcp.clone()]
+    );
+    assert_eq!(
+        service.snapshot().await?.document.server.listeners,
+        vec![tcp]
+    );
+
+    assert_eq!(
+        service
+            .request(Request::ListenerRemove {
+                endpoint: "127.0.0.1:9666".to_owned(),
+            })
+            .await,
+        Response::ok(Reply::Done {})
+    );
+    assert_eq!(
+        load_document(&state_file)?.server.listeners,
+        Vec::<Listener>::new()
+    );
+    assert_eq!(
+        service.snapshot().await?.document.server.listeners,
+        Vec::<Listener>::new()
+    );
+
+    runner.stop().await?;
+    bridge_runner.stop().await?;
+    io.close().await;
+    Ok(())
+}
+
+struct OomWakeProbe {
+    parked_once: bool,
+}
+
+impl Actor for OomWakeProbe {
+    type Message = ActorReply<()>;
+
+    fn handle(
+        &mut self,
+        msg: Self::Message,
+        _ctx: &mut ActorContext<Self::Message>,
+    ) -> impl Future<Output = Control<Self::Message>> + Send {
+        if !self.parked_once {
+            self.parked_once = true;
+            return std::future::ready(Control::Oom(msg));
+        }
+        msg.send(());
+        std::future::ready(Control::Continue)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_actor_reclaim_prunes_closed_subscribers_and_stays_responsive() -> TestResult {
+    let dir = TempDir::new()?;
+    let (_pressure_tx, pressure_src) = ManualPressure::new();
+    let (memory, coordinator) = MemoryCoordinator::start(pressure_src);
+
+    let state_file = dir.path().join("state.toml");
+    let config = StateConfig::new(
+        &state_file,
+        dir.path().join("control.sock"),
+        Environment::new(1000, 100, dir.path()),
+        None,
+        "2.0.0-test",
+    );
+    let io = IoPool::new()?;
+    let (service, runner) = StateService::spawn_with_memory(
+        config,
+        LoadedState::default(),
+        io.clone(),
+        Arc::new(NoopBridge),
+        &memory,
+    )?;
+
+    let closed_sub = service
+        .subscribe_shares(1, ns_name("proj")?, voidport_rules::NamespacePath::root())
+        .await?;
+    let live_sub = service
+        .subscribe_shares(2, ns_name("proj")?, voidport_rules::NamespacePath::root())
+        .await?;
+    drop(closed_sub);
+
+    // Parking an actor on OOM triggers a reclaim round; it wakes only once `StateActor::on_reclaim`
+    // actually prunes the dropped subscriber and reports reclaimed memory.
+    let (probe, probe_runner) =
+        spawn_actor_with_memory(OomWakeProbe { parked_once: false }, &memory);
+    probe.ask(|reply| reply).await?;
+
+    assert_eq!(
+        service
+            .request(Request::NamespaceCreate {
+                namespace: NamespaceSpec::new(ns_name("after-reclaim")?),
+            })
+            .await,
+        Response::ok(Reply::Done {})
+    );
+    drop(live_sub);
+
+    probe_runner.stop().await?;
     runner.stop().await?;
     coordinator.stop().await;
     io.close().await;

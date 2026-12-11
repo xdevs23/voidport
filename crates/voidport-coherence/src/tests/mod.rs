@@ -4,6 +4,7 @@ mod dax_deleg_tests;
 mod ext_break_tests;
 mod lease_tests;
 mod race_and_teardown_tests;
+mod regression_tests;
 mod scale_and_store_tests;
 
 use std::fmt::Debug;

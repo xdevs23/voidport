@@ -359,13 +359,19 @@ impl SessionsActor {
         self.publish_routes();
         let (coherence, locks) = (self.coherence.clone(), self.locks.clone());
         ctx.spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
             for mut entry in drained {
-                entry
-                    .handle
-                    .teardown(coherence.clone(), locks.clone())
-                    .await;
-                if let Some(runner) = entry.runner.take() {
-                    runner.stop().await.or_trace("session runner stop");
+                let (coherence, locks) = (coherence.clone(), locks.clone());
+                drop(tasks.spawn(async move {
+                    entry.handle.teardown(coherence, locks).await;
+                    if let Some(runner) = entry.runner.take() {
+                        runner.stop().await.or_trace("session runner stop");
+                    }
+                }));
+            }
+            while let Some(res) = tasks.join_next().await {
+                if let Err(err) = res {
+                    tracing::error!(%err, "session teardown task failed");
                 }
             }
             reply.send(());
@@ -539,5 +545,239 @@ impl Actor for SessionsActor {
             SessionsMsg::StopAll { reply } => self.handle_stop_all(reply, ctx),
         }
         std::future::ready(Control::Continue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::{Barrier, watch};
+    use voidport_actor::{IoPool, ManualPressure, MemoryCoordinator};
+    use voidport_coherence::{
+        CoherenceConfig, DaxMapRequest, DaxWindowBackend, spawn_coherence_actor_with_pool,
+    };
+    use voidport_control::NamespaceName;
+    use voidport_host::{HostAttr, RecordHome};
+    use voidport_locks::{LinuxHostLockBackend, spawn_lock_actor_with_op_pool};
+    use voidport_proto::ops::dax::WindowAccess;
+    use voidport_proto::ops::handshake::{Mutability, RemovedNames};
+    use voidport_rules::NamespacePath;
+    use voidport_state::{
+        Environment, LoadedState, NoopBridge, StateConfig, StateDocument, StateService,
+        build_namespace,
+    };
+    use voidport_transport::{Peer, Transport};
+
+    use super::super::SessionsHandle;
+    use super::*;
+    use crate::data::descriptor_budget::{DescriptorBudget, DescriptorLimit};
+    use crate::data::ino::InoHold;
+    use crate::data::metadata::MetadataHandle;
+    use crate::data::node::{NodeBacking, NodeEntry, ROOT_NODE_ID};
+    use crate::data::session::SessionInit;
+    use crate::reclaim::ReleaseSignal;
+
+    struct BarrierDaxBackend {
+        unmap_barrier: Arc<Barrier>,
+        unmaps: AtomicUsize,
+    }
+
+    impl DaxWindowBackend for BarrierDaxBackend {
+        fn map_region<'a>(
+            &'a self,
+            _channel: ChannelId,
+            _shm_offset: u64,
+            _len: u64,
+            _fd: BorrowedFd<'a>,
+            _file_offset: u64,
+            _writable: bool,
+        ) -> Pin<Box<dyn Future<Output = Result<(), Errno>> + Send + 'a>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn unmap_region(
+            &self,
+            _channel: ChannelId,
+            _shm_offset: u64,
+            _len: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<(), Errno>> + Send + '_>> {
+            let barrier = Arc::clone(&self.unmap_barrier);
+            Box::pin(async move {
+                let prev = self.unmaps.fetch_add(1, Ordering::AcqRel);
+                assert!(prev < usize::MAX);
+                let waited = barrier.wait().await;
+                tracing::trace!(leader = waited.is_leader(), "test unmap passed barrier");
+                Ok(())
+            })
+        }
+    }
+
+    fn make_session_init(
+        id: u64,
+        name: &NamespaceName,
+        namespace: Arc<voidport_state::Namespace>,
+        privileged_rx: watch::Receiver<Arc<crate::data::metadata::PrivilegedMap>>,
+        budget: DescriptorBudget,
+        releases: ReleaseSignal,
+    ) -> SessionInit {
+        SessionInit {
+            id,
+            token: format!("tok-{id}"),
+            peer: Peer::new(Transport::Unix, "test-peer"),
+            name: name.clone(),
+            subpath: NamespacePath::root(),
+            namespace,
+            privileged_rx,
+            removed_names: RemovedNames::Ignored,
+            mutability: Mutability::Mutable,
+            root: NodeEntry {
+                id: ROOT_NODE_ID,
+                ino: 1,
+                nlookup: 1,
+                path: NamespacePath::root(),
+                backing: NodeBacking::Synthesized {
+                    _ino_hold: InoHold::Host(1),
+                },
+                given_names: None,
+                indexed: true,
+                unnamed: false,
+            },
+            budget,
+            releases,
+        }
+    }
+
+    async fn map_test_window(
+        coherence: &CoherenceHandle,
+        session: u64,
+        channel: u64,
+        file_path: &std::path::Path,
+        node_id: u64,
+        pg: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        std::fs::write(file_path, vec![0u8; usize::try_from(pg)?])?;
+        let fd: OwnedFd = File::open(file_path)?.into();
+        let identity = HostAttr::of(fd.as_fd())?.host_identity();
+        let sid = voidport_coherence::SessionId(session);
+        coherence.subscribe(sid).await?;
+        assert!(coherence.renew_window(sid).await?.is_some());
+        coherence
+            .map_window(DaxMapRequest {
+                session: sid,
+                channel: ChannelId(channel),
+                identity,
+                node_id,
+                file_offset: 0,
+                window_offset: 0,
+                len: pg,
+                access: WindowAccess::Read,
+                handle_cached: false,
+                handle_readable: true,
+                handle_writable: false,
+                fallback_fd: Some(Arc::new(fd)),
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop_all_tears_down_sessions_concurrently() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("sessions-stop-all-concurrent");
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (releases, rel_rx) = ReleaseSignal::new();
+        let (budget, budget_runner) = DescriptorBudget::spawn(
+            None,
+            DescriptorLimit::reached(64),
+            io_pool.clone(),
+            &memory,
+            releases.clone(),
+        );
+        let (sessions, sessions_runner) = SessionsHandle::spawn(&memory);
+        let dax_backend = Arc::new(BarrierDaxBackend {
+            unmap_barrier: Arc::new(Barrier::new(2)),
+            unmaps: AtomicUsize::new(0),
+        });
+        let (coherence, coherence_runner) = spawn_coherence_actor_with_pool(
+            io_pool.clone(),
+            Arc::new(sessions.clone()),
+            Arc::clone(&dax_backend),
+            CoherenceConfig::default(),
+            Some(&memory),
+        )?;
+        let (locks, locks_runner) =
+            spawn_lock_actor_with_op_pool(Arc::new(LinuxHostLockBackend), io_pool.clone())?;
+        let state_file = dir.path().join("state.toml");
+        let home = RecordHome::for_state_file(&state_file)?;
+        let (metadata, metadata_runner) = MetadataHandle::spawn(home, io_pool.clone(), &memory);
+        let (state, state_runner) = StateService::spawn_with_memory(
+            StateConfig::new(
+                &state_file,
+                dir.path().join("control.sock"),
+                Environment::for_state_file(&state_file),
+                None,
+                "2.0.0-test",
+            ),
+            LoadedState::default(),
+            io_pool.clone(),
+            Arc::new(NoopBridge),
+            &memory,
+        )?;
+        sessions.attach_services(coherence.clone(), locks, state, metadata);
+
+        let ns_doc = StateDocument::from_toml("[[namespaces]]\nname = \"work\"\n")?;
+        let spec = ns_doc
+            .namespaces
+            .first()
+            .ok_or("missing namespace in test document")?;
+        let ns = Arc::new(build_namespace(
+            spec,
+            &Environment::for_state_file(&state_file),
+        )?);
+        let (priv_tx, priv_rx) = watch::channel(Arc::new(HashMap::new()));
+
+        let s1 = sessions.allocate_id().await?;
+        let s2 = sessions.allocate_id().await?;
+        for (sid, chan) in [(s1, 1u64), (s2, 2u64)] {
+            drop(
+                sessions
+                    .register_and_attach(
+                        make_session_init(
+                            sid,
+                            &spec.name,
+                            Arc::clone(&ns),
+                            priv_rx.clone(),
+                            budget.clone(),
+                            releases.clone(),
+                        ),
+                        Some(ChannelId(chan)),
+                    )
+                    .await?,
+            );
+        }
+
+        let pg = u64::try_from(rustix::param::page_size())?;
+        map_test_window(&coherence, s1, 1, &dir.path().join("f1.bin"), 10, pg).await?;
+        map_test_window(&coherence, s2, 2, &dir.path().join("f2.bin"), 20, pg).await?;
+
+        sessions.stop_all().await;
+        assert_eq!(dax_backend.unmaps.load(Ordering::Acquire), 2);
+        assert_eq!(sessions.active_sessions().len(), 0);
+
+        sessions_runner.stop().await?;
+        locks_runner.stop().await?;
+        coherence_runner.stop().await?;
+        state_runner.stop().await?;
+        budget_runner.stop().await?;
+        metadata_runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        drop((pressure, rel_rx, priv_tx));
+        Ok(())
     }
 }

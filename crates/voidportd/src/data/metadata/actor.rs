@@ -49,6 +49,7 @@ struct StoreSlot {
     published: watch::Sender<Arc<PrivilegedMap>>,
     removed: bool,
     deferred: VecDeque<DeferredOp>,
+    remove_waiters: Vec<Reply<()>>,
 }
 
 impl StoreSlot {
@@ -59,6 +60,7 @@ impl StoreSlot {
             published: watch::channel(Arc::new(HashMap::new())).0,
             removed: false,
             deferred: VecDeque::new(),
+            remove_waiters: Vec::new(),
         }
     }
 
@@ -89,12 +91,13 @@ impl StoreSlot {
             self.deferred.push_back(op);
             return false;
         };
-        let dirty = match op {
+        let (bits_changed, dirty) = match op {
             DeferredOp::Set(id, locs, bits, reply) => {
                 let res = store.set_privileged_bits(id, &locs, bits);
-                let ok = res.is_ok();
+                let changed = matches!(res, Ok(true));
+                let dirty = res.is_ok() && store.is_dirty();
                 reply.send(res);
-                ok
+                (changed, dirty)
             }
             DeferredOp::Strip(id, locs, reason, guest_mode, reply) => {
                 let cur = store.bits(&id);
@@ -104,19 +107,20 @@ impl StoreSlot {
                 } else {
                     store.set_privileged_bits(id, &locs, next)
                 };
-                let ok = matches!(res, Ok(true));
+                let changed = matches!(res, Ok(true));
+                let dirty = changed && store.is_dirty();
                 reply.send(res);
-                ok
+                (changed, dirty)
             }
             DeferredOp::Relocate(moves) => match store.relocate(&moves) {
-                Ok(()) => store.is_dirty(),
+                Ok(()) => (false, store.is_dirty()),
                 Err(err) => {
                     tracing::warn!(namespace = name.as_str(), %err, "relocating metadata failed");
-                    false
+                    (false, false)
                 }
             },
         };
-        if dirty
+        if bits_changed
             && let Some((version, map)) = self.republish()
             && let Some(obs) = observer
         {
@@ -172,6 +176,7 @@ impl MetadataActor {
         &self,
         name: &NamespaceName,
         mut store: SidecarMetadataStore,
+        waiters: Vec<Reply<()>>,
         ctx: &mut ActorContext<MetadataMsg>,
     ) {
         let (io_pool, ns) = (self.io_pool.clone(), name.clone());
@@ -179,10 +184,18 @@ impl MetadataActor {
             if let Ok(Err(err)) = io_pool.spawn(move || store.retire()).await {
                 tracing::warn!(namespace = ns.as_str(), %err, "failed to retire metadata sidecar");
             }
+            for waiter in waiters {
+                waiter.send(());
+            }
         });
     }
 
-    fn remove_unopened_sidecar(&self, name: &NamespaceName, ctx: &mut ActorContext<MetadataMsg>) {
+    fn remove_unopened_sidecar(
+        &self,
+        name: &NamespaceName,
+        waiters: Vec<Reply<()>>,
+        ctx: &mut ActorContext<MetadataMsg>,
+    ) {
         let (path, io_pool, ns) = (
             self.home.sidecar(name.as_str()),
             self.io_pool.clone(),
@@ -198,6 +211,9 @@ impl MetadataActor {
                 .await;
             if let Ok(Err(err)) = outcome {
                 tracing::warn!(namespace = ns.as_str(), %err, "failed to remove sidecar file");
+            }
+            for waiter in waiters {
+                waiter.send(());
             }
         });
     }
@@ -247,7 +263,7 @@ impl MetadataActor {
     ) {
         let Some(slot) = self.stores.get_mut(name) else {
             if let Ok(Ok(store)) = outcome {
-                self.retire_store(name, store, ctx);
+                self.retire_store(name, store, Vec::new(), ctx);
             }
             return;
         };
@@ -263,7 +279,7 @@ impl MetadataActor {
                     waiter.send_ready(&slot.published, slot.version);
                 }
                 let observer = self.observer.as_deref();
-                if slot.drain_deferred(name, observer) && !self.flush_all_waiters.is_empty() {
+                if slot.drain_deferred(name, observer) {
                     self.schedule_flush(name, ctx);
                 }
             }
@@ -277,27 +293,43 @@ impl MetadataActor {
                     waiter.send_err(first_err.take().unwrap_or(MetadataError::Retired));
                 }
                 slot.fail_pending();
+                let was_removed = slot.removed;
+                let remove_waiters = std::mem::take(&mut slot.remove_waiters);
                 del_map(&mut self.stores, name);
                 if let Some(store) = retire {
-                    self.retire_store(name, store, ctx);
+                    self.retire_store(name, store, remove_waiters, ctx);
+                } else if was_removed {
+                    self.remove_unopened_sidecar(name, remove_waiters, ctx);
+                } else {
+                    for waiter in remove_waiters {
+                        waiter.send(());
+                    }
                 }
             }
         }
         self.complete_flush_all_if_done();
     }
 
-    fn handle_remove(&mut self, name: &NamespaceName, ctx: &mut ActorContext<MetadataMsg>) {
+    fn handle_remove(
+        &mut self,
+        name: &NamespaceName,
+        reply: Option<Reply<()>>,
+        ctx: &mut ActorContext<MetadataMsg>,
+    ) {
         if let Some(slot) = self.stores.get_mut(name) {
             slot.removed = true;
             slot.fail_pending();
+            if let Some(reply) = reply {
+                slot.remove_waiters.push(reply);
+            }
             if matches!(slot.state, SlotState::Ready(_))
                 && let Some(removed) = self.stores.remove(name)
                 && let SlotState::Ready(store) = removed.state
             {
-                self.retire_store(name, store, ctx);
+                self.retire_store(name, store, removed.remove_waiters, ctx);
             }
         } else {
-            self.remove_unopened_sidecar(name, ctx);
+            self.remove_unopened_sidecar(name, reply.into_iter().collect(), ctx);
         }
         self.complete_flush_all_if_done();
     }
@@ -365,6 +397,9 @@ impl MetadataActor {
                 tracing::warn!(namespace = name.as_str(), %err, "metadata flush pool task failed");
                 if let Some(mut slot) = self.stores.remove(name) {
                     slot.fail_pending();
+                    for waiter in slot.remove_waiters {
+                        waiter.send(());
+                    }
                 }
                 return self.complete_flush_all_if_done();
             }
@@ -374,10 +409,12 @@ impl MetadataActor {
         }
         let mut flush_again = false;
         let mut retire_now = None;
+        let mut remove_waiters = Vec::new();
         let observer = self.observer.as_deref();
         if let Some(slot) = self.stores.get_mut(name) {
             if slot.removed {
                 slot.fail_pending();
+                remove_waiters = std::mem::take(&mut slot.remove_waiters);
                 retire_now = Some(store);
             } else {
                 slot.state = SlotState::Ready(store);
@@ -388,8 +425,8 @@ impl MetadataActor {
         }
         if let Some(store) = retire_now {
             del_map(&mut self.stores, name);
-            self.retire_store(name, store, ctx);
-        } else if flush_again && !self.flush_all_waiters.is_empty() {
+            self.retire_store(name, store, remove_waiters, ctx);
+        } else if flush_again {
             self.schedule_flush(name, ctx);
         }
         self.complete_flush_all_if_done();
@@ -414,16 +451,18 @@ impl Actor for MetadataActor {
             MetadataMsg::NamespaceOpened(name, outcome) => self.handle_opened(&name, outcome, ctx),
             MetadataMsg::RemoteSubscribed(..) | MetadataMsg::PushUpdate(..) => {}
             MetadataMsg::AttachObserver(observer) => self.observer = Some(observer),
-            MetadataMsg::RemoveNamespace(name) => self.handle_remove(&name, ctx),
+            MetadataMsg::RemoveNamespace(name, reply) => self.handle_remove(&name, reply, ctx),
             MetadataMsg::Op(name, op) => {
                 let observer = self.observer.as_deref();
-                match self.stores.get_mut(&name) {
-                    Some(slot) if !slot.removed => {
-                        if slot.apply_op(&name, op, observer) {
-                            tracing::trace!(namespace = name.as_str(), "metadata marked dirty");
-                        }
+                let dirty = match self.stores.get_mut(&name) {
+                    Some(slot) if !slot.removed => slot.apply_op(&name, op, observer),
+                    _ => {
+                        op.fail_retired();
+                        false
                     }
-                    _ => op.fail_retired(),
+                };
+                if dirty {
+                    self.schedule_flush(&name, ctx);
                 }
             }
             MetadataMsg::FlushOne(name) => self.schedule_flush(&name, ctx),
@@ -454,5 +493,113 @@ impl Actor for MetadataActor {
             }
         }
         std::future::ready(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::fd::AsFd as _;
+
+    use voidport_actor::{IoPool, ManualPressure, MemoryCoordinator};
+    use voidport_host::{HostAttr, HostLocator, PrivilegedBits, SidecarDocument, StripReason};
+    use voidport_test_host::TempDir;
+
+    use super::super::MetadataHandle;
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn privileged_bits_mutations_persist_to_sidecar_without_disconnect_or_stop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new("metadata-persist-immediate");
+        let file_path = dir.path().join("tool");
+        drop(File::create(&file_path)?);
+        let fd = File::open(&file_path)?;
+        let identity = HostAttr::of(fd.as_fd())?.node_identity();
+        let locator = HostLocator::from_path(file_path)?;
+
+        let home = RecordHome::for_state_file(&dir.path().join("state.toml"))?;
+        let pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (metadata, runner) = MetadataHandle::spawn(home.clone(), pool.clone(), &memory);
+
+        let ns = NamespaceName::new("alpha")?;
+        let rx = metadata.subscribe_namespace(ns.clone()).await?;
+        let sidecar_path = home.sidecar(ns.as_str());
+
+        assert!(
+            metadata
+                .set_privileged(
+                    ns.clone(),
+                    identity,
+                    vec![locator.clone()],
+                    PrivilegedBits::new(true, true),
+                )
+                .await?
+        );
+        assert!(
+            !metadata
+                .strip_privileged(
+                    ns.clone(),
+                    identity,
+                    vec![locator.clone()],
+                    StripReason::Chown { is_dir: true },
+                    0o755,
+                )
+                .await?
+        );
+
+        assert_eq!(
+            rx.borrow().get(&identity).copied(),
+            Some(PrivilegedBits::new(true, true))
+        );
+        let raw = std::fs::read_to_string(&sidecar_path)?;
+        let doc: SidecarDocument = toml::from_str(&raw)?;
+        assert_eq!(doc.records.len(), 1);
+        assert!(doc.records[0].setuid);
+        assert!(doc.records[0].setgid);
+        if identity.birth.is_some() {
+            let reopened = SidecarMetadataStore::open(ns.as_str(), &home)?;
+            assert_eq!(reopened.bits(&identity), PrivilegedBits::new(true, true));
+        }
+
+        assert!(
+            metadata
+                .strip_privileged(
+                    ns.clone(),
+                    identity,
+                    vec![locator.clone()],
+                    StripReason::Write,
+                    0o755,
+                )
+                .await?
+        );
+        assert!(
+            !metadata
+                .strip_privileged(
+                    ns.clone(),
+                    identity,
+                    vec![locator],
+                    StripReason::Chown { is_dir: true },
+                    0o755,
+                )
+                .await?
+        );
+
+        assert!(rx.borrow().get(&identity).is_none());
+        let raw_after = std::fs::read_to_string(&sidecar_path)?;
+        let doc_after: SidecarDocument = toml::from_str(&raw_after)?;
+        assert_eq!(doc_after.records, Vec::new());
+        if identity.birth.is_some() {
+            let reopened = SidecarMetadataStore::open(ns.as_str(), &home)?;
+            assert_eq!(reopened.bits(&identity), PrivilegedBits::NONE);
+        }
+
+        runner.stop().await?;
+        coord.stop().await;
+        pool.close().await;
+        drop((pressure, rx));
+        Ok(())
     }
 }

@@ -125,7 +125,7 @@ pub(super) enum MetadataMsg {
     ),
     PushUpdate(NamespaceName, u64, PrivilegedMap),
     AttachObserver(Arc<dyn MetadataObserver>),
-    RemoveNamespace(NamespaceName),
+    RemoveNamespace(NamespaceName, Option<Reply<()>>),
     Op(NamespaceName, DeferredOp),
     FlushOne(NamespaceName),
     FlushFinished(NamespaceName, FlushOutcome),
@@ -187,8 +187,15 @@ impl MetadataHandle {
 
     pub fn remove_namespace(&self, name: NamespaceName) {
         self.inner
-            .send(MetadataMsg::RemoveNamespace(name))
+            .send(MetadataMsg::RemoveNamespace(name, None))
             .or_trace("remove_namespace");
+    }
+
+    pub async fn remove_namespace_and_wait(&self, name: NamespaceName) {
+        self.inner
+            .ask(|reply| MetadataMsg::RemoveNamespace(name, Some(reply)))
+            .await
+            .or_trace("remove_namespace_and_wait");
     }
 
     pub async fn set_privileged(

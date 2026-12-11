@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_actor::Reply;
 use voidport_host::{HostIdentity, LeaseKind};
@@ -200,6 +201,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if let Some(e) = self.lease_mut(k) {
             e.closing_for_give_way = false;
         }
+        self.clear_host_blocked(k.1);
         self.wake_identity(k.1, ctx);
         self.leases.prune(k);
         self.advance_stop(ctx);
@@ -252,6 +254,33 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
     }
 
+    fn retain_fd_if_active(&mut self, k: Key, active: bool, access: OFlags, fd: &SharedFd) {
+        if active && let Some(e) = self.lease_mut(k) {
+            e.retained_fd = Some((access, Arc::downgrade(fd)));
+        }
+    }
+
+    fn set_post_teardown_state(
+        &mut self,
+        k: Key,
+        fd: Option<SharedFd>,
+        access: OFlags,
+        lapsed_cached: bool,
+    ) {
+        if let Some(e) = self.lease_mut(k) {
+            e.state = if lapsed_cached {
+                Ls::Waiting {
+                    fd,
+                    access,
+                    failed: Some(Errno::IO),
+                    host_blocked: false,
+                }
+            } else {
+                Ls::Open { fd, access }
+            };
+        }
+    }
+
     pub(crate) fn teardown_lease(
         &mut self,
         k: Key,
@@ -280,26 +309,34 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         {
             self.wake_session_page_fills(k.0, ctx);
         }
+        let active = handles > 0 && !self.is_stopping();
         let arm_gw = lapsed || widening > 0 || self.has_sibling_waiters(k.1, k.0);
+        let will_wait =
+            !lapsed && active && coverage == Coverage::HostLease && cached > 0 && widening == 0;
         let (mut kept_fd, mut released) = (None, false);
         if let Some(fd) = lease.fd {
             if coverage == Coverage::HostLease {
-                let keep_fd = !arm_gw && handles > 0 && !self.is_stopping();
+                let keep_fd = !arm_gw && active;
                 if keep_fd {
                     kept_fd = Some(Arc::clone(&fd));
                 } else {
-                    if handles > 0
-                        && !self.is_stopping()
-                        && let Some(e) = self.lease_mut(k)
-                    {
-                        e.retained_fd = Some((lease.access, Arc::downgrade(&fd)));
-                    }
+                    self.retain_fd_if_active(k, active, lease.access, &fd);
                     if arm_gw {
                         fd.arm_give_way();
                         if let Some(e) = self.lease_mut(k) {
                             e.closing_for_give_way = true;
                         }
                     }
+                }
+                if will_wait {
+                    self.enter_waiting_state(
+                        k,
+                        kept_fd.take(),
+                        lease.access,
+                        WaitingRetry::None,
+                        false,
+                        ctx,
+                    );
                 }
                 released = self.release_lease_fd_respecting_dax(
                     LeaseReleaseParams {
@@ -311,41 +348,18 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     },
                     ctx,
                 );
-            } else if !lapsed && handles > 0 && !self.is_stopping() {
-                if let Some(e) = self.lease_mut(k) {
-                    e.state = Ls::Open {
-                        fd: Some(fd),
-                        access: lease.access,
-                    };
-                }
+            } else if !lapsed && active {
+                self.set_post_teardown_state(k, Some(fd), lease.access, false);
             } else {
-                if handles > 0
-                    && !self.is_stopping()
-                    && let Some(e) = self.lease_mut(k)
-                {
-                    e.retained_fd = Some((lease.access, Arc::downgrade(&fd)));
-                }
+                self.retain_fd_if_active(k, active, lease.access, &fd);
                 self.release_host_fd(fd, ReleaseOp::CloseOnly, None, evict_id, ctx);
                 released = true;
             }
+        } else if will_wait {
+            self.enter_waiting_state(k, None, lease.access, WaitingRetry::None, false, ctx);
         }
-        if handles > 0 && !self.is_stopping() && (lapsed || coverage == Coverage::HostLease) {
-            if !lapsed && cached > 0 && widening == 0 {
-                self.enter_waiting_state(k, kept_fd, lease.access, WaitingRetry::None, ctx);
-            } else if let Some(e) = self.lease_mut(k) {
-                e.state = if lapsed && cached > 0 {
-                    Ls::Waiting {
-                        fd: kept_fd,
-                        access: lease.access,
-                        failed: Some(Errno::IO),
-                    }
-                } else {
-                    Ls::Open {
-                        fd: kept_fd,
-                        access: lease.access,
-                    }
-                };
-            }
+        if !will_wait && active && (lapsed || coverage == Coverage::HostLease) {
+            self.set_post_teardown_state(k, kept_fd, lease.access, lapsed && cached > 0);
         }
         self.drain_parked_io(k, ctx);
         self.maybe_start_direct_flip(k, ctx);

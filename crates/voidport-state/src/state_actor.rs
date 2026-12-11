@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use voidport_actor::{
-    Actor, ActorContext, Control, IoPool, Reply as ActorReply, try_reserve_deque,
+    Actor, ActorContext, Control, IoPool, PressureLevel, Reply as ActorReply, try_reserve_deque,
 };
 use voidport_control::{ControlError, ErrorCode, NamespaceName, NamespaceSummary, Reply, Response};
 use voidport_host::RecordHome;
@@ -215,6 +215,25 @@ impl StateActor {
         })
     }
 
+    fn enqueue_mutation(
+        &mut self,
+        op: MutateOp,
+        reply: ActorReply<Response>,
+        ctx: &ActorContext<StateMsg>,
+    ) {
+        if self.in_flight.is_none() {
+            self.dispatch_mutation(op, reply, ctx);
+        } else if try_reserve_deque(&mut self.pending_mutations, 1).is_err() {
+            reply.send(Response::error(ControlError::new(
+                ErrorCode::Internal,
+                "out of memory queuing state mutation",
+            )));
+        } else {
+            self.pending_mutations
+                .push_back(PendingMutation { op, reply });
+        }
+    }
+
     fn start_next_mutation(&mut self, ctx: &ActorContext<StateMsg>) {
         while self.in_flight.is_none() {
             let Some(pending) = self.pending_mutations.pop_front() else {
@@ -334,7 +353,7 @@ impl StateActor {
         }));
     }
 
-    async fn finish_in_flight(&mut self, handle: InFlightHandle) {
+    async fn finish_in_flight(&mut self, handle: InFlightHandle, ctx: &mut ActorContext<StateMsg>) {
         let (outcome, reply) = match handle.await {
             Ok(pair) => pair,
             Err(error) => {
@@ -343,12 +362,17 @@ impl StateActor {
             }
         };
         match outcome {
-            Ok(committed) => self.apply_commit(*committed, reply),
+            Ok(committed) => self.apply_commit(*committed, reply, ctx),
             Err(error) => reply.send(Response::error(error)),
         }
     }
 
-    fn apply_commit(&mut self, committed: CommittedMutation, reply: ActorReply<Response>) {
+    fn apply_commit(
+        &mut self,
+        committed: CommittedMutation,
+        reply: ActorReply<Response>,
+        ctx: &mut ActorContext<StateMsg>,
+    ) {
         if let Some((path, source)) = committed.warning {
             tracing::warn!(
                 directory = %path.display(),
@@ -390,9 +414,17 @@ impl StateActor {
             });
         }
         if let Some(name) = deleted {
-            self.bridge.notify(RuntimeEvent::NamespaceDeleted(name));
+            self.bridge
+                .notify(RuntimeEvent::NamespaceDeleted(name.clone()));
+            let bridge = Arc::clone(&self.bridge);
+            let response = into_response(committed.reply);
+            ctx.spawn(async move {
+                bridge.retire_namespace(name).await;
+                reply.send(response);
+            });
+        } else {
+            reply.send(into_response(committed.reply));
         }
-        reply.send(into_response(committed.reply));
     }
 
     fn notify_subscribers_for(&mut self, change: &NamespaceChange) {
@@ -461,6 +493,19 @@ impl StateActor {
         }
         reply.send(removed);
     }
+    fn reclaim(&mut self, level: PressureLevel) -> bool {
+        let mut reclaimed = false;
+        if level > PressureLevel::Normal {
+            let before = self.subscribers.len();
+            self.subscribers.retain(|_, sub| !sub.tx.is_closed());
+            reclaimed |= self.subscribers.len() < before;
+            if self.pending_mutations.is_empty() && self.pending_mutations.capacity() > 0 {
+                self.pending_mutations.shrink_to_fit();
+                reclaimed = true;
+            }
+        }
+        reclaimed
+    }
 }
 
 impl Actor for StateActor {
@@ -473,14 +518,7 @@ impl Actor for StateActor {
     ) -> Control<Self::Message> {
         match msg {
             StateMsg::Read { op, reply } => self.handle_read(op, reply, ctx),
-            StateMsg::Mutate { op, reply } => {
-                if try_reserve_deque(&mut self.pending_mutations, 1).is_err() {
-                    return Control::Oom(StateMsg::Mutate { op, reply });
-                }
-                self.pending_mutations
-                    .push_back(PendingMutation { op, reply });
-                self.start_next_mutation(ctx);
-            }
+            StateMsg::Mutate { op, reply } => self.enqueue_mutation(op, reply, ctx),
             StateMsg::Snapshot { reply } => reply.send(Arc::clone(&self.snapshot)),
             StateMsg::Namespace { name, reply } => reply.send(self.snapshot.registry.get(&name)),
             StateMsg::SubscribeShares {
@@ -532,7 +570,7 @@ impl Actor for StateActor {
             }
             StateMsg::MutationReady => {
                 if let Some(handle) = self.in_flight.take() {
-                    self.finish_in_flight(handle).await;
+                    self.finish_in_flight(handle, ctx).await;
                     self.start_next_mutation(ctx);
                 }
             }
@@ -540,15 +578,99 @@ impl Actor for StateActor {
         Control::Continue
     }
 
-    async fn on_stop(&mut self, _ctx: &mut ActorContext<Self::Message>) {
-        if let Some(handle) = self.in_flight.take() {
-            self.finish_in_flight(handle).await;
-        }
+    fn on_reclaim(
+        &mut self,
+        level: PressureLevel,
+        _ctx: &mut ActorContext<Self::Message>,
+    ) -> impl Future<Output = bool> + Send {
+        std::future::ready(self.reclaim(level))
+    }
+
+    async fn on_stop(&mut self, ctx: &mut ActorContext<Self::Message>) {
         while let Some(pending) = self.pending_mutations.pop_front() {
             pending.reply.send(Response::error(ControlError::new(
                 ErrorCode::ShuttingDown,
                 "the server is shutting down",
             )));
         }
+        if let Some(handle) = self.in_flight.take() {
+            self.finish_in_flight(handle, ctx).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+    use tokio::sync::watch;
+    use voidport_actor::{IoPool, PressureLevel};
+    use voidport_control::NamespaceName;
+    use voidport_rules::NamespacePath;
+
+    use super::{ShareSubscriber, StateActor};
+    use crate::bridge::NoopBridge;
+    use crate::document::Environment;
+    use crate::load::LoadedState;
+    use crate::service::StateConfig;
+    use crate::share::ShareSet;
+
+    #[tokio::test]
+    async fn reclaim_prunes_only_closed_subscribers_above_normal_pressure()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let config = StateConfig::new(
+            dir.path().join("state.toml"),
+            dir.path().join("control.sock"),
+            Environment::new(1000, 100, dir.path()),
+            None,
+            "2.0.0-test",
+        );
+        let io = IoPool::new()?;
+        let (mut actor, _snapshot_rx) = StateActor::new(
+            config,
+            LoadedState::default(),
+            io.clone(),
+            Arc::new(NoopBridge),
+        )?;
+
+        let ns = NamespaceName::new("proj")?;
+        let (closed_tx, closed_rx) = watch::channel(ShareSet::new());
+        drop(closed_rx);
+        let (live_tx, live_rx) = watch::channel(ShareSet::new());
+        drop(actor.subscribers.insert(
+            1,
+            ShareSubscriber {
+                namespace: ns.clone(),
+                subpath: NamespacePath::root(),
+                tx: closed_tx,
+            },
+        ));
+        drop(actor.subscribers.insert(
+            2,
+            ShareSubscriber {
+                namespace: ns,
+                subpath: NamespacePath::root(),
+                tx: live_tx,
+            },
+        ));
+        assert_eq!(actor.subscribers.len(), 2);
+
+        assert!(!actor.reclaim(PressureLevel::Normal));
+        assert_eq!(actor.subscribers.len(), 2);
+
+        assert!(actor.reclaim(PressureLevel::Elevated));
+        assert_eq!(actor.subscribers.len(), 1);
+        assert!(actor.subscribers.contains_key(&2));
+        assert!(!actor.subscribers.contains_key(&1));
+
+        assert!(!actor.reclaim(PressureLevel::Critical));
+        assert_eq!(actor.subscribers.len(), 1);
+
+        drop(live_rx);
+        io.close().await;
+        Ok(())
     }
 }

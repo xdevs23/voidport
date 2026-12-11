@@ -400,3 +400,101 @@ async fn exclusive_flock_preempts_sleeping_shared_host_waiter() {
     assert_eq!(backend.host_flock(&sess_fd), Some(FlockMode::Shared));
     must(runner.stop().await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_parked_waiter_does_not_cause_spurious_deadlk() {
+    let (backend, _events) = MockHostBackend::new();
+    let (locks, runner) = must(spawn_lock_actor(backend.clone()));
+
+    let (session, file_a, file_b) = (SessionId(1), FileKey::new(5, 30), FileKey::new(5, 31));
+    let fd_a = backend.open_fd(MockFileId(30), true);
+    let fd_b = backend.open_fd(MockFileId(31), true);
+    must(locks.join_file(session, file_a).await);
+    must(locks.join_file(session, file_b).await);
+
+    let (owner_one_on_first, owner_two_on_first, owner_one_on_second, owner_two_on_second) = (
+        HandleRelease::new(),
+        HandleRelease::new(),
+        HandleRelease::new(),
+        HandleRelease::new(),
+    );
+
+    must(
+        locks
+            .lock_record(rec_req(
+                (session, file_a),
+                OwnerId(1),
+                LockKind::Write,
+                LockRange::new(0, 9),
+                WaitMode::Try,
+                fd_a.clone(),
+                owner_one_on_first.observer(),
+            ))
+            .await,
+    );
+    must(
+        locks
+            .lock_record(rec_req(
+                (session, file_b),
+                OwnerId(2),
+                LockKind::Write,
+                LockRange::new(0, 9),
+                WaitMode::Try,
+                fd_b.clone(),
+                owner_two_on_second.observer(),
+            ))
+            .await,
+    );
+
+    let mut waiting_rx = locks.watch_waiting_count();
+    let (locks_w2, fd_w2, cancelled_obs) =
+        (locks.clone(), fd_a.clone(), owner_two_on_first.observer());
+    let o2_wait = tokio::spawn(async move {
+        locks_w2
+            .lock_record(rec_req(
+                (session, file_a),
+                OwnerId(2),
+                LockKind::Write,
+                LockRange::new(0, 9),
+                WaitMode::Wait,
+                fd_w2,
+                cancelled_obs,
+            ))
+            .await
+    });
+    assert_eq!(*must(waiting_rx.wait_for(|&count| count == 1).await), 1);
+
+    o2_wait.abort();
+    assert!(o2_wait.await.is_err());
+
+    let (locks_w1, fd_w1, second_obs) =
+        (locks.clone(), fd_b.clone(), owner_one_on_second.observer());
+    let o1_wait = tokio::spawn(async move {
+        locks_w1
+            .lock_record(rec_req(
+                (session, file_b),
+                OwnerId(1),
+                LockKind::Write,
+                LockRange::new(0, 9),
+                WaitMode::Wait,
+                fd_w1,
+                second_obs,
+            ))
+            .await
+    });
+    assert_eq!(*must(waiting_rx.wait_for(|&count| count == 2).await), 2);
+
+    must(
+        locks
+            .unlock_record(RecordUnlockRequest {
+                session,
+                file: file_b,
+                owner: OwnerId(2),
+                range: LockRange::new(0, 9),
+                released: owner_two_on_second.observer(),
+            })
+            .await,
+    );
+    must(must(o1_wait.await));
+    must(runner.stop().await);
+}
