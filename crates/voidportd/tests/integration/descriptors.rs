@@ -52,8 +52,6 @@ fn unnamed_descriptors(fixture: &Fixture) -> usize {
     unnamed_node_descriptors
 }
 
-/// The server runs in the process of the test, so `/proc/self/fd` is the
-/// descriptor table of the server.
 fn descriptors_into(root: &Path) -> usize {
     let Ok(entries) = fs::read_dir("/proc/self/fd") else {
         return 0;
@@ -159,9 +157,6 @@ fn an_evicted_node_answers_metadata_identically_to_a_resident_one() {
     assert_eq!(after.size.get(), 10);
 }
 
-/// The node with a key whose entry was replaced is retired, so its id is
-/// stale and its key is free for the node that the next resolution mints.
-/// Otherwise a fresh lookup fails with `ESTALE` forever.
 #[test]
 fn an_externally_recreated_entry_answers_stale_to_the_old_node_id() {
     let fixture = budgeted("identity");
@@ -205,8 +200,6 @@ fn an_externally_recreated_entry_answers_stale_to_the_old_node_id() {
         b"impostor!".to_vec()
     );
 
-    // A directory is keyed by its namespace path, so the replacement gets the
-    // very key of the stale node.
     let fresh_directory = client
         .lookup(ROOT, "victim-dir")
         .expect("the directory's name resolves");
@@ -220,11 +213,6 @@ fn an_externally_recreated_entry_answers_stale_to_the_old_node_id() {
     );
 }
 
-/// ext4 hands `(dev, ino)` straight back on the first recreate, so only the
-/// recorded birth time stands between the old node id and the bytes of the
-/// impostor. btrfs never reuses an inode number, so there the recreate is a
-/// different identity outright. Whichever the host does, the old node id is
-/// stale and the name reaches the impostor.
 #[test]
 fn a_recreate_on_ext4_or_btrfs_never_serves_the_impostor() {
     for_each_filesystem("recreate-identity", |filesystem, image| {
@@ -284,9 +272,6 @@ fn recreate_never_serves_the_impostor(filesystem: ImageFilesystem, root: &Path) 
     );
     assert_eq!(recorded.size.get(), 8, "the original was eight bytes");
 
-    // Where the host reused the inode number, the recreated file has the
-    // `(dev, ino)` of the stale node, so its key is occupied and only retiring
-    // that node can free it.
     let fresh = client.lookup(ROOT, "victim").expect("the name resolves");
     assert_ne!(fresh.node_id, file.node_id);
     let handle = client.open(fresh.node_id, OFlags::RDWR).expect("opens");
@@ -360,9 +345,6 @@ fn an_open_handle_survives_its_nodes_eviction() {
     client.release(handle).expect("releases");
 }
 
-/// Opened by the test before the entry is removed, so the test reads what the
-/// host filesystem reports for the removed entry through an open descriptor:
-/// the link count of a removed directory differs between ext4 and btrfs.
 fn host_descriptor(path: &Path) -> OwnedFd {
     rustix::fs::open(path, OFlags::PATH | OFlags::NOFOLLOW, Mode::empty())
         .expect("the host entry opens")
@@ -372,8 +354,6 @@ fn host_link_count(descriptor: &OwnedFd) -> u64 {
     rustix::fs::fstat(descriptor).expect("stattable").st_nlink
 }
 
-/// A local filesystem completes every call on an open file whose names are all
-/// gone, so each call here follows an eviction of the node.
 #[test]
 fn an_open_file_answers_after_its_last_name_is_removed() {
     let fixture = budgeted("unlinked-open");
@@ -422,8 +402,6 @@ fn an_open_file_answers_after_its_last_name_is_removed() {
     client.release(handle).expect("releases");
 }
 
-/// A FIFO has no page cache, so the open handle and the node of the FIFO are
-/// the only references to the path descriptor of that node.
 #[test]
 fn an_open_fifo_has_attributes_after_its_last_name_is_removed_until_it_is_forgotten() {
     let fixture = budgeted("unlinked-fifo");
@@ -486,9 +464,6 @@ fn an_open_directory_has_attributes_after_it_is_removed() {
     client.release(handle).expect("releases");
 }
 
-/// A file and a directory the guest still references, such as a working
-/// directory, and the descriptors the test opened before their names were
-/// removed.
 struct Referenced {
     file: u64,
     directory: u64,
@@ -516,8 +491,6 @@ fn remove_through(client: &mut WireClient) {
     client.rmdir(ROOT, "directory").expect("removes");
 }
 
-/// Every call follows an eviction of the nodes, as in a local filesystem that
-/// completes every call on an inode the kernel still references.
 fn assert_usable(fixture: &Fixture, client: &mut WireClient, referenced: &Referenced) {
     let [file_host, directory_host] = &referenced.hosts;
     evict_everything(fixture, client, ROOT);
@@ -582,7 +555,6 @@ fn a_referenced_node_is_usable_after_a_rename_through_the_mount_replaces_it_whil
     assert_usable(&fixture, &mut client, &referenced);
 }
 
-/// The entries in `/proc/self/fd` that point to `path` once it is removed.
 fn descriptors_of_removed(path: &Path) -> usize {
     let removed = format!("{} (deleted)", path.display());
     fs::read_dir("/proc/self/fd")
@@ -617,9 +589,6 @@ fn forgetting_a_removed_node_closes_its_descriptor() {
     }
 }
 
-/// A guest that lists a directory and removes every entry in it through the
-/// mount, as `rm -rf` does, has each removed file open through its node, and
-/// nothing else past the budget.
 #[test]
 fn a_listed_directory_removed_through_the_mount_stays_within_the_budget_and_the_unnamed_count() {
     let fixture = budgeted("removed-listed-bound");
@@ -646,8 +615,6 @@ fn a_listed_directory_removed_through_the_mount_stays_within_the_budget_and_the_
     );
 }
 
-/// A file with a second name, and both entries of an exchange, still have a
-/// name afterwards.
 #[test]
 fn a_removal_that_leaves_the_file_a_name_stores_no_descriptor_outside_the_budget() {
     let fixture = budgeted("removed-named");
@@ -675,8 +642,6 @@ fn a_removal_that_leaves_the_file_a_name_stores_no_descriptor_outside_the_budget
     }
 }
 
-/// `rm -rf build && mkdir build` under a shell whose working directory is
-/// `build`.
 #[test]
 fn a_removed_directory_created_again_under_its_name_is_usable_until_it_is_forgotten() {
     let fixture = budgeted("removed-recreated");
@@ -713,9 +678,6 @@ fn a_removed_directory_created_again_under_its_name_is_usable_until_it_is_forgot
     assert_eq!(descriptors_of_removed(&fixture.tree("directory")), 0);
 }
 
-/// The namespace is built for these tests: the `plain` namespace of the fixture
-/// grafts one host directory under two rules, so removing one of them leaves
-/// the graft open through the other.
 fn grafted_alone(fixture: &Fixture, target: &Path) -> (ControlClient, NamespaceName) {
     let namespace = NamespaceName::new("solo").expect("valid");
     let mut control = fixture.server.connect();
@@ -750,8 +712,6 @@ fn a_removed_rule_stales_the_evicted_nodes_beneath_it() {
     let node = client.lookup(ROOT, "entry-0000").expect("resolves");
     assert!(client.getattr(node.node_id).is_ok());
 
-    // Evicted through another session entirely: the budget is server-global, so
-    // the churn of one mount takes the slots of the other.
     let mut churn = fixture.server.mount("plain", "/tree");
     evict_everything(&fixture, &mut churn, ROOT);
 
@@ -765,9 +725,6 @@ fn a_removed_rule_stales_the_evicted_nodes_beneath_it() {
     );
 }
 
-/// A rule change applies to new lookups and opens, and an open handle has the
-/// access it was opened with. The FIFO has no page cache, so only its handle
-/// has a reference to the path descriptor of its node.
 #[test]
 fn a_removed_rule_stales_a_node_with_an_open_handle_only_after_its_release() {
     let fixture = budgeted("rule-removed-open");
@@ -833,8 +790,6 @@ fn a_rename_through_the_mount_never_stales_what_it_moved() {
 
     evict_everything(&fixture, &mut client, ROOT);
 
-    // The rename rewrote the host path of every descendant, which ran through the
-    // name that changed.
     assert!(
         client.getattr(directory.node_id).is_ok(),
         "the renamed directory staled"
@@ -853,10 +808,6 @@ fn a_rename_through_the_mount_never_stales_what_it_moved() {
     assert!(fixture.tree("relocated").is_file());
 }
 
-/// The node still has the namespace path it was resolved at, so the
-/// namespace describes the new entry under the old name of the directory, and
-/// only the recorded path of the directory has where the entry ended up.
-/// Eviction makes the difference visible: a resident slot uses its descriptor.
 #[test]
 fn an_entry_created_under_a_renamed_directory_records_where_it_landed() {
     let fixture = budgeted("create-under-renamed");
@@ -888,8 +839,6 @@ fn an_entry_created_under_a_renamed_directory_records_where_it_landed() {
     assert!(client.getattr(created.node_id).is_ok());
 }
 
-/// The watcher never learns of the move, so what keeps it working is the rename
-/// reaching into its table.
 #[test]
 fn a_rename_through_one_mount_never_stales_another_mounts_nodes() {
     let fixture = budgeted("rename-cross-session");
@@ -928,9 +877,6 @@ fn a_rename_through_one_mount_never_stales_another_mounts_nodes() {
     );
 }
 
-/// The `plain` namespace grafts the tree twice, read-write at `/tree` and
-/// read-only at `/readonly`, so a mount of the whole namespace has two nodes
-/// for every directory. The alias must follow the rename and stay read-only.
 #[test]
 fn a_rename_moves_every_namespace_alias_of_the_entry() {
     let fixture = budgeted("rename-alias");
@@ -1015,10 +961,6 @@ fn created(client: &mut WireClient, parent: u64, name: &str) -> u64 {
     entry.node_id
 }
 
-/// The order in which a compiler writes its incremental state: a file of the
-/// last session is linked into the next one, the copy there is removed and
-/// written anew, and the next session is renamed into place. The old session
-/// still has the file, and listing it to delete it must work.
 #[test]
 fn a_file_reopens_through_its_name_left_after_the_other_name_is_removed() {
     let fixture = budgeted("names-left");
@@ -1048,10 +990,6 @@ fn a_file_reopens_through_its_name_left_after_the_other_name_is_removed() {
     assert_eq!(names(&mut client, old_session), ["state.bin"]);
 }
 
-/// The order in which a build tool copies an artifact out: the artifact is
-/// linked to a second name, looked up again under the first, and a new build
-/// is renamed over the first name. The old artifact still exists under the
-/// second name.
 #[test]
 fn a_file_replaced_under_one_name_reopens_through_its_other_name() {
     let fixture = budgeted("names-replaced");
@@ -1078,9 +1016,6 @@ fn a_file_replaced_under_one_name_reopens_through_its_other_name() {
     assert_eq!(names(&mut client, deps), ["tool"]);
 }
 
-/// The host leaves both names in place when one name of a file is renamed over
-/// another name of it, so the node records both still. The file is created
-/// under a third name that is removed, so its namespace path leads nowhere.
 #[test]
 fn a_rename_between_two_names_of_one_file_keeps_both_recorded() {
     let fixture = budgeted("names-same-file");
@@ -1104,9 +1039,6 @@ fn a_rename_between_two_names_of_one_file_keeps_both_recorded() {
     );
 }
 
-/// A file has a name in two directories, and the name in the renamed directory
-/// is not the one the session saw last. The rename rewrites that name, and the
-/// file reopens through it once its other name is removed.
 #[test]
 fn a_directory_rename_rewrites_the_second_name_of_a_file_within_it() {
     let fixture = budgeted("names-directory");
@@ -1139,9 +1071,6 @@ fn a_directory_rename_rewrites_the_second_name_of_a_file_within_it() {
     assert_eq!(names(&mut client, moving), ["linked"]);
 }
 
-/// A file has a name in one of two exchanged directories, and the session saw
-/// its other name last. The exchange rewrites that name once, so it leads into
-/// the other directory and not back into the first.
 #[test]
 fn an_exchange_rewrites_the_second_name_of_a_file_once() {
     let fixture = budgeted("names-exchange");
@@ -1165,9 +1094,6 @@ fn an_exchange_rewrites_the_second_name_of_a_file_once() {
     assert_eq!(names(&mut client, left), ["linked"]);
 }
 
-/// A listing finds the file of a node it already knows under the name it
-/// lists, and records it, as a lookup does. Here the host has replaced every
-/// name of the file the session recorded.
 #[test]
 fn a_listing_records_the_name_at_which_it_found_a_known_file() {
     let fixture = budgeted("names-listed");
@@ -1186,9 +1112,6 @@ fn a_listing_records_the_name_at_which_it_found_a_known_file() {
     assert!(client.getattr(file).is_ok());
 }
 
-/// The two swaps are one rewrite: a node records whole host paths, so
-/// applying the prefix of the first swap and then that of the second would put
-/// the entries that just moved straight back.
 #[test]
 fn an_exchange_moves_both_subtrees_and_carries_neither_back() {
     let fixture = budgeted("rename-exchange");
@@ -1236,9 +1159,6 @@ fn an_exchange_moves_both_subtrees_and_carries_neither_back() {
     );
 }
 
-/// The node records both names of the inode, so it reopens by whichever name
-/// survived, and it still returns the attributes of the file once its last name
-/// is gone.
 #[test]
 fn a_link_and_an_unlink_leave_the_node_re_pinnable_either_way() {
     let fixture = budgeted("link-unlink");
@@ -1291,17 +1211,10 @@ fn a_link_and_an_unlink_leave_the_node_re_pinnable_either_way() {
     );
 }
 
-/// Every entry a listing streams counts a lookup, and an entry whose name is
-/// gone is not counted. Between two requests on one handle, every descriptor
-/// opened by the first is evicted and one listed file is removed on the host,
-/// so the second request skips that file and returns the others without
-/// reopening them.
 #[test]
 fn a_listed_file_removed_before_the_listing_is_read_again_leaves_no_node() {
     let fixture = budgeted("listing-loses-a-file");
     let names = populate(&fixture.tree("listed"), 8);
-    // A `forget` gets no reply, so the client waits until the server has read the
-    // earlier requests of the connection before it reads what the server stored.
     let mut client = fixture.server.mount("plain", "/tree");
     let directory = client.lookup(ROOT, "listed").expect("resolves");
     let handle = client
@@ -1330,7 +1243,6 @@ fn a_listed_file_removed_before_the_listing_is_read_again_leaves_no_node() {
         expected
     );
 
-    // One `forget` per entry reply of both requests empties them out of the table.
     for entry in listed.iter().chain(&again) {
         client.forget(entry.entry.node_id, 1);
     }
@@ -1351,9 +1263,6 @@ pub(crate) fn nodes_held(fixture: &Fixture) -> usize {
     sessions.iter().map(|session| session.nodes).sum()
 }
 
-/// The names come from a directory created fresh per call, so a test can evict
-/// more than once. `under` is the node of the grafted host tree: the mount root
-/// for a mount of `/tree`, the node of `tree` for the whole namespace.
 fn evict_everything(fixture: &Fixture, client: &mut WireClient, under: u64) {
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let round = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

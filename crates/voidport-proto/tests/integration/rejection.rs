@@ -102,8 +102,6 @@ fn the_message_ends_where_its_own_fields_say() {
         Err(FramingError::TrailingBytes { extra: 4 })
     );
 
-    // The status of a reply sets how much fixed body follows: nothing after
-    // an error.
     let mut error = frame(
         values::LOOKUP,
         FLAG_RESPONSE,
@@ -117,9 +115,6 @@ fn the_message_ends_where_its_own_fields_say() {
     );
 }
 
-/// A frame that has its length first, as a length-prefixed layout does,
-/// puts the low half of that length in the opcode field of this layout. A
-/// hello is longer than the highest opcode, so it ends the connection.
 #[test]
 fn a_frame_of_the_old_layout_ends_the_connection() {
     let namespace = b"project";
@@ -317,8 +312,6 @@ fn a_hello_reply_is_awaited_up_to_the_longest_token_and_refused_before_more() {
     let longest_reply = FrameWriter::response_len::<HelloReply>(TOKEN_LEN_MAX);
     assert_eq!(parse(&bytes), Ok(Parsed::Need(longest_reply)));
 
-    // A reply that claims the widest length is refused from its fixed part,
-    // so no reader sizes memory by that claim.
     let widest = HelloReply {
         token_len: U32::new(u32::MAX),
         ..HelloReply::default()
@@ -591,8 +584,6 @@ fn parse_error_status(status: i32) -> Result<i32, FramingError> {
 
 #[test]
 fn statuses_outside_the_errno_range_are_rejected() {
-    // Linux caps errnos at MAX_ERRNO, so -4095 is the last valid status and
-    // -4096 is not an errno at all.
     assert_eq!(parse_error_status(-1), Ok(-1));
     assert_eq!(parse_error_status(-MAX_ERRNO), Ok(-4095));
     assert_eq!(

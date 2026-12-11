@@ -63,8 +63,6 @@ target = "{tree}"
     )
 }
 
-/// The lines are read until the command ends its output, so a test that waits
-/// for an event the command never emits fails once the command has exited.
 struct Stream {
     child: Child,
     lines: Lines,
@@ -81,16 +79,11 @@ impl Stream {
         Self { child, lines }
     }
 
-    /// The next event while `server` serves. A command whose server has exited
-    /// only tries to reconnect and emits nothing the test waits for, so the
-    /// wait fails then.
     fn next(&mut self, server: &Restartable) -> EventLine {
         let line = self.lines.next_unless(|| server.has_exited());
         self.parse(line)
     }
 
-    /// The next event while the server is away on purpose, which the command
-    /// itself reports.
     fn next_while_the_server_is_away(&mut self) -> EventLine {
         let line = self.lines.next();
         self.parse(line)
@@ -103,9 +96,6 @@ impl Stream {
                 self.child.wait()
             );
         };
-        // Every line is parsed, which also checks the other stream: a diagnostic
-        // on stdout instead of stderr fails here instead of quietly breaking the
-        // pipeline of a consumer.
         serde_json::from_str(&line)
             .unwrap_or_else(|error| panic!("every line is one event object: {error} in {line:?}"))
     }
@@ -239,9 +229,6 @@ fn the_command_emits_the_documented_json_lines() {
     );
 }
 
-/// The configuration is changed across the gap, so a consumer that merely
-/// replayed its deltas would end up with the wrong set: only the snapshot of
-/// the resubscription gets it right.
 #[test]
 fn a_restart_brackets_the_outage_and_resumes_with_the_correct_set() {
     let directory = temp_dir_for_mounts("cli-subscribe-restart");
@@ -253,8 +240,6 @@ fn a_restart_brackets_the_outage_and_resumes_with_the_correct_set() {
     let mut stream = Stream::open(&server.url("work", ""));
     assert_eq!(paths(&stream.next_snapshot(&server)), vec!["/tree"]);
 
-    // The configuration the server comes back with is a different one: a second
-    // graft, and the first one downgraded to read-only.
     server.kill();
     server.rewrite_state(&format!(
         r#"
@@ -307,8 +292,6 @@ target = "{other}"
         "the re-moded graft comes back with the mode the new configuration gives it"
     );
 
-    // A further edit reaches the stream as an ordinary delta, which proves the
-    // resubscription was re-established and not merely reported.
     server.connect().apply(&Request::RuleAdd {
         namespace: namespace("work"),
         rule: Rule::new("/other/inner", ShareMode::Rw),
@@ -317,9 +300,6 @@ target = "{other}"
     assert_eq!(path, "/other/inner");
 }
 
-/// `Unsubscribe` against the fresh session a reconnect built has nothing to
-/// unsubscribe and answers plain success; `Subscribe` against an
-/// already-subscribed session answers a fresh snapshot.
 #[test]
 fn subscribe_and_unsubscribe_replay_idempotently() {
     use voidport::client::{Caller, Client, Memory};
@@ -386,9 +366,6 @@ fn subscribe_and_unsubscribe_replay_idempotently() {
     );
 }
 
-/// A mount carries a single notification stream, and no frame says which of two
-/// consumers it is for, so a second `Subscription::open` on the same client is
-/// refused with `EBUSY` instead of replacing the sink the first one is reading.
 #[test]
 fn one_subscription_per_mount_and_the_second_is_refused() {
     use std::sync::Arc;
@@ -458,16 +435,6 @@ fn one_subscription_per_mount_and_the_second_is_refused() {
     drop(third);
 }
 
-/// A `Subscribe` that was written and never answered is replayed onto the
-/// connection that replaces the dead one, and the session behind that
-/// connection is then subscribed. A bracket keyed on the connection the request
-/// was first written to would re-subscribe on top of it and charge the consumer
-/// a second snapshot, or a `lapsed` line for a lapse that never happened. The
-/// stream records the connection that answered instead.
-///
-/// The server answers a statfs, the fence, with a share added under `/fence`
-/// on the subscribed connection, so every event the reconnect produced comes
-/// before that one.
 #[test]
 fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
     use voidport::client::{Origin, ROOT_NODE_ID};
@@ -521,7 +488,6 @@ fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
     replaying.join().expect("the replaying server returns");
 }
 
-/// The path of the share the server adds once it has answered the fence.
 const FENCE: &[u8] = b"/fence";
 
 fn answer_next_subscribe(stream: &mut TcpStream, frames: &[Vec<u8>]) {
@@ -536,10 +502,6 @@ fn read_subscribe(stream: &mut TcpStream) -> u64 {
     header.request_id.get()
 }
 
-/// The count in the start of a snapshot comes from the server and nothing
-/// checks it, so the client builds the snapshot from the entries that arrive. A
-/// list reserved from this count asks for about 128 GiB, and a refused
-/// allocation aborts the process.
 #[test]
 fn a_snapshot_is_built_from_its_entries_not_from_the_count_it_announces() {
     use voidport::subscribe::ShareEvent;
@@ -599,10 +561,6 @@ fn closing_a_client_ends_its_subscription_without_stalling() {
     serving.join().expect("the snapshot server returns");
 }
 
-/// The client has room for one notice of a subscription, so the reader of the
-/// connection waits with the snapshots behind it while nothing reads the
-/// stream. The close lets them go, so the confirm of the unsubscribe behind
-/// them arrives.
 #[test]
 fn closing_a_subscription_with_unread_notifications_ends_it() {
     use voidport::url::Endpoint;
@@ -658,8 +616,6 @@ fn handshake(stream: &mut TcpStream, connection_id: u64) {
     let request_id = Frame::parse(&hello, &LIMITS)
         .expect("a well-framed hello")
         .request_id();
-    // A session token, so the client can hold the session; this peer
-    // serves one connection and never checks a join.
     let token = b"token";
     let mut buffer = [0u8; 64];
     let mut writer = FrameWriter::response(
@@ -701,7 +657,6 @@ fn added(path: &[u8]) -> Vec<u8> {
     writer.finish().expect("whole").to_vec()
 }
 
-/// The confirm of a subscribe, followed by `frames`.
 fn answer_subscribe(stream: &mut TcpStream, request_id: u64, frames: &[Vec<u8>]) {
     let subscribed = SubscribeResponse {
         reserved: U32::ZERO,
@@ -725,8 +680,6 @@ fn confirm<R: voidport_proto::message::ResponseBody>(
     stream.write_all(&confirm).expect("the client is listening");
 }
 
-/// A snapshot as the server sends it: the part with the entries only when there
-/// are entries, each in a piece of its own.
 fn snapshot(announced: u32, paths: &[&[u8]]) -> Vec<Vec<u8>> {
     let mut frames = vec![notification(&ShareSnapshotBegin {
         entries: U32::new(announced),
@@ -753,8 +706,6 @@ fn snapshot(announced: u32, paths: &[&[u8]]) -> Vec<Vec<u8>> {
     frames
 }
 
-/// Answers the one subscribe of one connection with `frames`, then serves
-/// nothing until the client goes away.
 fn snapshot_server(frames: Vec<Vec<u8>>) -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
     let address = listener.local_addr().expect("a bound address");
@@ -769,17 +720,11 @@ fn snapshot_server(frames: Vec<Vec<u8>>) -> (SocketAddr, JoinHandle<()>) {
 
 struct ReplayingServer {
     address: SocketAddr,
-    /// How many subscribes the replacement connection was asked for, sent
-    /// once the server has served its last request.
     observed: mpsc::Receiver<usize>,
-    /// Closed once the thread of the server has ended, however it ended.
     ended: oneshot::Receiver<Infallible>,
     thread: JoinHandle<()>,
 }
 
-/// `work` waits for answers that only the thread of the replaying server
-/// gives, so it fails once that thread has ended instead of waiting for good
-/// while the client dials a server that is gone.
 async fn await_while_serving<T>(
     ended: &mut oneshot::Receiver<Infallible>,
     work: impl Future<Output = T>,
@@ -797,8 +742,6 @@ fn replaying_server() -> ReplayingServer {
     let (serving, ended) = oneshot::channel::<Infallible>();
 
     let thread = std::thread::spawn(move || {
-        // The first connection takes the `Subscribe` and dies holding it: the
-        // written-but-unanswered state.
         let (mut first, _) = listener.accept().expect("the client connects");
         handshake(&mut first, 1);
         let taken = read_frame(&mut first).expect("a subscribe");
@@ -826,13 +769,8 @@ fn replaying_server() -> ReplayingServer {
     }
 }
 
-/// The session the client reconnects to, served on every connection the client
-/// dials: the one the `Subscribe` is replayed on, and those of its pool, which
-/// carry the retire of the dead connection and the fence.
 struct Reconnected {
     listener: TcpListener,
-    /// `None` once the client has closed it. The first connection was id 1,
-    /// so the one at index `i` is id `i + 2`.
     connections: Vec<Option<TcpStream>>,
     subscribed: Option<usize>,
     subscribes: usize,
@@ -850,8 +788,6 @@ enum Served {
 }
 
 impl Reconnected {
-    /// Serves until the subscribed connection is unsubscribed or closed, and
-    /// returns how many subscribes arrived.
     fn serve(mut self) -> usize {
         loop {
             let served = match self.next_ready() {
@@ -941,14 +877,6 @@ impl Reconnected {
     }
 }
 
-/// The example mount manager makes and removes real mounts from the stream, end
-/// to end.
-///
-/// It is the documented consumer, run as documented: `voidport-mount-manager`,
-/// against a real server, with real FUSE mounts appearing and disappearing
-/// under a mount root. A mode change and an `ended` teardown
-/// are both in the sequence, because both are places a consumer that merely
-/// replayed deltas would get the mount set wrong.
 #[test]
 fn the_example_mount_manager_drives_real_mounts() {
     support::preflight();
@@ -961,8 +889,6 @@ fn the_example_mount_manager_drives_real_mounts() {
     let server = Restartable::start(&directory, &state_file(&tree, &socket));
     let root = directory.directory("mounts");
 
-    // The manager needs the binaries it runs on PATH, and the tools the
-    // script uses.
     let binaries = Path::new(env!("CARGO_BIN_EXE_voidport"))
         .parent()
         .expect("the binary lives somewhere")
@@ -998,8 +924,6 @@ fn the_example_mount_manager_drives_real_mounts() {
     });
     manager.until(&server, "an added share is mounted", || note.exists());
 
-    // The control plane has no modify operation, so a re-mode is a remove
-    // followed by an add, and the manager unmounts and remounts accordingly.
     server.connect().apply(&Request::RuleRemove {
         namespace: namespace("work"),
         path: "/docs".to_owned(),
@@ -1018,7 +942,6 @@ fn the_example_mount_manager_drives_real_mounts() {
         remounted_read_only,
     );
 
-    // The manager exits when the stream ends.
     server.connect().apply(&Request::NamespaceDelete {
         name: namespace("work"),
     });
@@ -1029,8 +952,6 @@ fn the_example_mount_manager_drives_real_mounts() {
     );
 }
 
-/// The example mount manager, killed on drop together with the mounts it made
-/// under its mount root, so a failing test leaves neither behind.
 struct MountManager<'root> {
     process: Option<Child>,
     exited: OwnedFd,
@@ -1048,8 +969,6 @@ impl<'root> MountManager<'root> {
         }
     }
 
-    /// Fails once the server or the manager has exited, because nothing is
-    /// left then that could bring `awaited` about.
     fn until(&self, server: &Restartable, awaited: &str, mut condition: impl FnMut() -> bool) {
         server.until(|| {
             assert!(

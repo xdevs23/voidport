@@ -46,8 +46,6 @@ pub struct Totals {
     pub requests: u64,
     pub bytes_received: u64,
     pub bytes_sent: u64,
-    /// The requests of each opcode, by its name. A request of an opcode the
-    /// census does not know counts only in `requests`.
     pub requests_by_opcode: BTreeMap<&'static str, u64>,
 }
 
@@ -84,13 +82,6 @@ impl Running {
     }
 }
 
-/// Once the mount is gone and `stop` ends, the connections accepted so far,
-/// including every connection waiting in the queue of the listener, are all
-/// the connections there are.
-///
-/// Each line of `stop` is answered with the totals so far through `report`. A
-/// request is counted before it passes to the server, so the totals after its
-/// reply arrived contain it.
 pub fn count(
     listener: &TcpListener,
     server: SocketAddr,
@@ -111,8 +102,6 @@ pub fn count(
     })
 }
 
-/// A connection that waits in the queue of the listener is accepted before
-/// the end of `stop` is read.
 fn accept_until(
     listener: &TcpListener,
     mut stop: impl Read + AsFd,
@@ -137,7 +126,6 @@ fn accept_until(
         if connection {
             match listener.accept() {
                 Ok((client, _)) => accepted(client),
-                // The connection was reset while it waited in the queue.
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => return Err(CensusError::Accept(error)),
             }
@@ -164,9 +152,6 @@ fn joined<T>(handle: ScopedJoinHandle<'_, T>) -> T {
 
 fn forward(client: &TcpStream, server: SocketAddr, running: &Running) -> Result<(), CensusError> {
     let server = TcpStream::connect(server).map_err(CensusError::Connect)?;
-    // Frames are sent at once, so small writes must not wait. The accepted
-    // connection does not inherit the non-blocking mode of the listener on
-    // Linux, but the census does not rely on that.
     client
         .set_nonblocking(false)
         .and_then(|()| client.set_nodelay(true))
@@ -263,7 +248,6 @@ fn broken(error: &io::Error) -> bool {
 
 fn shut(stream: &TcpStream, how: Shutdown) -> Result<(), CensusError> {
     match stream.shutdown(how) {
-        // The peer closed the connection first, which ends it as well.
         Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
         result => result.map_err(CensusError::Forward),
     }
@@ -272,12 +256,10 @@ fn shut(stream: &TcpStream, how: Shutdown) -> Result<(), CensusError> {
 #[derive(Default)]
 struct Frames {
     frame: Vec<u8>,
-    /// The bytes of write data after the last frame that have not passed yet.
     data: usize,
 }
 
 impl Frames {
-    /// The requests that end in `bytes`, counted in total and by opcode.
     fn count(&mut self, mut bytes: &[u8]) -> Result<Totals, CensusError> {
         let mut requests = Totals::default();
         loop {
@@ -380,8 +362,6 @@ mod tests {
         TcpListener::bind("127.0.0.1:0").expect("a loopback listener")
     }
 
-    /// A connection that the other side broke ends the step as one that
-    /// finished does.
     fn ended<T>(result: io::Result<T>) {
         if let Err(error) = result {
             assert!(broken(&error), "the connection: {error:?}");

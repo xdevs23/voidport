@@ -7,7 +7,6 @@ impl Rent {
 }
 
 impl FileExtent {
-    /// `None` when `len` is zero or the range ends past `u64::MAX`.
     fn new(offset: u64, len: u64) -> Option<Self> {
         (len != 0 && offset.checked_add(len).is_some()).then_some(Self { offset, len })
     }
@@ -175,9 +174,6 @@ fn an_unmeasured_unmap_and_copy_cost_nothing() {
     assert_eq!(rent.admit(&price, page_read(1)), AdmissionDecision::Buy);
 }
 
-/// Every sequence of five reads over a set of wire times, at several prices,
-/// checked after each read. A read after the buy copies from the window, which
-/// costs no net rent.
 #[test]
 fn rent_pays_at_most_twice_the_best_choice_plus_the_triggering_read() {
     let wire_times = [0, 1, 400, 999, 1500, 3000];

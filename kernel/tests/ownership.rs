@@ -23,13 +23,9 @@ fn getdents(file: &File, bytes: &mut [u8]) -> io::Result<usize> {
 
 pub fn run() -> io::Result<()> {
     let file = File::open("/mnt/tree/note.txt")?;
-    // Attribute replies do not need a payload allocation, and every stat
-    // sends a request.
     assert!(file.metadata()?.len() > 0);
     let directory = File::open("/mnt/tree")?;
     let mut bytes = [0u8; 64];
-    // A short userspace buffer accepts only a prefix of the returned wire
-    // batch. Closing now leaves the rest for the complete-frame obligation.
     assert!(getdents(&directory, &mut bytes)? > 0);
     assert!(getdents(&directory, &mut bytes)? > 0);
     for _ in 0..32 {
@@ -37,8 +33,6 @@ pub fn run() -> io::Result<()> {
     }
     drop(directory);
     drop(file);
-    // Repeating the eviction with fresh admissions catches lost and duplicate
-    // retirements.
     for _ in 0..16 {
         drop(File::open("/mnt/tree/note.txt")?);
         std::fs::write("/proc/sys/vm/drop_caches", "3")?;

@@ -11,8 +11,6 @@ pub(crate) enum Hold {
     Exclusive,
 }
 
-/// A read-write semaphore of the kernel, held shared or exclusively until the
-/// value is dropped. It cannot be moved to another task.
 pub(crate) struct Locked {
     semaphore: *mut bindings::rw_semaphore,
     hold: Hold,
@@ -20,8 +18,6 @@ pub(crate) struct Locked {
 }
 
 impl Locked {
-    /// Acquires `semaphore`, or fails when a fatal signal ends the wait.
-    ///
     /// # Safety
     ///
     /// `semaphore` is live for as long as the value.
@@ -40,9 +36,6 @@ impl Locked {
         })
     }
 
-    /// Acquires the invalidate lock of the mapping of `inode`, which page
-    /// cache fills hold shared.
-    ///
     /// # Safety
     ///
     /// `inode` is live for as long as the value.
@@ -52,9 +45,6 @@ impl Locked {
         unsafe { Self::take(&raw mut (*(*inode).i_mapping).invalidate_lock, hold) }
     }
 
-    /// The invalidate lock of the mapping of `inode` held shared, or `None`
-    /// while a task holds it exclusively or waits to. Never waits.
-    ///
     /// # Safety
     ///
     /// `inode` is live for as long as the value.

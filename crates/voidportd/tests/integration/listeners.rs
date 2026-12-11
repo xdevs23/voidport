@@ -117,8 +117,6 @@ fn mounts(mut client: WireClient) {
 
 #[test]
 fn a_runtime_tcp_listener_accepts_a_mount_immediately() {
-    // A unix listener at startup, so the tcp one below is added to a server
-    // that is already serving something else.
     let case = Case::start("listener-add-tcp", |directory| {
         format!(
             "[[server.listeners]]\ntransport = \"unix\"\npath = \"{}\"\n",
@@ -174,7 +172,6 @@ fn a_runtime_unix_listener_serves_and_a_restart_serves_it_again() {
     mounts(WireClient::unix(&path).expect("the restarted server accepts on it"));
 }
 
-/// A machine with no loopback transport prints a skip for this test.
 #[test]
 fn a_runtime_vsock_listener_accepts_a_mount_immediately() {
     if !voidport_test_support::vsock::preflight() {
@@ -263,14 +260,8 @@ fn removing_a_listener_stops_new_connections_and_leaves_its_sessions_serving() {
     );
 }
 
-/// A tcp listener leaves no path to look at, so the refused connection shows it
-/// was closed. A listener is identified by the source form it was added with, so
-/// removal must give that spelling back, or `:0` could be added once per server
-/// lifetime.
 #[test]
 fn a_removed_tcp_listener_stops_accepting_and_gives_its_source_form_back() {
-    // A unix listener at startup, so the tcp entry under test is one this test
-    // added and can add again.
     let case = Case::start("listener-remove-tcp", |directory| {
         format!(
             "[[server.listeners]]\ntransport = \"unix\"\npath = \"{}\"\n",
@@ -349,9 +340,6 @@ fn a_duplicate_add_is_refused_as_a_duplicate_not_as_a_bind_failure() {
     mounts(WireClient::unix(&path).expect("the first listener still serves"));
     assert_eq!(case.persisted().len(), 2, "nothing was written twice");
 
-    // A listener is identified by the source form that was written, the only thing
-    // to compare before a bind, so a second `:0` is a duplicate too. Two identical
-    // entries would be one endpoint that cannot be named.
     let error = client.expect_error(&Request::ListenerAdd {
         listener: tcp_listener(),
     });
@@ -379,8 +367,6 @@ fn removing_an_endpoint_the_server_does_not_serve_is_a_typed_error() {
     assert_eq!(case.persisted(), before);
 }
 
-/// The vsock port is validated by the settings check that a state file takes
-/// at load, so nothing is bound and no vsock transport is needed.
 #[test]
 fn a_runtime_vsock_port_is_validated_exactly_as_a_configured_one() {
     let case = Case::tcp("listener-vsock-port");

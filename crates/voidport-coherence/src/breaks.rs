@@ -22,8 +22,6 @@ pub(crate) struct BreakBridge {
 }
 
 impl BreakBridge {
-    /// # Errors
-    /// Returns an I/O error if the signal runtime or bridge OS thread cannot be created.
     pub(crate) fn start(
         actor_rx: oneshot::Receiver<WeakActorHandle<CoherenceMsg>>,
     ) -> io::Result<Self> {
@@ -68,7 +66,6 @@ fn init_bridge() -> io::Result<BridgeParts> {
     let breaks = Breaks::install()?;
     let closes = Closes::new()?;
     let inotify_fd = closes.clone_fd()?;
-    // Linux mounts_poll (fs/proc_namespace.c) signals mount table changes with POLLPRI.
     let mounts = File::open("/proc/self/mountinfo")
         .and_then(|file| AsyncFd::with_interest(file, Interest::PRIORITY))
         .inspect_err(|err| tracing::error!(error = %err, "cannot watch /proc/self/mountinfo"))

@@ -1,24 +1,12 @@
-//! A rule sets a [`ShareMode`], and an admitted entry has an
-//! [`EffectiveMode`]. `hidden` is a rule mode that never surfaces to a guest, so
-//! it cannot appear in a resolution result, in a directory context or in a node
-//! key. `immutable` is read-only, and also states that nobody changes the
-//! entries beneath it on the host, so writable and immutable cannot both hold.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ShareMode {
     Rw,
-    /// Read-only: the entry is admitted and writes fail server-side.
     Ro,
-    /// Hidden: the entry does not resolve, does not stat, does not appear in
-    /// a listing, and nothing beneath it is reachable through it.
     Hidden,
-    /// Read-only, and the host never changes the entry or anything beneath it,
-    /// so a guest may keep its bytes, attributes and names for good.
     Immutable,
 }
 
 impl ShareMode {
-    /// The mode an admitted entry would have, or `None` for [`Self::Hidden`].
     #[must_use]
     pub fn effective(self) -> Option<EffectiveMode> {
         match self {
@@ -45,16 +33,10 @@ impl From<EffectiveMode> for ShareMode {
     }
 }
 
-/// The share mode of an entry that resolution admitted.
-///
-/// This is the mode enforcement uses and the mode a session node id is keyed
-/// by: the policy of the path that admitted the entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EffectiveMode {
     Rw,
-    /// Writes are refused by the server, whatever the presented bits say.
     Ro,
-    /// As [`Self::Ro`], and the host never changes the entry.
     Immutable,
 }
 
@@ -66,8 +48,6 @@ impl EffectiveMode {
         matches!(self, Self::Rw)
     }
 
-    /// Whether the host never changes the entry, so what a guest was shown
-    /// of it stays true without a lease or a delegation of the host.
     #[must_use]
     pub fn is_immutable(self) -> bool {
         matches!(self, Self::Immutable)

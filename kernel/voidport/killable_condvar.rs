@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! A condition variable whose waits only a fatal signal ends early. The
-//! interruptible wait of the condition variable of the kernel crate also
-//! ends on a pending notification, such as the task work of `io_uring`, which
-//! no signal mask blocks.
-
 use kernel::bindings;
 use kernel::prelude::*;
 use kernel::str::CStr;
@@ -13,9 +8,6 @@ use kernel::types::Opaque;
 
 use crate::task::fatal_signal_pending;
 
-/// The tasks that wait until the state under a mutex changes. A waiter checks
-/// the state under the mutex and waits while it does not suit it, and a task
-/// that changes the state notifies every waiter.
 #[pin_data]
 pub(crate) struct KillableCondVar {
     #[pin]
@@ -29,8 +21,6 @@ unsafe impl Send for KillableCondVar {}
 unsafe impl Sync for KillableCondVar {}
 
 impl KillableCondVar {
-    /// A condition variable whose lock lockdep names `name`, in the lock
-    /// class `class`.
     pub(crate) fn new(
         name: &'static CStr,
         class: Pin<&'static LockClassKey>,
@@ -51,15 +41,10 @@ impl KillableCondVar {
         })
     }
 
-    /// Waits until a notification, which no signal ends, and returns the
-    /// mutex of `guard` held again.
     pub(crate) fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
         self.sleep(guard, bindings::TASK_UNINTERRUPTIBLE)
     }
 
-    /// Waits until a notification or a fatal signal, and returns the mutex of
-    /// `guard` held again. `ERESTARTSYS`, with the mutex released, when a
-    /// fatal signal is pending.
     pub(crate) fn wait_killable<'a, T>(
         &self,
         guard: MutexGuard<'a, T>,
@@ -71,7 +56,6 @@ impl KillableCondVar {
         Ok(guard)
     }
 
-    /// Wakes every task that waits.
     pub(crate) fn notify_all(&self) {
         // SAFETY: `new` initialized the queue, and the wake takes its lock.
         unsafe {
@@ -84,10 +68,6 @@ impl KillableCondVar {
         }
     }
 
-    /// Sleeps in `state` until a notification, or until a signal that `state`
-    /// lets wake the task, with the mutex of `guard` released. The task joins
-    /// the queue before it releases the mutex, so a notification that follows
-    /// a change of the state under the mutex wakes it.
     fn sleep<'a, T>(&self, guard: MutexGuard<'a, T>, state: c_uint) -> MutexGuard<'a, T> {
         let mutex = guard.lock_ref();
         let entry = Opaque::<bindings::wait_queue_entry>::uninit();

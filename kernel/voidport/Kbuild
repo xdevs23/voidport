@@ -6,6 +6,6 @@ include $(src)/../bindings.mk
 obj-m += voidport.o
 voidport-y := voidport_main.o $(voidport-crate-objs) voidport_vfs_bindings.o
 
-RUSTFLAGS_voidport_main.o += $(voidport-crate-externs) \
+RUSTFLAGS_voidport_main.o += -Amissing_docs $(voidport-crate-externs) \
 	--extern voidport_vfs_bindings=$(obj)/libvoidport_vfs_bindings.rlib
 $(obj)/voidport_main.o: $(obj)/voidport_transport.o $(obj)/voidport_session.o $(obj)/voidport_proto.o $(obj)/voidport_mount_abi.o $(obj)/voidport_vfs_bindings.o

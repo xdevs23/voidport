@@ -16,14 +16,10 @@ pub trait WireStruct: FromBytes + IntoBytes + KnownLayout + Immutable + Unaligne
 impl<T> WireStruct for T where T: FromBytes + IntoBytes + KnownLayout + Immutable + Unaligned {}
 
 wire_struct! {
-    /// Every request carries the caller identity, since one mount is used by
-    /// many guest processes.
     pub struct RequestHead {
-        /// Session-scoped node id the operation targets; 0 where meaningless.
         pub node_id: U64,
         pub uid: U32,
         pub gid: U32,
-        /// Guest caller pid; informational only.
         pub pid: U32,
         pub reserved: U32,
     }
@@ -42,20 +38,15 @@ impl RequestHead {
     }
 }
 
-/// `MAX_ERRNO` of `include/linux/err.h`: a negated errno lies in
-/// `-MAX_ERRNO..=-1`.
 pub const MAX_ERRNO: i32 = 4095;
 
 #[must_use]
-/// Success, a positive value and a negative value beyond [`MAX_ERRNO`] are not
-/// error statuses, so a caller never gets a number that is not an errno.
 pub fn is_error_status(status: i32) -> bool {
     (-MAX_ERRNO..0).contains(&status)
 }
 
 wire_struct! {
     pub struct ResponseHead {
-        /// Nothing follows a nonzero status.
         pub status: I32,
     }
 }
@@ -72,10 +63,6 @@ impl ResponseHead {
 }
 
 pub trait WireValidate {
-    /// # Errors
-    ///
-    /// When a reserved field is not zero or a field holds a value the wire does
-    /// not allow.
     fn validate(&self) -> Result<(), FramingError> {
         Ok(())
     }
@@ -89,14 +76,8 @@ pub enum Follows {
 }
 
 pub trait WirePayload: WireStruct + WireValidate {
-    /// Whether anything of a length the body declares follows the fixed body:
-    /// a payload of regions, streamed pieces or raw data.
     const HAS_VARIABLE_PART: bool;
 
-    /// # Errors
-    ///
-    /// The errors of [`WireValidate::validate`] and of the checks that only a
-    /// sender makes.
     fn validate_encode(&self) -> Result<(), FramingError> {
         self.validate()
     }
@@ -105,9 +86,6 @@ pub trait WirePayload: WireStruct + WireValidate {
         Regions::NONE
     }
 
-    /// # Errors
-    ///
-    /// [`FramingError::LengthOverflow`] when the regions add up past `u32`.
     fn payload_len(&self) -> Result<u32, FramingError> {
         self.regions().total()
     }
@@ -129,9 +107,6 @@ pub trait NotificationBody: WirePayload {
     const OPCODE: NotificationOpcode;
 }
 
-/// Strict framing guarantees that the payload is long enough. If a region list
-/// and its accessors drift apart, the short remainder shows the mismatch
-/// instead of turning real bytes into empty data.
 pub(crate) fn split_region(payload: &[u8], len: u32) -> (&[u8], &[u8]) {
     let len = len as usize;
     match payload.get(len..) {

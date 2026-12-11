@@ -14,8 +14,6 @@ use support::Dial as _;
 use support::fixture::Fixture;
 use support::wire::{Entry, ROOT, WireClient};
 
-/// Sets the flag when dropped, also while a panic unwinds, so the swapping
-/// thread ends.
 struct SetOnDrop<'a>(&'a AtomicBool);
 
 impl Drop for SetOnDrop<'_> {
@@ -24,8 +22,6 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
-/// `done` is read before each attempt, so the final attempt without a swap
-/// starts after the create returned.
 fn swap_once_created(created: &Path, other: &Path, done: &AtomicBool) {
     loop {
         let finished = done.load(Ordering::Acquire);
@@ -88,7 +84,6 @@ fn a_create_describes_the_new_file_when_the_name_is_swapped() {
     }
 }
 
-/// `plain` is passthrough ownership, so these are also the host ids set by a chown.
 const CALLER: u32 = 4243;
 const OTHER: u32 = 4242;
 

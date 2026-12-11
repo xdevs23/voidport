@@ -1,9 +1,3 @@
-//! Every assertion prints the frame label, the case index and the generator
-//! seed, so a reported case is the same case on the next run.
-//! `VOIDPORT_HOSTILE_ROUNDS=<n>` multiplies the case count of the two
-//! randomized generators. The seed is unchanged, so a larger `n` extends the
-//! same stream. The truncation sweep is exhaustive and ignores the variable.
-
 use core::fmt;
 
 use voidport_proto::PROTOCOL_VERSION;
@@ -152,8 +146,6 @@ impl fmt::Display for Case {
     }
 }
 
-/// An empty slice borrows nothing and can escape nothing, and the crate hands
-/// back the empty literal for an empty region, so it counts as contained.
 fn inside(outer: &[u8], inner: &[u8]) -> bool {
     if inner.is_empty() {
         return true;
@@ -195,8 +187,6 @@ fn check_buffer(buf: &[u8], case: Case) {
     }
 }
 
-/// A client reads the reply to its hello by what the parser asks for, so the
-/// parser never asks for more than the reply of the longest session token.
 fn check_hello_reply_need(buf: &[u8], needed: usize, case: Case) {
     let Ok(header) = FrameHeader::parse(buf) else {
         return;
@@ -1427,8 +1417,6 @@ fn single_change_mutations_stay_self_consistent() {
         for sample in &samples {
             for at in 0..sample.bytes.len() {
                 let mut mutated = sample.bytes.clone();
-                // Any nonzero mask, from 1 to 255, so every case really is a
-                // changed frame and every byte value can be produced.
                 let mask = loop {
                     let drawn = rng.next_u8();
                     if drawn != 0 {

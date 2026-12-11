@@ -35,10 +35,7 @@ use voidportd::state::lock::lock_path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mountpoint {
-    /// Nothing is mounted here.
     Unmounted,
-    /// Also replying with `EIO`, as the guardian of a killed client does until
-    /// it has ended the connection.
     Live,
     Dead,
 }
@@ -64,10 +61,6 @@ fn probe(mountpoint: &Path) -> Mountpoint {
     }
 }
 
-/// Whether the connection of the mount on `mountpoint` has ended. A
-/// `statfs`, which the kernel always sends to the server, fails with
-/// `ENOTCONN` then, where [`probe`] can still be given the attributes the
-/// kernel cached.
 fn disconnected(mountpoint: &Path) -> bool {
     rustix::fs::statfs(mountpoint).err() == Some(Errno::NOTCONN)
 }
@@ -79,11 +72,6 @@ struct Foreground {
 }
 
 impl Foreground {
-    /// Mounts and waits until the client reports readiness, which it does
-    /// once it catches `SIGINT` and `SIGTERM`. A signal sent while the
-    /// mountpoint already answers but before that report ends the client
-    /// without a teardown, or is ignored where the test was started with
-    /// `SIGINT` ignored.
     fn start(ground: &Ground, label: &str, extra: &[&str]) -> Option<Self> {
         Self::start_at(ground, &ground.server.url("work", ""), label, extra)
     }
@@ -129,8 +117,6 @@ impl Foreground {
             .expect("the signal is delivered");
     }
 
-    /// Returns once the client has logged `line`. Fails once the client has
-    /// exited without it.
     fn until_said(&self, line: &str) {
         let child = self.child.as_ref().expect("the mount is still running");
         let exited =
@@ -138,8 +124,6 @@ impl Foreground {
         until(|| readable(&exited), || self.said().contains(line));
     }
 
-    /// Returns once the thread that joins the FUSE session has exited, which it
-    /// does once the session has ended. Fails once the client has exited.
     fn until_the_session_ended(&self) {
         let child = self.child.as_ref().expect("the mount is still running");
         let exited =
@@ -154,7 +138,6 @@ impl Foreground {
                     .expect("the threads of the client")
                     .flatten()
                     .any(|task| {
-                        // The kernel keeps the first 15 bytes of a thread name.
                         task.stat()
                             .is_ok_and(|stat| stat.comm == "voidport-session"[..15])
                     })
@@ -176,16 +159,12 @@ impl Foreground {
         guardian_of(self.child.as_ref().expect("the mount is still running"))
     }
 
-    /// The guardian of the mount, and the `fusermount3` helper of a mount with
-    /// auto-unmount, which lives as long as the mount.
     fn children(&self) -> Vec<Pidfd> {
         children_of(Pid::from_child(
             self.child.as_ref().expect("the mount is still running"),
         ))
     }
 
-    /// The process exits once the kernel has ended the connection of the
-    /// mount.
     fn wait(&mut self) -> ExitStatus {
         self.child
             .take()
@@ -201,8 +180,6 @@ impl Foreground {
 }
 
 impl Drop for Foreground {
-    /// A mount a test failed to take down must not outlive it: a stale FUSE
-    /// mountpoint breaks every later run.
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
             kill_and_reap(child);
@@ -236,13 +213,6 @@ fn umount_with_client(mountpoint: &Path) -> Result<ExitStatus, SpawnError> {
     fuse_client().arg("umount").arg(mountpoint).status()
 }
 
-/// A signal ends the mount as an unmount does: the client exits with success,
-/// its guardian and the helper of an auto-unmount have exited by the time it
-/// has, the mountpoint shows the directory under it again, and the log holds no
-/// error. The exit is awaited without a bound, so a teardown that waits on
-/// anything fails this test by never returning; the case of a server that never
-/// answers again is
-/// [`a_signalled_mount_unmounts_itself_while_its_server_is_gone`].
 #[test]
 fn a_signalled_mount_unmounts_itself() {
     preflight();
@@ -287,9 +257,6 @@ fn a_signalled_mount_unmounts_itself() {
             Mountpoint::Unmounted,
             "{label}: a signalled mount must unmount itself"
         );
-        // A close on FUSE completes after the reply to its release, so the
-        // mount may still be in use at the signal and be detached with a
-        // warning.
         let said = guest.said();
         assert!(
             !said.contains("ERROR"),
@@ -314,8 +281,6 @@ fn a_signalled_mount_ends_a_renewal_in_flight_without_a_warning() {
     else {
         panic!("the mount never came up");
     };
-    // The first renewal was answered before the mount served. The next one is
-    // sent a quarter of the lease break time of the host later.
     let renewing = relay.arm(Opcode::Renew, Cut::HoldRequest(Latch::default()));
     renewing
         .recv()
@@ -333,10 +298,6 @@ fn a_signalled_mount_ends_a_renewal_in_flight_without_a_warning() {
     );
 }
 
-/// The server is killed before the signal and never started again, so the
-/// recovery of the mount can never succeed: the client exits only if the
-/// teardown cancels that recovery instead of waiting for it. Its guardian has
-/// exited by then, and the mountpoint shows the directory under it again.
 #[test]
 fn a_signalled_mount_unmounts_itself_while_its_server_is_gone() {
     preflight();
@@ -368,8 +329,6 @@ fn a_signalled_mount_unmounts_itself_while_its_server_is_gone() {
     );
 }
 
-/// Opens a file not yet on the server, so that a write to it can go to the
-/// host only through the mount.
 fn hold_a_new_file(mountpoint: &Path) -> fs::File {
     fs::OpenOptions::new()
         .read(true)
@@ -447,8 +406,6 @@ fn a_second_signal_ends_a_mount_with_a_file_open() {
     );
 }
 
-/// The kernel destroys an aborted connection only once the held file closes,
-/// and the client waits for that until a second signal arrives.
 #[test]
 fn a_second_signal_ends_a_detached_mount_whose_connection_another_process_aborted() {
     preflight();
@@ -481,10 +438,6 @@ fn a_second_signal_ends_a_detached_mount_whose_connection_another_process_aborte
     drop(held);
 }
 
-/// The server is gone at the signal, so the recovery is paused for the
-/// unmount and resumed for the detached mount. A descriptor does not outlive
-/// its session, so the program holds the root of the mount, which is the same
-/// node in every session.
 #[test]
 fn a_detached_mount_reconnects_to_a_server_that_starts_again() {
     preflight();
@@ -558,8 +511,6 @@ const DETACHED: &str = "Press Ctrl-C again to end the mount now.";
 
 const ENDS_NOW: &str = "The mount ends now.";
 
-/// Starts a client on a relay with the directory `tree` looked up already, so
-/// that the next lookup the relay sees is the one of a name in `tree`.
 fn start_on_a_relay(ground: &Ground, relay: &Relay, label: &str) -> Foreground {
     let Some(guest) = Foreground::start_at(ground, &relay.url("work", ""), label, &[]) else {
         panic!("the mount never came up");
@@ -570,16 +521,10 @@ fn start_on_a_relay(ground: &Ground, relay: &Relay, label: &str) -> Foreground {
     guest
 }
 
-/// Waits until the relay has `request` pending. Fails once the thread whose
-/// call sends it has returned, because nothing can send it any more.
 fn until_pending<T>(request: &mpsc::Receiver<usize>, calling: &std::thread::JoinHandle<T>) {
     until(|| calling.is_finished(), || request.try_recv().is_ok());
 }
 
-/// The relay never forwards the lookup to the server, so the lookup leaves the
-/// mount in use until a second signal ends it. The signal aborts the
-/// connection before it interrupts the callback of the lookup, so the lookup
-/// fails as every request to an ended connection does.
 #[test]
 fn a_second_signal_ends_a_lookup_its_server_never_answers() {
     preflight();
@@ -613,8 +558,6 @@ fn a_second_signal_ends_a_lookup_its_server_never_answers() {
     assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);
 }
 
-/// The lookup was sent before the signal, and its caller leaves the mount in
-/// use until the server's reply arrives.
 #[test]
 fn a_signalled_mount_completes_a_request_in_flight_and_exits_once_it_returned() {
     preflight();
@@ -650,12 +593,6 @@ fn a_signalled_mount_completes_a_request_in_flight_and_exits_once_it_returned() 
     assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);
 }
 
-/// From Connected, `stop_reconnecting` has no attempt to cancel, and what still
-/// has to hold is that no new one can start behind it. A server breaking away
-/// between that call and the kernel unmount must not leave callbacks waiting
-/// that the teardown is about to fail anyway, and must not put a dialler
-/// behind a teardown that never comes back. Run at the client level because
-/// that gap is a few syscalls wide and a signal cannot be aimed inside it.
 #[test]
 fn a_death_after_the_teardown_began_leaves_no_request_waiting() {
     let mut ground = Ground::start("stop-connected");
@@ -675,8 +612,6 @@ fn a_death_after_the_teardown_began_leaves_no_request_waiting() {
         "the connection is left in place for the ordered unmount to run against"
     );
 
-    // A death after the teardown began must end the mount instead of leaving
-    // requests to wait for a server.
     ground.server.kill();
     state_is(&client, |state| state == MountState::Closed);
     assert_eq!(
@@ -692,8 +627,6 @@ fn a_killed_client_leaves_no_mountpoint_or_a_recoverable_one() {
     preflight();
     let ground = Ground::start("killed");
 
-    // No auto-unmount: the endpoint is left dead and `voidport umount` recovers
-    // it.
     let Some(mut guest) = Foreground::start(&ground, "dead-endpoint", &["--no-auto-unmount"])
     else {
         panic!("the mount never came up");
@@ -720,11 +653,6 @@ fn a_killed_client_leaves_no_mountpoint_or_a_recoverable_one() {
     assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);
     drop(guest);
 
-    // Which outcome is owed is decided before the mount, by the same predicate
-    // the client consults (the `fusermount` helper plus `--allow-other`), so
-    // that a machine which can auto-unmount is held to it. Accepting either
-    // outcome would pass on a client that silently stopped asking for the
-    // option.
     let carries = MountOptions {
         reach: Reach::EveryUser,
         ..MountOptions::default()
@@ -742,10 +670,6 @@ fn a_killed_client_leaves_no_mountpoint_or_a_recoverable_one() {
         fs::read(released.mountpoint().join("tree/alpha")).expect("the mount serves"),
         b"alpha"
     );
-    // The guardian ends the connection and, where there is a helper,
-    // unmounts the mountpoint through it before it exits. The helper exits
-    // after the guardian, so the outcome is there once every child of the
-    // client has exited.
     let children = released.children();
     released.kill();
     children.iter().for_each(Pidfd::wait_for_exit);
@@ -773,12 +697,6 @@ fn a_killed_client_leaves_no_mountpoint_or_a_recoverable_one() {
     );
 }
 
-/// The file is a program the guest runs from the mount, because a running
-/// program is a mapping of its file that faults again on a page that was
-/// dropped. It waits for a line on its standard input between the two. The
-/// client is killed only once it waits there: a program still running the code
-/// after its last write call would fault on a dropped page before the test
-/// writes the line, and that write call would fail with `EPIPE`.
 #[test]
 fn a_killed_client_leaves_no_page_of_a_leased_file_behind() {
     preflight();
@@ -820,7 +738,6 @@ fn a_killed_client_leaves_no_page_of_a_leased_file_behind() {
     assert_eq!(echoed, "mapped\n", "the program runs, its pages mapped");
     wait_for_input(&running.child);
 
-    // The guardian exits once it dropped the pages.
     let guardian = guest.guardian();
     guest.kill();
     guardian.wait_for_exit();
@@ -838,12 +755,6 @@ fn a_killed_client_leaves_no_page_of_a_leased_file_behind() {
     );
 }
 
-/// Returns once `program` sleeps in `read` or `splice` on descriptor 0. A
-/// program that is running does not count, and neither does one that sleeps
-/// outside of a system call, such as in a page fault.
-///
-/// Fails once the program has exited, because nothing is left that could let it
-/// continue.
 fn wait_for_input(program: &Child) {
     let program = Process::new(Pid::from_child(program).as_raw_nonzero().get())
         .expect("the program is listed in /proc");
@@ -855,8 +766,6 @@ fn wait_for_input(program: &Child) {
                 argument_registers: [0, ..],
                 ..
             }) => true,
-            // `procfs` fails on the short line that `/proc/<pid>/syscall`
-            // shows for a program asleep outside of a system call.
             Ok(_) | Err(ProcError::InternalError(_)) => false,
             Err(error) => panic!("the system call of the program cannot be listed: {error}"),
         },
@@ -902,8 +811,6 @@ fn a_mount_whose_guardian_fails_fails_and_leaves_no_mountpoint() {
     let ground = Ground::start("failed-guardian");
     let mountpoint = ground.directory.directory("mnt-failed-guardian");
     let url = MountUrl::parse(&ground.server.url("work", "")).expect("a mount URL");
-    // Without the helper of an auto-unmount, the mount unmounts itself
-    // before it returns.
     let options = MountOptions {
         auto_unmount: AutoUnmount::Never,
         ..MountOptions::default()
@@ -932,8 +839,6 @@ fn a_mount_whose_guardian_fails_fails_and_leaves_no_mountpoint() {
     assert_eq!(probe(&mountpoint), Mountpoint::Unmounted);
 }
 
-/// A thread of this process that waited on the mount for a reply would
-/// otherwise leave the connection open, and the process could never exit.
 #[test]
 fn a_mount_dropped_with_a_busy_mountpoint_ends_the_kernel_connection() {
     preflight();
@@ -956,8 +861,6 @@ fn a_mount_dropped_with_a_busy_mountpoint_ends_the_kernel_connection() {
         .expect("the mountpoint unmounts once no open file is left on it");
 }
 
-/// The request is the truncate of an open, which a relay delays on its way to
-/// the server for good.
 #[test]
 fn a_mount_dropped_while_a_thread_waits_on_it_lets_the_thread_return() {
     preflight();
@@ -1057,8 +960,6 @@ fn kill_and_see_no_page_behind(mut client: KilledOnDrop, mountpoint: &Path) {
     );
 }
 
-/// Closing that file at the exit sends a flush, which only the guardian can
-/// answer once the client is killed.
 #[test]
 fn a_killed_client_with_a_file_open_on_its_own_mount_exits_and_leaves_no_page_behind() {
     if let Some((url, mountpoint)) = client_of_its_own_mount() {
@@ -1099,9 +1000,6 @@ fn hold_a_file_of_its_own_mount(url: &str, mountpoint: &Path) {
         .expect("the standard input reads");
 }
 
-/// The request is the truncate of an open, which a relay delays on its way to
-/// the server for good, so the guardian takes over a request the dispatch
-/// thread of the client had read.
 #[test]
 fn a_killed_client_waiting_for_a_request_it_read_exits_and_leaves_no_page_behind() {
     if let Some((url, mountpoint)) = client_of_its_own_mount() {
@@ -1137,10 +1035,6 @@ fn truncate_a_file_of_its_own_mount(url: &str, mountpoint: &Path) {
 
 const FUSECTL: &str = "/sys/fs/fuse/connections";
 
-/// `fusectl` does not show the kernel connection of the mount, so the
-/// connection cannot be aborted. The request is the truncate of an open, which
-/// a relay delays on its way to the server for good. The client runs in a copy
-/// of the mount namespace where it unmounts `fusectl` first.
 #[test]
 fn a_mount_dropped_without_fusectl_while_a_thread_waits_on_it_ends_and_its_process_exits() {
     if let Some((url, mountpoint)) = client_of_its_own_mount() {
@@ -1180,7 +1074,6 @@ fn a_mount_dropped_without_fusectl_while_a_thread_waits_on_it_ends_and_its_proce
     );
 }
 
-/// A `fusectl` that is not mounted there is reported by the kernel as `EINVAL`.
 fn unmount_fusectl() {
     match voidport::mount::unmount(Path::new(FUSECTL)) {
         Ok(()) => {}
@@ -1362,8 +1255,6 @@ fn a_mount_ends_with_its_unmount_while_a_process_outside_the_test_copies_the_nam
     assert_unmount_ends_the_mount_beside(NamespaceCopy::start_of_started_in_namespace(), guest);
 }
 
-/// The copy has no mount of `guest`, so the unmount ends the mount process
-/// while the copy exists.
 fn assert_unmount_ends_the_mount_beside(mut copy: NamespaceCopy, mut guest: Foreground) {
     assert!(
         !copy.has_mount_of(guest.mountpoint()),
@@ -1389,9 +1280,6 @@ fn assert_unmount_ends_the_mount_beside(mut copy: NamespaceCopy, mut guest: Fore
     );
 }
 
-/// The test releases its own handle to the directory first. Only the handle
-/// of the server then delays the removal until the lock of the killed server
-/// is closed.
 #[test]
 fn a_dropped_server_ends_before_its_directory_is_removed() {
     let directory = TempDir::new("server-before-directory");

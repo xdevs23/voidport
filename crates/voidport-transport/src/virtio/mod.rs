@@ -62,8 +62,6 @@ impl Conversation {
     }
 }
 
-/// # Errors
-/// Returns an `io::Error` if preparing the socket or spawning the thread fails.
 pub fn serve_vhost_user<H: RequestHandler>(
     stream: tokio::net::UnixStream,
     peer: Peer,

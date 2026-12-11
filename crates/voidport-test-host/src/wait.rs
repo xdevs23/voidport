@@ -4,19 +4,11 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-/// Whether `descriptor` is readable now. Polls without waiting.
-///
-/// # Errors
-///
-/// Returns why the descriptor cannot be polled.
 pub fn readable(descriptor: impl AsFd) -> io::Result<bool> {
     let mut events = [PollFd::new(&descriptor, PollFlags::IN)];
     Ok(poll(&mut events, Some(&Timespec::default()))? > 0)
 }
 
-/// Waits until `reached` is true, and returns whether it became true before
-/// `ended` reported that nothing can bring the state about any more. The state
-/// is one that no descriptor reports, so it is checked again after every yield.
 #[must_use]
 pub fn until_or_ended(ended: impl Fn() -> bool, mut reached: impl FnMut() -> bool) -> bool {
     loop {
@@ -30,18 +22,10 @@ pub fn until_or_ended(ended: impl Fn() -> bool, mut reached: impl FnMut() -> boo
     }
 }
 
-/// Waits until `condition` is true, as [`until_or_ended`] does.
-///
-/// # Panics
-///
-/// Panics when `ended` reports that nothing can bring the state about any more.
 pub fn until(ended: impl Fn() -> bool, condition: impl FnMut() -> bool) {
     assert_reached(until_or_ended(ended, condition));
 }
 
-/// # Panics
-///
-/// Panics where the server or program ended before the state was `reached`.
 pub(crate) fn assert_reached(reached: bool) {
     assert!(
         reached,
@@ -49,15 +33,6 @@ pub(crate) fn assert_reached(reached: bool) {
     );
 }
 
-/// The next value of `receiver`, or `None` once every sender is gone. The
-/// value comes from a thread that may keep waiting on another program, such as
-/// a server, after that program has ended, so the channel is looked at again
-/// after every yield.
-///
-/// # Panics
-///
-/// Panics when `ended` reports that the other program ended before the value
-/// arrived.
 pub fn recv_unless<T>(receiver: &Receiver<T>, ended: impl Fn() -> bool) -> Option<T> {
     let mut item = None;
     until(ended, || match receiver.try_recv() {

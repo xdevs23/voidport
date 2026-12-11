@@ -21,8 +21,6 @@ use crate::vtable::Table;
 use crate::wire::{Caller, LIMITS};
 use kept::{accounted, Found, KeptXattrs, Listed};
 
-/// The handler of every name: its prefix is empty, so the VFS hands it each
-/// name whole.
 static HANDLER: Table<xattr_handler> = Table::new(xattr_handler {
     prefix: c"".as_ptr().cast(),
     get: Some(get),
@@ -62,9 +60,6 @@ unsafe extern "C" fn get(
         .unwrap_or_else(|error| error.to_errno())
 }
 
-/// The attribute `name` of `inode`, read of the session in the size the
-/// caller asks for.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode, and `buffer` must have
@@ -83,10 +78,6 @@ unsafe fn get_asked(
     unsafe { answer(reply, buffer, size) }
 }
 
-/// The attribute `name` of `inode` on a mount that keeps the attributes of a
-/// node whose name is granted: a name the kept list does not have is absent
-/// without a request, and a listed one is read of the session once.
-///
 /// # Safety
 ///
 /// As [`get_asked`].
@@ -134,15 +125,12 @@ unsafe fn get_kept(
     }
 }
 
-/// The names of every attribute of the node `node_id`, each followed by a NUL.
 fn list_whole(mount: &Mount, node_id: u64) -> Result<Xattr> {
     mount
         .session
         .listxattr(Caller::current(), node_id, LIMITS.xattr_list_max)
 }
 
-/// Keeps `names`, listed at the names epoch `epoch`, as the list of the node
-/// `named`.
 fn keep_list(xattrs: &KeptXattrs, kept: &Kept, named: &KeptName, epoch: c_ulong, names: &[u8]) {
     match Listed::new(epoch, names) {
         Ok(listed) => xattrs.keep_list(kept, named, listed),
@@ -150,13 +138,10 @@ fn keep_list(xattrs: &KeptXattrs, kept: &Kept, named: &KeptName, epoch: c_ulong,
     }
 }
 
-/// What is not kept is asked of the session again at the next read.
 fn warn_not_kept(error: Error) {
     crate::diag::warn_limited!(Cache, "extended attributes were not kept: {error:?}");
 }
 
-/// Copies a kept value or list into `buffer` as [`answer`] does a reply.
-///
 /// # Safety
 ///
 /// `buffer` must have `size` writable bytes.
@@ -216,9 +201,6 @@ pub(crate) unsafe extern "C" fn listxattr(
     length(listed.and_then(|len| isize::try_from(len).map_err(|_| EOVERFLOW)))
 }
 
-/// The names of the attributes of `inode`, listed by the session in the size
-/// the caller asks for.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode, and `list` must have
@@ -232,9 +214,6 @@ unsafe fn list_asked(inode: *mut bindings::inode, list: *mut u8, size: usize) ->
     unsafe { answer(reply, list, size) }
 }
 
-/// The names of the attributes of `inode`, from the list kept of it, which a
-/// mount that keeps the attributes of a node whose name is granted lists once.
-///
 /// # Safety
 ///
 /// As [`list_asked`].
@@ -263,9 +242,6 @@ unsafe fn list_kept(
     copy(&listed.bytes)
 }
 
-/// Returns no ACL to the permission checks of the VFS, so they use the mode
-/// bits. No inode has an ACL cached, so the VFS calls this on every check,
-/// the lock-free path walk included.
 pub(crate) unsafe extern "C" fn no_inode_acl(
     _inode: *mut bindings::inode,
     _kind: c_int,
@@ -285,7 +261,6 @@ pub(crate) unsafe extern "C" fn get_acl(
     let value = acl_name(kind)
         .and_then(|name| session.getxattr(Caller::current(), node_id, name, LIMITS.xattr_size_max));
     match value {
-        // An absent attribute and an empty one both set no ACL.
         Ok(Xattr { bytes, .. }) if !bytes.is_empty() => posix_acl_from_xattr(&bytes),
         Ok(_) => core::ptr::null_mut(),
         Err(error) if error == crate::errno::enodata() => core::ptr::null_mut(),
@@ -306,10 +281,6 @@ pub(crate) unsafe extern "C" fn set_acl(
     status(unsafe { store_acl(idmap, dentry, acl, kind) })
 }
 
-/// Stores `acl` as the ACL of `kind` of the inode of `dentry`. An access ACL
-/// changes the mode of the inode as `posix_acl_update_mode` decides, which
-/// also clears the setgid bit for a caller outside the group of the file.
-///
 /// # Safety
 ///
 /// As [`set_acl`].
@@ -387,9 +358,6 @@ unsafe fn change(
     }
 }
 
-/// Copies a reply into the buffer of the caller and returns how many bytes it
-/// copied, or returns the full size when the caller asked for the size.
-///
 /// # Safety
 ///
 /// `buffer` must have `size` writable bytes.
@@ -407,7 +375,6 @@ unsafe fn answer(reply: Xattr, buffer: *mut u8, size: usize) -> Result<usize> {
     Ok(len)
 }
 
-/// The name of the attribute that stores the ACL of `kind`.
 fn acl_name(kind: c_int) -> Result<&'static [u8]> {
     match u32::try_from(kind) {
         Ok(ACL_TYPE_ACCESS) => Ok(ACCESS_ACL_NAME),
@@ -416,7 +383,6 @@ fn acl_name(kind: c_int) -> Result<&'static [u8]> {
     }
 }
 
-/// The names of the ACL attributes without the NUL that ends them in C.
 const ACCESS_ACL_NAME: &[u8] = without_nul(XATTR_NAME_POSIX_ACL_ACCESS);
 const DEFAULT_ACL_NAME: &[u8] = without_nul(XATTR_NAME_POSIX_ACL_DEFAULT);
 

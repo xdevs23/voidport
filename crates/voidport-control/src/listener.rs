@@ -1,9 +1,3 @@
-//! The source form of a data-plane listener: the state file's
-//! `[[server.listeners]]` entry and the payload of `listener-add`. A tcp
-//! listener configured on port 0 is written as `:0` here, because a restart
-//! must bind that same form. The address it was bound to is in
-//! [`ListenerInfo`](crate::response::ListenerInfo).
-
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
@@ -11,28 +5,18 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// The vsock context id for every guest of this machine. Restated from the
-/// kernel's `VMADDR_CID_ANY` so that this crate stays at serde and nothing
-/// else; `voidportd` asserts the two agree at compile time.
 pub const ANY_CID: u32 = u32::MAX;
 
-/// The port that asks the kernel for a free one. Restated from the kernel's
-/// `VMADDR_PORT_ANY` like [`ANY_CID`], and asserted the same way.
 pub const ANY_PORT: u32 = u32::MAX;
 
-/// The state file and the wire spell it as a number, and 0 asks the server for
-/// a free port as it does for a tcp listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "u32", into = "u32")]
 pub enum VsockPort {
-    /// A free port, chosen by the kernel when the server binds.
     Any,
     Number(NonZeroU32),
 }
 
 impl VsockPort {
-    /// Whether this names [`ANY_PORT`], the kernel's wildcard, which a
-    /// listener spells as 0 so that the two do not both mean any port.
     #[must_use]
     pub fn is_kernel_wildcard(self) -> bool {
         matches!(self, Self::Number(port) if port.get() == ANY_PORT)
@@ -60,8 +44,6 @@ impl fmt::Display for VsockPort {
     }
 }
 
-/// The byte-stream transports differ only in how they are addressed. On a
-/// vhost-user listener the same protocol goes on the queues of a virtio device.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Listener {
@@ -72,11 +54,8 @@ pub enum Listener {
         path: PathBuf,
     },
     Vsock {
-        /// The context id to bind. Absent means [`ANY_CID`].
         #[serde(default = "any_cid")]
         cid: u32,
-        /// The port, or [`VsockPort::Any`] for a free one. The server refuses
-        /// [`ANY_PORT`] written as a number.
         port: VsockPort,
     },
     #[serde(rename = "vhost-user")]
@@ -86,8 +65,6 @@ pub enum Listener {
 }
 
 impl Listener {
-    /// A vsock listener on `port`, bound to the wildcard cid, so that the
-    /// default is taken from one place.
     #[must_use]
     pub fn vsock(port: u32) -> Self {
         Self::Vsock {

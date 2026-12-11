@@ -13,7 +13,6 @@ const SHARE_EVENT_MARKER: &str = "share-event-marker";
 pub struct Fixture {
     pub directory: TempDir,
     pub server: RunningServer,
-    /// Differs from `tree` when a test grafts a directory on a filesystem of its own.
     graft: PathBuf,
 }
 
@@ -23,7 +22,6 @@ impl Fixture {
         Self::start_with(label, "")
     }
 
-    /// `extra` goes before the listeners, so a bare key belongs to `[server]`.
     #[must_use]
     pub fn start_with(label: &str, extra: &str) -> Self {
         let directory = TempDir::new(label);
@@ -31,8 +29,6 @@ impl Fixture {
         Self::start_in(directory, extra, graft)
     }
 
-    /// Grafts a directory chosen by the caller, so that the node identity tests
-    /// can run on ext4, where inode reuse is immediate.
     #[must_use]
     pub fn start_with_graft(label: &str, extra: &str, graft: &Path) -> Self {
         Self::start_in(TempDir::new(label), extra, graft.to_path_buf())
@@ -43,7 +39,6 @@ impl Fixture {
         let state = state_file(directory.path(), extra, &graft);
         let state_file = directory.write("state.toml", &state);
 
-        // Only the identity of the server can be applied without CAP_CHOWN.
         let config = daemon_config(&state_file);
         let server = RunningServer::start(&config, &directory).expect("the server starts");
         Self {
@@ -68,14 +63,6 @@ impl Fixture {
         &self.graft
     }
 
-    /// The server writes the notifications of a connection in the order it
-    /// published them, so what a client receives before the added rule is
-    /// everything the earlier changes sent it.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the namespace name is invalid, the server does not send the
-    /// events of the added rule or the removal of the rule does not follow it.
     pub fn share_events_before(
         &self,
         namespace: &str,
@@ -262,13 +249,6 @@ write = "allow"
     )
 }
 
-/// Whether the filesystem under `path` supports `user.*` extended attributes.
-///
-/// tmpfs did not before Linux 6.6.
-///
-/// # Panics
-///
-/// Panics where the probe file it wrote cannot be removed again.
 #[must_use]
 pub fn supports_user_xattrs(path: &Path) -> bool {
     let probe = path.join(".xattr-probe");

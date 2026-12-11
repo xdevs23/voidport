@@ -1,5 +1,3 @@
-// The leases module needs unsafe code, so every other module forbids it itself.
-
 mod allowlist;
 mod connections;
 mod control;

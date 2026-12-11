@@ -1,15 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! A filesystem that mounts a voidport namespace over a TCP or unix stream
-//! socket, or over a virtio filesystem device whose tag starts with `voidport-`.
-
-// The wire dependency is distinct from any crate exported by the kernel.
 extern crate wire_zerocopy as zerocopy;
 
 use kernel::prelude::*;
 
-// The module reads and writes the size of an inode as one atomic value,
-// which a 32-bit kernel protects with a sequence count.
 #[cfg(not(CONFIG_64BIT))]
 compile_error!("voidport supports 64-bit kernels only");
 
@@ -70,9 +64,6 @@ module! {
     license: "GPL",
 }
 
-/// A mount lasts as long as its superblock, so unloading the module only
-/// unregisters the filesystem type, which fails while a mount exists, and then
-/// the driver.
 struct Voidport {
     _stats: stats::Published,
     _driver: virtio::Driver,

@@ -16,17 +16,13 @@ const OUTLIVED: u64 = FIRST_FILE + 3;
 const LOCKED: [u64; 4] = [FLOCKED, DESCRIBED, INHERITED, OUTLIVED];
 const KILLED: u64 = FIRST_FILE + 5;
 
-/// The kinds of lock that an open file description owns.
 #[derive(Clone, Copy, Debug)]
 enum DescriptionLock {
     Flock,
-    /// A write lock over the whole file placed with `F_OFD_SETLK`.
     Record,
 }
 
 impl DescriptionLock {
-    /// Places the lock through `file` without waiting. Returns the errno of
-    /// a failed placement.
     fn try_place(self, file: RawFd) -> std::result::Result<(), i32> {
         let placed = match self {
             // SAFETY: flock takes a descriptor and flags only, and reports a
@@ -79,7 +75,6 @@ fn is_unlock(request: &Received, node: u64, kind: DescriptionLock) -> bool {
     )
 }
 
-/// Whether `received` has an unlock of `kind` on `node`.
 fn unlocked(received: &[Received], node: u64, kind: DescriptionLock) -> bool {
     received
         .iter()
@@ -90,7 +85,6 @@ fn is_setlk(request: &Received) -> bool {
     matches!(request, Received::Setlk { .. })
 }
 
-/// The handle of the latest `flock(2)` lock that `received` places on `node`.
 fn flock_handle(received: &[Received], node: u64) -> Option<u64> {
     received.iter().rev().find_map(|request| match *request {
         Received::Setlk {
@@ -104,20 +98,17 @@ fn flock_handle(received: &[Received], node: u64) -> Option<u64> {
     })
 }
 
-/// Writes one byte to the pipe `to`, and reports whether the byte went.
 fn signal(to: RawFd) -> bool {
     // SAFETY: write reads one byte of the live array it receives.
     unsafe { libc::write(to, [1u8].as_ptr().cast(), 1) == 1 }
 }
 
-/// Reads one byte from the pipe `from`, and reports whether a byte came.
 fn await_signal(from: RawFd) -> bool {
     let mut byte = 0u8;
     // SAFETY: read writes one byte to the live byte it receives.
     unsafe { libc::read(from, (&raw mut byte).cast(), 1) == 1 }
 }
 
-/// A pipe, read end first.
 fn pipe() -> [RawFd; 2] {
     let mut ends = [0; 2];
     // SAFETY: pipe writes two descriptors to the live array it receives.
@@ -130,16 +121,9 @@ fn close(file: RawFd) {
     assert_eq!(unsafe { libc::close(file) }, 0);
 }
 
-/// What a case checks about the close that ended a lock, besides the lock
-/// that a second description places at the first attempt.
 #[derive(Clone, Copy)]
 enum Cleanup {
-    /// The cleanup worker sends the Releases at once.
     Idle,
-    /// The cleanup worker waits for a connection with a record taken
-    /// ([`Peer::hold_cleanup_worker`]), and the peer recorded every request
-    /// from index `since` on. The unlock arrived before the close returned,
-    /// without a Release.
     Held { since: usize },
 }
 
@@ -160,8 +144,6 @@ impl Cleanup {
     }
 }
 
-/// A second description of the file gets `EAGAIN` while the first owns the
-/// lock, and places the lock at the first attempt once the first closed.
 fn a_close_ends_the_lock(
     peer: &Peer,
     cleanup: Cleanup,
@@ -187,9 +169,6 @@ fn a_close_ends_the_lock(
     Ok(())
 }
 
-/// A child places the `flock(2)` lock through the inherited descriptor and
-/// exits. The description, and with it the lock, lasts until the parent
-/// closes the descriptor of the parent.
 fn the_last_close_after_a_child_exits_ends_the_lock(
     peer: &Peer,
     cleanup: Cleanup,
@@ -219,18 +198,12 @@ fn the_last_close_after_a_child_exits_ends_the_lock(
     Ok(())
 }
 
-/// Places the `flock(2)` lock through `file`, reports the lock on `ready`,
-/// and returns once a byte arrives on `go`.
 fn lock_and_wait(file: RawFd, ready: RawFd, go: RawFd) -> libc::c_int {
     let waited =
         DescriptionLock::Flock.try_place(file).is_ok() && signal(ready) && await_signal(go);
     if waited { 0 } else { 1 }
 }
 
-/// The parent closes the descriptor of the parent first, and a child places
-/// the `flock(2)` lock through the inherited one. The exit of the child closes
-/// the last descriptor of the description, which ends the lock before the
-/// parent reaps the child.
 fn the_exit_of_the_last_holder_ends_the_lock(
     peer: &Peer,
     cleanup: Cleanup,
@@ -277,8 +250,6 @@ fn closes_end_the_locks(peer: &Peer, cleanup: Cleanup, supervision: &Supervision
     the_exit_of_the_last_holder_ends_the_lock(peer, cleanup, supervision)
 }
 
-/// Waits until the peer received the Release of every handle that each case
-/// opened: two of each file.
 fn wait_released(peer: &Peer) -> Result {
     peer.wait(|fresh| {
         LOCKED.iter().all(|&node| {
@@ -291,8 +262,6 @@ fn wait_released(peer: &Peer) -> Result {
     })
 }
 
-/// A description that got `EAGAIN` for every lock sends nothing but the
-/// Release at the release of the description.
 fn a_refused_description_sends_no_unlock(
     peer: &Peer,
     name: &str,
@@ -315,7 +284,6 @@ fn a_refused_description_sends_no_unlock(
     peer.wait_for(&release)
 }
 
-/// Closes `file` once a byte arrives on `go`.
 fn close_on_signal(file: RawFd, go: RawFd) -> libc::c_int {
     if await_signal(go) {
         close(file);
@@ -325,10 +293,6 @@ fn close_on_signal(file: RawFd, go: RawFd) -> libc::c_int {
     }
 }
 
-/// A child closes the last descriptor of a description with the `flock(2)`
-/// lock, and a kill ends the wait of the child for the reply to the unlock.
-/// The cleanup worker sends the unlock again through the handle, and the
-/// Release of the handle follows that unlock.
 fn a_killed_release_leaves_the_unlock_to_the_cleanup_worker(
     peer: &Peer,
     supervision: &Supervision,
@@ -369,12 +333,6 @@ fn a_killed_release_leaves_the_unlock_to_the_cleanup_worker(
     Ok(())
 }
 
-/// The `flock(2)` lock and the `F_OFD_SETLK` locks of an open file
-/// description end with the release of the description, before the close or
-/// the exit of the last holder returns, so a lock that another description
-/// tries at once succeeds. This is so while the cleanup worker, which sends
-/// the Release of the handle, cannot send anything, and when a kill ends the
-/// wait of the release for the reply to the unlock.
 fn closes_in_a_lasting_session() -> Result {
     let peer = Peer::new(vec![
         lockable("flocked"),
@@ -394,8 +352,6 @@ fn closes_in_a_lasting_session() -> Result {
     a_refused_description_sends_no_unlock(&peer, "described", DESCRIBED, DescriptionLock::Record)?;
 
     let open_spares = peer.hold_cleanup_worker("spare")?;
-    // The connections that the Releases of the spares left busy come back,
-    // and the worker goes on waiting for the join of the dialed connection.
     peer.answer_withheld()?;
     let since = peer.received().len();
     closes_end_the_locks(&peer, Cleanup::Held { since }, &supervision)?;
@@ -407,13 +363,6 @@ fn closes_in_a_lasting_session() -> Result {
     unmount(session)
 }
 
-/// The server ends the locks of a session with the session, so a description
-/// that placed locks in an ended session sends nothing at release. While the
-/// mount is between sessions, the close returns without waiting for the next
-/// session. Once a later session serves the mount, the close sends nothing
-/// there either, also when an open of the later session got the same handle
-/// number: the lock placed through that open still conflicts with a third
-/// description.
 fn closes_after_the_session_ended() -> Result {
     let peer = Peer::restarting(vec![lockable("flocked"), lockable("described")], WINDOW_NS);
     let session = mount(&peer, "")?;
@@ -430,11 +379,8 @@ fn closes_after_the_session_ended() -> Result {
     peer.restart()?;
     peer.wait_for(&Received::HelloHeld)?;
     let since = peer.received().len();
-    // The mount waits for the hello of the next session meanwhile.
     drop(described);
     peer.release_held_hello();
-    // An open is answered only in the next session, which numbers handles
-    // from the first again.
     let reused = open("flocked")?;
     assert!(
         !peer.received()[since..].iter().any(is_setlk),
@@ -468,9 +414,6 @@ fn closes_after_the_session_ended() -> Result {
     unmount(session)
 }
 
-/// The end of the session while the release of a description waits for the
-/// reply to the unlock ends the wait. The close returns while the mount is
-/// between sessions, and the next session receives nothing from the close.
 fn a_session_lost_during_the_unlock_ends_the_close() -> Result {
     let peer = Peer::restarting(
         vec![
@@ -492,13 +435,11 @@ fn a_session_lost_during_the_unlock_ends_the_close() -> Result {
     closing
         .join()
         .map_err(|_| "the thread that closed the description panicked")?;
-    // The connection owed the withheld reply ended with the session.
     let (connection, reply) = peer.take_oldest_withheld()?;
     drop((connection, reply));
     peer.withhold(&[]);
     let since = peer.received().len();
     peer.release_held_hello();
-    // An open is answered only in the next session.
     drop(File::open(path("spare"))?);
     assert!(
         !peer.received()[since..].iter().any(is_setlk),

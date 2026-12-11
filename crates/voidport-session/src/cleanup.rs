@@ -1,10 +1,3 @@
-//! A reply that resolves a name admits a lookup of a node on the server, and a
-//! reply to an open admits a handle. The server counts both per session and
-//! drops every reference of a session when that session ends. Once the client
-//! retires a reference, it owes the server a FORGET or a RELEASE, sent within
-//! the session that admitted the reference
-//! ([`Machine::serving`](crate::reconnect::Machine::serving)).
-
 mod pass;
 
 pub use pass::{Pass, PassList};
@@ -12,38 +5,25 @@ pub use pass::{Pass, PassList};
 use crate::backoff::Pauses;
 use crate::time::{DeadlineVerdict, Instant, deadline_verdict};
 
-/// What became of the write of a cleanup frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Written {
-    /// It was written, or left to the thread of its connection to settle.
     Sent,
-    /// The session ended, which ended the references with it.
     Ended,
     Later,
 }
 
-/// How the server learnt that a reference was given back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Discharge {
-    /// The server was told: a FORGET was sent, or a RELEASE was answered.
     Sent,
-    /// The connection ended first, so no message was sent. The server clears
-    /// what a connection granted when it ends.
     Teardown,
 }
 
-/// What became of a forget that its connection accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Forgot {
-    /// Its sender confirmed the write, and counts the lookups it owes.
     Written,
-    /// A loss of the connection took it from the record first, and the
-    /// settling of that loss counts the lookups it owes.
     Settling,
 }
 
-/// How the sender of a forget counts the lookups it gives back. It counts
-/// none for a forget left to a later pass or to the settling of a loss.
 #[must_use]
 pub fn forget_discharge(written: Written, forgot: Forgot) -> Option<Discharge> {
     match (written, forgot) {
@@ -53,9 +33,6 @@ pub fn forget_discharge(written: Written, forgot: Forgot) -> Option<Discharge> {
     }
 }
 
-/// The server drops every reference of a session when the session ends, so
-/// what a lasting session admitted is owed to the server, and what an ended
-/// session admitted is owed to nobody.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionState {
     Lasting,
@@ -65,18 +42,12 @@ pub enum SessionState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disposition {
     Retain,
-    /// The references go back at once: the request failed, or its caller left
-    /// before the reply arrived.
     GiveBack,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
-    /// The lookups of a node: retired in any number, and given back together
-    /// by one FORGET.
     Lookups { owed: u64, refused: bool },
-    /// The opens of a handle: retired one at a time, each given back by a
-    /// separate RELEASE.
     Opens,
 }
 
@@ -119,16 +90,12 @@ impl ReferenceCount {
         self.session
     }
 
-    /// Counts one more admission. Returns the state of the session: an
-    /// admission into an ended session ends with it at once.
     #[must_use]
     pub fn admit(&mut self) -> SessionState {
         self.live += 1;
         self.session
     }
 
-    /// Records that the session ended. Returns how many live references ended
-    /// with it, or `None` when it had ended already.
     pub fn end(&mut self) -> Option<u64> {
         if self.session == SessionState::Ended {
             return None;
@@ -137,10 +104,6 @@ impl ReferenceCount {
         Some(self.live)
     }
 
-    /// The mount closes: every live reference of a lasting session is owed
-    /// now, the lookups of a node as one count and each open of a handle as a
-    /// separate RELEASE. Returns the state of the session, which owes nothing
-    /// once it ended.
     pub fn mount_closed(&mut self) -> SessionState {
         if self.session == SessionState::Lasting {
             let live = core::mem::take(&mut self.live);
@@ -151,9 +114,6 @@ impl ReferenceCount {
         self.session
     }
 
-    /// Removes everything owed and returns it, which one FORGET gives back as
-    /// its lookup count. For the opens of a handle it returns zero: a separate
-    /// RELEASE gives back each retired open.
     pub fn take_owed(&mut self) -> u64 {
         match &mut self.shape {
             Shape::Lookups { owed, refused } => {
@@ -164,8 +124,6 @@ impl ReferenceCount {
         }
     }
 
-    /// The pass could not send the `count` lookups it took: they are owed
-    /// again.
     pub fn refused(&mut self, count: u64) {
         if let Shape::Lookups { owed, refused } = &mut self.shape {
             *owed += count;
@@ -207,14 +165,8 @@ pub struct Retired {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AfterPass {
-    /// Nothing is owed: the record returns to the count it came from until the
-    /// next retirement.
     Settled,
-    /// Lookups retired while the pass was sending are owed: the record goes to
-    /// the worker again.
     Again,
-    /// The pass could not send what was owed: the record waits with the
-    /// records whose attempt was refused.
     Refused,
 }
 
@@ -227,8 +179,6 @@ pub struct Retirement {
 pub enum Charge {
     Session(u64),
     Done,
-    /// References are left, and the identity is not live in any session: the
-    /// client retires more references than the server admitted.
     Unmatched,
 }
 
@@ -238,9 +188,6 @@ impl Retirement {
         Self { left: count }
     }
 
-    /// Where the rest of the retirement goes, among the `generations` of the
-    /// sessions in which the identity is live: the oldest session, the one with
-    /// the lowest generation, whose references were admitted first.
     #[must_use]
     pub fn next_charge(&self, generations: impl IntoIterator<Item = u64>) -> Charge {
         if self.left == 0 {
@@ -252,10 +199,6 @@ impl Retirement {
             .map_or(Charge::Unmatched, Charge::Session)
     }
 
-    /// Charges the rest of the retirement to `count`, the references of the
-    /// session that [`Retirement::next_charge`] returned. A charge to the lookups
-    /// of a node retires as many as are live, up to the rest. A charge to a
-    /// handle retires one open, so each retired open owes a separate RELEASE.
     pub fn charge(&mut self, count: &mut ReferenceCount) -> Retired {
         let requested = if count.aggregates() { self.left } else { 1 };
         let retired = count.retire(requested);
@@ -264,9 +207,6 @@ impl Retirement {
     }
 }
 
-/// How far the worker got through the forgets of the entries of one
-/// directory listing, each of which admitted one lookup. A pass resumes after
-/// the entries sent, and the end of the session ends only the rest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Listing {
     sent: usize,
@@ -285,24 +225,14 @@ impl Listing {
 
 pub trait List: Default {
     type Record;
-    /// The records that a pass attempts before the others, in the form that
-    /// [`List::take_ahead`] returns.
     type Ahead;
     fn push(&mut self, record: Self::Record);
     fn is_empty(&self) -> bool;
 
-    /// Takes the records that a pass attempts before the others, and leaves
-    /// the others.
     #[must_use]
     fn take_ahead(&mut self) -> Self::Ahead;
 }
 
-/// A refused attempt leaves the references owed, and no event tells when an
-/// attempt would succeed again, except the end and the start of a session and
-/// a connection that joins one. The refused records wait out the pauses of
-/// `pauses`, which grow while each pass leaves a record refused, and restart
-/// once a pass leaves none or one of those events makes the refused records
-/// due.
 #[derive(Debug)]
 pub struct Backlog<L> {
     arrived: L,
@@ -312,13 +242,10 @@ pub struct Backlog<L> {
     closed: bool,
 }
 
-/// When the next pass attempts the refused records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RetryPass {
-    /// No pause is drawn: refused records found alone draw one.
     Undrawn,
     At(Instant),
-    /// At the next step.
     Due,
 }
 
@@ -331,8 +258,6 @@ pub enum WorkerStep<L> {
 }
 
 impl<L: List> Backlog<L> {
-    /// `seed` sets the jitter of the pauses, which only needs to differ
-    /// between two mounts.
     #[must_use]
     pub fn seeded(seed: u64) -> Self {
         Self {
@@ -348,32 +273,20 @@ impl<L: List> Backlog<L> {
         self.arrived.push(record);
     }
 
-    /// The records that arrived during the pass in progress and join that
-    /// pass ([`List::take_ahead`]) between the forgets of the pass
-    /// ([`Pass::next`]). The other records wait for the next pass.
     #[must_use]
     pub fn take_ahead(&mut self) -> L::Ahead {
         self.arrived.take_ahead()
     }
 
-    /// Whether the record of admitted references waits in the records until
-    /// the client retires them. Otherwise it arrives in the backlog at once.
-    /// Once the mount closed, nothing retires a reference any more.
     #[must_use]
     pub fn retains(&self, disposition: Disposition) -> bool {
         disposition == Disposition::Retain && !self.closed
     }
 
-    /// The mount closed. Every wait of the worker ends, and the records left
-    /// get one more pass.
     pub fn close(&mut self) {
         self.closed = true;
     }
 
-    /// The refused records are due at the next step: a session ended, which
-    /// ended the references of its records, or a session started or a
-    /// connection joined one, so an attempt may succeed again. Their pauses
-    /// start again from the shortest.
     pub fn retry_refused_now(&mut self) {
         if !self.refused.is_empty() {
             self.retry = RetryPass::Due;
@@ -381,14 +294,6 @@ impl<L: List> Backlog<L> {
         }
     }
 
-    /// What the worker does next, on the instant `now`.
-    ///
-    /// Records that arrive run a pass at once, which attempts the refused
-    /// records too. Refused records alone wait out the next pause, drawn when
-    /// they are first found alone, and records that arrive meanwhile wait for
-    /// that pass as well, so arrivals never cut the pause short. Once the
-    /// mount closed, the worker runs a pass over what is left, and ends when
-    /// nothing is.
     pub fn step(&mut self, now: Instant) -> WorkerStep<L> {
         if self.closed {
             if self.arrived.is_empty() && self.refused.is_empty() {
@@ -420,11 +325,6 @@ impl<L: List> Backlog<L> {
         }
     }
 
-    /// Where a record goes after its attempt was refused: back to the backlog,
-    /// for a later pass. Once the mount closed, the record is returned instead,
-    /// and the adapter ends the references of the record with the session,
-    /// unsent. The close ended the session, which gave them back, and a refusal
-    /// that repeats does not make the worker run forever.
     pub fn refuse(&mut self, record: L::Record) -> Option<L::Record> {
         if self.closed {
             return Some(record);
@@ -469,7 +369,6 @@ mod tests {
             <[u32]>::is_empty(self)
         }
 
-        /// The records below 100 go ahead.
         fn take_ahead(&mut self) -> Self {
             let (ahead, others) = core::mem::take(self)
                 .into_iter()

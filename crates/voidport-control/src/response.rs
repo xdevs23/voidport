@@ -1,6 +1,3 @@
-//! Every request is answered with exactly one [`Response`] line. The envelope
-//! is the script interface: `voidport-ctl --json` prints the line verbatim.
-
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -12,13 +9,8 @@ use crate::policy::{
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Response {
-    Ok {
-        result: Reply,
-    },
-    /// The operation failed and changed nothing.
-    Error {
-        error: ControlError,
-    },
+    Ok { result: Reply },
+    Error { error: ControlError },
 }
 
 impl Response {
@@ -56,33 +48,14 @@ pub enum Reply {
         state_file: String,
         control_socket: String,
         namespaces: usize,
-        /// Live: `listener-add` and `listener-remove` change this set while the
-        /// server runs, and a listener configured on port 0 does not name its
-        /// real port in the state file.
         #[serde(default)]
         listeners: Vec<ListenerInfo>,
-        /// Read-only. A node's `O_PATH` descriptor is a slot in a bounded cache,
-        /// and `/proc/<pid>/fd` cannot tell a cache slot from an open handle or
-        /// a graft.
         #[serde(default)]
         node_descriptors: usize,
-        /// Read-only. The path descriptors of files with no name left, outside
-        /// the bounded cache: one opened by a removal through a mount, or one in
-        /// use when the cache evicted it. Each is open while a node of the file
-        /// stores it, and until it reaches the sessions that asked for removed
-        /// names.
         #[serde(default)]
         unnamed_node_descriptors: usize,
-        /// Live. `[server] node_descriptor_budget` where it is set, which never
-        /// moves. Otherwise it starts at the descriptor limit the server
-        /// reached and follows what the host has to spare: a shortage of
-        /// descriptors or memory lowers it, and each eviction a full cache
-        /// makes raises it by one, never past that limit.
         #[serde(default)]
         node_descriptor_budget: usize,
-        /// `None` when the server logs to its own stderr. The path is the
-        /// server's: a reader that does not share its filesystem can only name
-        /// it.
         #[serde(default)]
         log_file: Option<String>,
     },
@@ -103,9 +76,6 @@ pub enum Reply {
     },
 }
 
-/// Only the rules are applied. The walk does not read the host, so it does not
-/// check that the host path behind an admitted entry exists, and the ownership
-/// policy is not applied either.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum PathResolution {
@@ -114,8 +84,6 @@ pub enum PathResolution {
         host_path: String,
     },
     Synthesized {},
-    /// The path does not resolve. A hidden path and a path that no rule
-    /// admits give the same result, as they do for a guest lookup.
     Absent {},
 }
 
@@ -148,8 +116,6 @@ pub struct NamespaceSummary {
     pub rules: usize,
 }
 
-/// The endpoint is the address as bound, not as configured: a tcp listener
-/// configured on port 0 reports the port the kernel gave it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListenerInfo {
@@ -216,12 +182,8 @@ pub enum ErrorCode {
     NotFound,
     AlreadyExists,
     InvalidConfiguration,
-    /// The message carries the operating system's own answer. Nothing was
-    /// persisted and every other listener keeps serving.
     BindFailed,
-    /// Nothing was published: neither memory nor the state file changed.
     PersistFailed,
-    /// The server shut down before it sent the reply.
     ShuttingDown,
     Internal,
 }
@@ -360,7 +322,6 @@ mod tests {
             "tcp 127.0.0.1:40404"
         );
 
-        // A reply written before the field existed still reads.
         let older = r#"{"reply":"server-info","version":"0.1.0","state_file":"s","control_socket":"c","namespaces":0}"#;
         assert_eq!(
             serde_json::from_str::<Reply>(older).expect("parses"),

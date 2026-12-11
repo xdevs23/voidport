@@ -40,8 +40,6 @@ impl Mapping {
         self.first_bytes(self.len)
     }
 
-    /// The first `len` bytes of the mapping, all of which lie in the pages
-    /// of the file, up to the end of the last page of the file.
     fn first_bytes(&self, len: usize) -> &[u8] {
         assert!(len <= self.len, "bytes of the mapping");
         // SAFETY: every mapping this test creates has PROT_READ, the caller
@@ -51,7 +49,6 @@ impl Mapping {
         unsafe { std::slice::from_raw_parts(self.address.cast(), len) }
     }
 
-    /// Whether the first page of the mapping is in the page cache.
     fn first_page_cached(&self) -> io::Result<bool> {
         let mut pages = 0u8;
         // SAFETY: the range is the first page of the live mapping this object
@@ -63,8 +60,6 @@ impl Mapping {
         }
     }
 
-    /// Locks the pages of the mapping in memory, which faults each of them
-    /// in first, as `mlock` does.
     fn lock(&self) -> io::Result<()> {
         // SAFETY: the range is the whole live mapping this object owns.
         if unsafe { libc::mlock(self.address, self.len) } == 0 {
@@ -74,9 +69,6 @@ impl Mapping {
         }
     }
 
-    /// Copies the byte at `offset` of the mapping into a pipe. A fault the
-    /// module fails ends that copy with EFAULT, where a load would raise
-    /// SIGBUS.
     fn copy_byte_at(&self, offset: usize) -> io::Result<()> {
         assert!(offset < self.len, "a byte of the mapping");
         let (_reader, writer) = io::pipe()?;
@@ -140,8 +132,6 @@ fn check(holds: bool, expected: &str) -> io::Result<()> {
     }
 }
 
-/// The host changes the tree once. Each check after the change reports its
-/// own verdict, so a failed check does not hide the others.
 fn host_changes() -> io::Result<()> {
     assert_eq!(
         std::fs::metadata("/server/tree/appeared")
@@ -167,7 +157,6 @@ fn host_changes() -> io::Result<()> {
     outcomes.into_iter().map(|(_, outcome)| outcome).collect()
 }
 
-/// The next lookup of a name created on the host finds it.
 fn appeared_name() -> io::Result<()> {
     check(
         std::fs::read("/server/tree/appeared")? == b"now here",
@@ -175,8 +164,6 @@ fn appeared_name() -> io::Result<()> {
     )
 }
 
-/// The next read of a file whose pages the mount cached under a lease shows
-/// the bytes written on the host after the recall.
 fn page_recall(leased: &File, map: &Mapping) -> io::Result<()> {
     check(
         !map.first_page_cached()?,
@@ -188,8 +175,6 @@ fn page_recall(leased: &File, map: &Mapping) -> io::Result<()> {
     check(map.bytes() == b"later", "the mapping to show the new bytes")
 }
 
-/// The next read past the old end of a file that grew on the host returns the
-/// appended bytes.
 fn read_growth(grown: &mut File) -> io::Result<()> {
     check(
         io::read_to_string(grown)? == " and more bytes than before",
@@ -213,11 +198,6 @@ fn main() -> io::Result<()> {
     let first = args.next().expect("fixture path or mount case");
     if first == "--guest-init" {
         use std::os::unix::process::CommandExt;
-        // Child completion must not interrupt init's ordinary filesystem
-        // operations. A blocking waitpid still reaps children with SIGCHLD
-        // blocked, and the explicit signal tests use their unblocked SIGUSR1
-        // handler. The wait builtin of the shell sleeps until SIGCHLD arrives,
-        // so the guest scripts reap a background child only through a helper.
         // SAFETY: sigset_t is integer storage, so zero is a valid value. The
         // signal-set API initializes its contents before the mask is installed.
         let mut signals = unsafe { std::mem::zeroed::<libc::sigset_t>() };
@@ -251,9 +231,6 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     if first == "--credentials" {
-        // fsuid/fsgid change only this helper's requesting identity. Opening
-        // under one identity and faulting under another distinguishes retained
-        // file credentials from both the worker and faulting task identities.
         // SAFETY: numeric IDs affect only this single-threaded helper's
         // filesystem credentials. Neither call accesses memory through pointers.
         unsafe {
@@ -331,9 +308,6 @@ fn main() -> io::Result<()> {
         let path = args.next().expect("path of the locked file");
         return record_locks::run(std::path::Path::new(&path));
     }
-    // A shared writable mapping needs a writable descriptor. On a read-only
-    // mount the strongest reachable prerequisite is O_RDWR, which must fail
-    // with EROFS even for root.
     let error = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

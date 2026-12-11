@@ -16,8 +16,6 @@ const RAM: u64 = 0;
 const RENDER_NODE: u64 = 0x1_0000_0000;
 const SHRINKABLE: u64 = 0x2_0000_0000;
 
-/// A message about the guest memory that reached voidportd, by the guest
-/// address and size of each region it names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MemoryMessage {
     Table(Vec<(u64, u64)>),
@@ -25,8 +23,6 @@ enum MemoryMessage {
     Remove(u64, u64),
 }
 
-/// voidportd as the keeper sees it: it takes every message and records the
-/// ones about the guest memory.
 #[derive(Default)]
 struct Recorder {
     received: Vec<MemoryMessage>,
@@ -108,8 +104,6 @@ impl Backend for Recorder {
     }
 }
 
-/// A recording voidportd serving its end of a connection on a thread of its
-/// own until the keeper lets the connection go.
 struct Voidportd {
     recorder: Arc<Mutex<Handler<Recorder>>>,
     thread: JoinHandle<()>,
@@ -128,7 +122,6 @@ impl Voidportd {
         (Self { recorder, thread }, server)
     }
 
-    /// What reached voidportd once the keeper let it go.
     fn received(self) -> Vec<MemoryMessage> {
         self.thread
             .join()
@@ -153,8 +146,6 @@ fn memory_file(sealed: bool) -> File {
     file
 }
 
-/// A character device, as the render node another device of QEMU maps,
-/// which reports a length of zero.
 fn character_device() -> File {
     File::open("/dev/null").expect("a character device")
 }
@@ -167,8 +158,6 @@ fn ram() -> VhostUserMemoryRegion {
     page_region(RAM, 0x7f00_0000_0000)
 }
 
-/// The regions another device of QEMU maps into its BAR: one from a render
-/// node and one from a memory file that can still shrink.
 fn foreign_regions() -> [(VhostUserMemoryRegion, File); 2] {
     [
         (

@@ -1,8 +1,3 @@
-//! A host change leaves the size and the modification time of the file as they
-//! were, so no attribute shows the guest kernel the change. The host filesystem
-//! must grant this process a lease, which is asked first on a separate file: a
-//! test of the lease fails without one.
-
 use voidport_test_client as support;
 
 use std::fs::{self, File, OpenOptions};
@@ -28,11 +23,6 @@ use crate::page_cache::{
     rewrite_unnoticed,
 };
 
-/// Reads the file at `path` twice and asserts that the second read is served
-/// from the pages cached by the guest kernel under a lease. The returned
-/// descriptor comes from [`in_use`] before the first read, so a failed
-/// assertion here shows a lease defect only once page reclaim and a write of
-/// 1 or 3 to `drop_caches` are excluded.
 #[must_use]
 fn cached_under_a_lease(relay: &Relay, path: &Path) -> File {
     let in_use = in_use(path);
@@ -196,8 +186,6 @@ fn a_program_held_in_a_write_waiting_for_a_host_reader_ends_on_sigkill_and_write
         .open(guest.path("held.bin"))
         .expect("writable");
 
-    // Left open: the writes of the cached handle wait in the server until it is
-    // closed.
     let reader = File::open(&host).expect("the host reader goes ahead");
     let reaching = relay.arm(Opcode::Write, Cut::HoldRequest(Latch::released()));
     let mut writer = Program::new("head")
@@ -224,9 +212,6 @@ fn a_program_held_in_a_write_waiting_for_a_host_reader_ends_on_sigkill_and_write
     );
 }
 
-/// The fields drop in the order of their declaration: the host writer and the
-/// guest handle before the mount, and the mount before the relay and the
-/// fixture.
 struct ReadBehindHostWriter {
     reaching: mpsc::Receiver<usize>,
     writer: File,

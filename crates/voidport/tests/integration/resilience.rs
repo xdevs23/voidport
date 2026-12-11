@@ -1,7 +1,3 @@
-//! Every server here is a real `voidportd` process, killed with `SIGKILL` and
-//! brought back on the same unix socket, because the subject is a server that
-//! dies without warning, not one that shuts down politely.
-
 use voidport_test_client as support;
 
 use std::fs;
@@ -31,22 +27,14 @@ use voidport::mount::{MountOptions, Reach, TeardownError};
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::until;
 
-/// How many reconnect attempts fail while a request waits for the server.
 const ATTEMPTS: usize = 5;
 
-/// Walks, opens by path, creates and statfs are carried by the `ESTALE`-retry
-/// healing of the kernel: the mount root is node id 1 in every session, so a
-/// re-walk from the root rebuilds any depth of path. Reads and writes on a
-/// descriptor opened before the restart cannot be: the server ids are
-/// generation-disjoint, so the handle names nothing and says so.
 #[test]
 fn a_restart_heals_paths_and_stales_open_descriptors() {
     preflight();
     let mut ground = Ground::start("heal");
     let guest = ground.mount("heal");
 
-    // It is opened for writing too, because a write cannot be answered from a
-    // cache.
     let mut held = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -86,15 +74,9 @@ fn a_restart_heals_paths_and_stales_open_descriptors() {
     );
 
     ground.server.kill();
-    // Waiting for the mount to notice makes the creates below provably queued:
-    // a request issued into a connection the mount still believes in could be
-    // written before the socket reports its death, and a written mutation is a
-    // not sent again, unlike a request that was only queued.
     let client = guest.client();
     state_is(&client, |state| state != MountState::Connected);
 
-    // Creates issued while the server is down are queued: they never reached a
-    // socket, so they are sent as they are once the handshake is back.
     let (started, creating) = mpsc::channel();
     let created = {
         let root = guest.root().to_path_buf();
@@ -118,7 +100,6 @@ fn a_restart_heals_paths_and_stales_open_descriptors() {
     for outcome in created {
         outcome.expect("a create that waited across the gap completes");
     }
-    // Two more rounds include one whole round that started after the restart.
     let restarted: Vec<usize> = rounds
         .iter()
         .map(|rounds| rounds.load(Ordering::Acquire) + 2)
@@ -138,9 +119,6 @@ fn a_restart_heals_paths_and_stales_open_descriptors() {
     );
     drop(failures);
 
-    // The write is the deterministic one: the mount is writethrough, so every
-    // write reaches the server, where the handle of the dead session names
-    // nothing.
     let refused = held
         .write_all(b"!")
         .expect_err("a descriptor cannot survive its session");
@@ -148,8 +126,6 @@ fn a_restart_heals_paths_and_stales_open_descriptors() {
         stale(&refused),
         "a write through the dead session's handle should report the loss: {refused}"
     );
-    // The read is the same loss: the attributes revalidated before it belong
-    // to a node that is gone.
     ground.server.until(|| {
         let mut after = Vec::new();
         held.seek(SeekFrom::Start(0)).is_ok()
@@ -163,22 +139,11 @@ fn a_restart_heals_paths_and_stales_open_descriptors() {
     );
 }
 
-/// `ESTALE` for a node, `EBADF` for a handle, and never `EIO`: that would be
-/// the mount failing to serve, not the server answering honestly.
 fn stale(error: &std::io::Error) -> bool {
     let code = errno(error);
     code == Errno::STALE.raw_os_error() || code == Errno::BADF.raw_os_error()
 }
 
-/// Path resolution (a stat, an open by path and a statfs) starts at the mount
-/// root, which is node id 1 in every session, so the `ESTALE` retry of the
-/// kernel re-walks it and none of these may ever surface an error. Content
-/// through a descriptor the operation opened for itself (a read and a listing)
-/// may fail when an open arrives just before the gap and its read after it, but
-/// only with the plain stale errno, never with `EIO`.
-///
-/// Violations are collected instead of asserted so that the test can report all
-/// of them at once. `rounds` counts the rounds completed.
 fn walk(
     root: &Path,
     index: usize,
@@ -223,11 +188,6 @@ fn walk(
     }
 }
 
-/// Returns once the thread `thread` of this process sleeps in `openat`, as a
-/// create does while it waits for the mount to answer. A thread that is running
-/// does not count, and neither does one that sleeps in another system call.
-///
-/// Fails once `ended` reports that the thread has returned.
 fn wait_in_open(thread: Pid, ended: impl Fn() -> bool) {
     let thread = Process::new(thread.as_raw_nonzero().get()).expect("the thread is in /proc");
     until(ended, || match thread.syscall() {
@@ -235,15 +195,11 @@ fn wait_in_open(thread: Pid, ended: impl Fn() -> bool) {
             syscall_number: libc::SYS_openat,
             ..
         }) => true,
-        // `procfs` fails on the short line that `/proc/<pid>/syscall` shows
-        // for a thread asleep outside of a system call.
         Ok(_) | Err(ProcError::InternalError(_)) => false,
         Err(error) => panic!("the system call of the thread cannot be listed: {error}"),
     });
 }
 
-/// Polls `request` once. A request that finds no session waits for one before
-/// anything else, so `Pending` means it waits for the server.
 pub(crate) async fn poll_once<F: Future>(request: Pin<&mut F>) -> Poll<F::Output> {
     let mut request = Some(request);
     std::future::poll_fn(|context| Poll::Ready(request.take().expect("polled once").poll(context)))
@@ -257,7 +213,6 @@ fn serves(runtime: &tokio::runtime::Runtime, client: &Client) {
         .expect("the mount serves");
 }
 
-/// A client whose server was killed, once it has noticed.
 fn away(label: &str) -> (Ground, tokio::runtime::Runtime, Arc<Client>) {
     let mut ground = Ground::start(label);
     let runtime = runtime();
@@ -268,9 +223,6 @@ fn away(label: &str) -> (Ground, tokio::runtime::Runtime, Arc<Client>) {
     (ground, runtime, client)
 }
 
-/// Stands in on the socket of a killed server and counts the reconnect
-/// attempts that reach it. It ends each connection before the hello is
-/// answered, as a server that is not there fails an attempt.
 struct StandIn {
     socket: PathBuf,
     stopping: UnixListener,
@@ -308,8 +260,6 @@ impl StandIn {
         }
     }
 
-    /// Frees the socket path for the server to come back on. A shutdown of a
-    /// listening socket wakes the accept that waits on it.
     fn leave(self) {
         rustix::net::shutdown(&self.stopping, rustix::net::Shutdown::Read)
             .expect("the stand-in stops");
@@ -338,8 +288,6 @@ fn a_request_made_while_the_server_is_away_completes_once_it_is_back() {
     });
 }
 
-/// The interrupt is the one the FUSE adapter raises when the kernel interrupts
-/// a request for a signal.
 #[test]
 fn an_interrupt_ends_a_waiting_request_and_the_mount_serves_on() {
     let (mut ground, runtime, client) = away("interrupted");
@@ -362,7 +310,6 @@ fn an_interrupt_ends_a_waiting_request_and_the_mount_serves_on() {
     serves(&runtime, &client);
 }
 
-/// The signalled teardown of a mount stops its recovery first.
 #[test]
 fn stopping_the_recovery_answers_a_waiting_request() {
     let (_ground, runtime, client) = away("stopped");
@@ -378,8 +325,6 @@ fn stopping_the_recovery_answers_a_waiting_request() {
     assert_eq!(client.state(), MountState::Closed);
 }
 
-/// The close of a file sends a flush that no interrupt ends, so a flush that
-/// waited for the server would block `close(2)` for as long as it is away.
 #[test]
 fn a_flush_while_the_server_is_away_is_answered_at_once() {
     let mut ground = Ground::start("flushed");
@@ -441,8 +386,6 @@ fn assert_a_retargeted_graft_shows_its_new_target(
     client: &Client,
     socket: &Path,
 ) {
-    // Re-targeted: the mount path is unchanged and what stands behind it is
-    // not. A name that only existed in the old target is gone.
     let (caller, origin) = (Caller::default(), Origin::default());
     let root = ROOT_NODE_ID;
     let elsewhere = ground.directory.directory("elsewhere");
@@ -521,8 +464,6 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
 
     assert_a_retargeted_graft_shows_its_new_target(&mut ground, &runtime, &client, &socket);
 
-    // A name the namespace hides cannot be created, because the guest would not
-    // see what it made.
     reconnected_after(&client, || {
         restart_with_state(
             &mut ground.server,
@@ -541,9 +482,6 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
     );
 }
 
-/// Nothing is left in flight on purpose: a syscall parked in the mount has a
-/// reference to it, and the kernel would answer the unmount `EBUSY` for that
-/// reason.
 #[test]
 fn a_reconnecting_mount_unmounts_without_waiting_for_its_server() {
     preflight();
@@ -564,8 +502,6 @@ fn a_reconnecting_mount_unmounts_without_waiting_for_its_server() {
     assert_eq!(client.state(), MountState::Closed);
 }
 
-/// Starting a server and mounting start children, and none of them waits for
-/// the mount whose server is away.
 #[test]
 fn a_mount_comes_up_while_another_mount_of_the_process_waits_with_a_file_open() {
     preflight();
@@ -598,11 +534,6 @@ fn a_mount_comes_up_while_another_mount_of_the_process_waits_with_a_file_open() 
     drop(held);
 }
 
-/// The helper finds its end of the socket by number, so the end has to be open
-/// in the helper without close-on-exec. Clearing that flag in the descriptor
-/// table of the process hands the socket for good to every child started from
-/// that table until the helper runs. The server comes back once both children
-/// have started.
 #[test]
 fn a_child_started_while_the_fusermount_helper_starts_gets_no_copy_of_its_socket() {
     preflight();
@@ -676,9 +607,6 @@ fn helper_mount_options(helper: voidport_fuse::Fusermount) -> voidport_fuse::Mou
     }
 }
 
-/// A script that stands in for the fusermount3 helper. It reads the arguments
-/// passed by [`voidport_fuse::Fusermount`] into `$options` and `$mountpoint`,
-/// sets `$unmounting` for `-u`, and then runs `$body`.
 macro_rules! helper_stand_in {
     ($body:literal) => {
         concat!(
@@ -701,9 +629,6 @@ arguments "$@"
     };
 }
 
-/// It stands in for a helper that mounts and then kills itself with SIGPIPE,
-/// so the connection ends with the descriptor of `/dev/fuse` that the helper
-/// has open.
 const HELPER_KILLED_AFTER_IT_MOUNTED: &str = helper_stand_in!(
     r#"if [ "$unmounting" ]; then exec umount --lazy --no-canonicalize -- "$mountpoint"; fi
 exec 5<>/dev/fuse
@@ -737,10 +662,6 @@ fn a_mount_left_by_a_helper_that_is_killed_is_unmounted() {
         .unwrap_or_else(|error| panic!("the mount is left after {refused:?}: {error}"));
 }
 
-/// It stands in for a helper whose check misses the mount it made: it mounts
-/// through the helper named in the file `helper.real` next to it, without
-/// `auto_unmount`, waits until the socket closes, and ends with success
-/// without unmounting.
 const HELPER_THAT_LEAVES_THE_MOUNT: &str = helper_stand_in!(
     r#"real=$(cat "$0.real")
 if [ "$unmounting" ]; then exec "$real" "$@"; fi
@@ -755,7 +676,6 @@ exec cat <&"$_FUSE_COMMFD" >/dev/null
 "#
 );
 
-/// The stand-in that leaves the mount, mounting through `real`.
 fn helper_that_leaves_the_mount(directory: &TempDir, real: &voidport_fuse::Fusermount) -> PathBuf {
     let real = real
         .path()
@@ -784,8 +704,6 @@ fn the_drop_of_a_session_unmounts_the_mount_the_helper_left() {
     fs::remove_dir(&mountpoint).unwrap_or_else(|error| panic!("the mount is left: {error}"));
 }
 
-/// A clone of the connection is still read when the session is dropped, so
-/// the mount that the helper leaves is alive.
 #[test]
 fn the_drop_of_a_session_leaves_a_mount_whose_connection_is_still_open() {
     preflight();
@@ -832,21 +750,11 @@ fn the_drop_of_a_session_leaves_a_mount_whose_connection_is_still_open() {
         .expect("the mount is unmounted once the clone is closed");
 }
 
-/// `EBUSY` means nothing happened: the mountpoint is still there, the mount is
-/// still ours, and the recovery cancelled by the teardown is owed back.
-/// Cancelling a task is not synchronous, so the attempt aborted by the failed
-/// teardown may still run when its replacement starts, and the mount must end
-/// up with one recovery it can still cancel. The mount reconnects after the
-/// failure. It then loses its server again for good, and the unmount that
-/// follows runs against a recovery that can never succeed: it returns only if
-/// the teardown cancels the recovery it was handed back.
 #[test]
 fn an_unmount_the_kernel_refuses_hands_the_recovery_back() {
     preflight();
     let mut ground = Ground::start("ebusy");
     let mut guest = ground.mount("ebusy");
-    // Opened while the server is still there, so that the descriptor makes the
-    // mountpoint busy, and no syscall parked in a mount without a server does.
     let held = fs::File::open(guest.path("tree/data.bin")).expect("opens before the restart");
 
     let client = guest.client();

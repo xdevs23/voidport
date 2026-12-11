@@ -211,7 +211,6 @@ pub(super) fn address_family() -> Result {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Boundary {
-    /// Before the reply, which it then sends, and the session goes on.
     Before,
     Inside,
     After,
@@ -219,8 +218,6 @@ enum Boundary {
 }
 
 impl Boundary {
-    /// Every boundary but [`Self::Before`] ends the first session, and the
-    /// mount reconnects in a second one.
     fn sessions(self) -> u64 {
         match self {
             Self::Before => 1,
@@ -263,8 +260,6 @@ impl ReadStop {
 }
 
 impl Behaviour for ReadStop {
-    /// The read sent again in the next session carries the handle of the
-    /// first one, which the server answers as a handle it does not have.
     fn reply(
         &self,
         session: &Session,
@@ -293,8 +288,6 @@ impl Behaviour for ReadStop {
             return send(stream, &reply);
         }
         let mut written = Ok(());
-        // Publish the completed write before a reader woken by that reply can
-        // publish its own completion event.
         self.progress.update(|progress| {
             written = match self.boundary {
                 Boundary::Inside => {
@@ -324,8 +317,6 @@ enum Finished {
     Peer,
 }
 
-/// Reports, as it drops, that the thread that holds it finished, also when
-/// that thread panics.
 struct Finishing(std::sync::mpsc::Sender<Finished>, Finished);
 
 impl Drop for Finishing {
@@ -369,16 +360,11 @@ pub(super) fn lifecycle() -> Result {
         });
         guest::require_mount(&format!("addr=127.0.0.1,port={port}"));
         let file = File::open("/vfs-options/n40")?;
-        // Keep the final file reference on this task. Closing it after the
-        // reader joins starts the lazy-detach teardown from an observed
-        // syscall.
         let mut reading = file.try_clone()?;
         let completion = stop.clone();
         let reader = std::thread::spawn(move || {
             let _completion = Reading(&completion);
             let _finishing = Finishing(finishing, Finished::Reader);
-            // A single read, since a later one would ask the next session
-            // about the file of the first.
             let mut bytes = vec![0; OLD.len() + 1];
             std::io::Read::read(&mut reading, &mut bytes).map(|read| bytes[..read].to_vec())
         });
@@ -411,8 +397,6 @@ pub(super) fn lifecycle() -> Result {
         }
         stop.go_on();
         if finished.recv()? == Finished::Peer {
-            // Nothing serves the mount any more, so only a forced unmount ends
-            // the wait of the read, which holds the mount until then.
             let unmounted = unsafe {
                 libc::umount2(c"/vfs-options".as_ptr(), libc::MNT_FORCE | libc::MNT_DETACH)
             };
@@ -428,8 +412,6 @@ pub(super) fn lifecycle() -> Result {
                 assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EBADF));
             }
         }
-        // The peer ends once its last session ends, so the unmount waits until
-        // the mount reconnected in it.
         for _ in 0..boundary.sessions() {
             sessions.recv()?;
         }
@@ -460,10 +442,6 @@ pub(super) fn retry() -> Result {
     Ok(())
 }
 
-/// A name the peer changes after its first lookup: from absent to present,
-/// to another node, or to the same node in another generation. The next walk
-/// asks the peer again, finds the entry stale, and looks the name up once
-/// more.
 fn retry_case(name: &str) -> Result {
     load_module()?;
     let state = Arc::new(State::default());
@@ -493,8 +471,6 @@ fn retry_case(name: &str) -> Result {
     match (name, old) {
         ("retry-generation", Some((old, ino))) => {
             assert_eq!(resolved.ino(), ino);
-            // The node of the held file describes the directory now, so the
-            // file referred to by the node is gone.
             assert_eq!(
                 old.metadata().unwrap_err().raw_os_error(),
                 Some(libc::ESTALE),

@@ -49,8 +49,6 @@ unsafe fn change(
     let caller = Caller::current();
     let mut given = attr.ia_valid;
     if given & bindings::ATTR_OPEN != 0 {
-        // The open truncated the file on the server and cut its page cache,
-        // and the server set the times of the file with the truncation.
         given &= !(bindings::ATTR_OPEN
             | bindings::ATTR_SIZE
             | bindings::ATTR_FILE
@@ -99,8 +97,6 @@ unsafe fn change(
         request.size = U64::new(u64::try_from(attr.ia_size).map_err(|_| EINVAL)?);
         // SAFETY: the inode is live, and the caller holds its inode lock.
         let _invalidate = unsafe { Locked::invalidate(inode, Hold::Exclusive) }?;
-        // A dirty folio is sent to the server before the server cuts the
-        // file, and no store dirties another one until the cache is cut too.
         // SAFETY: as above.
         unsafe { write_back_all(inode) }?;
         // SAFETY: as above, with the invalidate lock held exclusively.
@@ -108,8 +104,6 @@ unsafe fn change(
         // SAFETY: as above.
         let session_write = unsafe { SessionWrite::start(inode, WriteExtent::WholeFile) };
         let reply = session.setattr(caller, node_id, request)?;
-        // The reply shows the file after the size change, so it is placed at
-        // the count of that change.
         // SAFETY: as above, with the invalidate lock held exclusively.
         (reply, unsafe { session_write.resized(attr.ia_size) })
     } else {
@@ -121,8 +115,6 @@ unsafe fn change(
     unsafe { apply_attr(inode, &reply, placed_at) }
 }
 
-/// The wire fields that a change of the fields `given`, in the `ATTR_` flags
-/// of the VFS, sets.
 fn wire_valid(given: c_uint) -> u32 {
     let has = |flag: u32| given & flag != 0;
     let mut valid = 0;
@@ -142,16 +134,12 @@ fn wire_valid(given: c_uint) -> u32 {
     if has(bindings::ATTR_ATIME) && !has(bindings::ATTR_ATIME_SET) {
         valid |= setattr_valid::ATIME_NOW;
     }
-    // A size change sets the modification time on the server.
     if has(bindings::ATTR_MTIME) && !has(bindings::ATTR_MTIME_SET) && !has(bindings::ATTR_SIZE) {
         valid |= setattr_valid::MTIME_NOW;
     }
     valid
 }
 
-/// A mount that masks the setuid and setgid bits shows the file without the
-/// bits the server has, and the session core returns how the chmod preserves
-/// them, which needs the mode the server has.
 fn chmod_mode(mount: &Mount, caller: Caller, node_id: u64, requested: u32) -> Result<u32> {
     if !mount.mask_privileged() {
         return Ok(requested);

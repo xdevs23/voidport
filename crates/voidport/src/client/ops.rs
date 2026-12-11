@@ -56,12 +56,10 @@ use super::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Streamed {
     pub exhausted: bool,
-    /// The errno a later piece failed with. What was received before it stands.
     pub failed: Option<Errno>,
 }
 
 impl Streamed {
-    /// The buffer of the read is full, and the reply goes on.
     pub(super) const MORE: Self = Self {
         exhausted: false,
         failed: None,
@@ -75,7 +73,6 @@ impl Streamed {
     }
 }
 
-/// Whether a read asks the server to go on past its size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReadMode {
     Plain,
@@ -91,7 +88,6 @@ impl ReadMode {
         }
     }
 
-    /// The reply of a read that asks for read-ahead goes on past its buffer.
     fn overflow(self) -> Overflow {
         match self {
             Self::Plain => Overflow::Fault,
@@ -100,15 +96,12 @@ impl ReadMode {
     }
 }
 
-/// How the reply of a read ended.
 pub(super) enum ReadReply {
     Closed(Streamed),
-    /// The buffer of the read is full, and the rest of the reply is the stream.
     Parked(ParkedReply),
 }
 
 impl ReadReply {
-    /// A stream that the caller does not keep ends.
     fn streamed(self) -> Streamed {
         match self {
             Self::Closed(streamed) => streamed,
@@ -136,11 +129,7 @@ pub struct Placement {
 pub struct Listing {
     pub sink: Box<dyn EntrySink>,
     pub accepted: Reserved<u64>,
-    /// The generation of the session that counted the lookups of
-    /// [`accepted`](Self::accepted).
     pub generation: Option<u64>,
-    /// An errno means every entry of the reply was given back, and the reply of
-    /// the kernel must answer that errno and not the entries it holds.
     pub outcome: Result<bool, Errno>,
 }
 
@@ -156,7 +145,6 @@ impl std::fmt::Debug for Listing {
 
 #[derive(Debug)]
 pub(crate) struct Settled {
-    /// One lookup per entry received, those the sink accepted first.
     lookups: Reserved<u64>,
     accepted: usize,
     pub outcome: Result<bool, Errno>,
@@ -181,11 +169,6 @@ impl Settled {
     }
 }
 
-/// A reply that ends in an errno answers the kernel that errno, so no entry is
-/// offered then. Otherwise the entries are offered to the sink until it is
-/// full, and every entry after the first one it refuses is refused too.
-/// `lookups` are those of `entries`, made before any entry is offered, so a
-/// refused allocation never offers an entry twice.
 pub(crate) fn settle(
     sink: &mut dyn EntrySink,
     entries: &Entries,
@@ -222,8 +205,6 @@ pub(crate) fn settle(
 
 fn streamed<R: ResponseBody>(connection: &Connection, answer: &Answer) -> Result<Streamed, Errno> {
     interpret::<R, ()>(connection, &answer.frame, |_, _| Ok(()))?;
-    // A successful reply to a streamed request is always read with its
-    // closing piece.
     answer.closing().map(Streamed::of).ok_or(Errno::IO)
 }
 
@@ -235,7 +216,6 @@ pub(super) fn read_outcome(answered: Result<Reply, Errno>) -> Result<ReadReply, 
     match answer.tail {
         Tail::Closed(closing) => Ok(ReadReply::Closed(Streamed::of(closing))),
         Tail::Parked(stream) => Ok(ReadReply::Parked(stream)),
-        // A successful reply to a read is always read with its closing piece.
         Tail::Nothing => Err(Errno::IO),
     }
 }
@@ -289,7 +269,6 @@ impl LockKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lock {
     pub start: u64,
-    /// `u64::MAX` runs to the end of the file.
     pub end: u64,
     pub owner: u64,
     pub pid: u32,
@@ -326,10 +305,7 @@ pub(crate) struct XattrValue {
 
 #[derive(Debug)]
 pub(crate) struct XattrNames {
-    /// The size of the NUL-separated list of the guest, which is not the length
-    /// of the wire stream.
     pub size: u32,
-    /// Each name followed by a NUL, as the kernel expects the list.
     pub list: Reserved<u8>,
 }
 
@@ -360,13 +336,6 @@ fn open_flags(flags: u32) -> OpenFlags {
 }
 
 impl Client {
-    /// The interrupt of `origin` ends a lookup at once, and the lookup that a
-    /// later reply counts is forgotten.
-    ///
-    /// # Errors
-    ///
-    /// The errno the server answered with, and `EINTR` for a lookup ended by
-    /// the interrupt.
     pub async fn lookup(
         &self,
         origin: Origin<'_>,
@@ -386,18 +355,12 @@ impl Client {
                     value: Entry::of(entry),
                     grants: Grants::from_wire(body.grants),
                 }),
-                // Only an immutable session, which this client never opens,
-                // is answered with an absence, whose entry names node 0.
                 LookedUp::Absent => Err(Unread::Framing(FramingError::InvalidEntryNodeId)),
             },
         )
         .await
     }
 
-    /// A `forget` the session could not carry names a node that died with the
-    /// session, because the server drops the whole node table when a session
-    /// ends, so it never fails loudly. One whose connection is lost while the
-    /// session lives is settled on another connection of the session.
     pub async fn forget(&self, caller: Caller, node_id: u64, nlookup: u64) {
         self.forget_now(Forget {
             caller,
@@ -407,9 +370,6 @@ impl Client {
         .await;
     }
 
-    /// It is sent only within that session. When that session has ended, the
-    /// forget is dropped: the lookups it gives back went with it, and a newer
-    /// session never counted them.
     pub async fn forget_on(&self, caller: Caller, generation: u64, node_id: u64, nlookup: u64) {
         let forget = Forget {
             caller,
@@ -419,17 +379,12 @@ impl Client {
         self.forget_within(generation, &[forget]).await;
     }
 
-    /// One lookup of each node, sent as [`Self::forget_on`] sends it.
     pub(crate) async fn forget_each_on(&self, caller: Caller, generation: u64, nodes: &[u64]) {
         if let Some(pool) = self.serving(generation) {
             pool.forget_each(caller, nodes).await;
         }
     }
 
-    /// # Errors
-    ///
-    /// The errno the server answered with, and `EINTR` for a getattr ended by
-    /// the interrupt.
     pub async fn getattr(
         &self,
         origin: Origin<'_>,
@@ -460,12 +415,6 @@ impl Client {
         .await
     }
 
-    /// The interrupt of `origin` ends a change that waits in the server, a
-    /// truncate of a file that another opener has open.
-    ///
-    /// # Errors
-    ///
-    /// `EINTR` for a change ended by the interrupt.
     pub(crate) async fn setattr(
         &self,
         origin: Origin<'_>,
@@ -564,10 +513,6 @@ impl Client {
         .await
     }
 
-    /// # Errors
-    ///
-    /// The errno the server answered with, and `EINTR` for a mkdir ended by
-    /// the interrupt.
     pub async fn mkdir(
         &self,
         origin: Origin<'_>,
@@ -592,8 +537,6 @@ impl Client {
         .await
     }
 
-    /// The kind is in the file-type bits of `mode`. The server creates a FIFO
-    /// and a socket file and returns `EPERM` for anything else.
     pub(crate) async fn mknod(
         &self,
         origin: Origin<'_>,
@@ -702,26 +645,12 @@ impl Client {
         .await
     }
 
-    /// For a node whose page-cache flags the caller does not need, as a
-    /// directory has none.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::open_file`].
     pub async fn open(&self, origin: Origin<'_>, node_id: u64, flags: u32) -> Result<u64, Errno> {
         self.open_request(origin, node_id, flags)
             .await
             .map(|(handle, _)| handle)
     }
 
-    /// The interrupt of `origin` ends an open at once, and the handle that a
-    /// later reply opens is released. It ends an open that creates or
-    /// truncates only while the open waits in the server for another opener of
-    /// the file.
-    ///
-    /// # Errors
-    ///
-    /// `EINTR` for an open ended by the interrupt.
     pub async fn open_file(
         &self,
         origin: Origin<'_>,
@@ -741,7 +670,6 @@ impl Client {
             flags: U32::new(flags),
             reserved: U32::ZERO,
         };
-        // The one operation whose replay class depends on its arguments.
         let request = Outgoing {
             node_id,
             open: open_flags(flags),
@@ -757,12 +685,6 @@ impl Client {
         .map(|(opened, _)| opened)
     }
 
-    /// The interrupt of `origin` ends a create that waits in the server for
-    /// another opener of the file.
-    ///
-    /// # Errors
-    ///
-    /// `EINTR` for a create ended by the interrupt.
     pub(crate) async fn create(
         &self,
         origin: Origin<'_>,
@@ -797,22 +719,6 @@ impl Client {
         .map(|(created, _)| created)
     }
 
-    /// `data` comes back with what was received whatever the outcome: with the
-    /// answer, with the death of the connection, a failed write of the request
-    /// included, and with a waiter dropped undelivered, as a reader dropped by a
-    /// runtime shutting down drops it. A read that received pieces before an
-    /// errno reports the errno in [`Streamed::failed`], and the bytes stand.
-    ///
-    /// A read of a leased handle that starts where the last read of the handle
-    /// ended asks the server to go on past it, unless an allocation of the
-    /// mount waits for memory, and the reads after it at the position of that
-    /// stream get their bytes from it. A read that the stream closes on before
-    /// any byte arrives goes out as a request of its own.
-    ///
-    /// # Errors
-    ///
-    /// [`Interrupted`] once the interrupt of `origin` ends the read, and `data`
-    /// then goes with the reply that may still come.
     pub async fn read(
         &self,
         origin: Origin<'_>,
@@ -862,7 +768,6 @@ impl Client {
         Ok((data, read_outcome(answered).map(ReadReply::streamed)))
     }
 
-    /// One read at `at`, of as many bytes as `data` has room for.
     pub(super) async fn read_request(
         &self,
         origin: Origin<'_>,
@@ -881,34 +786,11 @@ impl Client {
             data: &[],
             overflow: mode.overflow(),
         };
-        // A read changes nothing on the server: it is sent again, and nothing
-        // of its reply is kept.
         self.exchange(origin, Opcode::Read, &request, data, 0)
             .await
             .or_hand_over(|_, _, _| Ok(Counted::default()))
     }
 
-    /// The data follows the request on the socket, written under the same writer
-    /// lock as the request, so it streams into the file as the server reads it.
-    /// A short count is the host's, and the caller continues from it.
-    ///
-    /// A write on a handle opened `O_APPEND` is not idempotent: the host
-    /// appends it at the end of the file, so a re-sent append stores the record
-    /// twice. An attempt written to a connection that then died may have been
-    /// applied, so it fails with `EIO`. Only an attempt still queued is sent
-    /// again.
-    ///
-    /// `strip_privileged` is the suid-kill mark set by the guest kernel on a
-    /// direct-io write by a caller without the file-mode privilege. It is sent
-    /// with the continuation of a short write too, since stripping twice
-    /// changes nothing.
-    ///
-    /// The interrupt of `origin` ends a write that waits in the server for
-    /// another opener of the file, before any of it was written.
-    ///
-    /// # Errors
-    ///
-    /// `EINTR` for a write ended by the interrupt.
     pub async fn write(
         &self,
         origin: Origin<'_>,
@@ -955,12 +837,6 @@ impl Client {
         })
     }
 
-    /// A release whose connection died is moot: the handle it names died with the
-    /// session, so the close of the guest is answered as the success it is.
-    ///
-    /// # Errors
-    ///
-    /// The errno of the server, when the server answered at all.
     pub async fn release(
         &self,
         caller: Caller,
@@ -975,11 +851,6 @@ impl Client {
             .await
     }
 
-    /// A recall of a session that ended gets a reply without effect.
-    ///
-    /// # Errors
-    ///
-    /// The errno of the server, when the server replied at all.
     pub async fn recalled(&self, caller: Caller, node_id: u64, recall: u64) -> Result<(), Errno> {
         let body = RecalledRequest {
             recall: U64::new(recall),
@@ -988,11 +859,6 @@ impl Client {
             .await
     }
 
-    /// A session that ended gets a reply without effect.
-    ///
-    /// # Errors
-    ///
-    /// The errno of the server, when the server replied at all.
     pub(crate) async fn relinquish(&self, caller: Caller) -> Result<(), Errno> {
         let body = RelinquishRequest {
             reserved: U32::ZERO,
@@ -1001,13 +867,6 @@ impl Client {
             .await
     }
 
-    /// The window counts from the moment this was called. A renewal ends a
-    /// renewal period of the pool of the session that granted it, which
-    /// closes the connections that stayed idle for the whole period.
-    ///
-    /// # Errors
-    ///
-    /// The errno the server answered with.
     pub async fn renew(&self, caller: Caller) -> Result<Granted, Errno> {
         let body = RenewRequest {
             reserved: U32::ZERO,
@@ -1040,12 +899,6 @@ impl Client {
         Ok(granted)
     }
 
-    /// A flush whose connection died is moot, as a release is: the record
-    /// locks of the owner ended with the session of the handle.
-    ///
-    /// # Errors
-    ///
-    /// `EBADF` for a handle that did not survive a reconnect.
     pub async fn flush(
         &self,
         caller: Caller,
@@ -1061,12 +914,6 @@ impl Client {
             .await
     }
 
-    /// The interrupt of `origin` ends a sync that waits in the server for
-    /// another opener of the file.
-    ///
-    /// # Errors
-    ///
-    /// `EINTR` for a sync ended by the interrupt.
     pub(crate) async fn fsync(
         &self,
         origin: Origin<'_>,
@@ -1079,18 +926,12 @@ impl Client {
             flags: U32::new(if datasync { fsync_flags::DATASYNC } else { 0 }),
             reserved: U32::ZERO,
         };
-        // A durability barrier is not re-issued by the client on its own, so a
-        // written attempt that lost its answer fails.
         self.call::<_, FsyncResponse, _, counts::Nothing>(origin, node_id, &body, &[], |_, _, _| {
             Ok(())
         })
         .await
     }
 
-    /// # Errors
-    ///
-    /// The errno the server answered with, and `EINTR` for a statfs ended by
-    /// the interrupt.
     pub async fn statfs(&self, origin: Origin<'_>, node_id: u64) -> Result<StatfsResponse, Errno> {
         self.call::<_, StatfsResponse, _, counts::Nothing>(
             origin,
@@ -1102,10 +943,6 @@ impl Client {
         .await
     }
 
-    /// What the sink took is the caller's to account for, which the kernel does
-    /// for `readdirplus` and nobody does for a plain `readdir`. The interrupt of
-    /// `origin` ends the listing at once, and every entry of a reply that comes
-    /// later is given back.
     pub async fn readdirplus(
         &self,
         origin: Origin<'_>,
@@ -1226,12 +1063,6 @@ impl Client {
         .await
     }
 
-    /// `size` is measured in guest bytes, the length of the NUL-separated list
-    /// the kernel wants, never in wire bytes.
-    ///
-    /// # Errors
-    ///
-    /// `EIO` for a malformed name stream, which poisons the connection.
     pub(crate) async fn listxattr(
         &self,
         origin: Origin<'_>,
@@ -1271,13 +1102,6 @@ impl Client {
         .await
     }
 
-    /// The interrupt of `origin` ends a test at once.
-    ///
-    /// # Errors
-    ///
-    /// `EBADF` for a handle that did not survive a reconnect, `EINTR` for a test
-    /// ended by the interrupt, and `EIO` for a lock type the wire does not
-    /// define.
     pub async fn getlk(
         &self,
         origin: Origin<'_>,
@@ -1300,19 +1124,6 @@ impl Client {
         .ok_or(Errno::IO)
     }
 
-    /// Places a lock of `domain`. A `flock(2)` lock belongs to the open file
-    /// description of `handle`, and ends with the release of that handle.
-    ///
-    /// The interrupt of `origin` ends a request that places a lock and waits in
-    /// the server, for the lock or for another opener of the file. It never ends
-    /// a release, so a program interrupted while it releases a lock leaves no
-    /// lock behind.
-    ///
-    /// # Errors
-    ///
-    /// `EAGAIN` for a conflict that was not waited for, `EBADF` for a handle that
-    /// did not survive a reconnect, and `EINTR` for a request ended by the
-    /// interrupt.
     pub async fn place_lock(
         &self,
         origin: Origin<'_>,
@@ -1340,26 +1151,10 @@ impl Client {
         .await
     }
 
-    /// Idempotent: a `Subscribe` on an already-subscribed session answers a fresh
-    /// snapshot on the same stream, so re-sending one whose reply was lost costs
-    /// a snapshot and nothing else.
-    ///
-    /// # Errors
-    ///
-    /// `ENOENT` when the namespace has been deleted.
     pub async fn subscribe(&self, caller: Caller) -> Result<(), Errno> {
         self.subscribe_on(caller).await.map(|_| ())
     }
 
-    /// A subscription belongs to the connection that subscribed. The client takes
-    /// that connection out of its pool and sends the request on it, so that the
-    /// bracket of [`Subscription`](crate::subscribe::Subscription) re-subscribes
-    /// exactly when the session or that connection is gone, and never on top of
-    /// a subscription that stands.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::subscribe`].
     pub(crate) async fn subscribe_on(&self, caller: Caller) -> Result<(u64, u64), Errno> {
         let body = SubscribeRequest {
             reserved: U32::ZERO,
@@ -1367,9 +1162,6 @@ impl Client {
         let since = self.refusals();
         loop {
             let pool = self.connected(since).await?;
-            // The sink of the mount is on the connection before the request is,
-            // so the snapshot the server sends after its confirm has a
-            // receiver.
             let Ok(connection) = pool.subscription().await else {
                 self.moved_on_from(&pool).await;
                 continue;
@@ -1401,12 +1193,6 @@ impl Client {
         }
     }
 
-    /// A session that is not subscribed answers success, and so does a mount
-    /// that is not serving.
-    ///
-    /// # Errors
-    ///
-    /// The errno of the server.
     pub async fn unsubscribe(&self, caller: Caller) -> Result<(), Errno> {
         let body = UnsubscribeRequest {
             reserved: U32::ZERO,

@@ -1,7 +1,6 @@
 #[macro_export]
 macro_rules! test_name {
     ($test:ident) => {{
-        // A renamed function fails to compile here.
         let _: fn() = $test;
         $crate::test_name_in(module_path!(), stringify!($test))
     }};
@@ -10,7 +9,6 @@ macro_rules! test_name {
 #[doc(hidden)]
 #[must_use]
 pub fn test_name_in(module_path: &str, function: &str) -> String {
-    // The harness lists a test without the name of the test crate.
     match module_path.split_once("::") {
         Some((_, module)) => format!("{module}::{function}"),
         None => function.to_owned(),

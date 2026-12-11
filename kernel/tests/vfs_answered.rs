@@ -19,12 +19,6 @@ use zerocopy::IntoBytes;
 
 const SEND_BUFFER: &str = "/proc/sys/net/core/wmem_default";
 
-/// Writes a notification of twice the send buffer of a unix socket to
-/// `connection`, the socket of the peer, whose send buffer nothing changes.
-/// A unix socket holds less than that of what the module has not read, so the
-/// write returns only once the module has read part of the notification. The
-/// thread that reads the connection reads it only after it has handed the
-/// reply before it over and woken its caller.
 fn read_past(connection: &mut dyn Handle) -> Result {
     let send_buffer: usize = fs::read_to_string(SEND_BUFFER)?.trim().parse()?;
     let mut buffer = [0; 128];
@@ -54,8 +48,6 @@ pub(crate) fn run() -> Result {
     run_only_on(find_task_named(CONNECTION_TASK)?, processors.shared).map_err(|error| {
         format!("the connection thread could not move to the shared processor: {error}")
     })?;
-    // The requests of the walk before the open run on the one connection,
-    // which is idle again when the open goes out on it.
     withhold.set(&[Opcode::Open]);
     let before = Counters::read()?;
     let supervision = Supervision::new();

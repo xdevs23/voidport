@@ -29,8 +29,6 @@ mode = "rw"
 target = "project"
 "#;
 
-/// Graft targets are opened when a namespace is built, so they exist before the
-/// server does.
 fn temp(label: &str) -> TempDir {
     let directory = TempDir::new(label);
     for target in ["project", "data", "elsewhere"] {
@@ -43,8 +41,6 @@ fn name(raw: &str) -> NamespaceName {
     NamespaceName::new(raw).expect("valid namespace name")
 }
 
-/// The namespace is too big to answer in one socket buffer, so a client that
-/// stops reading blocks the server mid-write.
 fn state_with_many_rules(count: usize) -> String {
     let mut state = String::from(STATE);
     state.extend((0..count).map(|index| {
@@ -97,8 +93,6 @@ fn every_operation_works_over_the_socket() {
     else {
         panic!("expected server info");
     };
-    // The server runs in this process, so the soft limit read here is the
-    // one its startup raised.
     let reached = rustix::process::getrlimit(rustix::process::Resource::Nofile)
         .current
         .and_then(|soft| usize::try_from(soft).ok())
@@ -339,8 +333,6 @@ fn operations_naming_absent_things_are_refused() {
     }
 }
 
-/// Resolution reads rules only, so the paths named by the rules need not exist
-/// on the host.
 fn server_with_resolvable_rules(directory: &TempDir) -> RunningServer {
     server(
         directory,
@@ -395,7 +387,6 @@ fn resolve_reports_how_a_lookup_of_each_path_would_end() {
     for hidden in ["/project/secret", "/project/secret/key"] {
         assert_eq!(resolve(hidden), resolution(PathResolution::Absent {}));
     }
-    // Resolution reads rules only, so a path of any length is answered.
     let deep = format!("/project/docs{}", "/x".repeat(4096));
     assert_eq!(resolve(&deep), host(AdmittedMode::Ro, &deep[1..]));
 
@@ -492,7 +483,6 @@ names_file = "{names}"
     );
 }
 
-/// An outside program parses this reply, so its spelling is part of the protocol.
 #[test]
 fn a_resolution_reply_has_the_documented_json_form() {
     let directory = temp("resolve-json");
@@ -593,8 +583,6 @@ fn an_empty_line_is_answered_like_any_other_malformed_input() {
     assert_eq!(namespaces, 1);
 }
 
-/// A namespace of this many hidden rules, each named at length, encodes as a
-/// request line of several mebibytes.
 fn namespace_with_many_rules(name: NamespaceName) -> NamespaceSpec {
     let padding = "p".repeat(200);
     let mut namespace = NamespaceSpec::new(name);
@@ -807,17 +795,12 @@ fn pattern_rules_add_persist_and_remove_by_path_and_match() {
 #[test]
 fn a_persist_failure_publishes_nothing() {
     let directory = temp("persist-failure");
-    // The state file sits in a directory of its own so the test can take it away
-    // without disturbing the control socket, and names its graft target by full
-    // path because a relative target resolves beside the state file.
     let target = directory.join("project");
     let state = STATE.replace(
         "target = \"project\"",
         &format!("target = \"{}\"", target.display()),
     );
     let state_file = directory.write("state/state.toml", &state);
-    // Not the shared assembly: that one puts the socket beside the state file,
-    // and this test takes the directory of the state file away.
     let config = DaemonConfig::new(&state_file).with_control_socket(directory.join("control.sock"));
     let server = RunningServer::start(&config, &directory).expect("the server starts");
     let mut client = server.connect();
@@ -906,8 +889,6 @@ fn an_idle_connection_does_not_hold_shutdown_open() {
     let mut server = server(&directory, STATE);
     let socket = server.socket().to_path_buf();
 
-    // Shutdown waits for its connections, so a client that connects and then
-    // sends nothing must not stall it.
     let mut idle = server.connect();
     let mut busy = server.connect();
     drop(busy.expect_ok(&Request::NamespaceList {}));
@@ -927,9 +908,6 @@ fn a_client_that_stops_reading_does_not_hold_shutdown_open() {
     let mut server = server(&directory, &state_with_many_rules(500));
     let socket = server.socket().to_path_buf();
 
-    // Replies this large do not fit in the socket buffer, and this client never
-    // reads them. Shutdown completes whether the server is still reading requests
-    // or waits in the middle of writing an answer.
     let mut stubborn = server.connect();
     for _ in 0..120 {
         stubborn.send_unread(&Request::NamespaceShow {
@@ -950,10 +928,6 @@ fn a_bound_path_stays_owned_when_the_socket_file_is_removed() {
     let path = directory.join("control.sock");
     let socket = ControlSocket::bind(&path).expect("binds");
 
-    // The path cannot be claimed by looking at it: between the unlink of a stale
-    // socket by a daemon and its bind there is nothing to see, and a second daemon
-    // that binds in that window leaves two servers up. So the claim outlives what
-    // the path looks like.
     fs::remove_file(&path).expect("removable");
     let error = ControlSocket::bind(&path).expect_err("the path is still owned");
     assert!(matches!(error, BindError::InUse { .. }), "{error}");

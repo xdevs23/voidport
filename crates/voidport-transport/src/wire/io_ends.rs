@@ -96,8 +96,6 @@ impl Source for FileSource {
     }
 }
 
-/// # Errors
-/// Returns `Errno` if `fstat` fails on a direct-I/O short read.
 pub fn after_read(
     fd: BorrowedFd<'_>,
     direct: bool,
@@ -191,8 +189,6 @@ fn write_piece(
     })
 }
 
-/// # Errors
-/// Returns the error from `call` if zero bytes were written before failing.
 pub fn write_at<E: From<Errno>>(
     uncached: bool,
     len: usize,
@@ -220,8 +216,6 @@ pub fn write_at<E: From<Errno>>(
     Ok(written)
 }
 
-/// # Errors
-/// Returns `Errno` if the first write fails.
 pub fn write_collected(
     fd: BorrowedFd<'_>,
     direct: bool,
@@ -256,8 +250,6 @@ pub fn write_collected(
     Ok(written)
 }
 
-/// # Errors
-/// Returns `Errno` if the transfer failed on the file side before moving bytes.
 pub const fn written_or_errno(carried: &Carried) -> Result<u64, Errno> {
     match &carried.ending {
         Ending::Failed(End::File(errno)) if carried.moved == 0 => Err(*errno),

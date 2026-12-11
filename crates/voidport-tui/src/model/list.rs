@@ -3,9 +3,6 @@ use super::delete_last_character;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
     selected: Option<String>,
-    /// Set when the selected item vanished from a fetched list. It keeps the
-    /// selection empty until the operator moves it, so the next destructive key
-    /// is not aimed at an item that was never chosen.
     vacated: bool,
     filter: Option<String>,
     editing: bool,
@@ -22,8 +19,6 @@ impl Selection {
         self.vacated = false;
     }
 
-    /// The next fetched list adopts its first row, unlike [`Self::reconcile`],
-    /// which leaves the list unselected after a deletion.
     pub(crate) fn clear(&mut self) {
         self.selected = None;
         self.vacated = false;
@@ -80,14 +75,9 @@ impl Selection {
         }
     }
 
-    /// Returns [`Reconciled::Dropped`] when the selected item is gone. The
-    /// selection then stays empty until the operator moves it, because adopting
-    /// the neighbour would point the next `d` at something nobody chose.
     pub(crate) fn reconcile(&mut self, keys: &[String]) -> Reconciled {
         let visible = self.visible(keys);
         match &self.selected {
-            // Against the whole list, not the filtered rows: a filter hides an
-            // item, it does not delete it.
             Some(selected) if keys.contains(selected) => Reconciled::Kept,
             Some(gone) => {
                 let gone = gone.clone();
@@ -103,8 +93,6 @@ impl Selection {
         }
     }
 
-    /// Narrowing a filter is not a deletion, so the selection follows the filter
-    /// instead of clearing.
     pub(crate) fn follow_filter(&mut self, keys: &[String]) {
         let visible = self.visible(keys);
         if self.index(&visible).is_none() {
@@ -121,8 +109,6 @@ impl Selection {
         };
         let next = match self.index(&visible) {
             Some(current) => current.saturating_add_signed(delta).min(last),
-            // Nothing is selected: the first move selects an end instead of
-            // skipping a row.
             None if delta < 0 => last,
             None => 0,
         };
@@ -219,8 +205,6 @@ mod tests {
         assert_eq!(selection.reconcile(&keys(&["a", "b"])), Reconciled::Kept);
         assert_eq!(selection.selected(), Some("a"));
 
-        // Changing subject clears without vacating, so the first row of the
-        // next list is selected.
         selection.clear();
         assert_eq!(selection.reconcile(&keys(&["c", "d"])), Reconciled::Kept);
         assert_eq!(selection.selected(), Some("c"));

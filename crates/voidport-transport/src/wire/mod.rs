@@ -20,7 +20,6 @@ pub const WRITE_CALL_PIECES: usize = libc::UIO_MAXIOV as usize;
 
 #[must_use]
 pub fn exceeds_write_call(data_len: u32) -> bool {
-    // Linux MAX_RW_COUNT: INT_MAX rounded down to whole host pages.
     let page_mask = rustix::param::page_size().saturating_sub(1);
     let max_rw = (i32::MAX as usize) & !page_mask;
     (data_len as usize) > max_rw
@@ -34,8 +33,6 @@ pub struct PieceBuffer {
 }
 
 impl PieceBuffer {
-    /// # Errors
-    /// Returns [`OomError`] if the allocator cannot reserve the requested capacity.
     pub fn try_aligned(len: usize, alignment: usize) -> Result<Self, OomError> {
         let align = alignment.max(1);
         let extra = align.saturating_sub(1);

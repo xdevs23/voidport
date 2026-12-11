@@ -365,7 +365,6 @@ fn large_tmp_is_not_read_or_ingested() {
         assert!(status.success());
         return;
     }
-    // A full read of the sparse tmp payload cannot fit in this subprocess.
     rustix::process::setrlimit(
         rustix::process::Resource::As,
         rustix::process::Rlimit {
@@ -438,8 +437,6 @@ fn inter_unit_signals_preserve_completed_attempt_and_restart_only_second() {
             .stderr(Stream::Null)
             .spawn()
             .unwrap();
-        // The runtime directory of an attempt is removed when the attempt ends.
-        // From then on the collector waits out the delay before the next query.
         wait_until(
             &mut child,
             "the completion of the first attempt",
@@ -549,7 +546,6 @@ fn fatal_store_failure_preserves_ordered_diagnostics_and_stops_ingestion() {
     assert_eq!(fixture.status()["counts"]["partial_files"], 1);
 }
 
-/// Returns a pipe whose buffer is full and the number of bytes that filled it.
 fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter, usize) {
     use std::io::Write;
     let (reader, mut writer) = std::io::pipe().unwrap();
@@ -598,7 +594,6 @@ fn signals_after_failed_publication_preserve_primary_and_replay_errors() {
     use std::io::Read;
     const PRIMARY: &str = "lei query failed: exit status: 24";
     const UNCONFIRMED: &str = "cancellation publication not confirmed: expected an unlinked-from-other-paths regular file";
-    // The fake lei gives setup.stderr a second link, which the replay rejects.
     const REPLAY: &str =
         "replay setup.stderr failed: expected an unlinked-from-other-paths regular file";
     for (signal, reject_publication) in [
@@ -609,9 +604,6 @@ fn signals_after_failed_publication_preserve_primary_and_replay_errors() {
         (Some(rustix::process::Signal::TERM), true),
     ] {
         let fixture = Fixture::new();
-        // The collector writes to its standard error only when it replays the
-        // logs of a failed attempt, after it published the attempt. A full pipe
-        // blocks the collector in that replay until the test reads.
         let (mut reader, writer, filled) = full_pipe();
         let mut child = fixture
             .command("collect")
@@ -1207,11 +1199,6 @@ fn handled_signals_and_busy_readers_release_owned_state() {
         let daemon = pidfd_of_record(&fixture.attempt(1).join("daemon.json"));
         let query = pidfd_of_record(&fixture.attempt(1).join("query.json"));
         let original = fs::read(fixture.output.join("manifest.json")).unwrap();
-        // A lock call that waited for the collector could return only after the
-        // collector released the lock. A refusal while the collector still runs
-        // shows that the call did not wait for it, however long the contender
-        // took to start. The case asserts no time, so a wait that ends by
-        // itself is not caught.
         for operation in ["status", "verify", "collect"] {
             let contender = fixture
                 .command(operation)
@@ -1349,8 +1336,6 @@ fn hard_kill_recovery_uses_fresh_state_without_inherited_lock() {
     );
     assert_eq!(after.records.attempts[1].state, AttemptState::Complete);
     assert!(fixture.attempt(1).join("maildir/new/anything").exists());
-    // These handles were opened while the fixture processes were observed
-    // alive. Neither the killed collector nor the recovery stopped them.
     for process in owned {
         assert!(!has_exited(&process));
         rustix::process::pidfd_send_signal(&process, rustix::process::Signal::TERM).unwrap();

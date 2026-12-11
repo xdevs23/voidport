@@ -15,8 +15,6 @@ use crate::device::Device;
 pub(crate) use helper::AutoUnmount;
 pub use helper::{AutoUnmountCopy, Fusermount, fusermount};
 
-/// The source `/proc/mounts` shows for a mount: text without a comma or a NUL
-/// byte, which the option list of the helper and the kernel cannot take.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountSource(String);
 
@@ -25,9 +23,6 @@ pub struct MountSource(String);
 pub struct InvalidSource(pub String);
 
 impl MountSource {
-    /// # Errors
-    ///
-    /// A `source` with a comma or a NUL byte.
     pub fn new(source: impl Into<String>) -> Result<Self, InvalidSource> {
         let source = source.into();
         if source.contains([',', '\0']) {
@@ -46,14 +41,8 @@ impl MountSource {
 pub struct MountOptions {
     pub source: MountSource,
     pub default_permissions: bool,
-    /// Let every user access the mount. Without it, the kernel lets only the
-    /// mounting user in.
     pub allow_other: bool,
     pub read_only: bool,
-    /// Unmount once this process is gone, and every process that has a copy
-    /// made with [`Session::clone_connection`](crate::Session::clone_connection),
-    /// through this helper. Only the helper can do that, so the mount always
-    /// goes through it then.
     pub auto_unmount: Option<Fusermount>,
 }
 
@@ -78,19 +67,13 @@ pub enum MountError {
     #[error("the fusermount3 helper did not mount ({status}, {reason}): {message}")]
     Refused {
         status: ExitStatus,
-        /// What the helper wrote to its standard error. The helper of an
-        /// auto-unmount writes to the standard error of this process instead.
         message: String,
         reason: NotReceived,
     },
 }
 
-/// What the socket of the helper showed in place of the descriptor of the
-/// connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotReceived {
-    /// Every copy of the end given to the helper was closed, or that end was
-    /// shut down for writing.
     EndOfStream,
     HelperEnded,
     NoDescriptor,
@@ -134,8 +117,6 @@ pub(crate) enum Unmount {
 impl Mounted {
     pub(crate) fn unmount(self, mountpoint: &Path) -> Result<(), UnmountError> {
         let Self { device, unmount } = self;
-        // The helper of an auto-unmount unmounts once the device is dropped,
-        // and the drop waits for it.
         drop(device);
         match unmount {
             Unmount::Direct => rustix::mount::unmount(mountpoint, UnmountFlags::DETACH)
@@ -147,9 +128,6 @@ impl Mounted {
 }
 
 pub(crate) fn mount(mountpoint: &Path, options: &MountOptions) -> Result<Mounted, MountError> {
-    // The launcher closes the copy of every file of the process on its first
-    // start, so it starts before the process can have a file of this mount
-    // open.
     voidport_spawn::start_launcher().map_err(MountError::Launcher)?;
     if let Some(helper) = &options.auto_unmount {
         return helper.mount(mountpoint, options);

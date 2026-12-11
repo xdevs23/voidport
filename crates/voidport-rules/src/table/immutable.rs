@@ -1,19 +1,9 @@
-//! A session mounted at a path beneath which nothing changes may keep every
-//! name and attribute it was shown for as long as the rules stay as they are.
-//! That holds where the path itself resolves immutable or synthesized, and
-//! every rule keyed at or beneath it admits only immutable entries or hides
-//! them. Rules keyed above the path decide only the path itself, which the
-//! walk to it resolves, and the entries beneath it inherit its mode where no
-//! rule of their own sets one.
-
 use super::RuleTable;
 use crate::mode::ShareMode;
 use crate::path::NamespacePath;
 use crate::resolve::DirState;
 
 impl RuleTable {
-    /// Whether every entry reachable at and beneath `path` is immutable. A
-    /// path that does not resolve, or is hidden, is not.
     #[must_use]
     pub fn is_immutable_at(&self, path: &NamespacePath) -> bool {
         let Some(context) = self.walk(path) else {
@@ -29,9 +19,6 @@ impl RuleTable {
                 .all(|mode| matches!(mode, ShareMode::Immutable | ShareMode::Hidden))
     }
 
-    /// The mode of every rule keyed at `path` or beneath it. The keys beneath
-    /// a path sort right after it, so each kind is read from `path` onwards
-    /// until the first key outside it.
     fn modes_at_or_below<'a>(
         &'a self,
         path: &'a NamespacePath,

@@ -1,8 +1,3 @@
-//! `tokio::io::split` puts the whole stream behind one mutex that both halves
-//! take on every poll. A reply being read and a request being written on the
-//! same connection would share that mutex. `TcpStream` and `UnixStream` have a
-//! lock-free split of their own. `voidport_vsock` splits a vsock stream.
-
 use std::io::{self, IoSliceMut};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::pin::Pin;
@@ -36,12 +31,7 @@ impl Stream {
         match endpoint {
             Endpoint::Tcp { host, port } => {
                 let stream = TcpStream::connect((host.as_str(), *port)).await?;
-                // As the server does on its side: a request held back by Nagle
-                // waiting for a delayed ACK turns a microsecond round trip into
-                // forty milliseconds.
                 stream.set_nodelay(true)?;
-                // An idle connection has no writes whose retransmission could
-                // detect a silent peer. The operating system owns the probe timing.
                 set_socket_keepalive(&stream, true)?;
                 Ok(Self::Tcp(stream))
             }
@@ -56,10 +46,6 @@ impl Stream {
         }
     }
 
-    /// Watches for what can let a failed connect to `endpoint` succeed. Made
-    /// before the connect, so an event after the connect started is not
-    /// missed. `None` where Linux reports nothing: it does not report a new
-    /// vsock listener, and the transport reset ends only connected sockets.
     pub fn watch(endpoint: &Endpoint) -> Result<Option<Watch>, WatchError> {
         Ok(match endpoint {
             Endpoint::Unix { path } => Some(Watch::SocketFile(SocketWatch::new(path)?)),
@@ -68,10 +54,6 @@ impl Stream {
         })
     }
 
-    /// `shutdown(2)` acts on the socket, not on the descriptor, so shutting this
-    /// duplicate down aborts an in-flight write instead of queueing behind the
-    /// task that owns the writing half. Unlike a raw descriptor number, a
-    /// duplicate cannot name a recycled descriptor later.
     pub fn duplicate(&self) -> io::Result<std::os::fd::OwnedFd> {
         self.as_fd().try_clone_to_owned()
     }
@@ -94,12 +76,9 @@ impl Stream {
     }
 }
 
-/// Reports that a connect which failed may succeed now.
 #[derive(Debug)]
 pub enum Watch {
-    /// The socket file of a unix endpoint appeared.
     SocketFile(SocketWatch),
-    /// A link, an address or a route of the network changed.
     Network(NetworkWatch),
 }
 
@@ -114,9 +93,6 @@ pub enum WatchError {
 }
 
 impl Watch {
-    /// Whether a report of the watch can let the next connect succeed after
-    /// `failure`. A connect that nothing listened to has reached the host, so
-    /// a change of the network does not make a listener appear there.
     pub fn may_help_after(&self, failure: Failure) -> bool {
         match self {
             Self::SocketFile(_) => true,
@@ -170,9 +146,6 @@ impl AsyncRead for ReadHalf {
 }
 
 pub trait ReadVectored: AsyncRead + Unpin + Send {
-    /// Fills the parts in order with the bytes one read returns, where the
-    /// transport reads into several buffers at once, and otherwise only the
-    /// first part with room.
     fn read_vectored(
         &mut self,
         parts: &mut [IoSliceMut<'_>],

@@ -1,11 +1,7 @@
 use std::collections::VecDeque;
 
-/// Small enough that the tail of a log nobody reads cannot grow the memory
-/// without bound.
 pub(crate) const RING: usize = 2000;
 
-/// The order is the filter: the screen shows every line at or above the
-/// selected level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Level {
     Trace,
@@ -52,9 +48,6 @@ impl Level {
         LEVELS[(index + 1) % LEVELS.len()]
     }
 
-    /// The subscriber writes `<timestamp> <LEVEL> <target>: <message>`, so only
-    /// the first tokens are looked at: the word `ERROR` inside a message is not
-    /// a level.
     fn of(line: &str) -> Option<Self> {
         line.split_whitespace().take(3).find_map(Self::parse)
     }
@@ -69,8 +62,6 @@ pub struct LogLine {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Logs {
     lines: VecDeque<LogLine>,
-    /// How many shown lines the bottom of the view sits above the newest one.
-    /// Zero is following.
     offset: usize,
     level: Option<Level>,
     pub source: Option<String>,
@@ -109,16 +100,10 @@ impl Logs {
         self.source = Some(source);
     }
 
-    /// The ring drops from the front to stay within [`RING`]. A view that is
-    /// scrolled back shows the same lines, and a view that is following is at
-    /// the bottom.
     pub fn append(&mut self, lines: Vec<String>) {
         let mut arrived = 0;
         for text in lines {
             let level = Level::of(&text)
-                // A line that announces no level continues the record above
-                // it; the first line of an empty ring has nothing to continue
-                // and gets the default level of the subscriber.
                 .or_else(|| self.lines.back().map(|line| line.level))
                 .unwrap_or(Level::Info);
             if level >= self.level() {
@@ -135,8 +120,6 @@ impl Logs {
         self.clamp();
     }
 
-    /// A negative `back` moves towards the newest line, and reaching it resumes
-    /// following.
     pub fn scroll(&mut self, back: isize) {
         self.offset = self.offset.saturating_add_signed(back);
         self.clamp();
@@ -151,8 +134,6 @@ impl Logs {
         self.clamp();
     }
 
-    /// The offset is in shown lines, so a filter can leave it past the end. It is
-    /// clamped, not reset.
     pub(crate) fn cycle_level(&mut self) {
         self.level = Some(self.level().next());
         self.clamp();

@@ -1,7 +1,3 @@
-//! Names and data borrow from the buffer the request was read into, so a
-//! filesystem copies what it stores past the call that hands the operation
-//! over.
-
 use std::ffi::{CStr, OsStr};
 use std::fmt;
 use std::os::unix::ffi::OsStrExt as _;
@@ -26,8 +22,6 @@ use crate::reply::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
-    /// The id of the request, exactly as the kernel sent it. An interrupt
-    /// names the request it interrupts by it.
     pub unique: u64,
     pub uid: u32,
     pub gid: u32,
@@ -35,8 +29,6 @@ pub struct Request {
 }
 
 impl Request {
-    /// The thread that sent the request. `None` where the kernel sent 0,
-    /// because that thread is outside the pid namespace of the connection.
     #[must_use]
     pub fn thread(self) -> Option<Pid> {
         i32::try_from(self.pid).ok().and_then(Pid::from_raw)
@@ -67,7 +59,6 @@ pub enum SetTime {
     At(Timestamp),
 }
 
-/// A change of attributes. Every field left `None` is unchanged.
 #[derive(Clone, Copy, Debug)]
 pub struct Setattr {
     pub node: u64,
@@ -93,8 +84,6 @@ pub struct Symlink<'a> {
     pub target: &'a OsStr,
 }
 
-/// A request to create a file that is not a directory, a link or a regular
-/// file opened at once.
 #[derive(Clone, Copy, Debug)]
 pub struct Mknod<'a> {
     pub parent: u64,
@@ -118,8 +107,6 @@ pub struct Rename<'a> {
     pub name: &'a OsStr,
     pub new_parent: u64,
     pub new_name: &'a OsStr,
-    /// The flags of `renameat2(2)`, empty for a plain rename. A flag of a
-    /// newer kernel is passed on.
     pub flags: RenameFlags,
 }
 
@@ -133,7 +120,6 @@ pub struct Link<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct Open {
     pub node: u64,
-    /// The flags of `open(2)`, every bit as the process gave it.
     pub flags: OFlags,
 }
 
@@ -146,13 +132,9 @@ pub struct Read {
     pub access: Access,
 }
 
-/// Whether the kernel sends a read or a write from its page cache or past it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
-    /// From the page cache of the kernel, which may contain the pages
-    /// afterwards.
     PageCache,
-    /// Past the page cache of the kernel.
     Direct,
 }
 
@@ -160,7 +142,6 @@ pub enum Access {
 pub struct Readdir {
     pub node: u64,
     pub handle: u64,
-    /// The offset a directory entry returned to continue after it.
     pub offset: u64,
     pub size: u32,
 }
@@ -171,14 +152,10 @@ pub struct Write<'a> {
     pub handle: u64,
     pub offset: u64,
     pub data: &'a [u8],
-    /// Whether the write clears setuid and setgid, which the kernel asks for
-    /// when the writer may not set them.
     pub kill_suid_gid: bool,
     pub access: Access,
 }
 
-/// Shows the length of the data in place of the data, which may be as large
-/// as the largest write the kernel sends.
 impl fmt::Debug for Write<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -203,12 +180,10 @@ pub struct Release {
     pub node: u64,
     pub handle: u64,
     pub flags: u32,
-    /// The lock holder whose `flock(2)` locks to release, where there are any.
     pub lock_owner: Option<u64>,
     pub flush: bool,
 }
 
-/// A request to flush an open file, made on every close of a descriptor.
 #[derive(Clone, Copy, Debug)]
 pub struct Flush {
     pub node: u64,
@@ -228,7 +203,6 @@ pub struct Setxattr<'a> {
     pub node: u64,
     pub name: &'a OsStr,
     pub value: &'a [u8],
-    /// The flags of `setxattr(2)`, every bit as the process gave it.
     pub flags: XattrFlags,
 }
 
@@ -236,14 +210,12 @@ pub struct Setxattr<'a> {
 pub struct Getxattr<'a> {
     pub node: u64,
     pub name: &'a OsStr,
-    /// The size of the buffer of the caller, 0 to ask for the size alone.
     pub size: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Listxattr {
     pub node: u64,
-    /// The size of the buffer of the caller, 0 to ask for the size alone.
     pub size: u32,
 }
 
@@ -259,7 +231,6 @@ pub struct Create<'a> {
     pub name: &'a OsStr,
     pub mode: u32,
     pub umask: u32,
-    /// The flags of `open(2)`, every bit as the process gave it.
     pub flags: OFlags,
 }
 
@@ -278,14 +249,11 @@ pub struct Setlk {
     pub owner: u64,
     pub lock: FileLock,
     pub wait: bool,
-    /// Whether the lock is a `flock(2)` lock of the open file description
-    /// `owner` over the whole file, which never conflicts with a record lock.
     pub flock: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interrupt {
-    /// The [`Request::unique`] of the request it interrupts.
     pub target: u64,
 }
 
@@ -293,7 +261,6 @@ pub struct Interrupt {
 pub struct Ioctl<'a> {
     pub node: u64,
     pub handle: u64,
-    /// The `FUSE_IOCTL_*` flags.
     pub flags: u32,
     pub command: u32,
     pub input: &'a [u8],
@@ -304,9 +271,7 @@ pub struct Ioctl<'a> {
 pub struct Poll {
     pub node: u64,
     pub handle: u64,
-    /// The handle the kernel would be woken through.
     pub kernel_handle: u64,
-    /// The `FUSE_POLL_*` flags.
     pub flags: u32,
     pub events: PollEvents,
 }
@@ -315,15 +280,12 @@ macro_rules! operations {
     ($lifetime:lifetime; $($(#[$meta:meta])* $variant:ident($arguments:ty, $reply:ty),)*) => {
         #[derive(Debug)]
         pub enum Operation<$lifetime> {
-            /// Give back lookups. The kernel does not expect a reply.
             Forget(Forget),
             Interrupt(Interrupt, ReplyInterrupt),
             $($(#[$meta])* $variant($arguments, $reply),)*
         }
 
         impl Operation<'_> {
-            /// The kernel stops sending some operations for good once they are
-            /// answered `ENOSYS`, and falls back to others where it can.
             pub fn unsupported(self) {
                 tracing::warn!(operation = ?self, "unsupported FUSE operation, answered ENOSYS");
                 match self {
@@ -375,7 +337,6 @@ operations! {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Message<'a> {
     pub(crate) header: &'a abi::InHeader,
-    /// The arguments, without the extensions some requests contain after them.
     pub(crate) arguments: &'a [u8],
 }
 
@@ -393,9 +354,6 @@ impl<'a> Message<'a> {
         self.header.opcode.get()
     }
 
-    /// The kernel waits for every request but `FUSE_FORGET`,
-    /// `FUSE_BATCH_FORGET` and `FUSE_INTERRUPT` (`fuse_queue_forget` and
-    /// `queue_interrupt` in `fs/fuse/dev.c`, Linux 7.3).
     pub(crate) fn expects_reply(&self) -> bool {
         !matches!(
             self.opcode(),
@@ -421,9 +379,6 @@ impl<'a> Message<'a> {
 pub(crate) enum Refusal {
     Malformed,
     Unsupported,
-    /// The opcode is one this crate does not decode, and the kernel sends it
-    /// to find out whether the filesystem has it. Once it is answered
-    /// `ENOSYS`, the kernel does without it for the rest of the connection.
     HasFallback,
     OffsetTooLarge,
 }
@@ -470,7 +425,6 @@ impl<'a> Arguments<'a> {
     }
 }
 
-/// An offset in a file, which cannot pass the largest signed 64-bit value.
 fn file_offset(offset: u64) -> Result<u64, Refusal> {
     i64::try_from(offset)
         .map(|_| offset)
@@ -635,9 +589,6 @@ impl Read {
 }
 
 impl Access {
-    /// The kernel sends a lock owner with every read and write of
-    /// `fuse_direct_io`, and sends a read or a write from the page cache
-    /// without one (`fuse_send_read` and `fuse_send_write`, `fs/fuse/file.c`).
     fn of_lock_owner(sent: bool) -> Self {
         if sent { Self::Direct } else { Self::PageCache }
     }
@@ -816,8 +767,6 @@ impl Poll {
     }
 }
 
-/// `reply` is called once the arguments decoded, so that a request rejected
-/// here is answered by the caller with the errno of its [`Refusal`].
 pub(crate) fn decode<'a>(
     message: &Message<'a>,
     reply: impl FnOnce() -> Reply,
@@ -892,11 +841,6 @@ pub(crate) fn decode<'a>(
         opcode::CREATE => Operation::Create(Create::decode(node, arguments)?, ReplyCreate(reply())),
         opcode::IOCTL => Operation::Ioctl(Ioctl::decode(node, arguments)?, ReplyIoctl(reply())),
         opcode::POLL => Operation::Poll(Poll::decode(node, arguments)?, ReplyPoll(reply())),
-        // The kernel sends FUSE_STATX only for a birth time, and asks
-        // FUSE_GETATTR for every other attribute once it is answered
-        // `ENOSYS` (`fuse_update_get_attr` in `fs/fuse/dir.c`, Linux 7.2.10).
-        // The attributes a filesystem returns through this crate contain no
-        // birth time, so FUSE_GETATTR returns all of them.
         opcode::STATX => return Err(Refusal::HasFallback),
         _ => return Err(Refusal::Unsupported),
     })
@@ -942,7 +886,6 @@ pub(crate) mod tests {
     use crate::device::tests::discarding;
     use crate::lock::LockType;
 
-    /// An opcode that no version of Linux defines.
     pub(crate) const UNKNOWN_OPCODE: u32 = 999;
 
     pub(crate) fn request(opcode: u32, node: u64, unique: u64, arguments: &[&[u8]]) -> Vec<u8> {

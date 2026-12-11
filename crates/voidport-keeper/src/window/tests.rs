@@ -14,7 +14,6 @@ fn listed(ranges: &MappedRanges) -> Vec<Range<u64>> {
         .collect()
 }
 
-/// A file of its own to map.
 fn file_to_map() -> OwnedFd {
     rustix::fs::memfd_create(c"voidport-keeper-test", MemfdFlags::CLOEXEC).expect("a file to map")
 }
@@ -101,9 +100,6 @@ fn an_unmap_across_ranges_takes_back_every_byte_it_covers() {
     assert_eq!(listed(&ranges), [0..2, 14..16]);
 }
 
-/// QEMU 11.1.2 hands over a writable range as a region of guest memory while
-/// it maps it, so the window counts the file of a map from before QEMU sees it
-/// until no range of the file is left, a range a retired relay left included.
 #[test]
 fn the_file_of_a_range_counts_as_mapped_from_its_map_until_its_last_byte_is_unmapped() {
     let mut fixture = Fixture::new();
@@ -189,9 +185,6 @@ fn an_unmap_qemu_fails_as_the_device_stops_is_sent_again_once_it_starts() {
     );
 }
 
-/// QEMU fails an unmap that reaches it while the device is stopped, and the
-/// device can start again before the failure is read. The range stays
-/// mapped in QEMU, so it is unmapped once more.
 #[test]
 fn an_unmap_qemu_fails_as_the_device_stops_and_starts_again_is_sent_again() {
     let mut fixture = Fixture::new();
@@ -212,8 +205,6 @@ fn an_unmap_qemu_fails_as_the_device_stops_and_starts_again_is_sent_again() {
     assert_eq!(fixture.sent(), sent, "QEMU unmapped the range");
 }
 
-/// The thread of its own unmaps the ranges left as the device starts, with
-/// no turn of the link thread after the start.
 #[test]
 fn a_start_of_the_device_wakes_the_thread_that_unmaps_the_ranges_left() {
     let mut fixture = Fixture::new();
@@ -314,7 +305,6 @@ fn pages(numbers: Range<u64>) -> Range<u64> {
     numbers.start * page()..numbers.end * page()
 }
 
-/// A window of the keeper whose device runs, attached to a stand-in of QEMU.
 struct Fixture {
     window: Window,
     qemu: Arc<Qemu>,
@@ -343,7 +333,6 @@ impl Fixture {
         }
     }
 
-    /// Hands a relay to a stand-in of voidportd, as a hand-over does.
     fn voidportd(&mut self) -> Voidportd {
         let handed = self.window.relay().expect("a relay");
         let relay = Backend::from_stream(UnixStream::from(handed));
@@ -355,26 +344,21 @@ impl Fixture {
         }
     }
 
-    /// QEMU stops a queue, as with `GET_VRING_BASE`.
     fn stop(&self) {
         self.qemu.state().stopped = true;
         self.window.stop();
     }
 
-    /// QEMU starts a queue, as with `SET_VRING_KICK`.
     fn start(&self) {
         self.qemu.state().stopped = false;
         self.window.start();
     }
 
-    /// voidportd lets go of the device, and the link thread runs the cleanup
-    /// that follows.
     fn lose_voidportd(&mut self) {
         self.window.retire_relay();
         self.clean_up();
     }
 
-    /// A turn of the link thread, then one of [`StaleUnmapping`].
     fn clean_up(&mut self) {
         self.window.take_cleanup().run();
         self.window.qemu.unmap_stale();
@@ -427,12 +411,8 @@ enum QemuRequest {
     Unmap(Range<u64>),
 }
 
-/// The window as QEMU 11.1.2 keeps it, which fails each request while the
-/// device is stopped.
 struct Qemu {
-    /// The window of the keeper, which a stop QEMU sends stops.
     keeper: Arc<QemuWindow>,
-    /// Every request, the failed ones too.
     sent: Mutex<Vec<QemuRequest>>,
     state: Mutex<QemuState>,
 }
@@ -441,22 +421,15 @@ struct Qemu {
 struct QemuState {
     stopped: bool,
     next_unmap: NextUnmap,
-    /// QEMU fails each unmap while the device runs.
     refusing_unmaps: bool,
-    /// Whether the keeper counted the file of each map as mapped while QEMU
-    /// mapped it, when QEMU hands the range over as guest memory.
     counted_while_mapping: Vec<bool>,
 }
 
-/// What QEMU does as the next unmap reaches it.
 #[derive(Default)]
 enum NextUnmap {
     #[default]
     Answer,
-    /// QEMU stops the device, and fails the unmap.
     StopAndFail,
-    /// QEMU fails the unmap as the device is stopped, and starts the device
-    /// again before the failure is read.
     RestartAndFail,
 }
 

@@ -185,16 +185,12 @@ pub enum MetadataError {
 }
 
 pub trait MetadataStore {
-    /// # Errors
-    /// Returns [`MetadataError`] if reading metadata fails.
     fn read(
         &self,
         fd: BorrowedFd<'_>,
         identity: &NodeIdentity,
     ) -> Result<StoredMetadata, MetadataError>;
 
-    /// # Errors
-    /// Returns [`MetadataError`] if updating privileged bits fails.
     fn set_privileged(
         &mut self,
         fd: BorrowedFd<'_>,
@@ -203,8 +199,6 @@ pub trait MetadataStore {
         bits: PrivilegedBits,
     ) -> Result<bool, MetadataError>;
 
-    /// # Errors
-    /// Returns [`MetadataError`] if persisting or clearing sparse virtual mode fails.
     fn set_virtual_mode(
         &mut self,
         fd: BorrowedFd<'_>,
@@ -212,8 +206,6 @@ pub trait MetadataStore {
         virtual_mode: Option<u32>,
     ) -> Result<(), MetadataError>;
 
-    /// # Errors
-    /// Returns [`MetadataError`] if reading or updating privileged bits fails.
     fn strip_privileged(
         &mut self,
         fd: BorrowedFd<'_>,
@@ -233,20 +225,14 @@ pub trait MetadataStore {
         self.set_privileged(fd, identity, locators, next)
     }
 
-    /// # Errors
-    /// Returns [`MetadataError`] if updating stored locators fails.
     fn relocate(&mut self, _moves: &[RecordMove]) -> Result<(), MetadataError> {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns [`MetadataError`] if flushing pending state fails.
     fn flush(&mut self) -> Result<(), MetadataError> {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns [`MetadataError`] if retiring the store fails.
     fn retire(&mut self) -> Result<(), MetadataError> {
         Ok(())
     }
@@ -256,8 +242,6 @@ pub trait MetadataStore {
 pub struct XattrMetadataStore;
 
 impl XattrMetadataStore {
-    /// # Errors
-    /// Returns a host errno other than `ENODATA`, `EOPNOTSUPP`, `EPERM`, or `ERANGE`.
     pub fn read_virtual_mode(fd: BorrowedFd<'_>) -> Result<Option<u32>, Errno> {
         let mut buf = [0u8; 4];
         match xattr::get_into(fd, USER_VOIDPORT_MODE, &mut buf) {
@@ -267,8 +251,6 @@ impl XattrMetadataStore {
         }
     }
 
-    /// # Errors
-    /// Returns a host errno other than `ENODATA`, `EOPNOTSUPP`, `EPERM`, or `ERANGE`.
     pub fn read_virtual_mode_for(
         fd: BorrowedFd<'_>,
         attr: &HostAttr,
@@ -280,8 +262,6 @@ impl XattrMetadataStore {
         Self::read_virtual_mode(fd)
     }
 
-    /// # Errors
-    /// Returns the host errno from setting or removing `user.voidport.mode`.
     pub fn write_virtual_mode(fd: BorrowedFd<'_>, virtual_mode: Option<u32>) -> Result<(), Errno> {
         match virtual_mode {
             Some(mode) => {

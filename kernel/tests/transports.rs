@@ -12,9 +12,6 @@ use crate::{host, page_recall, Mapping};
 
 const NAMESPACE: &std::ffi::CStr = c"share";
 
-/// The copy of `tree/pattern.bin` on the host that the image contains. Each
-/// of its lines contains its line number, so bytes read from or written to
-/// the wrong place do not compare equal.
 const PATTERN: &str = "/fixture-pattern";
 
 const VIEW: &str = "/view";
@@ -50,9 +47,6 @@ impl Mount {
     }
 }
 
-/// The namespace mounted at [`VIEW`], or at another point, and unmounted when
-/// this is dropped. A separate mount has a separate session and nothing
-/// cached, so it reads what the server has.
 struct View {
     point: &'static str,
 }
@@ -154,8 +148,6 @@ impl Processed {
 
 impl Drop for Processed {
     fn drop(&mut self) {
-        // The monitor runs until it is killed, and a monitor that ended
-        // already cannot be killed again.
         drop(self.monitor.kill());
         drop(self.monitor.wait());
     }
@@ -208,9 +200,6 @@ pub fn handover() -> io::Result<()> {
         let driver = driver_of(&device)?;
         match driver.as_deref().and_then(OsStr::to_str) {
             Some("voidport") => return Ok(()),
-            // The uevent of the virtiofs driver for the device is still on its
-            // way through udev: virtiofs binds the device first, and the rule
-            // of the module runs for that uevent.
             Some("virtiofs") if !rule_ran => {}
             _ => panic!("udev processed the device, which is bound to {driver:?}"),
         }
@@ -284,10 +273,6 @@ pub fn read_write(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// A virtio mount is subscribed to the recalls of its leases, so its files
-/// are cached: every mapping reads the file through the page cache, a shared
-/// writable mapping writes it back, a script on the mount runs, and a change
-/// on the host recalls the pages read under a lease.
 pub fn mapping(mount: &Mount) -> io::Result<()> {
     let pattern = fs::read(PATTERN)?;
     let served = File::open(mount.file("pattern.bin"))?;
@@ -304,8 +289,6 @@ pub fn mapping(mount: &Mount) -> io::Result<()> {
     recall_leased(mount)
 }
 
-/// The bytes written through a shared writable mapping reach the server once
-/// the mapping is synced, and a separate mount reads them.
 fn write_through_mapping(mount: &Mount, pattern: &[u8]) -> io::Result<()> {
     let name = "mapped";
     fs::write(mount.file(name), pattern)?;
@@ -337,7 +320,6 @@ fn write_through_mapping(mount: &Mount, pattern: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// The kernel reads a script on the mount to run it.
 fn run_script(mount: &Mount) -> io::Result<()> {
     let output = Command::new(mount.file("hello.sh")).output()?;
     assert!(output.status.success(), "the script ended with {}", output.status);
@@ -345,8 +327,6 @@ fn run_script(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// A page read under a lease is dropped once the host changes the file, which
-/// recalls the lease, and the next read shows the new bytes.
 fn recall_leased(mount: &Mount) -> io::Result<()> {
     let leased = File::open(mount.file("leased.txt"))?;
     let map = Mapping::new(&leased, 5, libc::PROT_READ, libc::MAP_SHARED)?;
@@ -391,30 +371,19 @@ pub fn restart(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// The fixtures of the DAX window and the bytes each side writes into them,
-/// as `run-guest.py` names them. Each fixture is two pages of `DAX_PAGE`
-/// bytes, and the host truncates each to one page.
 const DAX_PAGE: usize = 4096;
 const DAX_LEASED_FILE: &str = "dax-leased.bin";
 const DAX_UNLEASED_FILE: &str = "dax-unleased.bin";
 const DAX_GUEST_BYTES: &[u8] = b"from-guest-dax";
 const DAX_HOST_BYTES: &[u8] = b"from-host-new";
 const DAX_HELD_BYTES: &[u8] = b"from-host-held";
-/// The fixture of eight pages of zeros that two sessions map at once, which
-/// the host holds open for writing meanwhile, so neither leases it.
 const DAX_SESSIONS_FILE: &str = "dax-sessions.bin";
 const DAX_SESSIONS_LEN: usize = 8 * DAX_PAGE;
-/// Where [`dax_sessions`] mounts its second session.
 const OTHER_VIEW: &str = "/view-other";
-/// The namespace path of the directory an immutable rule shares, and the file
-/// of two pages of [`counting_bytes`] in it.
 const DAX_IMMUTABLE_PATH: &str = "/frozen";
 const DAX_IMMUTABLE_FILE: &str = "dax-immutable.bin";
-/// Where the case mounts [`DAX_IMMUTABLE_PATH`].
 const DAX_IMMUTABLE_POINT: &str = "/frozen";
 
-/// Copies `bytes` to the start of `mapping`.
-///
 /// # Safety
 ///
 /// `mapping` is writable, and no slice of it is borrowed.
@@ -423,8 +392,6 @@ unsafe fn store(mapping: &Mapping, bytes: &[u8]) {
     unsafe { store_at(mapping, 0, bytes) };
 }
 
-/// Copies `bytes` to `offset` of `mapping`.
-///
 /// # Safety
 ///
 /// `mapping` is writable, no slice of it is borrowed, and the bytes lie
@@ -445,18 +412,14 @@ unsafe fn store_at(mapping: &Mapping, offset: usize, bytes: &[u8]) {
     }
 }
 
-/// The `len` bytes of `mapping` at `offset`, all of which lie before the end
-/// of the file.
 fn bytes_at(mapping: &Mapping, offset: usize, len: usize) -> &[u8] {
     &mapping.first_bytes(offset + len)[offset..]
 }
 
-/// Whether `mapping` maps page frames of the DAX window.
 fn maps_page_frames(mapping: &Mapping) -> io::Result<bool> {
     Ok(vm_flags(mapping)?.iter().any(|flag| flag == "pf"))
 }
 
-/// The flags that `/proc/self/smaps` shows for `mapping`.
 fn vm_flags(mapping: &Mapping) -> io::Result<Vec<String>> {
     let start = format!("{:08x}-", mapping.address.addr());
     let smaps = fs::read_to_string("/proc/self/smaps")?;
@@ -469,22 +432,12 @@ fn vm_flags(mapping: &Mapping) -> io::Result<Vec<String>> {
     Ok(flags.split_whitespace().map(str::to_owned).collect())
 }
 
-/// A file maps through the DAX window, whether the server leases it or not.
 pub fn dax_coherence(mount: &Mount) -> io::Result<()> {
     assert_eq!(page_size(), DAX_PAGE, "the page size of the fixtures");
     dax_leased(mount)?;
     dax_unleased(mount)
 }
 
-/// A shared mapping of a leased file maps the page frames of the DAX window,
-/// and so does a shared mapping of a descriptor open for reading only beside
-/// it. A read of another descriptor, that mapping, and a private mapping
-/// locked in memory show a store through it at once. A change of the file on
-/// the host recalls the lease, which takes the one extent of the file back
-/// before the host goes ahead, so the mapping shows the bytes the host wrote
-/// through a new extent of the two pages, and a truncation on the host takes
-/// that extent back and leaves the guest an extent of the page it kept,
-/// failing an access past it.
 fn dax_leased(mount: &Mount) -> io::Result<()> {
     let path = mount.file(DAX_LEASED_FILE);
     let file = OpenOptions::new().read(true).write(true).open(&path)?;
@@ -528,9 +481,6 @@ fn dax_leased(mount: &Mount) -> io::Result<()> {
         "the read-only shared mapping after a store through the writable one",
     );
     let private = Mapping::new(&reader, len, libc::PROT_READ, libc::MAP_PRIVATE)?;
-    // The population of the range runs each retry of a fault as a first
-    // fault, and each fault of a page that a store through the window may
-    // have changed behind the page cache drops its folio.
     private.lock()?;
     require_same(
         private.first_bytes(DAX_GUEST_BYTES.len()),
@@ -573,13 +523,6 @@ fn dax_leased(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// A file the host holds open for writing is not leased, and a shared
-/// writable mapping of it maps page frames of the DAX window all the same: it
-/// shows the bytes of the host, and a read shows a store through it at once.
-/// A shared mapping of the file does not use the DAX window while the file
-/// ends inside a page or is empty, as [`dax_unleased_uneven`] describes. Once
-/// the mapping and the descriptor are closed, a truncation on the host shows
-/// in the next read.
 fn dax_unleased(mount: &Mount) -> io::Result<()> {
     host("dax-host-hold")?;
     let path = mount.file(DAX_UNLEASED_FILE);
@@ -620,12 +563,6 @@ fn dax_unleased(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// While the file at `path`, which the server does not lease, ends inside a
-/// page or is empty, a shared mapping through a read-only descriptor reads
-/// each page from the server, with zeros past the end of the file, and a
-/// fault past the end fails. A shared mapping through `file`, which is open
-/// for writing, fails with `ENODEV`, with or without `PROT_WRITE`. The case
-/// restores the bytes of the file afterwards.
 fn dax_unleased_uneven(file: &File, path: &Path) -> io::Result<()> {
     let kept = fs::read(path)?;
     for size in [23, DAX_PAGE + 1, 3 * DAX_PAGE + 5, 0] {
@@ -671,7 +608,6 @@ fn dax_unleased_uneven(file: &File, path: &Path) -> io::Result<()> {
     file.write_all_at(&kept, 0)
 }
 
-/// Opens `name` in `view` for reading and writing.
 fn open_writable(view: &View, name: &str) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -679,8 +615,6 @@ fn open_writable(view: &View, name: &str) -> io::Result<File> {
         .open(view.file(name))
 }
 
-/// A shared writable mapping of the first `len` bytes of `file`, which maps
-/// page frames of the DAX window.
 fn window_mapping(file: &File, len: usize) -> io::Result<Mapping> {
     let mapping = Mapping::new(
         file,
@@ -696,27 +630,12 @@ fn window_mapping(file: &File, len: usize) -> io::Result<Mapping> {
     Ok(mapping)
 }
 
-/// Reads `len` bytes of `file` at `offset`.
 fn read_at(file: &File, offset: usize, len: usize) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; len];
     file.read_exact_at(&mut bytes, byte_count(offset))?;
     Ok(bytes)
 }
 
-/// Two sessions of the namespace map a file of whole pages shared and
-/// writable through the DAX window, while a host process holds it open for
-/// writing, so neither session leases it. A store through either mapping,
-/// and a write through either descriptor, shows at once in the mapping and in
-/// a read of the other session. The file grows through one session, and a
-/// mapping of the other one reaches the new pages. A truncation to three
-/// bytes through one session has the other one take its extents back before
-/// the server cuts the file: an access of any mapping fails while the last
-/// page is partial, and maps again once the file grew back, with the bytes
-/// the truncation kept. Each session takes every extent of the file back
-/// with an unmap once its mappings closed, by the time its mount ends, which
-/// gives up the extents left without an unmap.
-/// Once the host lets go of the file too, a session that opens the file alone
-/// leases it again, and a read of it goes through the window.
 pub fn dax_sessions(mount: &Mount) -> io::Result<()> {
     let len = DAX_SESSIONS_LEN;
     host("dax-host-hold-sessions")?;
@@ -830,9 +749,6 @@ pub fn dax_sessions(mount: &Mount) -> io::Result<()> {
         "each session maps the file again: {regrown:?}"
     );
 
-    // The work that takes back the extents the closed mappings left runs off
-    // the close, and the end of each mount waits for it, so the counts are
-    // read once both mounts ended.
     let unmapped = dax_counts_during(|| {
         drop((one_map, other_map, one_grown, other_grown));
         drop((one_file, other_file));
@@ -869,12 +785,6 @@ pub fn dax_sessions(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// An immutable mount of a directory that an immutable rule shares, on a
-/// mount with a DAX window, refuses to open a file for writing, and maps it
-/// read-only. A handle for reading only reaches the window once the device
-/// mapped a range for reading only, which nothing on the new mount tried, so
-/// the shared mapping maps the page cache instead of page frames of the
-/// window.
 pub fn dax_immutable(mount: &Mount) -> io::Result<()> {
     let immutable = View::mount_at(
         DAX_IMMUTABLE_POINT,
@@ -907,8 +817,6 @@ pub fn dax_immutable(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// Bytes that differ at every offset within 251 bytes, so bytes read from
-/// the wrong place do not compare equal.
 fn counting_bytes(len: usize) -> Vec<u8> {
     (0..len)
         .map(|index| u8::try_from(index % 251).expect("a remainder below 251"))
@@ -919,7 +827,6 @@ fn byte_count(len: usize) -> u64 {
     u64::try_from(len).expect("a length")
 }
 
-/// The directory of the statistics of the module.
 const STATISTICS: &str = "/sys/kernel/debug/voidport";
 
 fn statistic(name: &str) -> io::Result<u64> {
@@ -929,7 +836,6 @@ fn statistic(name: &str) -> io::Result<u64> {
         .map_err(io::Error::other)
 }
 
-/// The statistics of the module on its DAX windows, or how much each grew.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct DaxCounts {
     maps: u64,
@@ -954,7 +860,6 @@ impl DaxCounts {
         })
     }
 
-    /// How much each count grew from `before` to `self`.
     fn since(self, before: Self) -> Self {
         let grown =
             |now: u64, then: u64| now.checked_sub(then).expect("a count that never shrinks");
@@ -969,7 +874,6 @@ impl DaxCounts {
         }
     }
 
-    /// The growth of one extent of `len` bytes mapped, and nothing else.
     fn one_map_of(len: usize) -> Self {
         Self {
             maps: 1,
@@ -978,7 +882,6 @@ impl DaxCounts {
         }
     }
 
-    /// The growth of one extent taken back, and nothing else.
     fn one_unmap() -> Self {
         Self {
             unmaps: 1,
@@ -987,18 +890,12 @@ impl DaxCounts {
     }
 }
 
-/// How the DAX statistics of the module grew while `run` ran. Each case runs
-/// alone in the guest, so only `run` moves them.
 fn dax_counts_during(run: impl FnOnce() -> io::Result<()>) -> io::Result<DaxCounts> {
     let before = DaxCounts::read()?;
     run()?;
     Ok(DaxCounts::read()?.since(before))
 }
 
-/// The extents of the DAX window fit what maps them: a shared mapping of a
-/// small file maps one extent of its whole pages, a file is read over the
-/// wire before a read of it maps an extent, scattered reads of a large file
-/// take no extent back, and a truncation takes back the extent it cuts.
 pub fn dax_extents(mount: &Mount) -> io::Result<()> {
     dax_small_files(mount)?;
     dax_read_rents_then_buys(mount)?;
@@ -1006,9 +903,6 @@ pub fn dax_extents(mount: &Mount) -> io::Result<()> {
     dax_truncation_takes_extent_back(mount)
 }
 
-/// A shared mapping of a small file maps it with one extent of its whole
-/// pages: one page, three pages, whose tile of four pages is cut to the file,
-/// and four pages.
 fn dax_small_files(mount: &Mount) -> io::Result<()> {
     for pages in [1, 3, 4] {
         let name = format!("dax-small-{pages}.bin");
@@ -1033,14 +927,6 @@ fn dax_small_files(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// A file whose last page is partial, read whole three times through a
-/// separate mount that read nothing before. The first read is served over
-/// the wire, as the file paid no rent yet. Until the mount measured a map,
-/// any rent reaches the price of a buy, so the second read maps the whole
-/// pages of the file in one extent and reads the partial last page from the
-/// server. The third finds that extent and misses nothing. Each read returns
-/// every byte at once. A shared mapping of the file reads every byte through
-/// the page cache, since no extent maps a partial page.
 fn dax_read_rents_then_buys(mount: &Mount) -> io::Result<()> {
     let name = "dax-tail.bin";
     let len = (2 << 20) + 137;
@@ -1090,11 +976,8 @@ fn dax_read_rents_then_buys(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// The length of the file of [`dax_scattered_reads`], several times the
-/// largest unit of a window on x86-64, so a buy maps a part of the file.
 const SCATTERED_FILE_LEN: usize = 8 << 20;
 
-/// How many pages [`dax_scattered_reads`] passes from one read to the next.
 const SCATTERED_STRIDE_PAGES: usize = 16;
 
 fn read_page_once(file: &File, content: &[u8], offset: usize) -> io::Result<()> {
@@ -1104,16 +987,6 @@ fn read_page_once(file: &File, content: &[u8], offset: usize) -> io::Result<()> 
     Ok(())
 }
 
-/// One-shot reads of single pages scattered over a large file, each measured
-/// alone. The first is served over the wire and maps nothing, as the file
-/// paid no rent yet. Each read misses at most once: it is served over the
-/// wire, maps an extent, or finds one a read mapped. No map fails, so no read
-/// falls back to the wire after a buy, and a read that misses nothing copies
-/// from an extent a read mapped. Each read that maps an extent maps exactly
-/// one, and follows a read served over the wire since the last read that
-/// mapped one. No read takes an extent back, and the reads map no more bytes
-/// than the file has: the window has room for the whole file, as the cases
-/// before map far less than the window.
 fn dax_scattered_reads(mount: &Mount) -> io::Result<()> {
     let name = "dax-scattered.bin";
     let content = counting_bytes(SCATTERED_FILE_LEN);
@@ -1177,10 +1050,6 @@ fn dax_scattered_reads(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// A truncation of a mapped file of four pages to two takes the one extent of
-/// the file back, and the next fault maps an extent of the two pages left:
-/// the bytes before the new end read as before, an access past it fails, and
-/// a read finds the new extent and returns exactly the bytes kept.
 fn dax_truncation_takes_extent_back(mount: &Mount) -> io::Result<()> {
     let name = "dax-truncated.bin";
     let (len, kept) = (4 * page_size(), 2 * page_size());
@@ -1224,13 +1093,6 @@ fn dax_truncation_takes_extent_back(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// A shared mapping of a file of 5 MiB, more than two tiles of the largest
-/// unit of a window on x86-64, reads every extent, and a
-/// truncation of the file while it is mapped, to a size in the middle of an
-/// extent, takes the extents past the new end back: the bytes before the end
-/// read as before, a fault past the end fails, and the server keeps the size
-/// the guest gave the file, since no extent maps a byte past the end of the
-/// file.
 pub fn dax_evict(mount: &Mount) -> io::Result<()> {
     let name = "dax-evict.bin";
     let len = 5 << 20;
@@ -1278,13 +1140,6 @@ pub fn dax_evict(mount: &Mount) -> io::Result<()> {
     dax_read_into_own_mapping(mount)
 }
 
-/// A truncation to a size inside the extent of the file keeps the copy that
-/// a private mapping made of a page before the new end. Taking the extent
-/// back for the truncation zaps the copies of the pages past the new end
-/// only, as a truncation of the page cache does: zapping every copy of the
-/// extent made the mapping show the file again. A shared mapping maps the
-/// extent first, since a read of a file is served over the wire until its
-/// rent reaches the price of a map.
 fn dax_private_copy_kept(mount: &Mount) -> io::Result<()> {
     let name = "dax-private.bin";
     let page = page_size();
@@ -1323,18 +1178,8 @@ fn dax_private_copy_kept(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// How often [`dax_read_into_own_mapping`] lets a truncation run beside the
-/// read, each a new chance for it to come between the pin of the extent and
-/// the copy.
 const OWN_MAPPING_ROUNDS: usize = 16;
 
-/// A read into a shared mapping of the same file that is not faulted in yet
-/// ends beside a truncation of the file. The truncation holds the invalidate
-/// lock exclusively while it waits for the extent the read pins, and the
-/// fault on the destination needs that lock shared: the read faults its
-/// destination in with no extent pinned, so neither waits for the other.
-/// Each round maps the extent of the file through another shared mapping
-/// first, so the read finds and pins it instead of reading over the wire.
 fn dax_read_into_own_mapping(mount: &Mount) -> io::Result<()> {
     let name = "dax-own-mapping.bin";
     let page = page_size();

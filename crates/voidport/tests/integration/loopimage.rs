@@ -1,12 +1,3 @@
-//! The filesystem in the image is mounted in a mount namespace of its own, by
-//! this test binary run again under `unshare`, so a copy of the namespace of
-//! the test, such as one another test makes, has no mount of it. A copy with a
-//! mount of it would have the filesystem mounted after the test unmounts it,
-//! and the last writes of the filesystem would then reach the image later,
-//! while the test compares the guest copy with the host copy. The test makes a
-//! copy of its namespace itself while the image is mounted, and ends it between
-//! reading the guest copy and reading the host copy.
-
 use voidport_test_client as support;
 
 use std::fs;
@@ -63,8 +54,6 @@ impl Loopback {
 }
 
 impl Drop for Loopback {
-    /// A leaked loop device outlives the test process and blocks removal of the
-    /// image file and the mount under it.
     fn drop(&mut self) {
         let detached = Program::new("losetup")
             .args(["-d", &self.device])
@@ -77,9 +66,6 @@ impl Drop for Loopback {
     }
 }
 
-/// Only that namespace has a mount of the filesystem in the image, and it ends
-/// with the process, so a filler that fails or is killed leaves no mount of it
-/// behind.
 struct Filler {
     process: KilledOnDrop,
     output: Lines<BufReader<ChildStdout>>,
@@ -116,8 +102,6 @@ impl Filler {
 
     fn unmount(mut self) {
         drop(self.process.child.stdin.take());
-        // The rest of the output of the filler, read to its end so that the
-        // filler never writes into a closed pipe.
         for line in self.output.by_ref().map_while(Result::ok) {
             println!("{line}");
         }
@@ -181,9 +165,6 @@ fn a_btrfs_image_on_the_mount_formats_mounts_and_checks_clean() {
     support::preflight();
     loop_preflight();
     let fixture = Fixture::start("loop-image");
-    // Declared first, so it is dropped *last*: the loop device and the
-    // filesystem on it must be gone before the mount holding the image can be
-    // unmounted.
     let guest = fixture.mount("image", "plain", "/tree");
     let image = guest.path("disk.img");
 
@@ -198,9 +179,6 @@ fn a_btrfs_image_on_the_mount_formats_mounts_and_checks_clean() {
     );
 
     let loopback = Loopback::attach(&image);
-    // `--nodiscard`: a discard on the loop device becomes a hole punch on the
-    // backing file, which voidport does not implement, and an image that is
-    // never discarded is exactly as valid.
     run(
         "mkfs.btrfs",
         &["-f", "--nodiscard", "-L", "voidport", loopback.device()],
@@ -208,15 +186,10 @@ fn a_btrfs_image_on_the_mount_formats_mounts_and_checks_clean() {
 
     let inside = support::temp_dir_for_mounts("image-mnt");
     let filler = Filler::start(fixture.directory.path(), loopback.device(), inside.path());
-    // A copy of the mount namespace of this test, made while the image is
-    // mounted in the namespace of the filler.
     let copy = NamespaceCopy::start(&[fixture.directory.path()]);
     filler.unmount();
     drop(loopback);
 
-    // Compared by chunk digests. The copy ends between the two readings, so a
-    // filesystem kept alive past the unmount would write its last blocks into
-    // the image then.
     assert_identical(&image, &fixture.host("tree/disk.img"), || copy.release());
 
     let report = stdout_of(
@@ -236,11 +209,6 @@ fn a_btrfs_image_on_the_mount_formats_mounts_and_checks_clean() {
 
 const CHUNK: usize = 1024 * 1024;
 
-/// The guest copy is read to its end and closed before the host copy is
-/// opened. The guest caches a file it wrote under a write lease, and a host
-/// reader of the file makes the reads of the guest wait until it closes the
-/// file, so a test that kept the host copy open while it read the guest copy
-/// would wait for itself.
 fn assert_identical(guest: &Path, host: &Path, between: impl FnOnce()) {
     let guest_digests = digests(guest);
     between();

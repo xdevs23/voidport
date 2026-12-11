@@ -10,8 +10,6 @@ use std::{fmt, io::Read};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScannedFolder {
     Delivered(MaildirFolder),
-    /// The folder of mail that is still being delivered. Its files are
-    /// checked like the delivered ones and never stored.
     Tmp,
 }
 impl ScannedFolder {

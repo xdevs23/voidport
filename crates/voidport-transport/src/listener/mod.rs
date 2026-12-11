@@ -90,8 +90,6 @@ impl fmt::Debug for ListenersController {
 }
 
 impl ListenersController {
-    /// # Errors
-    /// Returns [`ListenersStopped`] if the listeners actor has stopped.
     pub async fn info(&self) -> Result<Vec<ListenerInfo>, ListenersStopped> {
         self.handle
             .ask(|reply| ListenersMsg::Info { reply })
@@ -99,8 +97,6 @@ impl ListenersController {
             .map_err(|_| ListenersStopped)
     }
 
-    /// # Errors
-    /// Returns [`ListenersStopped`] if the listeners actor has stopped.
     pub async fn is_empty(&self) -> Result<bool, ListenersStopped> {
         self.handle
             .ask(|reply| ListenersMsg::IsEmpty { reply })
@@ -108,8 +104,6 @@ impl ListenersController {
             .map_err(|_| ListenersStopped)
     }
 
-    /// # Errors
-    /// Returns [`ListenersStopped`] if the listeners actor has stopped.
     pub async fn duplicate(
         &self,
         config: &Listener,
@@ -123,8 +117,6 @@ impl ListenersController {
             .map_err(|_| ListenersStopped)
     }
 
-    /// # Errors
-    /// Returns [`ListenersStopped`] if the listeners actor has stopped.
     pub async fn configured(&self, endpoint: &str) -> Result<Option<Listener>, ListenersStopped> {
         self.handle
             .ask(|reply| ListenersMsg::Configured {
@@ -135,8 +127,6 @@ impl ListenersController {
             .map_err(|_| ListenersStopped)
     }
 
-    /// # Errors
-    /// Returns [`AddError`] if binding, persistence, or actor installation fails.
     pub async fn add<E: Send + 'static>(
         &self,
         config: Listener,
@@ -191,8 +181,6 @@ impl ListenersController {
         }
     }
 
-    /// # Errors
-    /// Returns [`CloseError`] if the actor has stopped or closing in the holder fails.
     pub async fn close(&self, endpoint: &str) -> Result<bool, CloseError> {
         let Some((id, accept_loop)) = self
             .handle
@@ -261,20 +249,14 @@ impl<H: RequestHandler> DataListeners<H> {
         self.controller.clone()
     }
 
-    /// # Errors
-    /// Returns [`ListenersStopped`] if the listeners actor has stopped.
     pub async fn info(&self) -> Result<Vec<ListenerInfo>, ListenersStopped> {
         self.controller.info().await
     }
 
-    /// # Errors
-    /// Returns [`ListenersStopped`] if the listeners actor has stopped.
     pub async fn is_empty(&self) -> Result<bool, ListenersStopped> {
         self.controller.is_empty().await
     }
 
-    /// # Errors
-    /// Returns [`ListenersStopped`] if the listeners actor has stopped.
     pub async fn duplicate(
         &self,
         config: &Listener,
@@ -282,14 +264,10 @@ impl<H: RequestHandler> DataListeners<H> {
         self.controller.duplicate(config).await
     }
 
-    /// # Errors
-    /// Returns [`ListenersStopped`] if the listeners actor has stopped.
     pub async fn configured(&self, endpoint: &str) -> Result<Option<Listener>, ListenersStopped> {
         self.controller.configured(endpoint).await
     }
 
-    /// # Errors
-    /// Returns [`AddError`] if binding, persistence, or actor installation fails.
     pub async fn add<E: Send + 'static>(
         &self,
         config: Listener,
@@ -298,8 +276,6 @@ impl<H: RequestHandler> DataListeners<H> {
         self.controller.add(config, persist).await
     }
 
-    /// # Errors
-    /// Returns [`CloseError`] if the actor has stopped or closing in the holder fails.
     pub async fn close(&self, endpoint: &str) -> Result<bool, CloseError> {
         self.controller.close(endpoint).await
     }

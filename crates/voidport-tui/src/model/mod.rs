@@ -16,7 +16,6 @@ pub use view::View;
 
 use crate::event::Correlation;
 
-/// Removes the last character of `text`, if it has one.
 pub(crate) fn delete_last_character(text: &mut String) {
     text.truncate(
         text.char_indices()
@@ -91,9 +90,6 @@ pub enum Mode {
     Serving,
 }
 
-/// The daemon derives this from its launch summary and hands it over already
-/// worded, because the daemon crate depends on this one and a mount URL is
-/// the grammar of the daemon.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchNotes {
     pub namespace: String,
@@ -180,25 +176,16 @@ pub enum Dialog {
     Confirm(Confirm),
 }
 
-/// The values are edited locally and applied whole. They are re-synced from
-/// the namespace of the server whenever a different namespace comes into
-/// focus.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Modes {
     pub row: usize,
     pub permission: String,
     pub auth: String,
     pub namespace: Option<NamespaceName>,
-    /// Without it a mode changed by another operator would refresh the server
-    /// column while "TO APPLY" shows a value nobody chose, and Enter would
-    /// apply it. An untouched buffer follows the server, and a touched one is
-    /// left alone until it is applied or the subject changes.
     pub edited: bool,
 }
 
 impl Modes {
-    /// A different namespace always resyncs. The same namespace resyncs only
-    /// while the buffer is the value of the server.
     fn sync(&mut self, spec: &NamespaceSpec) {
         if self.namespace.as_ref() != Some(&spec.name) {
             self.namespace = Some(spec.name.clone());
@@ -223,8 +210,6 @@ impl Modes {
 pub struct Model {
     pub screen: Screen,
     pub help: bool,
-    /// The offset lives here because rendering is a pure function of the model
-    /// and keeps nothing between frames.
     pub help_scroll: usize,
     pub finished: bool,
     pub mode: Mode,
@@ -242,8 +227,6 @@ pub struct Model {
     pub modes: Modes,
     pub sessions: View<Vec<SessionSummary>>,
     pub session_selection: Selection,
-    /// Not a [`View`]: it accumulates the pieces of a file read by this process
-    /// instead of replacing one answer of the server.
     pub logs: Logs,
     pub dialog: Option<Dialog>,
     pub(crate) pending: Option<Pending>,
@@ -257,8 +240,6 @@ pub struct ServerFacts {
     pub control_socket: String,
     pub namespaces: usize,
     pub listeners: Vec<ListenerInfo>,
-    /// The path on the server, not on this process: the Logs screen tails it
-    /// where the two share a filesystem and shows it where they do not.
     pub log_file: Option<String>,
 }
 
@@ -292,16 +273,11 @@ impl Model {
         }
     }
 
-    /// [`render`](crate::render) asks this instead of measuring the frame, so the
-    /// size that is reasoned about and the size decided by are the same value.
     #[must_use]
     pub(crate) fn fits(&self) -> bool {
         self.size.0 >= MIN_WIDTH && self.size.1 >= MIN_HEIGHT
     }
 
-    /// The bound is [`keys::help_rows`](crate::keys::help_rows) less one, so the
-    /// last binding can be reached and the overlay is never scrolled into
-    /// emptiness.
     pub(crate) fn scroll_help(&mut self, delta: isize) {
         let last = crate::keys::help_rows().saturating_sub(1);
         self.help_scroll = self.help_scroll.saturating_add_signed(delta).min(last);
@@ -336,8 +312,6 @@ impl Model {
             .unwrap_or_default()
     }
 
-    /// A rule is keyed by its path and its match, because the path alone would
-    /// make a pattern rule and a literal rule on one directory the same row.
     #[must_use]
     pub fn rule_keys(&self) -> Vec<String> {
         self.namespace_spec()

@@ -640,8 +640,6 @@ pub struct InoHandle {
 }
 
 impl InoHandle {
-    /// # Errors
-    /// Returns an `io::Error` if kernel randomness cannot be read.
     pub fn spawn(
         memory: &MemoryHandle,
         releases: ReleaseSignal,

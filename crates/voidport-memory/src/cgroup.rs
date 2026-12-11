@@ -1,9 +1,3 @@
-//! Every counter of `memory.events` counts reclaim, throttling or a kill, and
-//! the kernel raises a change of the file on the cgroup whose boundary was
-//! passed and on each of its ancestors, never on a descendant
-//! (Documentation/admin-guide/cgroup-v2.rst, "memory.events", checked
-//! 2026-10-28). So the file of every ancestor is watched, and none is parsed.
-
 use std::convert::Infallible;
 use std::io;
 use std::mem::MaybeUninit;
@@ -21,18 +15,10 @@ use crate::{Memory, report_outside_pressure};
 
 const MEMORY_EVENTS: &str = "memory.events";
 
-/// The hierarchy id of cgroup v2 in `/proc/self/cgroup` (cgroup-v2.rst,
-/// `0::$PATH`, checked 2026-10-28).
 const UNIFIED_HIERARCHY: u32 = 0;
 
-/// Room for one event of a watch on a file, which has an empty name (inotify(7),
-/// man-pages 6.19, checked 2026-10-28), after the bytes that
-/// [`inotify::Reader`] skips to align it.
 const EVENT_ROOM: usize = size_of::<libc::inotify_event>() + align_of::<libc::inotify_event>();
 
-/// The cgroup is resolved and watched at this call, so a change after it is
-/// not missed. The returned future needs a runtime with I/O enabled, and ends
-/// at once where there is nothing to watch.
 pub(crate) fn press_on_memory_events(
     memory: Arc<Memory>,
 ) -> impl Future<Output = ()> + Send + 'static {
@@ -81,10 +67,6 @@ fn own_event_files() -> ProcResult<Vec<PathBuf>> {
     Ok(event_files(&myself.cgroups()?, &myself.mountinfo()?))
 }
 
-/// From the cgroup of the process up to the root that the mount shows. That
-/// root is the root of a cgroup namespace, which has its own `memory.events`
-/// unless it is the root of the hierarchy. Of several mounts, the one that
-/// shows the most ancestors wins, and among those the first in the table.
 fn event_files(cgroups: &ProcessCGroups, mounts: &MountInfos) -> Vec<PathBuf> {
     let Some(cgroup) = cgroups
         .into_iter()
@@ -107,7 +89,6 @@ fn event_files(cgroups: &ProcessCGroups, mounts: &MountInfos) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// `None` when none of `files` exists.
 fn watch(files: &[PathBuf]) -> Result<Option<OwnedFd>, Errno> {
     let changes = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
     let mut watched = false;
@@ -129,9 +110,7 @@ async fn press_on_changes(changes: OwnedFd, memory: &Memory) -> io::Result<Infal
         let mut reader = inotify::Reader::new(changes.get_ref(), &mut buffer);
         loop {
             match reader.next() {
-                // A watch whose cgroup was removed reports nothing more.
                 Ok(event) if event.events().contains(ReadFlags::IGNORED) => {}
-                // An overflow means that some changes were lost.
                 Ok(_) => {
                     report_outside_pressure(memory);
                 }

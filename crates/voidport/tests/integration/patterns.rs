@@ -36,8 +36,6 @@ fn host(fixture: &Fixture, relative: &str) -> String {
     fixture.host(relative).display().to_string()
 }
 
-/// The host directories exist before the namespace is built, because a graft
-/// target is bound then.
 fn start(label: &str) -> Fixture {
     let fixture = Fixture::start(label);
     for relative in [
@@ -51,8 +49,6 @@ fn start(label: &str) -> Fixture {
         "plain/misc",
         "plain/b*",
         "plain/bx",
-        // The dot probe: `*-a` covers `x-a` and cannot reach either dotfile;
-        // `.b-*` covers `.b-a`, because it begins with a literal dot.
         "dots/x-a",
         "dots/.b-a",
         "dots/.c-a",
@@ -120,8 +116,6 @@ fn the_family_composition_shows_exactly_the_family_and_takes_new_members() {
     let again = fs::create_dir(guest.path("project-new")).expect_err("it exists now");
     assert_eq!(errno(&again), Errno::EXIST.raw_os_error(), "{again}");
 
-    // A name only hidden rules cover is refused with EACCES, not created and
-    // hidden.
     let refused = fs::create_dir(guest.path("other-new")).expect_err("hidden names take no create");
     assert_eq!(errno(&refused), Errno::ACCESS.raw_os_error(), "{refused}");
     assert!(
@@ -138,7 +132,6 @@ fn a_member_created_on_the_host_appears_without_any_control_plane_operation() {
     assert!(!guest.path("project-late").exists());
 
     create_directory(&fixture.host("family/project-late"));
-    // A name the match does not cover must stay invisible.
     create_directory(&fixture.host("family/late"));
 
     assert!(
@@ -169,8 +162,6 @@ fn the_specificity_chain_holds_through_a_real_mount() {
         "and the bare `*` decides what nothing else claims"
     );
 
-    // The fourth tier is observable only where no bare `*` shadows it, which
-    // takes a second directory.
     assert!(
         refuses_writes(&guest.path("plain/keep-one")),
         "the pattern beats the enclosing default"
@@ -205,7 +196,6 @@ fn a_match_reaches_a_dotfile_only_when_it_begins_with_a_dot() {
     let guest = fixture.mount("family", "family", "/dots");
 
     assert!(refuses_writes(&guest.path("x-a")));
-    // `*-a` cannot reach `.c-a`, which inherits the read-write mode of the graft.
     assert!(
         !refuses_writes(&guest.path(".c-a")),
         "a match starting with `*` never covers a name starting with `.`"
@@ -215,8 +205,6 @@ fn a_match_reaches_a_dotfile_only_when_it_begins_with_a_dot() {
     assert!(!names(guest.root()).contains(&".b-a".to_owned()));
 }
 
-/// A handle opened before the match is removed keeps working, because a node's
-/// mode binds at the lookup that admitted it.
 #[test]
 fn removing_a_pattern_hides_its_family_at_the_next_lookup_and_spares_an_open_handle() {
     support::preflight();
@@ -233,8 +221,6 @@ fn removing_a_pattern_hides_its_family_at_the_next_lookup_and_spares_an_open_han
     });
     assert!(matches!(response, Response::Ok { .. }), "{response:?}");
 
-    // This mount retains neither attributes nor entries. The control reply
-    // precedes the fresh listing and lookup being asserted.
     assert!(
         names(guest.root()) == ["project-pinned".to_owned()]
             && fs::metadata(guest.path("project-b")).is_err(),

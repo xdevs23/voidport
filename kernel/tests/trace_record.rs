@@ -6,8 +6,6 @@ mod trace_record;
 use std::collections::BTreeMap;
 use trace_record::{RecordError, TraceRecord, find_task_named_in, records};
 
-/// A wakeup record as the kernel prints it, after the name `name` and the
-/// pid `task`.
 fn wakeup(name: &str, task: i32) -> String {
     format!(
         "{name:>16}-{task:<7} [001] d..2.  595.301234: sched_waking: comm=transport-test pid=14018 prio=120 target_cpu=001"
@@ -106,8 +104,6 @@ fn lost_events_fail_with_the_trace() {
     assert!(message.ends_with(&trace));
 }
 
-/// Finds the task named `voidport-conn` among `wakers`, the tasks that woke
-/// a task, each with its name in /proc.
 fn find_connection_task(wakers: &[(i32, Option<&str>)]) -> Result<i32, String> {
     let names: BTreeMap<_, _> = wakers.iter().copied().collect();
     let records = wakers

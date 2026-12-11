@@ -26,16 +26,12 @@ impl AsFd for Acceptor {
 }
 
 impl Acceptor {
-    /// # Errors
-    /// Returns an `io::Error` if registering the descriptor fails.
     pub fn new(listener: ::vsock::VsockListener) -> io::Result<Self> {
         Ok(Self {
             inner: AsyncFd::new(listener)?,
         })
     }
 
-    /// # Errors
-    /// Returns an `io::Error` if `accept(2)` or splitting the socket fails.
     pub async fn accept(&self) -> io::Result<(Connection, VsockAddr)> {
         loop {
             let mut ready = self.inner.readable().await?;
@@ -49,9 +45,6 @@ impl Acceptor {
     }
 }
 
-/// # Errors
-/// Returns an `io::Error` if binding, marking non-blocking, or setting listen
-/// backlog fails.
 pub fn bind(cid: u32, port: VsockPort) -> io::Result<::vsock::VsockListener> {
     let raw_port = match port {
         VsockPort::Any => ANY_PORT,
@@ -70,15 +63,11 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// # Errors
-    /// Returns an `io::Error` if duplicating or registering either half fails.
     pub fn new(socket: &::vsock::VsockStream) -> io::Result<Self> {
         let (reader, writer) = voidport_vsock::split(socket.as_fd())?;
         Ok(Self { reader, writer })
     }
 
-    /// # Errors
-    /// Returns an `io::Error` if making non-blocking, duplicating, or registering either half fails.
     pub fn from_fd(fd: OwnedFd) -> io::Result<Self> {
         let (reader, writer) = voidport_vsock::split(fd.as_fd())?;
         drop(fd);

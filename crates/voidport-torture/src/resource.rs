@@ -1,6 +1,3 @@
-//! A sample that could not be taken is `None`, and an invariant over a
-//! quantity that was never sampled is skipped, not failed.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,10 +7,6 @@ use voidport_control::{Reply, Request, Response};
 
 use crate::connections::Connections;
 
-/// A run that restarts the server watches a different process after every
-/// restart, so the pid is a shared cell. Zero means there is no server right
-/// now: a sample taken during a restart reports nothing, where a stale pid
-/// would report a dead or reused process.
 #[derive(Clone, Debug, Default)]
 pub struct ServerPid(Arc<AtomicU32>);
 
@@ -61,15 +54,11 @@ pub struct Probe {
 }
 
 impl Probe {
-    /// The control connections are listed in `connections`, so ending them
-    /// ends a sample that waits for a response.
     #[must_use]
     pub fn sample(&self, elapsed_ms: u64, connections: &Arc<Connections>) -> Sample {
         self.take(elapsed_ms, connections, &Request::SessionList {})
     }
 
-    /// Taken once the server has no data connection open and has handled the
-    /// end of each, so a session it still lists outlived its connections.
     #[must_use]
     pub fn sample_once_disconnected(
         &self,
@@ -83,8 +72,6 @@ impl Probe {
         )
     }
 
-    /// The sessions are listed first, so the other quantities are read after
-    /// the server replied to `listing`.
     fn take(&self, elapsed_ms: u64, connections: &Arc<Connections>, listing: &Request) -> Sample {
         let process = self
             .pid
@@ -111,8 +98,6 @@ impl Probe {
         }
     }
 
-    /// `/proc/<pid>/fd` does not show which descriptor is a node cache slot, so
-    /// the counter of the server is the only view that can assert the budget.
     fn descriptor_cache(
         &self,
         connections: &Arc<Connections>,
@@ -197,7 +182,6 @@ mod tests {
             move || probe.sample(0, &connections)
         });
 
-        // The accepted connection stays open, so only the end can free the sample.
         let (stream, _) = listener.accept().expect("a connection");
         let mut held = BufReader::new(stream);
         let read = held.read_line(&mut String::new()).expect("a request line");

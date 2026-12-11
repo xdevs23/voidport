@@ -165,8 +165,6 @@ impl fmt::Debug for IoPool {
 }
 
 impl IoPool {
-    /// # Errors
-    /// Returns an `io::Error` if the operating system fails to spawn the initial worker thread.
     pub fn new() -> io::Result<Self> {
         let shared = Arc::new(PoolShared {
             inner: Mutex::new(PoolInner {
@@ -202,9 +200,6 @@ impl IoPool {
         })
     }
 
-    /// # Errors
-    /// Returns [`IoPoolError::Closed`] if the pool has been closed, [`IoPoolError::Panicked`]
-    /// if `f` panics, or [`IoPoolError::Oom`] if queuing cannot reserve memory.
     pub async fn spawn<F, R>(&self, f: F) -> Result<R, IoPoolError>
     where
         F: FnOnce() -> R + Send + 'static,
@@ -216,9 +211,6 @@ impl IoPool {
         rx.await.map_err(|_| IoPoolError::Panicked)
     }
 
-    /// # Errors
-    /// Returns [`IoPoolError::Closed`] if the pool is closed or [`IoPoolError::Oom`]
-    /// if the internal queue cannot grow.
     pub fn submit_detached<F>(&self, f: F) -> Result<(), IoPoolError>
     where
         F: FnOnce() + Send + 'static,
@@ -813,12 +805,10 @@ mod tests {
         let mut second_wait = std::pin::pin!(pool.wait_epoch_drained());
         assert!(is_pending(second_wait.as_mut()));
 
-        // Releasing the earlier job completes first_wait even while the later job still runs.
         assert!(release1_tx.send(()).is_ok());
         first_wait.await;
         assert!(is_pending(second_wait.as_mut()));
 
-        // Dropped waits behind a running job leave only the running job's epoch entry.
         for _ in 0..32 {
             let mut dropped_wait = std::pin::pin!(pool.wait_epoch_drained());
             assert!(is_pending(dropped_wait.as_mut()));

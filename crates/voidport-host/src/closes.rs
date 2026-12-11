@@ -70,8 +70,6 @@ fn alloc_inotify_buf() -> io::Result<Vec<MaybeUninit<u8>>> {
 }
 
 impl Closes {
-    /// # Errors
-    /// Returns the error from `inotify_init1`.
     pub fn new() -> io::Result<Self> {
         let inotify = retry_eintr(|| inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK))?;
         Ok(Self {
@@ -80,8 +78,6 @@ impl Closes {
         })
     }
 
-    /// # Errors
-    /// Returns the error from `inotify_add_watch` or allocation failure.
     pub fn watch(&mut self, file: BorrowedFd<'_>, kind: LeaseKind) -> io::Result<WatchId> {
         let link = proc_path(file);
         let flags = match kind {
@@ -140,28 +136,20 @@ impl Closes {
         self.watches.get(&watch).map_or(0, |entry| entry.total())
     }
 
-    /// # Errors
-    /// Returns the error from cloning the inotify descriptor.
     pub fn clone_fd(&self) -> io::Result<OwnedFd> {
         self.inotify.try_clone()
     }
 
-    /// # Errors
-    /// Returns the host I/O error if reading pending inotify events fails.
     pub fn try_drain(&self) -> io::Result<Closed> {
         let mut buffer = alloc_inotify_buf()?;
         drain_fd(self.inotify.as_fd(), &mut buffer)
     }
 
-    /// # Errors
-    /// Returns the I/O error from cloning the inotify descriptor or reading events.
     pub async fn read(&self, closed: impl FnMut(Closed)) -> io::Result<()> {
         read_inotify_fd(self.inotify.try_clone()?, closed).await
     }
 }
 
-/// # Errors
-/// Returns the I/O error from registering `inotify` with Tokio or reading events.
 pub async fn read_inotify_fd(inotify: OwnedFd, mut closed: impl FnMut(Closed)) -> io::Result<()> {
     let events = AsyncFd::new(inotify)?;
     let mut buffer = alloc_inotify_buf()?;

@@ -12,15 +12,6 @@ use support::relay::{Cut, Latch, Relay};
 use voidport::mount::MountOptions;
 use voidport_proto::opcode::Opcode;
 
-/// Every connection that a request can use has a read whose reply the relay
-/// withholds, and the relay closes every new connection, so the forget of a
-/// pruned node waits for a connection until the reads are answered. The pool
-/// tries to open a connection for the forget only once the forget has left the
-/// kernel, and the mount returns the result of a terminal query on an open file
-/// after that, which needs no connection. The pruned node remains in the
-/// kernel through a path descriptor until then, since a dentry cache drop by
-/// any other process would otherwise send its forget while a connection is
-/// still free.
 #[test]
 fn a_forget_that_waits_for_a_connection_leaves_the_mount_reading_requests() {
     preflight();

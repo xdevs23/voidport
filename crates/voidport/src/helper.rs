@@ -60,10 +60,7 @@ pub fn main() -> ExitCode {
     let helper = match Helper::try_parse() {
         Ok(helper) => helper,
         Err(error) => {
-            // A help or version request is not an error.
             let status = if error.use_stderr() { USAGE } else { 0 };
-            // A report that cannot be written has nowhere else to go, and the
-            // exit status still reaches mount(8).
             let _standard_error_is_gone = error.print();
             return ExitCode::from(status);
         }
@@ -88,7 +85,6 @@ impl Helper {
         let options =
             KernelMountOptions::from_mount_options(self.options.iter().map(String::as_str));
         if options.remounts() {
-            // The source is the mount table's, which a remount does not read.
             if !self.fake {
                 kernel::remount(&self.mountpoint, &options).map_err(|source| {
                     HelperError::Remount {
@@ -197,8 +193,6 @@ mod tests {
 
     #[test]
     fn the_helper_reads_what_busybox_passes_it() {
-        // Busybox puts its flags before the source and the target, and passes
-        // only the options that are not flags of mount(2).
         let helper = parse(&[
             NAME,
             "-n",
@@ -240,8 +234,6 @@ mod tests {
 
     #[test]
     fn a_remount_changes_the_mount_without_reading_its_source_as_a_url() {
-        // util-linux passes the source the mount table shows, which a mount
-        // made by the module from options alone has as a namespace name.
         let remount = parse(&[NAME, "project", "/mnt/src", "-f", "-o", "rw,remount,ro"]);
         assert!(remount.run().is_ok());
         let mount = parse(&[NAME, "project", "/mnt/src", "-f", "-o", "ro"]);

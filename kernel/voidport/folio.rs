@@ -17,12 +17,8 @@ use crate::parts::within_pages;
 use crate::readahead::Cursor;
 use crate::vfs::generated::{FGP_CREAT, FGP_LOCK};
 
-/// The bits of the order in the flags of the second page of a large folio, as
-/// `folio_large_order` of `linux/mm.h` reads them.
 const FOLIO_ORDER_MASK: c_ulong = 0xff;
 
-/// A folio of a page cache, referenced until the value is dropped, and locked
-/// by this task when `locked`.
 pub(crate) struct Folio {
     folio: *mut bindings::folio,
     locked: bool,
@@ -47,8 +43,6 @@ impl Folio {
         })
     }
 
-    /// The folio is created when it is absent and `create` is set.
-    ///
     /// # Safety
     ///
     /// `mapping` is live, and the caller holds its invalidate lock.
@@ -84,19 +78,13 @@ impl Folio {
         unsafe { extent(self.folio) }
     }
 
-    /// Whether every byte of the folio shows the file. The folio is locked.
     pub(crate) fn uptodate(&self) -> bool {
         // SAFETY: the folio is referenced, and starts with its head page.
         let flags = unsafe { page_flags(folio_page(self.folio, 0)) };
-        // The acquire orders the reads of the bytes after the read of the
-        // flag.
         flags.load(Acquire) & 1 << bindings::pageflags_PG_uptodate != 0
     }
 
-    /// Marks every byte of the folio as showing the file, after this task
-    /// wrote all of them into the locked folio.
     pub(crate) fn mark_uptodate(&self) {
-        // A task that sees the flag reads the bytes written before it.
         smp_mb(Write);
         // SAFETY: the folio is referenced, and starts with its head page.
         let flags = unsafe { page_flags(folio_page(self.folio, 0)) };
@@ -115,8 +103,6 @@ impl Folio {
         unsafe { each_page(self.folio, offset, len, visit) }
     }
 
-    /// Makes the bytes this task wrote into the folio visible to the
-    /// instruction cache, on architectures whose caches are not unified.
     pub(crate) fn flush_dcache(&self) {
         // SAFETY: the folio is referenced.
         unsafe { flush_dcache_folio(self.folio) };
@@ -146,8 +132,6 @@ impl Drop for Folio {
     }
 }
 
-/// An uptodate folio of a page cache, which the value keeps from being freed
-/// until it is dropped.
 pub(crate) struct ReadCached(*mut bindings::folio);
 
 // SAFETY: the value holds only a reference to the folio, which any task may
@@ -155,9 +139,6 @@ pub(crate) struct ReadCached(*mut bindings::folio);
 unsafe impl Send for ReadCached {}
 
 impl ReadCached {
-    /// The folio of the page at `index` of `file`, read into its page cache
-    /// when the cache does not hold it.
-    ///
     /// # Safety
     ///
     /// `file` is a live voidport file, whose invalidate lock the caller holds
@@ -181,8 +162,6 @@ impl Drop for ReadCached {
     }
 }
 
-/// A locked folio whose read the holder of this value ends. A value dropped
-/// before its read ends ends the read as failed.
 pub(crate) struct ReadFolio(*mut bindings::folio);
 
 impl ReadFolio {
@@ -194,8 +173,6 @@ impl ReadFolio {
         Self(folio)
     }
 
-    /// The run of the folio alone, whose read the holder of the run ends in
-    /// the place of this value.
     fn into_run(self) -> FolioRun {
         let folio = ManuallyDrop::new(self).0;
         // SAFETY: the folio is locked, so it stays in the page cache of its
@@ -217,8 +194,6 @@ impl Drop for ReadFolio {
     }
 }
 
-/// Folios of a page cache that follow each other, `len` bytes from the page
-/// `first` on, each locked while a value of this type refers to it.
 #[derive(Clone, Copy)]
 pub(crate) struct FolioRun {
     mapping: *mut bindings::address_space,
@@ -227,19 +202,14 @@ pub(crate) struct FolioRun {
 }
 
 impl FolioRun {
-    /// The position of the first byte of the run in its file.
     pub(crate) fn position(&self) -> u64 {
         (self.first as u64) << PAGE_SHIFT
     }
 
-    /// The number of bytes of the run.
     pub(crate) fn len(&self) -> usize {
         self.len
     }
 
-    /// The folio that holds the byte `at` of the run, and the offset of that
-    /// byte in it.
-    ///
     /// # Safety
     ///
     /// The folios of the run are locked, and `at` lies within the run.
@@ -254,9 +224,6 @@ impl FolioRun {
         (folio, pages_before * PAGE_SIZE + at % PAGE_SIZE)
     }
 
-    /// Calls `visit` with each part of the bytes `at..at + len` of the run
-    /// that lies in one page, in order, until it stops.
-    ///
     /// # Safety
     ///
     /// The folios of the run are locked while a part that `visit` is given
@@ -277,10 +244,6 @@ impl FolioRun {
         })
     }
 
-    /// Calls `visit` with the address and the length of each part of the
-    /// bytes `at..at + len` of the run that lies in one page, mapped for the
-    /// call, and stops at the first error.
-    ///
     /// # Safety
     ///
     /// The folios of the run are locked, and the bytes lie within the run.
@@ -301,10 +264,6 @@ impl FolioRun {
         Ok(())
     }
 
-    /// Ends the read of every folio of the run: a folio all of whose bytes
-    /// are among the first `filled` of the run shows the file, and the read
-    /// of any other one failed.
-    ///
     /// # Safety
     ///
     /// The folios of the run are locked, and the caller ends their reads,
@@ -330,8 +289,6 @@ impl FolioRun {
         }
     }
 
-    /// Unlocks every folio of the run without ending its read.
-    ///
     /// # Safety
     ///
     /// The folios of the run are locked by the caller, which unlocks them
@@ -350,13 +307,9 @@ impl FolioRun {
     }
 }
 
-/// The folios of a [`FolioRun`], whose reads the holder of this value ends.
-/// A value dropped before the reads end ends them as failed.
 pub(crate) struct ReadFolios(FolioRun);
 
 impl ReadFolios {
-    /// The run of the one folio of `folio`, whose read the value ends in its
-    /// place.
     pub(crate) fn of_folio(folio: ReadFolio) -> Self {
         Self(folio.into_run())
     }
@@ -365,22 +318,18 @@ impl ReadFolios {
         self.0
     }
 
-    /// Ends the reads, as [`FolioRun::end_reads`] describes.
     pub(crate) fn end_reads(self, filled: usize) {
         let run = ManuallyDrop::new(self).0;
         // SAFETY: the folios are locked, and this value ends their reads once.
         unsafe { run.end_reads(filled) };
     }
 
-    /// Unlocks the folios without ending their reads, which later reads of
-    /// the folios end.
     pub(crate) fn unlock(self) {
         let run = ManuallyDrop::new(self).0;
         // SAFETY: the folios are locked, and this value unlocks them once.
         unsafe { run.unlock() };
     }
 
-    /// Leaves the end of the reads to the reader the folios were handed to.
     pub(crate) fn hand_over(self) {
         core::mem::forget(self);
     }
@@ -393,9 +342,6 @@ impl Drop for ReadFolios {
     }
 }
 
-/// Calls `visit` with each part of the bytes `offset..offset + len` of
-/// `folio` that lies in one page, in order, until it stops.
-///
 /// # Safety
 ///
 /// `folio` is not freed while a part that `visit` is given exists, and the
@@ -414,10 +360,6 @@ pub(crate) unsafe fn folio_parts<B>(
     })
 }
 
-/// Calls `visit` with the address and the length of each part of the bytes
-/// `offset..offset + len` of `folio` that lies in one page, mapped for the
-/// call, and stops at the first error.
-///
 /// # Safety
 ///
 /// `folio` remains in the page cache during the call, and the bytes lie
@@ -455,8 +397,6 @@ pub(crate) unsafe fn extent(folio: *mut bindings::folio) -> Range<u64> {
     start..start + length as u64
 }
 
-/// The position of the first byte of `folio` in its file.
-///
 /// # Safety
 ///
 /// `folio` is a folio of a page cache that is locked or under writeback.
@@ -465,8 +405,6 @@ unsafe fn file_position(folio: *mut bindings::folio) -> u64 {
     (unsafe { index(folio) } as u64) << PAGE_SHIFT
 }
 
-/// The index of the first page of `folio` in its file.
-///
 /// # Safety
 ///
 /// `folio` is a folio of a page cache that is locked or under writeback.
@@ -482,8 +420,6 @@ unsafe fn index(folio: *mut bindings::folio) -> c_ulong {
     }
 }
 
-/// The number of bytes of `folio`.
-///
 /// # Safety
 ///
 /// `folio` is a folio of a page cache that is locked or under writeback.
@@ -492,8 +428,6 @@ unsafe fn byte_length(folio: *mut bindings::folio) -> usize {
     PAGE_SIZE << unsafe { order(folio) }
 }
 
-/// The folio has 2 to the power of the order pages.
-///
 /// # Safety
 ///
 /// `folio` is live.
@@ -509,7 +443,6 @@ unsafe fn order(folio: *mut bindings::folio) -> usize {
     flags & FOLIO_ORDER_MASK
 }
 
-/// The folios a readahead request asks to read, each locked for the caller.
 pub(crate) struct Readahead<'a>(&'a mut bindings::readahead_control);
 
 impl Readahead<'_> {
@@ -523,10 +456,6 @@ impl Readahead<'_> {
         Readahead(unsafe { &mut *rac })
     }
 
-    /// Takes every folio the request asks to read as one run, whose reads
-    /// the run ends, or `None` for a request without a folio. The request
-    /// covers pages that follow each other, and each folio starts at the page
-    /// after the last one of the folio before it.
     pub(crate) fn into_folios(self) -> Option<ReadFolios> {
         self.map(ReadFolio::into_run)
             .reduce(|run, next| FolioRun {
@@ -582,10 +511,6 @@ fn index_of(position: u64) -> Result<c_ulong> {
     c_ulong::try_from(position >> PAGE_SHIFT).map_err(|_| EFBIG)
 }
 
-/// The folio at `index` of `mapping`, or an error pointer where the lookup
-/// that `flags` ask for fails, allocated with `gfp` and the empty memory
-/// policy, as `__filemap_get_folio` allocates it.
-///
 /// # Safety
 ///
 /// `mapping` is live.
@@ -600,19 +525,12 @@ unsafe fn filemap_get_folio(
     unsafe { bindings::__filemap_get_folio_mpol(mapping, index, flags, gfp, policy) }
 }
 
-/// Makes the bytes this task wrote into `folio` visible to the instruction
-/// cache. The headers of x86 leave `ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE` unset,
-/// so `flush_dcache_folio` on x86 is the empty generic function.
-///
 /// # Safety
 ///
 /// `folio` is live.
 #[cfg(CONFIG_X86)]
 pub(crate) unsafe fn flush_dcache_folio(_folio: *mut bindings::folio) {}
 
-/// Makes the bytes this task wrote into `folio` visible to the instruction
-/// cache.
-///
 /// # Safety
 ///
 /// `folio` is live.

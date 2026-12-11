@@ -1,7 +1,3 @@
-//! Linux does not report a new listener, but voidportd puts the socket file at
-//! its path only once it listens. A client that could not connect therefore
-//! watches the directory of that path and dials again when the name appears.
-
 use std::ffi::OsString;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -29,13 +25,6 @@ pub enum SocketWatchError {
     Read(#[source] Errno),
 }
 
-/// Made before a dial, so a socket file that appears after the dial started is
-/// seen, and one that appeared before it is not reported.
-///
-/// Where the directory of the path does not exist yet, the nearest ancestor
-/// that exists is watched for the next component of the path. Its appearance
-/// is reported as well, and the next watch, made before the next dial, is set
-/// one level deeper.
 #[derive(Debug)]
 pub struct SocketWatch {
     changes: OwnedFd,
@@ -43,10 +32,6 @@ pub struct SocketWatch {
 }
 
 impl SocketWatch {
-    /// # Errors
-    ///
-    /// [`SocketWatchError`] names the step that failed. A directory that does
-    /// not exist up to the root is the last one looked for.
     pub fn new(path: &Path) -> Result<Self, SocketWatchError> {
         let changes = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
             .map_err(SocketWatchError::Init)?;
@@ -66,7 +51,6 @@ impl SocketWatch {
                     | WatchFlags::MOVE_SELF
                     | WatchFlags::ONLYDIR,
             ) {
-                // The watch ends with the instance.
                 Ok(_watch) => {
                     return Ok(Self {
                         changes,
@@ -93,13 +77,6 @@ impl SocketWatch {
         })
     }
 
-    /// Reads the events queued so far. `true` when the name was created or
-    /// moved in, and when the watch can no longer tell: its directory was
-    /// moved, removed or unmounted, or the queue overflowed.
-    ///
-    /// # Errors
-    ///
-    /// [`SocketWatchError::Read`] with the error of `read(2)`.
     pub fn may_have_appeared(&self) -> Result<bool, SocketWatchError> {
         let mut buffer = [MaybeUninit::uninit(); EVENT_ROOM];
         let mut events = inotify::Reader::new(&self.changes, &mut buffer);

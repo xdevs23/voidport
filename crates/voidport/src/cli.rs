@@ -1,7 +1,3 @@
-//! Compiled by `build.rs` as well, so it cannot use the library. The name of
-//! the hidden guardian command, which it shares with the library, comes from
-//! the defaults module, which `build.rs` compiles too.
-
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};

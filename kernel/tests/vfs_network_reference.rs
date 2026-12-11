@@ -19,17 +19,6 @@ fn new_network(name: &str) -> Result<(File, u32)> {
     Ok((network, link))
 }
 
-/// Requires the namespace with the link `link` in the initial namespace to
-/// exist once the kernel has destroyed every network namespace that nothing
-/// referred to when this was called, and has announced the removal of their
-/// links. Fails with `message` otherwise.
-///
-/// The kernel destroys such namespaces on a work queue, in batches that do not
-/// overlap. A sentinel namespace that is made now and let go of is queued
-/// behind them, so its removal is announced in their batch or after it. A
-/// batch announces its removals under the lock that creating a link needs, so
-/// a pair created after the removal of the sentinel waits for the batch to
-/// end, and then every announcement of the batch is in the socket.
 fn require_namespace_exists(removals: &mut LinkRemovals, link: u32, message: &str) -> Result {
     let (sentinel, sentinel_link) = new_network("vp-sentinel")?;
     drop(sentinel);

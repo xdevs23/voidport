@@ -1,7 +1,3 @@
-//! The shared memory window as a frontend keeps it: the test serves the
-//! backend channel of the device and records every map and unmap the device
-//! asks for.
-
 #![forbid(unsafe_code)]
 
 use std::fs;
@@ -24,15 +20,11 @@ use voidport_proto::message::RequestBody;
 
 use crate::frontend::{Device, REPLY_LEN, Wait, frame};
 
-/// The protocol features of a frontend that keeps a window for the device.
 pub const WINDOW_PROTOCOL: VhostUserProtocolFeatures = VhostUserProtocolFeatures::REPLY_ACK
     .union(VhostUserProtocolFeatures::BACKEND_REQ)
     .union(VhostUserProtocolFeatures::BACKEND_SEND_FD)
     .union(VhostUserProtocolFeatures::SHMEM);
 
-/// The file a descriptor is open on, by its device and inode numbers. Read
-/// without opening the file, which would break a lease the server holds on
-/// it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileId {
     device: u64,
@@ -51,7 +43,6 @@ impl FileId {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WindowRequest {
-    /// `file` is the file handed over.
     Map {
         offset: u64,
         len: u64,
@@ -156,16 +147,12 @@ impl VhostUserFrontendReqHandler for Recorder {
     }
 }
 
-/// Each map waits in the frontend until the test lets it go, as QEMU leaves a
-/// request on the backend channel unserved while it waits for the reply to a
-/// message of its own.
 pub struct HeldMaps {
     arrived: mpsc::Receiver<()>,
     release: mpsc::Sender<()>,
 }
 
 impl HeldMaps {
-    /// Returns once a map waits in the frontend.
     pub fn wait_for_map(&self) {
         self.arrived
             .recv()
@@ -179,8 +166,6 @@ impl HeldMaps {
     }
 }
 
-/// A window the test keeps for a device, which sends its maps and unmaps on
-/// a backend channel the test serves until the window is dropped.
 pub struct Window {
     recorder: Arc<Recorder>,
     channel: Option<BackendChannel>,
@@ -191,7 +176,6 @@ impl Window {
         Self::serving(device, Recorder::spawn(None))
     }
 
-    /// A window whose maps wait until the test lets each go.
     pub fn holding_maps_of(device: &mut Device<'_>) -> (Self, HeldMaps) {
         let (arrived, arrivals) = mpsc::channel();
         let (release, released) = mpsc::channel();
@@ -242,8 +226,6 @@ pub fn errno_status(errno: Errno) -> i32 {
     -errno.raw_os_error()
 }
 
-/// Sends `body` on `channel` through queue 0 and returns the status of the
-/// reply.
 pub fn status_of_request<M: RequestBody>(
     device: &mut Device<'_>,
     wait: &impl Wait,

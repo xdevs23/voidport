@@ -27,41 +27,15 @@ use crate::LoopbackListener;
 pub enum Cut {
     DropRequest,
     HoldRequest(Latch),
-    /// The relay passes the request message and this many bytes of the data
-    /// after it to the server.
-    Request {
-        data: usize,
-    },
-    /// The relay passes the whole request to the server and ends the connection
-    /// before the reply.
+    Request { data: usize },
     AfterRequest,
-    /// The relay passes the whole request to the server and nothing more from
-    /// the client on that connection, and ends the connection once the latch is
-    /// released. A test can then see the server apply a request without a reply,
-    /// such as a forget, before the connection ends.
     AfterRequestUntil(Latch),
-    /// The relay replies to the request with this error and passes nothing of
-    /// the request to the server. The connection goes on.
     Fail(Errno),
     DiscardReply,
-    /// The relay passes the reply message and this many of its pieces to the
-    /// client.
-    Reply {
-        pieces: usize,
-    },
+    Reply { pieces: usize },
     HoldReply(Latch),
-    /// The relay passes the reply message and this many of its pieces to the
-    /// client, and the rest once the latch is released.
-    HoldPieces {
-        after: usize,
-        latch: Latch,
-    },
-    /// The relay passes the reply message and this many of its pieces to the
-    /// client, then a closing piece without the exhausted bit, and discards the
-    /// rest of the reply.
-    ClosePieces {
-        after: usize,
-    },
+    HoldPieces { after: usize, latch: Latch },
+    ClosePieces { after: usize },
 }
 
 impl Cut {
@@ -82,12 +56,10 @@ impl Cut {
     }
 }
 
-/// How many pieces of a reply the relay reads.
 #[derive(Clone, Copy, Debug)]
 enum Pieces {
     None,
     UpTo(usize),
-    /// Every piece, to the closing piece.
     All,
 }
 
@@ -122,8 +94,6 @@ impl Pieces {
 pub struct Latch(Arc<(Mutex<bool>, Condvar)>);
 
 impl Latch {
-    /// A latch already released: a hold on it only reports the connection on which
-    /// the message came.
     #[must_use]
     pub fn released() -> Self {
         let latch = Self::default();
@@ -146,16 +116,13 @@ impl Latch {
     }
 }
 
-/// A request that the relay passed on whole.
 #[derive(Clone, Copy, Debug)]
 pub struct Carried<M> {
-    /// Connections are numbered from one in the order they were accepted.
     pub connection: usize,
     pub request_id: u64,
     pub body: M,
 }
 
-/// The message of a request passed on whole, without the data after it.
 #[derive(Debug)]
 struct Logged {
     connection: usize,
@@ -175,8 +142,6 @@ struct Trap {
     sprung: mpsc::Sender<usize>,
 }
 
-/// Its drop releases every latch a trap was armed with, so that no connection
-/// thread waits on one when the listener joins it.
 #[derive(Debug)]
 pub struct Relay {
     state: Arc<State>,
@@ -186,27 +151,19 @@ pub struct Relay {
 #[derive(Debug)]
 struct State {
     server: Mutex<PathBuf>,
-    /// Whether a new connection is passed on. Any other connection is closed at
-    /// once, before its hello gets to the server.
     accepting: AtomicBool,
     traps: Mutex<Vec<Trap>>,
     carried: Mutex<Vec<u16>>,
     connections: AtomicUsize,
     refused: AtomicUsize,
-    /// The data bytes of the READ replies passed to the client.
     read_bytes: AtomicUsize,
-    /// Every request passed on whole.
     log: Mutex<Vec<Logged>>,
     ends: Mutex<Vec<(usize, Ends)>>,
     latches: Mutex<Vec<Latch>>,
-    /// Where the recalls passed to the client go, once a test asked for them.
     recalls: Mutex<Option<UnboundedSender<Recall>>>,
 }
 
 impl Relay {
-    /// # Panics
-    ///
-    /// Panics where no port can be bound.
     #[must_use]
     pub fn start(server: &Path) -> Self {
         let state = Arc::new(State {
@@ -250,13 +207,6 @@ impl Relay {
         }
     }
 
-    /// Arms a trap for the next message of `opcode`: a request for the
-    /// request cuts, a reply for the reply cuts. Once the trap fires, the
-    /// receiver gets the number of the connection on which it fired.
-    ///
-    /// # Panics
-    ///
-    /// Panics where a thread panicked while it held a lock of the relay.
     #[must_use]
     pub fn arm(&self, opcode: Opcode, cut: Cut) -> mpsc::Receiver<usize> {
         let (sprung, fired) = mpsc::channel();
@@ -275,17 +225,6 @@ impl Relay {
         fired
     }
 
-    /// The server applies the requests of a connection in the order it reads them,
-    /// and a forget before it reads the next request, so each reply proves that
-    /// everything written before it on its connection was applied. A getattr that
-    /// finds no idle connection opens a new one, so a pool that did not grow proves
-    /// that each getattr took a connection nobody else held. A pool that grew is
-    /// fenced again.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the client has no session, a held reply does not arrive or
-    /// a getattr is not answered.
     pub fn fence(&self, runtime: &tokio::runtime::Runtime, client: &Arc<Client>) {
         loop {
             let pool = client.connections().expect("a session").pooled;
@@ -324,13 +263,6 @@ impl Relay {
         releasing.join().expect("every reply was held");
     }
 
-    /// The recalls that the server sends through the relay from now on, each
-    /// once the client has it, for a test that answers them as a mount does. A
-    /// client that subscribes without a subscription of its own drops them.
-    ///
-    /// # Panics
-    ///
-    /// Panics where a thread panicked while it held a lock of the relay.
     #[must_use]
     pub fn recalls(&self) -> UnboundedReceiver<Recall> {
         let (sink, recalls) = unbounded_channel();
@@ -347,9 +279,6 @@ impl Relay {
         self.state.refused.load(Ordering::SeqCst)
     }
 
-    /// # Panics
-    ///
-    /// Panics where a thread panicked while it held a lock of the relay.
     #[must_use]
     pub fn carried(&self, opcode: Opcode) -> usize {
         self.state
@@ -361,9 +290,6 @@ impl Relay {
             .count()
     }
 
-    /// # Panics
-    ///
-    /// Panics where a thread panicked while it held a lock of the relay.
     #[must_use]
     pub fn carried_requests<M: RequestBody + Copy>(&self) -> Vec<Carried<M>> {
         self.state
@@ -391,23 +317,15 @@ impl Relay {
         self.state.connections.load(Ordering::SeqCst)
     }
 
-    /// The data bytes of the READ replies passed to the client so far, the
-    /// piece being passed included.
     #[must_use]
     pub fn read_bytes(&self) -> usize {
         self.state.read_bytes.load(Ordering::SeqCst)
     }
 
-    /// # Panics
-    ///
-    /// Panics where a thread panicked while it held a lock of the relay.
     pub fn redirect(&self, server: &Path) {
         *self.state.server.lock().expect("unpoisoned") = server.to_path_buf();
     }
 
-    /// # Panics
-    ///
-    /// Panics where a thread panicked while it held a lock of the relay.
     #[must_use]
     pub fn carried_beside(&self, opcode: Opcode) -> Vec<Opcode> {
         let log = self.state.log.lock().expect("unpoisoned");
@@ -422,9 +340,6 @@ impl Relay {
             .collect()
     }
 
-    /// # Panics
-    ///
-    /// Panics where a thread panicked while it held a lock of the relay.
     pub fn end_carriers(&self, opcode: Opcode) {
         let carriers: Vec<usize> = self
             .state
@@ -455,7 +370,6 @@ impl Drop for Relay {
 }
 
 impl State {
-    /// Whichever direction ends first ends the other.
     fn serve(self: Arc<Self>, number: usize, client: TcpStream) {
         let _batching_only_slows_it = client.set_nodelay(true);
         let path = self.server.lock().expect("unpoisoned").clone();
@@ -472,9 +386,6 @@ impl State {
             .expect("unpoisoned")
             .push((number, ends.clone()));
         let from_client = client.try_clone().expect("a client handle");
-        // Both directions write to the client. A frame holds the lock from its
-        // message to its last piece, so the frames of one direction stay apart
-        // from the frames of the other.
         let to_client = Arc::new(Mutex::new(client));
         let upstream = {
             let state = Arc::clone(&self);
@@ -509,9 +420,6 @@ impl State {
         Some((trap.cut, trap.sprung))
     }
 
-    /// The request counts as passed on before its last byte is written, since
-    /// the server can reply to it from then on, and stops counting if the write
-    /// fails.
     fn carry(
         &self,
         number: usize,
@@ -606,8 +514,6 @@ impl State {
         }
     }
 
-    /// The pieces of a reply that no trap delays are passed on as they
-    /// arrive, so that the client reads a stream while the server sends it.
     fn replies(
         &self,
         number: usize,
@@ -669,7 +575,6 @@ impl State {
         }
     }
 
-    /// A test that stopped listening gets no more recalls.
     fn forward_recall(&self, recall: Recall) {
         let mut recalls = self.recalls.lock().expect("unpoisoned");
         if let Some(sink) = recalls.as_ref()
@@ -679,8 +584,6 @@ impl State {
         }
     }
 
-    /// Passes up to `count` pieces on as they arrive, and returns whether the
-    /// closing piece was among them.
     fn pass(
         &self,
         from: &mut UnixStream,
@@ -698,7 +601,6 @@ impl State {
         Ok(false)
     }
 
-    /// Writes a whole frame to the client.
     fn send(
         &self,
         client: &Mutex<TcpStream>,
@@ -714,8 +616,6 @@ impl State {
         to.flush()
     }
 
-    /// Counts the piece before it is written, so that a client that received
-    /// it finds it counted.
     fn passed(&self, to: &mut TcpStream, opcode: u16, piece: &Piece) -> io::Result<()> {
         if opcode == Opcode::Read.as_u16() {
             let _previous_total = self.read_bytes.fetch_add(piece.data, Ordering::SeqCst);
@@ -745,8 +645,6 @@ impl Ends {
         let _server_side_may_be_shut_already = self.server.shutdown(Shutdown::Both);
     }
 
-    /// Ends both sides once one direction stopped. An error other than the end
-    /// of a side is printed, since the relay itself broke the connection then.
     fn end_after(&self, passed: &io::Result<()>) {
         if let Err(error) = passed
             && !matches!(
@@ -777,8 +675,6 @@ fn read_frame(from: &mut impl Read) -> io::Result<(Vec<u8>, Follows)> {
     }
 }
 
-/// A piece with its length, and the length of its data, which is 0 for the
-/// closing piece.
 struct Piece {
     bytes: Vec<u8>,
     data: usize,
@@ -803,7 +699,6 @@ fn read_piece(from: &mut impl Read) -> io::Result<Piece> {
     Ok(Piece { bytes, data })
 }
 
-/// Up to `count` pieces, the closing piece included.
 fn read_pieces(from: &mut impl Read, mut count: Pieces) -> io::Result<Vec<Piece>> {
     let mut pieces = Vec::new();
     while count.more() {
@@ -843,7 +738,6 @@ fn failed(request: &[u8], errno: Errno) -> Vec<u8> {
     .to_vec()
 }
 
-/// `None` for any message but a recall notification.
 fn recall_of(message: &[u8]) -> Option<Recall> {
     let frame = Frame::parse(message, &LIMITS).ok()?;
     let notice = frame.notification::<RecallBody>().ok()?;

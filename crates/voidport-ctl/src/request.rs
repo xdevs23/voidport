@@ -1,7 +1,3 @@
-//! The local checks of a parsed command line, before contacting the server:
-//! name syntax, required ownership modes and flags used with their own mode.
-//! The server stays the authority on validity.
-
 use anyhow::{Result, bail};
 use voidport_control::{
     Listener, NamespaceName, NamespaceSpec, OwnershipSpec, Request, Rule, ShareMode, XattrRule,
@@ -20,18 +16,12 @@ impl ListenerArgs {
             (None, Some(path), None, None) => Ok(Listener::Unix { path: path.clone() }),
             (None, None, Some(port), None) => Ok(Listener::vsock(port)),
             (None, None, None, Some(path)) => Ok(Listener::VhostUser { path: path.clone() }),
-            // clap's argument group makes this unreachable; it is answered
-            // instead of asserted because a CLI never panics at an operator.
             _ => bail!("listener add takes exactly one of --addr, --unix, --vsock or --vhost-user"),
         }
     }
 }
 
 impl OwnershipArgs {
-    /// # Errors
-    ///
-    /// Fails if a per-mode flag is used with another mode, or if `static` is
-    /// missing its ids.
     pub fn to_spec(&self, required: bool) -> Result<OwnershipSpec> {
         let Some(mode) = self.mode else {
             if required {
@@ -163,8 +153,6 @@ impl RuleCommand {
     }
 }
 
-/// The mode of a rule added with `--mode` and `--immutable`: an immutable rule
-/// is read-only, so `--mode ro` is the only mode it takes.
 fn rule_mode(mode: Option<ShareModeArg>, immutable: bool) -> Result<ShareMode> {
     match (mode, immutable) {
         (Some(mode), false) => Ok(mode.into()),
@@ -209,11 +197,6 @@ impl XattrCommand {
 }
 
 impl Command {
-    /// # Errors
-    ///
-    /// Fails on a name the protocol cannot carry, on an inconsistent
-    /// combination of ownership flags, and on an `xattr add` stating no
-    /// verdict at all.
     pub fn to_request(&self) -> Result<Request> {
         Ok(match self {
             Self::Info | Self::Listener(ListenerCommand::List) => Request::ServerInfo {},

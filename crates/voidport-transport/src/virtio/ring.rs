@@ -116,9 +116,6 @@ impl Ring {
         }
     }
 
-    /// # Errors
-    /// Returns [`StartError`] if size/layout is unset, queue validation fails,
-    /// or registering the kick eventfd fails.
     pub fn start(
         &mut self,
         kick: File,
@@ -180,8 +177,6 @@ impl Ring {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns [`StopError`] if returning chains fails or the actor exited.
     pub async fn stop(&mut self, memory: Arc<GuestMemoryMmap>) -> Result<u16, StopError> {
         self.enabled = false;
         self.call = None;

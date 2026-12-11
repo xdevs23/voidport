@@ -1,6 +1,3 @@
-//! Whether a filesystem grants a lease depends on the filesystem, so every test
-//! asks it first, on a separate file in the same directory.
-
 use voidport_test_server as support;
 
 use std::fs::{self, File, OpenOptions};
@@ -42,8 +39,6 @@ fn leased_reply(directory: &Path) -> u32 {
     }
 }
 
-/// The reply of the open that gets the lease, given by `held`: it caches no pages
-/// beyond its handle, so the guest drops the pages it read before the lease.
 fn taken(held: u32) -> u32 {
     if held == KEEP_CACHE { 0 } else { held }
 }
@@ -180,7 +175,6 @@ fn a_recall_without_a_reply_is_sent_again_on_the_next_subscription() {
 
     guest.unsubscribe().expect("the session unsubscribes");
     guest.subscribe().expect("the session subscribes again");
-    // The recall and the snapshot are queued together, in either order.
     let (mut again, mut snapshot) = (None, false);
     while again.is_none() || !snapshot {
         match guest.share_event() {
@@ -225,8 +219,6 @@ fn an_open_for_writing_takes_a_write_lease_once_the_read_lease_is_recalled() {
         "an open while the pages are recalled caches none"
     );
 
-    // The open for writing gets its reply once the recall closed, before or
-    // after the reply to the recall.
     let replying = guest.send(
         file,
         &RecalledRequest {
@@ -499,9 +491,6 @@ fn a_write_while_the_cached_handles_wait_closes_the_unleased_description_of_anot
     assert_eq!(flags, UNCACHED);
     drop(writer);
 
-    // The description of the other session holds no lease, so the write that
-    // waits for the lease closes it, and the lease gained again recalls the
-    // pages of the cached handle.
     let (again, flags) = guest
         .open_replying(file, OFlags::RDWR)
         .expect("the file opens");
@@ -514,8 +503,6 @@ fn a_write_while_the_cached_handles_wait_closes_the_unleased_description_of_anot
     let replies = replied_and_settled(&mut guest, &[write], file);
     assert_eq!(replies[0].parsed().status().expect("a reply"), 0);
 
-    // The other session opens its description again, once the write lease is
-    // recalled.
     let read = send_read(&mut other, reading, 5);
     let recall = recall_of(&mut guest, file);
     guest.recalled(file, recall).expect("the reply is received");
@@ -526,10 +513,6 @@ fn a_write_while_the_cached_handles_wait_closes_the_unleased_description_of_anot
     assert_eq!(statuses(&mut guest, &[released]), [0]);
 }
 
-/// The guest kernel forgets an inode whose pages it dropped, as it does with
-/// one that a rename replaced, and the forget can reach the server before the
-/// reply to the recall that dropped them. The open of the other session holds
-/// the lease meanwhile.
 #[test]
 fn a_reply_to_a_recall_gives_the_lease_up_after_the_guest_forgot_the_node() {
     let fixture = Fixture::start("lease-forgotten");
@@ -602,9 +585,6 @@ fn two_sessions_that_read_the_file_hand_it_over_to_the_one_that_writes() {
         b"first"
     );
 
-    // The read of the second session, whose cached handle waits, recalls the
-    // write lease, and the read lease it gains recalls the pages it cached
-    // before.
     let read = send_read(&mut second, reading, 5);
     let recall = recall_of(&mut first, file);
     first.recalled(file, recall).expect("the reply is received");
@@ -682,8 +662,6 @@ fn a_lease_tried_again_while_a_host_reader_stays_opens_and_closes_nothing() {
     guest.recalled(file, recall).expect("the reply is received");
     let reader = File::open(&path).expect("the host reader goes ahead");
 
-    // From here on the host kernel reports every open of the file, and every
-    // close of a description open for writing, which only the server has.
     let seen = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)
         .expect("an inotify instance");
     inotify::add_watch(
@@ -694,9 +672,6 @@ fn a_lease_tried_again_while_a_host_reader_stays_opens_and_closes_nothing() {
     .map(drop)
     .expect("the file is watched");
 
-    // A second host reader opens and closes the file, and a read of the
-    // session waits: both try the lease again, which the first reader has
-    // and the server does not get.
     drop(File::open(&path).expect("a second host reader opens"));
     let read = send_read(&mut guest, written, 5);
     guest.assert_getattr_answered(ROOT);
@@ -728,7 +703,6 @@ fn send_read(guest: &mut WireClient, handle: u64, size: u32) -> u64 {
     guest.send(0, &ReadRequest::new(handle, 0, size, ReadInto::Caller), &[])
 }
 
-/// A read into the page cache of the guest, as a fault on a mapping sends it.
 fn send_page_cache_read(guest: &mut WireClient, handle: u64, size: u32) -> u64 {
     guest.send(
         0,
@@ -837,8 +811,6 @@ fn a_cached_handle_reads_once_the_host_writer_has_closed_the_file() {
     );
 
     let read = send_read(&mut guest, cached, 7);
-    // A private mapping of the uncached handle would read into the pages the
-    // cached handle reads from, so its reads wait too.
     let beside = send_page_cache_read(&mut guest, uncached, 7);
     let joining = send_page_cache_read(&mut guest, joined, 7);
     guest.assert_getattr_answered(ROOT);
@@ -867,7 +839,6 @@ fn a_cached_handle_reads_once_a_host_truncate_by_path_is_done() {
         .expect("the file opens");
     assert_eq!(flags, KEEP_CACHE);
 
-    // A truncate by path opens nothing, so no close ever follows it.
     let truncated =
         std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path without NUL");
     let truncating = std::thread::spawn(move || {
@@ -1060,8 +1031,6 @@ fn a_read_after_a_relinquish_waits_for_the_release_of_a_handle_that_cached_pages
     );
 }
 
-/// An open beside a host writer does not get a lease, so a read into the page
-/// cache through its handle gets the lease first.
 fn uncached_beside_a_host_writer(fixture: &Fixture) -> (WireClient, u64, u64, File) {
     assert_eq!(leased_reply(fixture.graft_root()), KEEP_CACHE);
     let (mut guest, file) = mounted(fixture, true);
@@ -1223,7 +1192,6 @@ fn a_read_into_the_page_cache_during_a_break_waits_for_the_cached_handles_and_th
     written_reply(&mut guest, read);
 }
 
-/// The session can never be recalled, so no lease can ever come.
 fn assert_page_cache_read_fails(guest: &mut WireClient, file: u64) {
     let (uncached, flags) = guest
         .open_replying(file, OFlags::RDONLY)

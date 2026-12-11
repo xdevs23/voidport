@@ -64,8 +64,6 @@ fn an_ipv6_address_goes_to_the_module_without_brackets() {
 
 #[test]
 fn a_unix_share_gives_its_socket_and_path_byte_for_byte() {
-    // A comma, a quote and an equals sign are bytes of the values, not
-    // option syntax.
     let written = "voidport+unix://%2Frun%2Fa%2Cb%3D%22.sock/@ns/x%2Cy%3Dz%22/%FF";
     let servers = servers(written);
     assert_eq!(

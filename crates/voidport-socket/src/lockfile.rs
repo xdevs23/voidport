@@ -1,8 +1,3 @@
-//! `flock` binds to an inode, and the state file and the socket paths are names
-//! that get a new inode on every persist or rebind. The lock is therefore taken
-//! on a sidecar `<name>.lock` that is created once and never replaced or
-//! unlinked.
-
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
@@ -22,11 +17,6 @@ pub fn sidecar_path(guarded: &Path) -> PathBuf {
     guarded.with_file_name(name)
 }
 
-/// The returned file is the claim: closing it releases the lock.
-///
-/// # Errors
-///
-/// Returns the failure to create or lock the sidecar.
 pub fn claim_sidecar(guarded: &Path) -> io::Result<Option<File>> {
     let file = OpenOptions::new()
         .read(true)
@@ -42,12 +32,6 @@ pub fn claim_sidecar(guarded: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// The lock lives on the inode, so it also excludes a process that reached the
-/// same inode through another name.
-///
-/// # Errors
-///
-/// Returns any locking failure except another process holding the lock.
 pub fn lock_exclusive(file: &File) -> io::Result<bool> {
     match flock(file, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(true),

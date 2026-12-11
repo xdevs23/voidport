@@ -3,9 +3,6 @@ use std::sync::Arc;
 use voidport_memory::{Attempt, Memory, Refused, Reserved, Room as _, Spare};
 use voidport_session::table::AllocationRefused;
 
-/// Cells that grow into room reserved through the memory the mount uses. The
-/// reservation runs under the storage lock without waiting; the caller parks
-/// with that lock released ([`retry_with_room`]).
 #[derive(Debug)]
 pub(super) struct Grown<T> {
     cells: Reserved<T>,
@@ -27,8 +24,6 @@ impl<T: 'static> Grown<T> {
         &mut self.cells
     }
 
-    /// Reserves and spends the growth through `attempt`. The cells are left as
-    /// they were when the host fails the reservation.
     pub(super) fn grow(
         &mut self,
         attempt: &Attempt<'_>,
@@ -46,14 +41,11 @@ impl<T: 'static> Grown<T> {
             })
             .map_err(|Refused| AllocationRefused)?;
         assert!(spare.spend_many(&mut promise, count).is_ok());
-        // Within the room the promise covers, so this cannot allocate again.
         cells.resize_with(len, vacant);
         Ok(())
     }
 }
 
-/// Runs `attempt`, which locks the cells, through one memory attempt. A failed
-/// reservation parks with the cell lock released and runs again after a wake.
 pub(super) async fn retry_with_room<R>(
     memory: &Arc<Memory>,
     mut attempt: impl FnMut(&Attempt<'_>) -> Result<R, AllocationRefused>,

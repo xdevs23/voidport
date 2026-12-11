@@ -1,16 +1,3 @@
-//! The glob uses the `*` engine of [`super::glob`] but a separate parser, because
-//! attribute names are not directory entries. A catch-all `*` is legal, `/` is
-//! an ordinary byte, the leading-dot rule never fires because the kernel demands
-//! a namespace prefix, and globs are TOML strings, so a non-UTF-8 attribute name
-//! cannot be spelled by a rule and receives the defaults.
-//!
-//! A write to `system.posix_acl_*` is refused whatever the rules say, because a
-//! valid ACL blob written by the user that owns a file rewrites its mode bits
-//! outside `setattr`, the one path where the server handles a mode change.
-//! The caller answers the removal of an ACL name that the host does not have,
-//! or whose read the rules hide, with `ENODATA`, because removing what is not
-//! there is not a write.
-
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeSet;
 use alloc::string::String;
@@ -28,9 +15,7 @@ const ACL_PREFIX: &[u8] = b"system.posix_acl_";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum XattrVerdict {
-    /// Attempt it, and pass the result of the host back unchanged.
     Allow,
-    /// Refuse it in the namespace, before the host is called at all.
     Deny,
 }
 
@@ -40,16 +25,10 @@ pub(crate) enum XattrAccess {
     Write,
 }
 
-/// Stored as the operator wrote it, because the state file contains that form and
-/// errors name it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct XattrGlob(String);
 
 impl XattrGlob {
-    /// # Errors
-    ///
-    /// Returns [`XattrGlobError`] for an empty glob or one carrying a NUL, which
-    /// could never cover a name.
     pub(crate) fn parse(raw: &str) -> Result<Self, XattrGlobError> {
         if raw.is_empty() {
             return Err(XattrGlobError::Empty);
@@ -65,8 +44,6 @@ impl XattrGlob {
         covers_bytes(self.0.as_bytes(), name)
     }
 
-    /// `user.selinux` (12) beats `user.*` (5), and a bare `*` (0) is the least
-    /// specific.
     #[must_use]
     pub(crate) fn specificity(&self) -> usize {
         self.0
@@ -113,22 +90,16 @@ impl XattrSpec {
     }
 }
 
-/// A rule silent about an axis is not in its list, which is what makes the
-/// per-verdict fall-through.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct XattrRule {
     glob: XattrGlob,
     verdict: XattrVerdict,
 }
 
-/// Most specific first, and deny before allow on a tie, so the answer does not
-/// depend on the order the rules were written in.
 fn order(rules: &mut [XattrRule]) {
     rules.sort_by_key(|rule| (Reverse(rule.glob.specificity()), Reverse(rule.verdict)));
 }
 
-/// Immutable, so an operation that took a namespace snapshot resolves every
-/// name against one policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct XattrRules {
     read: Vec<XattrRule>,
@@ -136,10 +107,6 @@ pub struct XattrRules {
 }
 
 impl XattrRules {
-    /// # Errors
-    ///
-    /// Returns [`XattrRulesError`] naming the offending rule. Load and `xattr add`
-    /// build through this boundary, so both refuse identically.
     pub fn build(specs: impl IntoIterator<Item = XattrSpec>) -> Result<Self, XattrRulesError> {
         let mut claimed = BTreeSet::new();
         let mut read: Vec<XattrRule> = Vec::new();
@@ -149,8 +116,6 @@ impl XattrRules {
                 matches: spec.matches.clone(),
                 source,
             })?;
-            // A rule stating neither axis decides nothing, and would make a later rule with
-            // the same glob a duplicate.
             if spec.read.is_none() && spec.write.is_none() {
                 return Err(XattrRulesError::NoVerdict {
                     matches: spec.matches,
@@ -181,9 +146,6 @@ impl XattrRules {
         self.read.is_empty() && self.write.is_empty()
     }
 
-    /// The ACL check runs first and is unconditional. Then the first rule of the
-    /// axis covering the name decides, as the axis is ordered most specific first.
-    /// Nothing covering leaves the defaults.
     #[must_use]
     pub(crate) fn verdict(&self, name: &[u8], access: XattrAccess) -> XattrVerdict {
         if access == XattrAccess::Write && name.starts_with(ACL_PREFIX) {
@@ -202,8 +164,6 @@ impl XattrRules {
         }
     }
 
-    /// Whether an attribute name may be read. Where it may not, the name is absent
-    /// from a listing and a get returns `ENODATA`.
     #[must_use]
     pub fn readable(&self, name: &[u8]) -> bool {
         self.verdict(name, XattrAccess::Read) == XattrVerdict::Allow
@@ -215,8 +175,6 @@ impl XattrRules {
     }
 }
 
-/// Reads are allowed, because the mount is supposed to look like a filesystem.
-/// Writes are allowed for `user.*` and denied otherwise.
 fn default_verdict(name: &[u8], access: XattrAccess) -> XattrVerdict {
     match access {
         XattrAccess::Read => XattrVerdict::Allow,
@@ -316,7 +274,6 @@ mod tests {
             );
             assert_eq!(read(&permissive, name), Allow);
         }
-        // The check covers exactly the ACL names, not the whole `system.` prefix.
         assert_eq!(write(&permissive, "system.nfs4_acl"), Allow);
     }
 
@@ -456,7 +413,6 @@ mod tests {
         assert!(XattrRules::build([XattrSpec::new("user.*").with_read(Deny)]).is_ok());
         assert!(XattrRules::build([XattrSpec::new("user.*").with_write(Deny)]).is_ok());
 
-        // The glob is validated first, so a rule with both mistakes names the glob.
         assert!(matches!(
             XattrRules::build([XattrSpec::new("a\0b")]).expect_err("NUL in glob"),
             XattrRulesError::Glob { .. }

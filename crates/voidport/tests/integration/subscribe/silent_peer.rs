@@ -20,10 +20,6 @@ use super::{
 
 const FAILED_RECONNECTS: usize = 2;
 
-/// The kernel owns keepalive in production, so only the network namespace
-/// created for this test shortens it. Taking loopback down leaves the accepted
-/// peer socket open but unable to acknowledge probes, which is a real silent TCP
-/// peer.
 #[test]
 fn a_silent_tcp_peer_stalls_for_each_session_and_recovers_through_keepalive() {
     support::run_in_own_network_namespace(
@@ -156,8 +152,6 @@ impl SilentPeerServer {
                     .expect("the test observes the refusal");
             }
 
-            // This session connects and takes the subscribe, then dies before
-            // answering it. No earlier disconnect is owed again for this loss.
             let (mut replacement, _) = listener.accept().expect("a replacement session connects");
             handshake(&mut replacement, 1);
             let _request_id_is_not_answered = read_subscribe(&mut replacement);

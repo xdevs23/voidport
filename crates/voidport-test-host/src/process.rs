@@ -24,8 +24,6 @@ pub fn kill_and_reap(child: &mut Child) {
     }
 }
 
-/// A program the test started, killed if the test ends before it exits, so
-/// that no mount a test leaves behind remains busy.
 #[derive(Debug)]
 pub struct KilledOnDrop {
     pub child: Child,
@@ -35,12 +33,7 @@ pub struct KilledOnDrop {
 #[derive(Debug)]
 enum Reach {
     Program,
-    /// The program writes into the directory and starts processes of its
-    /// own. Each of them is killed and has exited before the directory is
-    /// released.
-    WithChildren {
-        _directory: TempDir,
-    },
+    WithChildren { _directory: TempDir },
 }
 
 impl KilledOnDrop {
@@ -52,8 +45,6 @@ impl KilledOnDrop {
         }
     }
 
-    /// For a program such as a server, which writes into `directory` and
-    /// starts processes of its own.
     #[must_use]
     pub fn with_children(child: Child, directory: &TempDir) -> Self {
         Self {
@@ -82,9 +73,6 @@ impl Drop for KilledOnDrop {
     }
 }
 
-/// Queries the kernel without reaping, because a reaped child may have given
-/// its pid to an unrelated process. A child that has exited has passed its
-/// children to another parent.
 fn is_running(child: &Child) -> bool {
     let exited = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     matches!(
@@ -93,8 +81,6 @@ fn is_running(child: &Child) -> bool {
     )
 }
 
-/// A process the test did not start itself. Its pid is not reused while this
-/// is open.
 #[derive(Debug)]
 pub struct Pidfd {
     pid: Pid,
@@ -107,7 +93,6 @@ impl Pidfd {
         self.pid
     }
 
-    /// Returns once the process has exited.
     pub fn kill(&self) {
         match pidfd_send_signal(&self.descriptor, Signal::KILL) {
             Ok(()) | Err(Errno::SRCH) => self.wait_for_exit(),
@@ -130,15 +115,12 @@ impl Pidfd {
     }
 }
 
-/// Readable once the process has exited.
 impl AsFd for Pidfd {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.descriptor.as_fd()
     }
 }
 
-/// The children are listed again once their pidfds are open, so a pid reused
-/// in between is not taken for a child.
 #[must_use]
 pub fn children_of(parent: Pid) -> Vec<Pidfd> {
     let opened: Vec<_> = listed_children(parent)
@@ -161,9 +143,6 @@ pub fn children_of(parent: Pid) -> Vec<Pidfd> {
         .collect()
 }
 
-/// Every thread lists the children it started in
-/// `/proc/<pid>/task/<tid>/children` (`proc_pid_task_children(5)`). A thread
-/// that ended meanwhile has passed its children on.
 fn listed_children(parent: Pid) -> Vec<Pid> {
     threads_of(parent)
         .iter()
@@ -188,7 +167,6 @@ fn listed_children(parent: Pid) -> Vec<Pid> {
         .collect()
 }
 
-/// The threads of `process`, empty for a process that is gone.
 fn threads_of(process: Pid) -> Vec<Task> {
     let listed = Process::new(process.as_raw_pid()).and_then(|found| found.tasks());
     unless_gone(listed, |error| {
@@ -208,8 +186,6 @@ fn threads_of(process: Pid) -> Vec<Task> {
     .collect()
 }
 
-/// The states of the threads of `process` that have not exited
-/// (`proc_pid_stat(5)`).
 fn live_thread_states(process: Pid) -> Vec<ProcState> {
     threads_of(process)
         .iter()
@@ -225,8 +201,6 @@ fn live_thread_states(process: Pid) -> Vec<ProcState> {
         .collect()
 }
 
-/// `None` where the process or the file read by `read` is already gone, and
-/// where `failed` has reported any other error.
 fn unless_gone<T>(read: ProcResult<T>, failed: impl FnOnce(ProcError)) -> Option<T> {
     match read {
         Ok(value) => Some(value),
@@ -238,14 +212,9 @@ fn unless_gone<T>(read: ProcResult<T>, failed: impl FnOnce(ProcError)) -> Option
     }
 }
 
-/// A process stopped by SIGSTOP in every thread, so it can neither start a
-/// process nor react to the end of one. Dropping it kills the process.
 struct Stopped(Pid);
 
 impl Stopped {
-    /// Returns once every thread of `process` has stopped, or `None` once
-    /// `process` has ended by itself, which leaves nothing to kill. No event
-    /// reports the stop of a process that is not a child of the caller.
     fn stop(process: Pid) -> rustix::io::Result<Option<Self>> {
         kill_process(process, Signal::STOP)?;
         let every_thread_stopped = until_or_ended(
@@ -279,32 +248,11 @@ impl Drop for Stopped {
     }
 }
 
-/// Every child is killed while the parent is stopped, so the parent cannot
-/// start a child after the list is read, or react to the end of a child. A
-/// child that is killed ends as a crash ends it, and the parent is killed
-/// last. Returns once every child has exited, with the error from the stop or
-/// the kill of the parent, if either fails.
-///
-/// # Errors
-///
-/// An error from a signal sent to `parent`.
-///
-/// # Panics
-///
-/// Panics when `parent` ends by itself before it has stopped.
 pub fn kill_with_children(parent: Pid) -> rustix::io::Result<()> {
     assert_reached(try_kill_with_children(parent)?);
     Ok(())
 }
 
-/// [`kill_with_children`] for a parent that may be exiting, as after a crash.
-/// Returns `false`, having signalled nothing after the `SIGSTOP`, where
-/// `parent` ends by itself before it has stopped: its children have passed to
-/// another parent then, and are not found from it any more.
-///
-/// # Errors
-///
-/// An error from a signal sent to `parent`.
 pub fn try_kill_with_children(parent: Pid) -> rustix::io::Result<bool> {
     let Some(stopped) = Stopped::stop(parent)? else {
         return Ok(false);
@@ -315,9 +263,6 @@ pub fn try_kill_with_children(parent: Pid) -> rustix::io::Result<bool> {
     stopped.kill().map(|()| true)
 }
 
-/// # Errors
-///
-/// The number of children found where it is not one.
 pub fn only_child(parent: Pid) -> Result<Pidfd, usize> {
     let children = children_of(parent);
     let found = children.len();
@@ -351,7 +296,6 @@ mod tests {
         assert!(!is_running(&child), "a reaped child");
     }
 
-    /// A shell that starts `sleep` and waits for it, with the pid of `sleep`.
     fn shell_with_one_child() -> (Child, Pid) {
         let mut parent = Command::new("sh")
             .args(["-c", "sleep infinity & echo \"$!\"; wait"])
@@ -382,8 +326,6 @@ mod tests {
         assert_eq!(exited, 1, "the child has exited");
     }
 
-    /// The parent has exited and is not reaped, so its pid still names it and
-    /// takes the `SIGSTOP`, yet no thread of it ever stops.
     #[test]
     fn a_parent_that_ended_before_it_stopped_is_reported_and_not_killed() {
         let mut parent = Command::new("true").spawn().expect("true starts");
@@ -401,8 +343,6 @@ mod tests {
 
     #[test]
     fn a_child_is_killed_before_the_end_of_the_parent_reaches_it() {
-        // The child writes the marker once the read of a pipe ends, which
-        // happens when the shell, the only writer, has ended.
         let directory = TempDir::new("process-kill-order");
         let mut parent = Command::new("sh")
             .args([

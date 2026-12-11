@@ -1,9 +1,3 @@
-//! A lost reply cannot be proven by timing: "the reply was lost" and "the
-//! request never arrived" look the same from the client. A test-harness relay
-//! forwards the request, watches the server answer it, discards that answer
-//! and kills the server, so whether a mutation was applied twice is a count of
-//! the request frames the relay carried.
-
 use voidport_test_client as support;
 
 use std::io;
@@ -36,8 +30,6 @@ struct Relay {
 struct RelayState {
     server: PathBuf,
     forwarded: Mutex<Vec<u16>>,
-    /// Armed once; the first matching reply disarms it, so a re-sent request is
-    /// answered normally.
     trap: Mutex<Option<Trap>>,
     connections: AtomicUsize,
 }
@@ -97,10 +89,6 @@ impl Relay {
 }
 
 impl RelayState {
-    /// Whichever direction ends first ends the other: each pump shuts both
-    /// sockets down as it returns. Otherwise the return of the reply pump on a
-    /// sprung trap would leave the request pump parked in `read_exact` on a
-    /// client waiting for the answer the trap ate, with no `FIN` either way.
     fn serve(self: Arc<Self>, client: TcpStream) {
         let Ok(server) = UnixStream::connect(&self.server) else {
             let _peer_may_be_gone = client.shutdown(Shutdown::Both);
@@ -179,7 +167,6 @@ fn header_of(frame: &[u8]) -> Option<&FrameHeader> {
         .map(|(header, _)| header)
 }
 
-/// Returns once either side ends or a frame is discarded.
 fn pump(mut from: impl io::Read, mut to: impl io::Write, verdict: impl Fn(&[u8]) -> Verdict) {
     while let Ok(frame) = support::read_message(&mut from) {
         let forwarded = match verdict(&frame) {
@@ -267,9 +254,6 @@ fn a_written_idempotent_request_that_lost_its_answer_is_resent_and_completes() {
         .expect("an idempotent request survives the gap")
         .value;
     assert!(attr.ino.get() != 0, "and it really was answered");
-    // At least twice: once for the discarded answer, and once more over a
-    // replacement connection. Not exactly twice: a replacement connection that
-    // dies in its turn earns another attempt.
     assert!(
         relay.forwarded(Opcode::Getattr) - before >= 2,
         "an idempotent request whose answer was discarded must be sent again"
@@ -280,10 +264,6 @@ fn a_written_idempotent_request_that_lost_its_answer_is_resent_and_completes() {
     );
 }
 
-/// `flush` is not on the idempotent list because the server handler drops the
-/// record-lock owner of the caller. Re-sending one whose answer was lost would
-/// either re-apply that on a session that never saw the lock, or after a
-/// restart surface an `EBADF` for a handle the guest never asked about.
 #[test]
 fn a_written_flush_that_lost_its_answer_fails_and_is_not_resent() {
     let mut ground = Ground::start("flush-once");
@@ -328,9 +308,6 @@ fn a_written_flush_that_lost_its_answer_fails_and_is_not_resent() {
     );
 }
 
-/// Every handle a guest can name was opened on a connection that is gone, so
-/// the release is dropped as moot: it must neither wait for a session nor
-/// fail `EIO` for a resource that no longer exists.
 #[test]
 fn a_release_with_no_connection_is_moot_at_once() {
     let mut ground = Ground::start("moot-release");
@@ -368,8 +345,6 @@ fn a_release_with_no_connection_is_moot_at_once() {
     });
 }
 
-/// It needs no relay: a request that arrives while the mount is reconnecting
-/// never reaches a socket.
 #[test]
 fn a_queued_request_is_sent_after_the_re_handshake() {
     let mut ground = Ground::start("queued");
@@ -408,9 +383,6 @@ fn a_queued_request_is_sent_after_the_re_handshake() {
     lookup
         .map(drop)
         .expect("a queued request is sent as it is once the handshake is back");
-    // A queued mutation is sent too, since it never reached a server. This one
-    // is refused on its merits (the namespace root is synthesized), which is an
-    // answer from the server and not the gap.
     assert_eq!(
         mutation,
         Some(Errno::ROFS),
@@ -418,9 +390,6 @@ fn a_queued_request_is_sent_after_the_re_handshake() {
     );
 }
 
-/// The first reply is already through the relay when its first entry is
-/// offered, so the reply the trap takes is the one to the listing's next
-/// request.
 struct Tripwire {
     arm: Option<(Arc<RelayState>, mpsc::Sender<()>)>,
     taken: usize,
@@ -442,8 +411,6 @@ impl DirectorySink for Tripwire {
         true
     }
 
-    /// A page of room for every request, as a kernel buffer far larger than
-    /// the entries would leave.
     fn remaining(&self) -> u32 {
         4096
     }
@@ -451,8 +418,6 @@ impl DirectorySink for Tripwire {
 
 #[test]
 fn a_listing_that_fails_after_a_reconnect_forgets_nothing_of_the_ended_connection() {
-    // Far more entries than one page of a listing reply holds, so the
-    // listing needs a second request.
     const ENTRIES: usize = 200;
 
     let ground = Ground::start("listing-across-reconnect");
@@ -507,8 +472,6 @@ fn a_listing_that_fails_after_a_reconnect_forgets_nothing_of_the_ended_connectio
     assert!(sink.taken > 0, "the first request's entries were taken");
     assert!(relay.connections() >= 2, "the listing crossed a reconnect");
 
-    // A reply on the replacement connection comes after every frame sent on
-    // it before its request, a `forget` included.
     runtime
         .block_on(client.getattr(origin, root, None))
         .map(drop)
@@ -535,8 +498,6 @@ fn a_forget_of_an_ended_generation_never_reaches_the_newer_connection() {
         .expect("the graft resolves")
         .value;
     runtime.block_on(client.forget_on(caller, FIRST_GENERATION, tree.node_id, 1));
-    // A reply comes after every frame sent before its request, a `forget`
-    // included.
     runtime
         .block_on(client.getattr(origin, root, None))
         .map(drop)

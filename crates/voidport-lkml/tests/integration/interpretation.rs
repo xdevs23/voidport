@@ -170,7 +170,6 @@ fn id_usability_keeps_original_values_without_minting_malformed_links() {
         assert!(index.message_ids.is_empty());
         assert!(index.relationships.is_empty());
     }
-    // Message-ID is not an email mailbox: no DNS label or local-part length cap.
     for id in [
         "parent@example.invalid".to_string(),
         "parent@under_score.!right".to_string(),

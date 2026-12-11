@@ -1,26 +1,3 @@
-//! A global allocator for test binaries that refuses the allocations a test
-//! names, so the fallible paths of the code under test meet a genuine refusal
-//! of `try_reserve` with no hook in that code.
-//!
-//! A test binary installs it in its `mod tests`:
-//!
-//! ```ignore
-//! #[global_allocator]
-//! pub(crate) static ALLOC: voidport_test_alloc::TestAlloc =
-//!     voidport_test_alloc::TestAlloc::new();
-//! ```
-//!
-//! One [`Refusal`] is in place at a time, and it refuses only on the threads
-//! enlisted in it, so the tests that run beside it allocate as before. A test
-//! whose code under test allocates on threads it cannot enlist runs alone in a
-//! child process of the test binary and refuses on every thread, where it
-//! names only allocations of at least [`LARGE`] bytes.
-//!
-//! The allocator decides by reading atomics and thread locals without a
-//! destructor, and counts a refusal in an atomic. It takes no lock, wakes no
-//! task and allocates nothing of its own, so a test waits for what a refusal
-//! does through the code under test, such as an allocation that parks.
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::fmt;
@@ -29,18 +6,10 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, PoisonError};
 
-/// The most kinds of allocation one refusal refuses at once.
 const KINDS: usize = 4;
 
-/// The least size of every allocation a refusal on every thread refuses.
-/// The runtime and the test harness allocate small blocks on their threads
-/// where they cannot handle a refusal, so a refusal on every thread names
-/// only large allocations that the code under test alone makes.
 pub const LARGE: usize = 16 * 1024;
 
-/// Hash tables put their control bytes in groups of this many bytes: 16 with
-/// SSE2 or LSX, 8 with NEON, and one word in the generic group, as the
-/// `control/group` module of hashbrown picks them (checked 2026-12-05).
 const GROUP_WIDTH: usize = if cfg!(any(
     all(
         target_feature = "sse2",
@@ -53,23 +22,16 @@ const GROUP_WIDTH: usize = if cfg!(any(
     size_of::<usize>()
 };
 
-/// Allocations that a [`Refusal`] refuses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Allocations {
     Every,
     Exactly(Layout),
-    /// Every array of elements of this layout: as aligned as one, and a whole
-    /// number of them long, as a `Vec` of them asks for.
     ArraysOf(Layout),
-    /// Every hash table of entries of this layout, as a `HashMap` or a
-    /// `HashSet` of them asks for.
     TablesOf(Layout),
-    /// Every buffer of bytes longer than this many bytes.
     BytesOver(usize),
 }
 
 impl Allocations {
-    /// The bytes of a buffer of `len` bytes, `None` past the address space.
     #[must_use]
     pub fn bytes(len: usize) -> Option<Self> {
         Layout::array::<u8>(len).ok().map(Self::Exactly)
@@ -80,8 +42,6 @@ impl Allocations {
         Self::ArraysOf(Layout::new::<T>())
     }
 
-    /// The tables of a `HashMap<K, V>` take `T = (K, V)`, of a `HashSet<T>`
-    /// take `T`.
     #[must_use]
     pub const fn tables_of<T>() -> Self {
         Self::TablesOf(Layout::new::<T>())
@@ -97,7 +57,6 @@ impl Allocations {
         }
     }
 
-    /// Whether every allocation it names takes at least [`LARGE`] bytes.
     fn are_large(self) -> bool {
         match self {
             Self::Exactly(layout) => layout.size() >= LARGE,
@@ -107,9 +66,6 @@ impl Allocations {
     }
 }
 
-/// A table that a `HashMap` or `HashSet` grows into, and the entries the map
-/// holds before: a map that holds that many grows into the table for one
-/// entry more.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TableGrowth {
     pub table: Allocations,
@@ -117,8 +73,6 @@ pub struct TableGrowth {
 }
 
 impl TableGrowth {
-    /// The growth into the smallest table of entries `T` that takes at least
-    /// `bytes`. `None` past the address space.
     #[must_use]
     pub fn first_reaching<T>(bytes: usize) -> Option<Self> {
         let entry = Layout::new::<T>();
@@ -143,8 +97,6 @@ fn is_array_of(element: Layout, asked: Layout) -> bool {
             .is_some_and(|rest| rest == 0)
 }
 
-/// A table of `buckets` entries is the entries, padded to the alignment of
-/// the control bytes, then one control byte per bucket and one group more.
 fn is_table_of(entry: Layout, asked: Layout) -> bool {
     asked.align() == table_align(entry)
         && (0..usize::BITS)
@@ -157,16 +109,12 @@ fn table_align(entry: Layout) -> usize {
     entry.align().max(GROUP_WIDTH)
 }
 
-/// The bytes of a table of `buckets` entries, `None` past the address space.
 fn table_size(entry: Layout, buckets: usize) -> Option<usize> {
     let entries = entry.size().checked_mul(buckets)?;
     let control = entries.checked_next_multiple_of(table_align(entry))?;
     control.checked_add(buckets)?.checked_add(GROUP_WIDTH)
 }
 
-/// The entries a table of `buckets` buckets holds before it grows: all but
-/// one below 8 buckets, and 7 of every 8 from there, as
-/// `bucket_mask_to_capacity` of hashbrown computes it (checked 2026-12-05).
 fn capacity_of(buckets: usize) -> usize {
     if buckets < 8 {
         buckets - 1
@@ -175,11 +123,7 @@ fn capacity_of(buckets: usize) -> usize {
     }
 }
 
-/// One kind of allocation refused, kept in atomics so that the allocator
-/// reads it without allocating.
 struct Kind {
-    /// [`KIND_EVERY`], [`KIND_EXACTLY`], [`KIND_ARRAYS`], [`KIND_TABLES`] or
-    /// [`KIND_BYTES_OVER`].
     tag: AtomicU8,
     size: AtomicUsize,
     align: AtomicUsize,
@@ -200,7 +144,6 @@ impl Kind {
         }
     }
 
-    /// Called only inside [`TestAlloc::change`].
     fn store(&self, allocations: Allocations) {
         let (tag, size, align) = match allocations {
             Allocations::Every => (KIND_EVERY, 0, 1),
@@ -228,25 +171,16 @@ impl Kind {
     }
 }
 
-/// What the allocator does besides allocating.
 const IDLE: u8 = 0;
 const REFUSING: u8 = 1;
 const RECORDING: u8 = 2;
 
 thread_local! {
-    /// The [`Scope`] the thread is enlisted in, 0 for none. Without a
-    /// destructor, so the allocator reads it at any point of the life of a
-    /// thread.
     static SCOPE: Cell<u64> = const { Cell::new(0) };
 
-    /// Whether the thread runs the allocations of [`Refusal::layout_of`].
-    /// Without a destructor, as [`SCOPE`].
     static RECORDS: Cell<bool> = const { Cell::new(false) };
 }
 
-/// A count of one generation of the refusal in place, packed with that
-/// generation into one atomic: a thread that decided under an earlier
-/// generation finds another one in it and leaves the count alone.
 struct GenerationCount(AtomicU64);
 
 impl GenerationCount {
@@ -254,18 +188,11 @@ impl GenerationCount {
         Self(AtomicU64::new(0))
     }
 
-    /// Called only inside [`TestAlloc::change`], with the generation in place
-    /// once the change ends.
     fn reset(&self, generation: u32, count: u32) {
         self.0
             .store(pack_count(generation, count), Ordering::Relaxed);
     }
 
-    /// Moves the count as it is to `generation`, in one exchange with the
-    /// steps: a step of the generation before that lands first is kept in
-    /// the count moved, and one that comes after finds another generation and
-    /// leaves the count alone. Called only inside [`TestAlloc::change`], as
-    /// [`Self::reset`].
     fn retag(&self, generation: u32) {
         let mut packed = self.0.load(Ordering::Acquire);
         while let Err(current) = self.0.compare_exchange_weak(
@@ -278,8 +205,6 @@ impl GenerationCount {
         }
     }
 
-    /// Steps the count of `generation` by `step`. False when the count is of
-    /// another generation, or `step` gives none.
     fn step(&self, generation: u32, step: fn(u32) -> Option<u32>) -> bool {
         self.0
             .try_update(Ordering::AcqRel, Ordering::Acquire, |packed| {
@@ -303,7 +228,6 @@ fn pack_count(generation: u32, count: u32) -> u64 {
     u64::from_be_bytes([g0, g1, g2, g3, c0, c1, c2, c3])
 }
 
-/// The generation and the count of a packed count.
 fn unpack_count(packed: u64) -> (u32, u32) {
     let [g0, g1, g2, g3, c0, c1, c2, c3] = packed.to_be_bytes();
     (
@@ -312,33 +236,21 @@ fn unpack_count(packed: u64) -> (u32, u32) {
     )
 }
 
-/// The refusals left to a refusal that refuses until its count of refusals
-/// is full.
 const UNLIMITED: u32 = u32::MAX;
 
-/// The allocator of the system, and the refusal in place.
 pub struct TestAlloc {
-    /// [`IDLE`], [`REFUSING`] or [`RECORDING`]. While idle, an allocation
-    /// reads only this and `generation`.
     mode: AtomicU8,
-    /// Odd while the refusal in place changes what it refuses, and two more
-    /// after each change: a decision that read a change half made sees the
-    /// generation move and lets its allocation through.
     generation: AtomicU32,
-    /// The scope of the refusal in place, 0 for none.
     scope: AtomicU64,
     scopes: AtomicU64,
     every_thread: AtomicBool,
     kinds: [Kind; KINDS],
     kind_count: AtomicUsize,
     let_through: GenerationCount,
-    /// The refusals left before the refusal lets everything through.
     left: GenerationCount,
     refused: GenerationCount,
-    /// The first allocation of a recording, 0 in `recorded_align` for none.
     recorded_size: AtomicUsize,
     recorded_align: AtomicUsize,
-    /// Whether a refusal is in place: the next one waits until it ends.
     taken: Mutex<bool>,
     freed: Condvar,
 }
@@ -370,12 +282,6 @@ impl TestAlloc {
         }
     }
 
-    /// A refusal that refuses nothing until [`Refusal::refuse`], with the
-    /// calling thread enlisted. Waits until the refusal in place ends.
-    ///
-    /// # Panics
-    ///
-    /// When this allocator is not the global allocator of the process.
     #[must_use]
     pub fn refusal(&'static self) -> Refusal {
         let taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
@@ -397,11 +303,6 @@ impl TestAlloc {
         refusal
     }
 
-    /// Changes what the refusal in place refuses through `write`, which
-    /// stores into the atomics the allocator reads with relaxed loads, and is
-    /// given the generation in place once the change ends for the counts it
-    /// resets. Only the holder of the refusal calls it, so changes never
-    /// overlap.
     fn change(&self, write: impl FnOnce(u32)) {
         let generation = self.generation.load(Ordering::Relaxed);
         self.generation
@@ -416,7 +317,6 @@ impl TestAlloc {
         SCOPE.with(Cell::get) == self.scope.load(Ordering::Acquire)
     }
 
-    /// Whether the allocation of `asked` on the calling thread is refused.
     fn refuses(&self, asked: Layout) -> bool {
         let generation = self.generation.load(Ordering::Acquire);
         match self.mode.load(Ordering::Acquire) {
@@ -445,10 +345,6 @@ impl TestAlloc {
                 .any(|kind| kind.includes(asked))
     }
 
-    /// Lets the allocation through while some are still to be let through,
-    /// and otherwise counts it as refused while refusals are left. Every
-    /// count steps only while it is of `generation`, the one the decision
-    /// read: a count of a later refusal lets the allocation through.
     fn counts_refusal(&self, generation: u32) -> bool {
         !self
             .let_through
@@ -517,8 +413,6 @@ unsafe impl GlobalAlloc for TestAlloc {
     }
 }
 
-/// The threads a [`Refusal`] refuses on. It can be copied into the threads
-/// a test starts, also through the start hook of a runtime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Scope(u64);
 
@@ -527,19 +421,11 @@ impl Scope {
         SCOPE.with(|scope| scope.set(self.0));
     }
 
-    /// Takes the calling thread out of the scope it is enlisted in, for a
-    /// test whose refused allocations are all made on threads it started.
     pub fn leave_current_thread() {
         SCOPE.with(|scope| scope.set(0));
     }
 }
 
-/// Refuses the allocations it is told on the threads of its [`Scope`], until
-/// it is lifted or dropped. Every allocation it does not refuse goes to the
-/// allocator of the system.
-///
-/// A test lifts it before every assertion: the message of a failed one
-/// allocates, and a refusal of that allocation aborts the test binary.
 pub struct Refusal {
     alloc: &'static TestAlloc,
     scope: Scope,
@@ -561,33 +447,14 @@ impl Refusal {
         self.scope
     }
 
-    /// Refuses every allocation of `refused` from now on, and counts the
-    /// refusals from zero.
-    ///
-    /// # Panics
-    ///
-    /// When `refused` names more kinds than a refusal holds, or, on every
-    /// thread, an allocation of fewer than [`LARGE`] bytes.
     pub fn refuse(&self, refused: &[Allocations]) {
         self.arm(0, UNLIMITED, refused);
     }
 
-    /// As [`Self::refuse`], but lets the first `passed` allocations of
-    /// `refused` through.
-    ///
-    /// # Panics
-    ///
-    /// As [`Self::refuse`].
     pub fn refuse_after(&self, passed: u32, refused: &[Allocations]) {
         self.arm(passed, UNLIMITED, refused);
     }
 
-    /// As [`Self::refuse`], but lets every allocation through once `times`
-    /// were refused.
-    ///
-    /// # Panics
-    ///
-    /// As [`Self::refuse`].
     pub fn refuse_times(&self, times: u32, refused: &[Allocations]) {
         self.arm(0, times, refused);
     }
@@ -613,16 +480,6 @@ impl Refusal {
         alloc.mode.store(REFUSING, Ordering::Release);
     }
 
-    /// Refuses on every thread of the process, not only on the enlisted
-    /// ones, for allocations of threads that a test cannot enlist. Every
-    /// thread includes those of the runtime and of the test harness, so the
-    /// allocations refused are ones of at least [`LARGE`] bytes that only the
-    /// code under test makes.
-    ///
-    /// # Panics
-    ///
-    /// When it is called after [`Self::refuse`]. The refusal is lifted
-    /// before, so the message of the panic allocates.
     pub fn refuse_on_every_thread(&self) {
         let alloc = self.alloc;
         let before = alloc.mode.swap(IDLE, Ordering::AcqRel);
@@ -633,10 +490,6 @@ impl Refusal {
         alloc.change(|_| alloc.every_thread.store(true, Ordering::Relaxed));
     }
 
-    /// Refuses nothing until the next [`Self::refuse`], on any thread once it
-    /// returns, and keeps the count of the refusals before it. A decision
-    /// already under way counts against the generation it read, which the
-    /// change moves every count away from.
     pub fn lift(&self) {
         let alloc = self.alloc;
         alloc.mode.store(IDLE, Ordering::Release);
@@ -647,17 +500,11 @@ impl Refusal {
         });
     }
 
-    /// The allocations refused since the last [`Self::refuse`].
     #[must_use]
     pub fn refused(&self) -> u32 {
         self.alloc.refused.count()
     }
 
-    /// The layout of the first allocation that `allocate` makes on the
-    /// calling thread, which refuses nothing meanwhile: `None` when it makes
-    /// none. The allocations of other threads meanwhile are not recorded.
-    /// The result of `allocate` is kept until the layout is read, so the
-    /// compiler cannot leave its allocation out.
     #[must_use]
     pub fn layout_of<R>(&self, allocate: impl FnOnce() -> R) -> Option<Layout> {
         let recording = Recording::start(self.alloc);
@@ -668,8 +515,6 @@ impl Refusal {
         recorded
     }
 
-    /// The allocation an empty `Vec<T>` makes for its first element, sized
-    /// as `Vec` sizes its growth. `None` for elements of no size.
     #[must_use]
     pub fn first_growth_of_vec<T>(&self) -> Option<Allocations> {
         self.layout_of(|| {
@@ -680,9 +525,6 @@ impl Refusal {
     }
 }
 
-/// A recording of the first allocation of the calling thread, which refuses
-/// nothing while it lasts. Its end puts back what the allocator did before,
-/// also when the recorded code panics, so the thread records nothing after.
 struct Recording {
     alloc: &'static TestAlloc,
     before: u8,
@@ -697,7 +539,6 @@ impl Recording {
         Self { alloc, before }
     }
 
-    /// The layout of the first allocation recorded, `None` for none.
     fn first(&self) -> Option<Layout> {
         Layout::from_size_align(
             self.alloc.recorded_size.load(Ordering::Acquire),

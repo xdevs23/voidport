@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! The locks are acquired in this order: the inode lock, the invalidate lock
-//! of the mapping, the send lock of the connection, a folio lock. A write
-//! acquires no folio lock while it waits for the send lock. A task that holds
-//! a folio lock of a file must hold the invalidate lock of that file before it
-//! waits for the send lock, as a page cache fill holds it shared.
-
 use core::ops::Range;
 
 use kernel::bindings;
@@ -46,9 +40,6 @@ pub(crate) unsafe extern "C" fn write_iter(
     }
 }
 
-/// Sends a write of `length` bytes with `send`, which sends the bytes from
-/// the offset it is called with on and returns the reply, until
-/// `write::next` ends the write, and returns how many bytes the server wrote.
 pub(crate) fn send_until_written(
     length: u64,
     mut send: impl FnMut(u64) -> Result<u32>,
@@ -64,11 +55,6 @@ pub(crate) fn send_until_written(
     }
 }
 
-/// A write with `O_DIRECT` through a handle that does not append takes the
-/// lock shared, and takes it again exclusively when the checks show that it
-/// extends past the end of the file, since only that lock lets it change the
-/// size.
-///
 /// # Safety
 ///
 /// `iocb` is a live request on a voidport file, and `from` is its source.
@@ -102,7 +88,6 @@ unsafe fn write(iocb: *mut bindings::kiocb, from: *mut bindings::iov_iter) -> Re
         }
         // SAFETY: the request and the inode are live.
         let (position, size) = unsafe { ((*iocb).ki_pos, Inode::from_raw(inode).size()) };
-        // The checks limit the end to the largest size of a file.
         if matches!(hold, Hold::Shared) && position + length as bindings::loff_t > size {
             hold = Hold::Exclusive;
             continue;
@@ -138,9 +123,6 @@ unsafe fn write_locked(
         node_id,
         handle: handle.id(),
     };
-    // A writer without the file-mode privilege has the server clear the
-    // setuid and setgid bits. The presented mode cannot show whether the file
-    // has them: a mount may mask them.
     // SAFETY: a check of the credentials of the current task.
     let privileged = if unsafe { bindings::capable(bindings::CAP_FSETID as c_int) } {
         Privileged::Keep
@@ -148,10 +130,6 @@ unsafe fn write_locked(
         Privileged::Strip
     };
     let write_at = |offset: u64, source: Buffer| {
-        // The server appends every write through an appending handle at its
-        // own end of the file, whatever the position of the write, and the
-        // cache past the presented end is dropped for it, also for a write
-        // that bypasses the page cache.
         let placement = if handle.appends() {
             Placement::End
         } else if bypasses_cache {
@@ -186,14 +164,6 @@ unsafe fn write_locked(
     isize::try_from(written).map_err(|_| EOVERFLOW)
 }
 
-/// Writes the `length` bytes of `from`, whose pages the extraction cannot
-/// take, such as a mapping of device memory, from `offset` on, through
-/// buffers of at most one page, the block size of the mount, one part of the
-/// length at a time. `write_at` makes the write of a buffer to the offset it is called
-/// with. Each part is copied before the invalidate lock is taken, so a fault
-/// on the source never waits under it. Returns the bytes written. A fault or
-/// an error after some bytes ends the write with those bytes.
-///
 /// # Safety
 ///
 /// As [`write_locked`], and `offset` is the position of the request.
@@ -233,10 +203,6 @@ unsafe fn write_bounced<'a>(
     Ok(total)
 }
 
-/// Sends `write` from the position of `iocb`, moves the position past the
-/// bytes the server wrote, gives the bytes it did not write back to `from`,
-/// and returns how many it wrote.
-///
 /// # Safety
 ///
 /// As [`write_locked`], and the source of `write` holds the bytes that `from`
@@ -265,7 +231,6 @@ unsafe fn write_part(
         // direct write.
         unsafe { write.perform(inode) }
     })();
-    // A write sends at most the bytes of its source.
     let written = outcome.as_ref().map_or(0, |&written| written as usize);
     // SAFETY: the request and its source are live. The source still contains
     // the bytes the write did not send.
@@ -279,11 +244,8 @@ unsafe fn write_part(
 struct Write<'a> {
     session: &'a Session,
     gate: &'a FillGate,
-    /// The count of the recalls and lapses of the mount before the write was
-    /// sent.
     epoch: u64,
     through: Through,
-    /// The position of the write, which the server ignores for an append.
     offset: u64,
     placement: Placement,
     direct: bool,
@@ -292,9 +254,6 @@ struct Write<'a> {
 }
 
 impl Write<'_> {
-    /// Sends the bytes until `write::next` ends the write, applies what the
-    /// write changed to the cache of `inode`, and returns the bytes written.
-    ///
     /// # Safety
     ///
     /// `inode` is the live inode of the write, and the caller holds its
@@ -303,8 +262,6 @@ impl Write<'_> {
         // SAFETY: the promises of the caller hold.
         let (mapping, size) = unsafe { ((*inode).i_mapping, Inode::from_raw(inode).size()) };
         let size = u64::try_from(size).map_err(|_| EOVERFLOW)?;
-        // A direct write sent the stores of its range before it acquired the
-        // invalidate lock shared, under which stores go on.
         if !self.direct {
             // SAFETY: as above, and the invalidate lock is held exclusively.
             unsafe { self.write_back_stores(mapping, size) }?;
@@ -351,19 +308,12 @@ impl Write<'_> {
         outcome
     }
 
-    /// Sends the stores through shared mappings into the pages of the write
-    /// before it, so the write changes those bytes last and the pages it
-    /// drops contain no store. No store marks a folio dirty while the caller
-    /// holds the invalidate lock.
-    ///
     /// # Safety
     ///
     /// `mapping` is the live mapping of the file of the write, presented as
     /// `size` bytes long, and the caller holds its invalidate lock
     /// exclusively.
     unsafe fn write_back_stores(&self, mapping: *mut bindings::address_space, size: u64) -> Result {
-        // The pages an append drops start at the end of the file. The checks
-        // of a write limit its end to the largest size of a file.
         let (start, end) = match self.placement {
             Placement::End => (size, bindings::loff_t::MAX),
             _ => (
@@ -372,32 +322,17 @@ impl Write<'_> {
             ),
         };
         let start = bindings::loff_t::try_from(start).map_err(|_| EFBIG)?;
-        // A writeback that fails leaves its error on the mapping, for fsync
-        // and close.
         // SAFETY: the promises of the caller hold.
         unsafe {
             bindings::filemap_fdatawrite_range(mapping, start, end);
             bindings::filemap_fdatawait_range_keep_errors(mapping, start, end);
         }
-        // A fatal signal ends a writeback with its folios still dirty, and
-        // the write with it.
         if fatal_signal_pending() {
             return Err(ERESTARTSYS);
         }
         Ok(())
     }
 
-    /// Copies the `written` bytes the server wrote from `offset` on into the
-    /// page cache folios of the range that are uptodate, or that the bytes
-    /// cover whole. A folio is created only for a page the bytes cover whole:
-    /// a new folio of a part of a page is read whole before it shows
-    /// anything.
-    ///
-    /// Returns `false` once a recall or a lapse since the write was sent, or
-    /// in progress, may have let the host change the range after the server
-    /// wrote it. The folios of the range then show bytes the server may no
-    /// longer have, and the caller drops them.
-    ///
     /// # Safety
     ///
     /// `mapping` is the live mapping of the file of the write, and the caller
@@ -414,7 +349,6 @@ impl Write<'_> {
             let position = offset + at;
             let left = written - at;
             let whole_page = position.is_multiple_of(page) && left >= page;
-            // A page without a folio caches nothing that the write changed.
             // SAFETY: the promises of the caller hold.
             let Ok(folio) = (unsafe { Folio::locked(mapping, position, whole_page) }) else {
                 at += (page - position % page).min(left);
@@ -427,7 +361,6 @@ impl Write<'_> {
                 at += step;
                 continue;
             }
-            // The folio is locked in the mapping for the checks.
             if !self.gate.may_fill_since(self.through.node_id, self.epoch) {
                 return false;
             }
@@ -454,10 +387,6 @@ impl Write<'_> {
     }
 }
 
-/// Drops the cached range that a write leaves wrong, unmaps any active
-/// uncached mappings of the written pages, and presents the size it leaves
-/// when that differs from `size`, the size presented before.
-///
 /// # Safety
 ///
 /// `inode` is a live, initialised voidport inode, and the caller holds its
@@ -478,27 +407,12 @@ unsafe fn apply(
         .then(|| whole_pages(written_range))
         .flatten();
     if uncached_pages.is_some() {
-        // Advance the generation before unmapping so any concurrent uncached
-        // fault that read before the write detects the invalidation before
-        // installing its page.
         // SAFETY: `inode` is live and initialised, and the caller holds its
         // invalidate lock.
         unsafe { bump_uncached_generation(inode) };
     }
     let dropped_via_truncate = if let Some((start, end)) = whole_pages(change.drop) {
         if direct {
-            // A direct write holds the invalidate lock shared, so pages of
-            // the range may be filled and stored to while it is sent. The
-            // invalidation sends a page that a store dirtied meanwhile
-            // through `launder_folio`, after the write, before it drops the
-            // page. When a fatal signal ends that writeback, the page remains
-            // dirty for a later one, which is no failure of the write. Any
-            // other failure leaves a page that may show the bytes from before
-            // the write, such as a page that a program holds with
-            // `pin_user_pages`: the error goes to the mapping, as the generic
-            // direct I/O path records it, and the next reply with attributes
-            // drops the cache of the file.
-            //
             // SAFETY: the promises of the caller hold, and the indices are
             // those of the first and the last page, the last one past every
             // page for a range to the end of the file.
@@ -527,7 +441,6 @@ unsafe fn apply(
             mapping.unmap_pages(start, end);
         }
     }
-    // The checks of a write limit its end to the largest size of a file.
     if change.size != size {
         if let Ok(size) = bindings::loff_t::try_from(change.size) {
             presented_inode.set_size(size);
@@ -535,11 +448,6 @@ unsafe fn apply(
     }
 }
 
-/// The first and the last byte of the whole pages that cover `range`, the end
-/// being -1 for a range to the end of the file, or `None` when it is empty.
-///
-/// The folios of a voidport mapping are single pages, and the cache drops a
-/// part of a page by filling it with zeros where the file has bytes.
 fn whole_pages(range: Range<u64>) -> Option<(bindings::loff_t, bindings::loff_t)> {
     if range.is_empty() {
         return None;

@@ -1,6 +1,3 @@
-//! `build.rs` compiles this file alone to render the manual page, so it cannot
-//! use the library.
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 

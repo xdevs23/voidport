@@ -1,6 +1,3 @@
-//! The frames are hand-assembled because they must be malformed: the protocol
-//! encoder refuses to produce a frame its own parser would reject.
-
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener};
 use std::pin::pin;
@@ -33,8 +30,6 @@ impl Fault {
         let mut bytes = Vec::new();
         match self {
             Self::WrongOpcode => {
-                // Any opcode but the one asked for, with an error status so
-                // nothing follows it.
                 let header = FrameHeader::new(opcode.wrapping_add(1), FLAG_RESPONSE, request_id);
                 bytes.extend_from_slice(header.as_bytes());
                 bytes.extend_from_slice(ResponseHead::new(-2).as_bytes());
@@ -42,8 +37,6 @@ impl Fault {
             Self::InvalidStatus => {
                 let header = FrameHeader::new(opcode, FLAG_RESPONSE, request_id);
                 bytes.extend_from_slice(header.as_bytes());
-                // Positive: no conforming peer can produce it, and it is not an
-                // errno the caller could be handed.
                 bytes.extend_from_slice(ResponseHead::new(7).as_bytes());
             }
         }
@@ -51,9 +44,6 @@ impl Fault {
     }
 }
 
-/// It waits for the request before answering, so the fault arrives while it is
-/// outstanding. The joined peer reports every byte up to stream closure after
-/// the fault, which must be none.
 fn fault_server(fault: Fault) -> (SocketAddr, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
     let address = listener.local_addr().expect("a bound address");
@@ -65,8 +55,6 @@ fn fault_server(fault: Fault) -> (SocketAddr, JoinHandle<usize>) {
         let bytes = fault.frame(header.opcode.get(), header.request_id.get());
         stream.write_all(&bytes).expect("the client is listening");
 
-        // EOF fences the complete send stream. Silence for any duration
-        // cannot establish that the connection has stopped transmitting.
         stream
             .read_to_end(&mut Vec::new())
             .expect("the poisoned connection closes")
@@ -75,10 +63,6 @@ fn fault_server(fault: Fault) -> (SocketAddr, JoinHandle<usize>) {
     (address, peer)
 }
 
-/// Its first connection ends half way through the frame that answers the
-/// first request, and the next session gets that request again and answers it
-/// with `ENOENT`. The joined peer reports every byte the client sent on the
-/// first connection after the cut, which must be none.
 fn cutting_server() -> (SocketAddr, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
     let address = listener.local_addr().expect("a bound address");
@@ -116,7 +100,6 @@ fn cutting_server() -> (SocketAddr, JoinHandle<usize>) {
     (address, peer)
 }
 
-/// Answers the hello on `stream`, which the client opened.
 fn greet(stream: &mut std::net::TcpStream) {
     let hello = read_frame(stream).expect("a hello");
     let request_id = Frame::parse(&hello, &LIMITS)
@@ -171,8 +154,6 @@ fn assert_poisons(fault: Fault) {
             .await
             .expect("the handshake succeeds");
 
-        // The request outstanding when the fault arrives. The connection was
-        // the session's only one, so its loss is the session's.
         let lookup = client
             .lookup(Origin::default(), ROOT_NODE_ID, b"anything")
             .await;
@@ -209,8 +190,6 @@ fn a_response_with_an_impossible_status_poisons_the_connection() {
     assert_poisons(Fault::InvalidStatus);
 }
 
-/// A connection that ends inside a frame ended as a stopped server ends it,
-/// so the request is sent again in the next session.
 #[test]
 fn a_reply_cut_off_half_way_is_answered_by_the_next_session() {
     let (address, observed) = cutting_server();
@@ -255,8 +234,6 @@ fn hello_reply(root_node_id: u64) -> HelloReply {
     }
 }
 
-/// `answered_id` is the request id it echoes, which a conforming server takes
-/// from the `Hello` it just read.
 fn announcing_server(reply: HelloReply, answered_id: Option<u64>) -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
     let address = listener.local_addr().expect("a bound address");
@@ -277,7 +254,6 @@ fn announcing_server(reply: HelloReply, answered_id: Option<u64>) -> (SocketAddr
         .expect("encodable")
         .to_vec();
         stream.write_all(&bytes).expect("the hello reply is sent");
-        // Keep the peer alive until the client closes after its own refusal.
         let after = stream
             .read_to_end(&mut Vec::new())
             .expect("the refused connection closes");

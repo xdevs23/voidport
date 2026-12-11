@@ -23,8 +23,6 @@ const CROSSED: u64 = FIRST_FILE + 6;
 const FORKED: u64 = FIRST_FILE + 7;
 const THREADED: u64 = FIRST_FILE + 8;
 const SIZE: u64 = 10_000;
-/// The files that the peer opens without a lease and that end inside a page
-/// or are empty, each with its size.
 const UNEVEN: [(&str, u64); 3] = [("uneven-23", 23), ("uneven-4097", 4097), ("empty", 0)];
 
 fn read(name: &str) -> Result<Vec<u8>> {
@@ -39,12 +37,6 @@ fn file_of_size((name, size): (&str, u64), held: impl FnOnce(Held) -> Held) -> H
     held(Held::new(name, libc::S_IFREG | 0o644, pattern(0, 0..size)))
 }
 
-/// A mount caches the pages of a file while the peer leases the file to it,
-/// drops them when the peer recalls the lease or stops granting a window, and
-/// reads a file opened without a lease by the peer every time, also to lock
-/// a private mapping of it in memory, and to map it shared through a
-/// read-only descriptor. A page a fault read with the lock of its mapping
-/// released goes only to the retry of that fault.
 pub(crate) fn run() -> Result {
     load_module()?;
     let mut files = vec![
@@ -84,8 +76,6 @@ pub(crate) fn run() -> Result {
 fn recall_drops_cached_pages(peer: &Peer) -> Result {
     assert_eq!(read("leased")?, pattern(0, 0..SIZE));
     assert!(!reads_of(LEASED, &peer.take()).is_empty());
-    // The peer changes the bytes without a recall, so only the cached pages
-    // can show the old ones.
     peer.replace_content(LEASED, pattern(1, 0..SIZE))?;
     assert_eq!(read("leased")?, pattern(0, 0..SIZE));
     assert!(reads_of(LEASED, &peer.take()).is_empty());
@@ -110,8 +100,6 @@ fn uncached_file_is_read_from_the_peer(peer: &Peer) -> Result {
     let private = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_PRIVATE)?;
     assert_eq!(private.bytes(), pattern(0, 0..SIZE));
     drop(private);
-    // The population of the range runs each retry of a fault as a first
-    // fault, which finds the page that the fault before it read.
     let locked = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_PRIVATE)?;
     peer.take();
     locked.lock()?;
@@ -128,8 +116,6 @@ fn uncached_file_is_read_from_the_peer(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// The sorted offsets of the reads of the file `uncached` that the peer
-/// received since the last [`Peer::take`].
 fn uncached_read_offsets(peer: &Peer) -> Vec<u64> {
     let mut offsets: Vec<u64> = reads_of(UNCACHED, &peer.take())
         .iter()
@@ -139,8 +125,6 @@ fn uncached_read_offsets(peer: &Peer) -> Vec<u64> {
     offsets
 }
 
-/// Locks every mapping of this process in memory, as `mlockall` with
-/// `MCL_CURRENT` does, until the value is dropped.
 struct ProcessMemoryLock;
 
 impl ProcessMemoryLock {
@@ -162,15 +146,6 @@ impl Drop for ProcessMemoryLock {
     }
 }
 
-/// A shared mapping, through a read-only descriptor, of a file opened without
-/// a lease reads each page from the peer as the page faults, with zeros past
-/// the end of the file. A fault in a mapping of an empty file fails, and
-/// `mprotect` cannot make the mapping writable. A shared mapping through a
-/// descriptor opened for writing fails with `ENODEV`, with or without
-/// `PROT_WRITE`. `mlock` reads each page of the mapping once. A forked child
-/// faults the pages again, since a fork does not copy the page tables of a
-/// shared file mapping, and reads the same bytes. So does the mapping after
-/// `mremap` moves it.
 fn shared_mapping_of_an_uncached_file_reads_the_peer(peer: &Peer) -> Result {
     let page = usize::try_from(page()?)?;
     for (name, size) in UNEVEN.into_iter().chain([("uncached", SIZE)]) {
@@ -210,8 +185,6 @@ fn shared_mapping_of_an_uncached_file_reads_the_peer(peer: &Peer) -> Result {
     assert_eq!(uncached_read_offsets(peer), page_offsets()?);
     let expected = pattern(0, 0..SIZE);
     let supervision = Supervision::new();
-    // The child does not allocate, since another thread may have locked the
-    // allocator at the fork.
     let child = fork_child(|| {
         let same = (0..len).all(|offset| mapping.byte(offset) == expected[offset]);
         libc::c_int::from(!same)
@@ -225,15 +198,11 @@ fn shared_mapping_of_an_uncached_file_reads_the_peer(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// The offset of each page of a file of `SIZE` bytes.
 fn page_offsets() -> Result<Vec<u64>> {
     let page = page()?;
     Ok((0..SIZE.div_ceil(page)).map(|index| index * page).collect())
 }
 
-/// A child that a fork made is killed while its fault of a private mapping
-/// of an unleased file waits for the peer. The failure of that fault belongs
-/// to the child, so the parent's own fault of the page reads it.
 fn killed_fork_leaves_its_parent_no_failure(peer: &Peer) -> Result {
     let file = File::open(path("forked"))?;
     let mapping = Mapping::new(&file, SIZE as usize, libc::PROT_READ, libc::MAP_PRIVATE)?;
@@ -250,11 +219,6 @@ fn killed_fork_leaves_its_parent_no_failure(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// Two threads fault one page of a private mapping of an unleased file, and
-/// the second one's read is answered only after the first one mapped the
-/// page, so the retry of the second finds the page mapped and leaves its read
-/// untaken. After the page is discarded and the peer changed the file, the
-/// next fault reads the new bytes instead of that old read.
 fn page_of_another_thread_is_not_mapped_after_a_discard(peer: &Peer) -> Result {
     let file = File::open(path("threaded"))?;
     let mapping = Mapping::new(&file, SIZE as usize, libc::PROT_READ, libc::MAP_PRIVATE)?;
@@ -278,12 +242,7 @@ fn page_of_another_thread_is_not_mapped_after_a_discard(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// The subscription ends with its connection, and the mount subscribes again
-/// on another connection of the session to receive the recalls sent after.
 fn subscription_is_made_again(peer: &Peer) -> Result {
-    // A session ends with its last connection. A read whose reply the peer
-    // withholds keeps one connection busy, so the lookup that sends the reply
-    // opens a second one if the mount has none.
     peer.take();
     peer.withhold(&[Opcode::Read]);
     let reader = std::thread::spawn(|| read("uncached"));
@@ -301,9 +260,6 @@ fn subscription_is_made_again(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// A recall that arrives while a read fills a page waits for the fill and
-/// drops the page it filled, and the read caches no page with bytes from
-/// before the writer that the reply to the recall lets go ahead.
 fn recall_waits_for_a_read_in_flight(peer: &Peer) -> Result {
     let (old, new) = (pattern(0, 0..SIZE), pattern(1, 0..SIZE));
     peer.withhold(&[Opcode::Read]);
@@ -312,8 +268,6 @@ fn recall_waits_for_a_read_in_flight(peer: &Peer) -> Result {
     peer.recall_for_writer(RACED, 9, new.clone())?;
     peer.send_withheld();
     let bytes = reader.join().map_err(|_| "the reader panicked")??;
-    // The pages that the read fills once the reply is answered show the bytes
-    // of the writer.
     let overtaken_at = (bytes.iter().zip(&old))
         .take_while(|(byte, old_byte)| byte == old_byte)
         .count();
@@ -327,8 +281,6 @@ fn recall_waits_for_a_read_in_flight(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// The pages cached through a handle leased for its lifetime show the file
-/// only until the handle closes, so the next open drops them.
 fn open_for_the_handle_drops_cached_pages(peer: &Peer) -> Result {
     assert_eq!(read("until-close")?, pattern(0, 0..SIZE));
     assert!(!reads_of(UNTIL_CLOSE, &peer.take()).is_empty());
@@ -338,8 +290,6 @@ fn open_for_the_handle_drops_cached_pages(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// A write whose reply arrives after a recall of its file does not cache the
-/// bytes it wrote, which the host may have overwritten since.
 fn write_in_flight_across_a_recall_caches_nothing(peer: &Peer) -> Result {
     let file = Arc::new(OpenOptions::new().write(true).open(path("written"))?);
     peer.withhold(&[Opcode::Write]);
@@ -370,13 +320,9 @@ fn permissions(name: &str) -> Result<u32> {
     Ok(std::fs::metadata(path(name))?.permissions().mode() & 0o7777)
 }
 
-/// The mount shows a granted file from what it caches, and queries the peer
-/// again once the peer recalled its attributes and its name.
 fn recall_drops_kept_attributes_and_names(peer: &Peer) -> Result {
     assert_eq!(permissions("granted")?, 0o644);
     let asked = peer.asked_about(GRANTED);
-    // The peer changes the mode without a recall, so only the kept attributes
-    // can show the old one.
     peer.set_permissions(GRANTED, 0o600)?;
     assert_eq!(permissions("granted")?, 0o644);
     assert_eq!(peer.asked_about(GRANTED), asked);
@@ -391,13 +337,8 @@ fn recall_drops_kept_attributes_and_names(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// A getattr whose reply arrives after a recall of the attributes it shows
-/// caches nothing, since the peer may have changed them before the recall.
 fn getattr_in_flight_across_a_recall_caches_nothing(peer: &Peer) -> Result {
     permissions("crossed")?;
-    // The permission check of a path walk asks for the attributes of the
-    // root, whose reply the peer would withhold as well, so the getattr in
-    // flight comes from an fstat, which walks no path.
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH)
@@ -407,8 +348,6 @@ fn getattr_in_flight_across_a_recall_caches_nothing(peer: &Peer) -> Result {
     let asked = peer.asked_about(CROSSED);
     let stat = std::thread::spawn(move || file.metadata());
     loop {
-        // Read before the count: the peer counts a getattr before it
-        // withholds the reply.
         let withholding = peer.withholds_a_reply();
         if peer.asked_about(CROSSED) != asked {
             break;
@@ -434,22 +373,17 @@ fn recall_attributes(peer: &Peer, node: u64, recall: u64) -> Result {
     peer.wait_for(&Received::Recalled { node, recall })
 }
 
-/// Once the peer stops granting a window, the mount drops every cached page,
-/// and the next read of a file reaches the peer.
 fn lapse_drops_cached_pages() -> Result {
     let peer = Peer::with_window(vec![file("leased", |held| held)], SHORT_WINDOW_NS);
     let session = mount(&peer, "")?;
     assert_eq!(read("leased")?, pattern(0, 0..SIZE));
     peer.replace_content(LEASED, pattern(1, 0..SIZE))?;
     peer.withdraw_window()?;
-    // A read before the lapse drops the pages shows the bytes cached before.
     while read("leased")? != pattern(1, 0..SIZE) {}
     assert!(!reads_of(LEASED, &peer.take()).is_empty());
     unmount(session)
 }
 
-/// The leases of a session end with it, so the mount drops the pages cached
-/// in a session once it ends, before a later session answers a renewal.
 fn session_end_drops_cached_pages() -> Result {
     let peer = Peer::restarting(vec![file("leased", |held| held)], WINDOW_NS);
     let session = mount(&peer, "")?;

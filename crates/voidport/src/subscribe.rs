@@ -1,30 +1,3 @@
-//! ```no_run
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! use voidport::client::{Client, Memory};
-//! use voidport::subscribe::{ShareEvent, Subscription};
-//! use voidport::url::MountUrl;
-//!
-//! let url = MountUrl::parse("voidport://127.0.0.1:9000/@project")?;
-//! let client = Client::mount(
-//!     &url.endpoint,
-//!     url.namespace.as_str(),
-//!     &url.subpath,
-//!     Memory::host(),
-//! )
-//! .await?;
-//! let mut shares = Subscription::open(client).await?;
-//! while let Some(event) = shares.next().await {
-//!     match event {
-//!         ShareEvent::Snapshot { entries } => { /* reconcile the whole set */ }
-//!         ShareEvent::Added(entry) => { /* mount it */ }
-//!         ShareEvent::Removed { path } => { /* unmount it */ }
-//!         _ => {}
-//!     }
-//! }
-//! # Ok(())
-//! # }
-//! ```
-
 use std::fmt;
 use std::sync::Arc;
 
@@ -61,8 +34,6 @@ impl ShareMode {
         }
     }
 
-    /// The mode a wire value names; anything unknown reads as read-only, which
-    /// is the safe direction for a consumer that will act on it.
     fn of(raw: u16) -> Self {
         match raw {
             SHARE_MODE_RW => Self::Rw,
@@ -71,9 +42,6 @@ impl ShareMode {
     }
 }
 
-/// [`ShareKind::Unknown`] is not a failure: the server reports a kind only where
-/// it already knows one without host I/O, and a consumer treats unknown as
-/// try-and-see.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShareKind {
     Unknown,
@@ -109,8 +77,6 @@ pub struct ShareEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndReason {
-    /// The mount keeps serving the tombstone of the deleted namespace, which can
-    /// never change again, so nothing is left to report.
     NamespaceRemoved,
     MountClosed,
     Other,
@@ -129,24 +95,15 @@ impl EndReason {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShareEvent {
-    Snapshot {
-        entries: Vec<ShareEntry>,
-    },
+    Snapshot { entries: Vec<ShareEntry> },
     Added(ShareEntry),
     Changed(ShareEntry),
-    Removed {
-        path: Vec<u8>,
-    },
+    Removed { path: Vec<u8> },
     Lapsed,
-    /// The server session was lost. Requests and re-subscription wait for the
-    /// same URL and namespace.
     Stalled,
-    /// The connection broke away. Nothing arrives until `Resumed`.
     Disconnected,
     Resumed,
-    Ended {
-        reason: EndReason,
-    },
+    Ended { reason: EndReason },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,7 +113,6 @@ pub struct Recall {
     pub covers: Grants,
 }
 
-/// `name` in the directory `parent` is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RemovedName<'a> {
     pub parent: u64,
@@ -172,7 +128,6 @@ impl<'a> RemovedName<'a> {
     }
 }
 
-/// A vector, as the share events carry their bytes.
 fn copied(attempt: &Attempt<'_>, bytes: &[u8]) -> Result<Vec<u8>, Refused> {
     let mut copy = Vec::new();
     attempt.reserve(&mut copy, bytes.len())?;
@@ -180,19 +135,9 @@ fn copied(attempt: &Attempt<'_>, bytes: &[u8]) -> Result<Vec<u8>, Refused> {
     Ok(copy)
 }
 
-/// Where a subscription hands each notice of what the kernel of the mount is
-/// to drop, the moment it is decoded. The subscription keeps none, so a
-/// handler that cannot act at once keeps the notice for a task of its own.
 pub(crate) trait CacheNotices: fmt::Debug + Send + Sync {
     fn recalled(&self, recall: Recall);
 
-    /// Keeps `removed` in room `attempt` reserves. A refusal keeps nothing,
-    /// and the subscription reads no further notice until the room is there,
-    /// so the server waits for the client.
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] when the host refuses the room.
     fn name_removed(&self, removed: RemovedName<'_>, attempt: &Attempt<'_>) -> Result<(), Refused>;
 }
 
@@ -205,45 +150,19 @@ enum Disconnect {
 #[derive(Debug)]
 pub struct Subscription {
     client: Arc<Client>,
-    /// Room for one notice: the reader of the connection reads the next frame
-    /// only once the one before is taken.
     frames: mpsc::Receiver<Notice>,
     changes: watch::Receiver<u64>,
-    /// The connected session whose loss has not been reported. This is separate
-    /// from the subscription because a replacement session can connect and die
-    /// while the bracket is open.
     session: Option<u64>,
-    /// The session generation and the id of the connection the stream is
-    /// subscribed on, or `None` while the bracket is open. The connection id is
-    /// part of the key because a subscription belongs to the connection it was
-    /// made on.
     subscribed: Option<(u64, u64)>,
-    /// A whole-session loss reports `Stalled` before this owed disconnect.
     disconnect: Disconnect,
     building: Option<Vec<ShareEntry>>,
-    /// An unsolicited snapshot is the lapse signal, because the wire has no
-    /// lapse message.
     expected: bool,
     finished: bool,
-    /// Given back exactly once, by [`Self::close`] or by the drop, so a
-    /// subscription opened after this one closed is never released by this one's
-    /// drop.
     routing: bool,
-    /// Without it the recalls and the removed names are dropped.
     cache: Option<Arc<dyn CacheNotices>>,
 }
 
 impl Subscription {
-    /// A mount carries one notification stream, and the server has no way to
-    /// say which of two consumers a frame belongs to. A second subscription on
-    /// the same [`Client`] therefore fails, so that it cannot starve the first.
-    /// A dropped or [closed](Self::close) subscription releases the mount for
-    /// the next one.
-    ///
-    /// # Errors
-    ///
-    /// `ENOENT` when the namespace has been deleted, `EBUSY` when this mount
-    /// already carries a subscription, or `EIO` on a mount that is not serving.
     pub async fn open(client: Arc<Client>) -> Result<Self, Errno> {
         Self::open_with(client, None).await
     }
@@ -264,15 +183,6 @@ impl Subscription {
         if !client.route_notifications(sink) {
             return Err(Errno::BUSY);
         }
-        // Subscribing after the sink is installed, so the snapshot the server
-        // sends after its confirm has a receiver.
-        //
-        // The generation comes back from the call instead of being read around
-        // it: the replay may carry a written-but-unanswered `Subscribe` across a
-        // reconnect, and then the session that holds the subscription is the one
-        // that answered. Recording that generation stops the bracket below from
-        // re-subscribing on top of the replay and handing the consumer two
-        // snapshots for one outage.
         let key = match client.subscribe_on(Caller::default()).await {
             Ok(key) => key,
             Err(errno) => {
@@ -326,21 +236,10 @@ impl Subscription {
         }
     }
 
-    /// A mount that is already gone is not an error to stop listening to.
-    ///
-    /// # Errors
-    ///
-    /// The errno the server answered the unsubscribe with.
     pub async fn close(&mut self) -> Result<(), Errno> {
-        // Closed before the unsubscribe is sent: the reader of the connection
-        // may wait for room for a notice nobody reads any more, and the reply
-        // to the unsubscribe arrives behind it.
         self.frames.close();
         self.finished = true;
         self.subscribed = None;
-        // Released here as well as on drop, so a consumer that closes and opens
-        // another subscription on the same mount is not refused by its own
-        // finished stream.
         self.release();
         match self.client.unsubscribe(Caller::default()).await {
             Ok(()) | Err(Errno::IO) => Ok(()),
@@ -348,9 +247,6 @@ impl Subscription {
         }
     }
 
-    /// The server drops a subscription when the connection it was made on goes
-    /// while the session lives on, so a changed key means a re-subscribe, and
-    /// `resumed` is reported only once the re-subscribe has succeeded.
     async fn bracket(&mut self) -> Option<ShareEvent> {
         loop {
             let view = self.client.subscription_view();
@@ -364,9 +260,6 @@ impl Subscription {
                 return None;
             }
 
-            // The new session or connection has no subscription, and `Subscribe`
-            // is idempotent, so re-issuing it is the resync that the level-triggered
-            // consumer needs. The snapshot it answers with is expected, not a lapse.
             self.expected = true;
             self.building = None;
             let client = Arc::clone(&self.client);
@@ -382,10 +275,6 @@ impl Subscription {
                         }
                         let view = client.subscription_view();
                         if let Some(event) = self.observe(view) {
-                            // Cancelling is safe before transmission because no request
-                            // was sent, and after it because the connection owns the
-                            // request until its reply or loss. A later `Subscribe` is
-                            // idempotent and asks for a fresh snapshot.
                             return Some(event);
                         }
                     }
@@ -393,9 +282,6 @@ impl Subscription {
             };
             match answered {
                 Ok(answered) => {
-                    // A session can change after the reply and before this task runs.
-                    // Establish only the subscription that the current view still
-                    // holds; a loss observed here precedes `Resumed`.
                     let view = client.subscription_view();
                     if let Some(event) = self.observe(view) {
                         return Some(event);
@@ -412,10 +298,6 @@ impl Subscription {
                         SubscriptionView::Reconnecting | SubscriptionView::Closed => return None,
                     }
                 }
-                // The namespace was deleted while the mount was away: the session
-                // has its tombstone, which can never change again, so the consumer
-                // consumer gets the same `ended` a live subscriber would have been
-                // sent.
                 Err(Errno::NOENT) => {
                     self.finished = true;
                     return Some(ShareEvent::Ended {
@@ -424,9 +306,6 @@ impl Subscription {
                 }
                 Err(errno) => {
                     tracing::warn!(?errno, "the share subscription could not be re-established");
-                    // Re-subscription is still needed, so the next phase change
-                    // tries again. The consumer receives `Resumed` only after a
-                    // successful answer.
                     return None;
                 }
             }
@@ -488,10 +367,6 @@ impl Subscription {
         }
     }
 
-    /// A snapshot part produces nothing on its own. The `end` marker hands the
-    /// aggregated snapshot over, and the entries streamed after it arrive here
-    /// one notice each. A refused copy leaves the subscription as it was, so
-    /// the notice can be decoded again.
     fn decode(
         &mut self,
         attempt: &Attempt<'_>,
@@ -589,8 +464,6 @@ impl Subscription {
         }
     }
 
-    /// An entry outside a snapshot, or a notice that is not exactly one
-    /// well-formed entry, adds nothing.
     fn take_entry(&mut self, attempt: &Attempt<'_>, entry: &[u8]) -> Result<(), Refused> {
         let Some(building) = self.building.as_mut() else {
             return Ok(());
@@ -612,9 +485,6 @@ impl Subscription {
 }
 
 impl Drop for Subscription {
-    /// It does not unsubscribe the session, because the server drops the
-    /// subscription with the connection anyway. A consumer that wants the
-    /// subscription ended calls [`Subscription::close`].
     fn drop(&mut self) {
         self.release();
     }

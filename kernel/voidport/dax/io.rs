@@ -1,40 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! Reads and shared mappings of the files of a mount through its DAX window.
-//!
-//! A shared mapping maps the page frames of the extents, which show the pages
-//! of the host, so a store on either side shows on the other one at once. A
-//! fault that finds its extent ready inserts the page frame under the lock of
-//! the mapping and sends no request. One that does not releases that lock,
-//! has the server map an extent, and retries, which then finds it ready. A
-//! fault always maps the range of its byte into the window.
-//!
-//! A read copies from an extent that maps its next byte. At a byte no extent
-//! maps, the admission of the mount ([`super::admission`]) decides whether
-//! the read maps the range of the byte into the window, or the server reads
-//! the rest of it. A read whose map fails has the server read the rest of it
-//! too, since the window failed and not the file, and the file rents its
-//! misses again until it paid the price of another buy. A fault whose map
-//! fails fails.
-//!
-//! The host fails an access past the end of the file, so the guest reaches
-//! no byte of an extent past the size of the inode: a fault there fails, a
-//! read ends there, and a truncation takes the extents past the new size back
-//! before the server truncates the file. An extent maps only whole pages of a
-//! file, so the server reads the bytes of a last page that is not whole, and a
-//! fault there fails.
-//!
-//! A read reaches the window only through a handle of a file that the server
-//! leases, so a recall takes the extents of the file back before the host
-//! changes its size. A shared mapping reaches it through any handle: through
-//! one of a file the server does not lease, such as one another session opens
-//! too, the server sends a window recall before it cuts the file
-//! ([`super::Cover::WindowRecall`]), and since another session may change the
-//! size meanwhile, the size is asked from the server before the window is
-//! offered and before a fault past the end of the file fails. Before an
-//! extent of a file is mapped, the page cache of the file is dropped, so no
-//! folio from before a store through the extent is read.
-
 use kernel::bindings;
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
@@ -67,8 +32,6 @@ static DAX_VM_OPS: Table<bindings::vm_operations_struct> =
         ..pin_init::zeroed()
     });
 
-/// The DAX window of the mount of an open file, and what an extent maps of
-/// the file through its handle.
 struct Target {
     dax: &'static Arc<DaxMount>,
     file: DaxFile,
@@ -76,9 +39,6 @@ struct Target {
 }
 
 impl Target {
-    /// `None` when the mount has no DAX window, and for a handle through
-    /// which the server maps nothing.
-    ///
     /// # Safety
     ///
     /// `file` is a live voidport file, which outlives the value.
@@ -113,68 +73,30 @@ impl Target {
         })
     }
 
-    /// Whether the size of the file may change behind the inode, since the
-    /// server does not lease the file to the session.
     fn size_unleased(&self) -> bool {
         self.file.cover == Cover::WindowRecall
     }
 }
 
-/// What a read or a fault waits for to reach its extent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wait {
-    /// It reaches only an extent that is ready, and none while a task holds
-    /// the invalidate lock of the file exclusively or waits to, for a fault
-    /// that holds the lock of its mapping.
     Never,
-    /// It reaches only an extent that is ready, once it holds the invalidate
-    /// lock of the file.
     ForLock,
-    /// It has the server map an extent that is not ready.
     ForMap,
 }
 
-/// What a read or a fault reaches at a byte of a file.
 enum Reached {
-    /// The extent of the byte, pinned.
     Extent(Pinned<'static>),
-    /// The byte lies at or past the end of the file.
     PastEnd,
-    /// The byte lies in the last page of the file, which is not whole, so
-    /// no extent maps it.
     Tail,
-    /// The extent of the byte is not ready, and the caller does not wait.
     NotReady,
-    /// The pin that waited for the extent of the byte to be mapped failed
-    /// with this error.
     MapFailed(Error),
 }
 
-/// Whether a read whose map failed with `error` reads the rest over the wire,
-/// which still works: the device maps nothing for reading only
-/// (`EOPNOTSUPP`), is being removed (`ENODEV`), the host had no room for the
-/// map (`ENOSPC`, `ENOMEM`), or failed it (`EIO`).
 fn wire_reads_after_map_failure(error: Error) -> bool {
     [crate::errno::eopnotsupp(), ENODEV, ENOSPC, ENOMEM, EIO].contains(&error)
 }
 
-/// Pins the extent of the byte at `offset` of the file of `target`. The size
-/// is read and a ready extent is pinned under the invalidate lock of `inode`
-/// held shared, so that no truncation comes between the check of the size
-/// and the pin. A truncation then waits until the pin is dropped. One that
-/// maps an extent drops the page cache of the file first, and waits for the
-/// server with the invalidate lock released, so that a truncation or a write
-/// waiting for the lock holds up no other read or fault meanwhile. A
-/// truncation that began since the size was read makes it read the size
-/// again, since the take-back of that truncation may have passed the extent
-/// the map adds. For a file the server does not lease, another session may
-/// cut the file behind the inode, so the size is asked from the server again
-/// after a truncation began, and after the server refused the map with
-/// `EINVAL`, which the server returns for a range past the end of the file.
-/// The call then tries the byte again when the size changed, and once also
-/// when it did not, since the file may have been cut and grown back to the
-/// same size between the map and the read of the size.
-///
 /// # Safety
 ///
 /// `file` is the live file of `target`.
@@ -241,8 +163,6 @@ unsafe fn reach(
     }
 }
 
-/// The size `inode` shows.
-///
 /// # Safety
 ///
 /// `inode` is a live voidport inode.
@@ -251,11 +171,6 @@ unsafe fn size_of(inode: *mut bindings::inode) -> Result<u64> {
     u64::try_from(unsafe { Inode::from_raw(inode) }.size()).map_err(|_| EIO)
 }
 
-/// Drops every folio of the file of `inode` from its page cache, after it
-/// sent the dirty ones to the server, under the invalidate lock held
-/// exclusively, so no folio from before a store through an extent is read
-/// after it.
-///
 /// # Safety
 ///
 /// `inode` is a live voidport inode, and the caller holds no lock of its
@@ -277,26 +192,6 @@ unsafe fn drop_page_cache(inode: *mut bindings::inode) -> Result {
     unsafe { invalidate_pages(inode) }
 }
 
-/// How the DAX window is offered to a new shared mapping of `file`, when the
-/// mount has a window, the file is not empty, ends at a page boundary and the
-/// window maps the whole file:
-///
-/// * [`DaxOffer::Always`] when the window maps a range for the access of the
-///   handle.
-/// * [`DaxOffer::JoinExisting`] otherwise, to join another shared mapping of
-///   the file that uses the window. The server then has the file open for
-///   writing and maps a range of the file for reading, also on a device that
-///   does not map ranges for reading only.
-///
-/// Any other file gets [`DaxOffer::Never`]. A shared mapping of such a file
-/// reaches the bytes through the page cache when the server leases the file,
-/// and otherwise through reads from the server as each page faults, as
-/// [`crate::file_mapping::mmap`] describes. Neither shows what a mapping of
-/// the extents stores. A file that the server does not lease is offered the
-/// window only on a mount that receives recalls from the server, since the
-/// server revokes the ranges of a session that it cannot recall before it
-/// shrinks the file, and only after the server sent the size of the file.
-///
 /// # Safety
 ///
 /// `file` is an open voidport file.
@@ -330,9 +225,6 @@ pub(crate) unsafe fn shared_offer(file: *mut bindings::file) -> DaxOffer {
     }
 }
 
-/// Makes a new shared mapping a mapping of page frames of the extents of its
-/// file.
-///
 /// # Safety
 ///
 /// `vma` is a new shared mapping of an open voidport file, that
@@ -347,17 +239,12 @@ pub(crate) unsafe fn attach_shared_mapping(vma: *mut bindings::vm_area_struct) {
     }
 }
 
-/// A copy of a mapping of page frames of the extents maps them as the
-/// mapping does.
 unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes a live DAX mapping of a voidport file,
     // whose inode lives as long, and which `mmap` counted.
     unsafe { copy_shared((*(*vma).vm_file).f_inode, SharedMapMode::Dax) };
 }
 
-/// A mapping of page frames of the extents that is closed no longer maps
-/// them. Once no shared mapping of the file maps them, the extents of the
-/// file covered by window recalls are taken back, off the path of the close.
 unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes a live DAX mapping of a voidport file,
     // whose inode lives as long, and which `mmap` or `open`
@@ -372,12 +259,6 @@ unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     }
 }
 
-/// A fault past the end of the file fails. The size is asked from the server
-/// first when a recall or a lapse let the host change it, or, for a file the
-/// server does not lease, when the fault reaches no ready extent; a retry asks
-/// again only while it is still doubted. A fault whose extent is not ready, or
-/// whose file has its invalidate lock held exclusively or awaited, releases
-/// the lock of its mapping before it waits, when it may release it.
 unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {
     // SAFETY: the fault code passes a live fault in a DAX mapping of a
     // voidport file, which the mapping has open, and holds the lock of the
@@ -431,9 +312,6 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
     }
 }
 
-/// Inserts the page frame of the page at `offset` of the file, in `pinned`,
-/// into the mapping of `vmf`.
-///
 /// # Safety
 ///
 /// `vmf` is a live fault in a DAX mapping of the file, which holds the lock
@@ -455,24 +333,13 @@ unsafe fn insert(
     }
 }
 
-/// How a read through the DAX window ended.
 pub(crate) enum DaxRead {
-    /// It read this many bytes, which end the read: it reached the end of
-    /// the file or of the destination, or failed after them.
     Ended(usize),
-    /// It read this many bytes and stopped before a byte that it does not
-    /// read through the window, from which the server reads the rest.
     Stopped(usize),
-    /// It read this many bytes and stopped before a byte that no extent
-    /// maps, whose read the admission rents: the server reads the rest, and
-    /// the rent of `miss` is recorded once it did.
     Rented { copied: usize, miss: RentedMiss },
 }
 
 impl DaxRead {
-    /// The length the whole read returns, with `read_rest` reading the rest
-    /// after a read that stopped. An error of `read_rest` after some bytes
-    /// returns those bytes.
     pub(crate) fn finish(self, read_rest: impl FnOnce() -> Result<isize>) -> Result<isize> {
         let (copied, rest) = match self {
             Self::Ended(copied) => return isize::try_from(copied).map_err(|_| EOVERFLOW),
@@ -498,36 +365,14 @@ impl DaxRead {
     }
 }
 
-/// How far a read through one extent got.
 enum ExtentRead {
     Copied(usize),
-    /// The position is at or past the end of the file.
     AtEnd,
-    /// No extent maps the byte at the position, and none will for this read.
     Unmapped,
-    /// No extent maps the byte at the position, and the admission rents it.
     Rented(RentedMiss),
-    /// The destination was not mapped, and is now: the copy is tried again.
     Retry,
 }
 
-/// Reads into `to` from the position of `iocb` through the DAX window. It
-/// stops at once when the mount has no window, the server does not lease the
-/// file or maps nothing of it, at a byte no extent maps whose read the admission rents, at a
-/// byte whose map failed as `wire_reads_after_map_failure` tells, and
-/// when the window cannot hold the source and the destination at once, such
-/// as a window whose one extent is read into a mapping of itself, whose fault
-/// takes the extent of the source back. It fails only when it read no byte.
-///
-/// Each extent is pinned under the invalidate lock held shared, and the bytes
-/// are copied with the lock released and faults on the destination failing
-/// at once, so the copy never waits with an extent pinned. A destination that
-/// is not mapped, such as a mapping of the same file, is faulted in with
-/// neither the pin nor a lock held, and the extent is pinned again for the
-/// next copy: a truncation that waits for the extent, while holding the
-/// invalidate lock that the fault needs, takes the extent back meanwhile. A
-/// signal ends the read before the destination is faulted in.
-///
 /// # Safety
 ///
 /// `iocb` is a live request on a voidport file, and `to` its destination.
@@ -569,18 +414,6 @@ pub(crate) unsafe fn read_iter(
     }
 }
 
-/// Copies into `to` the bytes of the file from the position of `iocb` on, up
-/// to `wanted` bytes, the end of the file and the end of the range of the
-/// extent, moves the position past them and tells how many it copied. At a
-/// byte no extent maps, the admission decides: a buy maps the range of the
-/// byte and copies from it, and a rent tells the caller that the server reads
-/// the rest, as a buy whose map failed as `wire_reads_after_map_failure`
-/// tells does, which starts the rent of the file over. When it copied none,
-/// since the destination is not mapped, it faults the destination in with
-/// the extent unpinned and tells the caller to try again: `ERESTARTSYS`
-/// when a signal is pending, and `EFAULT` when not a byte of the destination
-/// could be faulted in.
-///
 /// # Safety
 ///
 /// As [`read_iter`].

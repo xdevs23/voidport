@@ -1,6 +1,3 @@
-//! One datagram of a `SOCK_SEQPACKET` socket, with the descriptors it contains
-//! through `SCM_RIGHTS`.
-
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -17,12 +14,6 @@ use rustix::net::{
 /// (<https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/net/scm.h?h=v7.2.10#n18>).
 pub const MOST_DESCRIPTORS: usize = 253;
 
-/// Both ends are close-on-exec, so a child gets an end only as one of its
-/// streams.
-///
-/// # Errors
-///
-/// The failure of `socketpair`.
 pub fn pair() -> Result<(OwnedFd, OwnedFd), Errno> {
     socketpair(
         AddressFamily::UNIX,
@@ -32,11 +23,6 @@ pub fn pair() -> Result<(OwnedFd, OwnedFd), Errno> {
     )
 }
 
-/// The end of a pair a child is given as its standard input.
-///
-/// # Errors
-///
-/// The failure of copying standard input.
 pub fn from_stdin() -> io::Result<OwnedFd> {
     io::stdin().as_fd().try_clone_to_owned()
 }
@@ -59,13 +45,6 @@ pub enum ChannelError {
     Truncated,
 }
 
-/// A `SOCK_SEQPACKET` socket sends the datagram whole or not at all, so a short
-/// count is an error.
-///
-/// # Errors
-///
-/// [`ChannelError::TooManyDescriptors`] past [`MOST_DESCRIPTORS`], and the
-/// failure of the send.
 pub fn send(
     socket: impl AsFd,
     parts: &[IoSlice<'_>],
@@ -88,13 +67,6 @@ pub fn send(
     Ok(())
 }
 
-/// Every descriptor received is close-on-exec. A datagram of zero bytes is the
-/// end of the socket.
-///
-/// # Errors
-///
-/// [`ChannelError::Truncated`] for a datagram longer than `capacity` or with
-/// more than `descriptor_capacity` descriptors, and the failure of the receive.
 pub fn receive(
     socket: impl AsFd,
     capacity: usize,
@@ -128,18 +100,12 @@ pub fn receive(
         })
         .flatten()
         .collect();
-    // The space is aligned up, so it can fit more than was asked for.
     if descriptors.len() > descriptor_capacity {
         return Err(ChannelError::Truncated);
     }
     Ok(Datagram { bytes, descriptors })
 }
 
-/// The length of the next datagram, read without removing it from the socket.
-///
-/// # Errors
-///
-/// The failure of the receive.
 pub fn next_length(socket: impl AsFd) -> Result<usize, Errno> {
     retry_on_intr(|| recv(&socket, &mut [0_u8; 0], RecvFlags::PEEK | RecvFlags::TRUNC))
         .map(|(_, length)| length)

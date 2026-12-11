@@ -1,18 +1,3 @@
-//! The table contains no frame bytes: a resend re-encodes from the arguments of
-//! the awaiting caller. Per request it contains the id and the opcode that a
-//! reply must echo. A table belongs to one connection, so a late reply from a
-//! replaced connection addresses nothing.
-//!
-//! The replay class and the lifecycle position are in the [`Ticket`], because
-//! only the task that writes the frame knows that position: it is the complete
-//! frame on the socket, not any lock. A table consulted from another task could
-//! contain only a stale answer, which means either a mutation applied twice or a
-//! request failed that need not have been.
-//!
-//! Storage grows on demand through the adapter, and an allocation refusal fails
-//! only the request that needs more storage. A compressed binary radix index
-//! follows at most 64 discriminating bits of a wire id.
-
 use core::marker::PhantomData;
 
 use voidport_proto::opcode::Opcode;
@@ -77,17 +62,12 @@ impl<W> Default for Slot<W> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocationRefused;
 
-/// The request index or its adapter storage does not satisfy the table contract.
-/// No request may be sent after this error. End the connection and bury its table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InvariantError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimError {
-    /// The storage could not grow to `wanted` slots.
-    Allocation {
-        wanted: usize,
-    },
+    Allocation { wanted: usize },
     Invariant(InvariantError),
 }
 
@@ -102,22 +82,12 @@ pub enum StorageError {
     InvalidLength,
 }
 
-/// Both accessors must expose the same slots. Their length must remain unchanged
-/// except through successful growth. Initial slots must be vacant.
 pub trait Slots<W> {
     fn slots(&self) -> &[Slot<W>];
     fn slots_mut(&mut self) -> &mut [Slot<W>];
 }
 
-/// Storage whose slots can grow without a reservation capability from the caller.
 pub trait GrowSlots<W>: Slots<W> {
-    /// Enlarge to exactly `len`, preserving existing slots and appending vacant ones.
-    /// A length no larger than the current length succeeds without changing slots.
-    /// On refusal, the length and every existing slot must remain unchanged.
-    ///
-    /// # Errors
-    ///
-    /// [`AllocationRefused`] when the storage cannot be enlarged.
     fn grow(&mut self, len: usize) -> Result<(), AllocationRefused>;
 }
 
@@ -171,12 +141,7 @@ pub enum Answer<W> {
     Invariant(InvariantError),
     Deliver(W),
     Unknown,
-    Mismatch {
-        expected: Opcode,
-        /// The removed caller, if armed. The adapter must retain and fail it
-        /// while handling the protocol fault; burial does not find it.
-        wake: Option<W>,
-    },
+    Mismatch { expected: Opcode, wake: Option<W> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,10 +175,6 @@ pub struct RoutingFailure<W> {
 }
 
 impl<W> Answer<W> {
-    /// # Errors
-    ///
-    /// Every answer but a delivery, as the fault it shows together with the
-    /// removed waiter of a mismatch.
     pub fn route(self, request_id: u64, opcode: u16) -> Result<W, RoutingFailure<W>> {
         match self {
             Self::Invariant(error) => Err(RoutingFailure {
@@ -250,13 +211,6 @@ pub struct Requests<W, S> {
 }
 
 impl<W, S: Slots<W>> Requests<W, S> {
-    /// Ids start after the handshake and wrap, skipping zero and held ids.
-    /// Storage must contain a nonzero power-of-two number of vacant slots.
-    ///
-    /// # Errors
-    ///
-    /// [`StorageError::InvalidLength`] when the number of slots is not a power
-    /// of two.
     pub fn new(storage: S) -> Result<Self, StorageError> {
         if !storage.slots().len().is_power_of_two() {
             return Err(StorageError::InvalidLength);
@@ -286,12 +240,6 @@ impl<W, S: Slots<W>> Requests<W, S> {
         self.outstanding
     }
 
-    /// A request that expects no reply occupies no slot: its id retires the moment
-    /// the frame reaches the transport.
-    ///
-    /// # Errors
-    ///
-    /// [`InvariantError`] when the index is damaged.
     pub fn take_request_id(&mut self) -> Result<u64, InvariantError> {
         loop {
             let id = self.next_request_id;
@@ -302,13 +250,6 @@ impl<W, S: Slots<W>> Requests<W, S> {
         }
     }
 
-    /// Claims with `grow`, which enlarges the storage through the caller's
-    /// reservation capability.
-    ///
-    /// # Errors
-    ///
-    /// [`ClaimError::Allocation`] when the storage is full and cannot grow, and
-    /// [`ClaimError::Invariant`] when the index is damaged.
     pub fn claim_with(
         &mut self,
         opcode: Opcode,
@@ -337,8 +278,6 @@ impl<W, S: Slots<W>> Requests<W, S> {
             .last
             .map(|id| self.index_of(id)?.ok_or(InvariantError))
             .transpose()?;
-        // Validate the list before changing the index. No waiter is moved until
-        // all fallible radix work has completed.
         if let Some(last) = last
             && self.storage.slots()[last]
                 .held
@@ -398,7 +337,6 @@ impl<W, S: Slots<W>> Requests<W, S> {
             .as_ref()
             .ok_or(InvariantError)?
             .request_id;
-        // Equal ids have no discriminating bit and cannot form a new branch.
         let bit = 63u32
             .checked_sub((id ^ other).leading_zeros())
             .ok_or(InvariantError)?;
@@ -418,8 +356,6 @@ impl<W, S: Slots<W>> Requests<W, S> {
             parent = Some((branch_index, side));
             link = branch.children[side];
         }
-        // A binary tree with n leaves has n-1 branches. Reserving the new leaf
-        // therefore also guarantees a vacant branch without another allocation.
         let branch_index = self.free_branch.ok_or(InvariantError)?;
         let slot = self
             .storage
@@ -493,15 +429,6 @@ impl<W, S: Slots<W>> Requests<W, S> {
         Ok(())
     }
 
-    /// Armed before the frame is written, so a reply can never arrive before the
-    /// waiter that is owed it is in the table. A stale ticket arms nothing,
-    /// and `wake` makes the wakeup only for a claim that takes it.
-    ///
-    /// # Errors
-    ///
-    /// [`LifecycleError::Armed`] or [`LifecycleError::Retired`] when the ticket
-    /// is past its claim, and [`LifecycleError::Invariant`] when the index is
-    /// damaged.
     pub fn arm(
         &mut self,
         ticket: &mut Ticket,
@@ -517,12 +444,8 @@ impl<W, S: Slots<W>> Requests<W, S> {
         Ok(())
     }
 
-    /// # Errors
-    ///
-    /// The errors of [`Requests::arm`].
     pub fn abandon(&mut self, ticket: &mut Ticket) -> Result<(), LifecycleError> {
         let index = self.claimed(ticket)?;
-        // A claimed request has no waiter to hand back.
         drop(self.remove_at(ticket.request_id, index)?);
         ticket.phase = Phase::Retired;
         Ok(())
@@ -549,10 +472,6 @@ impl<W, S: Slots<W>> Requests<W, S> {
         Ok(index)
     }
 
-    /// Removing is also the duplicate check: a second response for one id finds
-    /// nothing outstanding. The opcode is taken raw, because a reply can
-    /// contain an opcode this client cannot name, and the mismatch must still
-    /// show the opcode that was expected.
     pub fn answer(&mut self, request_id: u64, opcode: u16) -> Answer<W> {
         let outstanding = match self.remove(request_id) {
             Ok(Some(outstanding)) => outstanding,
@@ -567,16 +486,10 @@ impl<W, S: Slots<W>> Requests<W, S> {
         }
         match outstanding.wake {
             Some(wake) => Answer::Deliver(wake),
-            // A request whose frame is still being written cannot be answered
-            // yet: the reply has an id nothing is waiting on.
             None => Answer::Unknown,
         }
     }
 
-    /// Every caller is woken, and each asks its ticket what the replay
-    /// discipline makes of the lifecycle position reached by its write. The
-    /// table is empty afterwards, and its slots are free for the requests
-    /// queued behind them.
     pub fn bury(&mut self, mut wake: impl FnMut(W)) {
         self.bury_with(|_, _, waiter| {
             if let Some(waiter) = waiter {
@@ -589,8 +502,6 @@ impl<W, S: Slots<W>> Requests<W, S> {
         while let Some(id) = self.first {
             match self.remove(id) {
                 Ok(Some(outstanding)) => finish(id, outstanding.opcode, outstanding.wake),
-                // A damaged index must not strand waiters or loop on the same
-                // id. Only this failure path scans storage, independent of links.
                 Ok(None) | Err(_) => break,
             }
         }
@@ -635,8 +546,6 @@ impl<W, S: Slots<W>> Requests<W, S> {
             .map(|id| self.index_of(id)?.ok_or(InvariantError))
             .transpose()?;
         let count = self.outstanding.checked_sub(1).ok_or(InvariantError)?;
-        // Check both neighbors while the waiter still belongs to its slot.
-        // An error leaves it available to connection burial.
         if let Some(previous) = previous_index {
             if previous == index
                 || self.storage.slots()[previous]
@@ -721,8 +630,6 @@ impl<W, S: Slots<W>> Requests<W, S> {
                         .ok_or(InvariantError)?
                         .branch
                         .ok_or(InvariantError)?;
-                    // Radix bits strictly decrease. This also rejects cycles and
-                    // out-of-range shifts before following a malformed branch.
                     if branch.bit >= previous_bit {
                         return Err(InvariantError);
                     }
@@ -735,10 +642,6 @@ impl<W, S: Slots<W>> Requests<W, S> {
 }
 
 impl<W, S: GrowSlots<W>> Requests<W, S> {
-    /// # Errors
-    ///
-    /// [`ClaimError::Allocation`] when the storage is full and cannot grow, and
-    /// [`ClaimError::Invariant`] when the index is damaged.
     pub fn claim(&mut self, opcode: Opcode, replay: Replay) -> Result<Ticket, ClaimError> {
         self.claim_with(opcode, replay, S::grow)
     }

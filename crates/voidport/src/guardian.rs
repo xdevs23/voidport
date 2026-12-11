@@ -1,42 +1,3 @@
-//! The guardian of a mount: the process that drops the pages the guest kernel
-//! caches of the files of the mount once the client has died, with the
-//! attributes and the names it caches under the grants of the server.
-//!
-//! * The mount starts the guardian by running the program given in a
-//!   [`Launch`], so that no process with threads forks, and through
-//!   [`voidport_spawn`], so that the guardian has no copy of a file of the
-//!   process while its `execve` runs.
-//! * A read or write of a node goes ahead, and a reply lets the kernel cache
-//!   its attributes, only once the [`Event::Cached`] message of the node is in
-//!   the socket. One writer sends the messages in the order the page cache
-//!   queued them, and no runtime worker or dispatch thread waits for the
-//!   socket.
-//! * The descriptor of the session is close-on-exec, so the guardian has none
-//!   of the descriptors of the client. A request the client had read and not
-//!   replied to remains with the descriptor that read it, which closes only
-//!   once the last thread of the client has exited, and a thread of the
-//!   client that waits for the reply never exits. When the guardian takes
-//!   over, it has the kernel send such requests again (`FUSE_NOTIFY_RESEND`,
-//!   `fuse_chan_resend` in `fs/fuse/dev.c`), and replies to them
-//!   with the rest.
-//! * The guardian replies to requests while it drops the pages, because a drop
-//!   waits for the lock of every page, and a read in flight has its page
-//!   locked until it gets a reply.
-//! * The guardian replies to requests only once the client can no longer
-//!   reply to them, which the lifeline of the mount tells it once the
-//!   dispatch thread has ended, before the exit of the client closes a file.
-//!   From then on no thread of the client reads a request, so one resend
-//!   covers every request the client had read. Closing a file the client has
-//!   open on its own mount sends a flush, which the exit waits for and only
-//!   the guardian can reply to then.
-//! * The guardian of a mount with auto-unmount has a copy of the end of the
-//!   socket of the `fusermount3` helper, the mountpoint and the helper
-//!   program that mounted. Once it has ended the connection used by a client
-//!   that died, it unmounts the mountpoint through that helper where the
-//!   connection on it has ended, and closes the copy only after that. The
-//!   helper waits for every copy to close before it checks the mountpoint,
-//!   so it checks only once the guardian has released the mountpoint.
-
 mod feed;
 mod lifeline;
 mod release;
@@ -79,17 +40,12 @@ use self::feed::Round;
 pub use self::lifeline::LifelineError;
 use self::lifeline::{Lifeline, Waiting};
 
-/// The program runs [`serve`] in the PID namespace of the mount, since the
-/// lifeline of the mount identifies its dispatch thread by thread ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
     pub program: PathBuf,
     pub arguments: Vec<OsString>,
 }
 
-/// Dropping it closes the socket without [`Event::End`] and does not wait for
-/// the guardian, which then drops the pages once the client can no longer
-/// answer.
 #[derive(Debug)]
 pub(crate) struct Guardian {
     process: Child,
@@ -104,8 +60,6 @@ pub(crate) struct Unstarted {
     pub(crate) theirs: OwnedFd,
 }
 
-/// Owns the socket, and closes it once it has sent what was queued before the
-/// feed closed.
 #[derive(Debug)]
 pub(crate) struct Writer {
     socket: OwnedFd,
@@ -118,7 +72,6 @@ pub(crate) enum Event {
     Cached(u64),
     Forgot(u64),
     End,
-    /// The one message the guardian sends.
     Ready,
 }
 
@@ -161,7 +114,6 @@ impl From<Wire> for Event {
     }
 }
 
-/// Dropping it stops the dispatch thread and does not wait for it.
 #[derive(Debug)]
 pub(crate) struct Serving {
     thread: std::thread::JoinHandle<Result<(), ReadError>>,
@@ -247,9 +199,6 @@ pub(crate) enum Unserved {
 #[derive(Debug)]
 struct Held {
     lifeline: Arc<Lifeline>,
-    /// Set once the guardian follows the lifeline, or once the session is stopped
-    /// because the guardian could not be started. The dispatch thread waits for
-    /// it before it reads.
     reads: Arc<Once>,
     session: Serving,
 }
@@ -260,7 +209,6 @@ struct HandOver {
     device: OwnedFd,
     lifeline: OwnedFd,
     auto_unmount: Option<AutoUnmountCopy>,
-    /// The pidfd of the dispatch thread.
     dispatch_thread: OwnedFd,
 }
 
@@ -312,8 +260,6 @@ impl HandOver {
             expires_names: self.negotiated.expires_names,
             reserved: [0; 3],
         };
-        // The message has a header, so it is never empty, which a receive
-        // would read as the end of the socket.
         let parts = [
             IoSlice::new(data.as_bytes()),
             IoSlice::new(mountpoint),
@@ -332,8 +278,6 @@ impl HandOver {
         .map_err(GuardianError::ReceiveHandOver)?;
         let (data, paths) = HandOverData::try_read_from_prefix(&bytes)
             .map_err(|_| GuardianError::MalformedHandOver)?;
-        // Only the hand-over of a mount with auto-unmount has paths, and each of
-        // its two paths has at least one byte.
         let paths = if paths.is_empty() {
             None
         } else {
@@ -378,21 +322,6 @@ impl HandOver {
 }
 
 impl Guardian {
-    /// The dispatch thread holds the lifeline of the mount first, then the
-    /// guardian starts with a descriptor of the connection and the lifeline, and
-    /// the dispatch thread reads only once it reports that it follows it. From
-    /// then on the writer of the feed runs on `runtime` as one of `tasks`, and a
-    /// task that
-    /// runs `lost` when the guardian exits without [`Event::End`] or a message
-    /// cannot be sent to it. The guardian runs in a process group of its own, so
-    /// that a signal sent to the process group of the client, such as a Ctrl-C in
-    /// the terminal of the client, does not reach it.
-    ///
-    /// # Errors
-    ///
-    /// [`Unserved::Session`] for a session that could not start its dispatch
-    /// thread, and [`Unserved::Guardian`] for every other failure to start the
-    /// guardian. The session has ended then.
     pub(crate) fn start<FS: Filesystem + Send + 'static>(
         launch: &Launch,
         session: Session<FS>,
@@ -401,8 +330,6 @@ impl Guardian {
         tasks: &Tasks,
         lost: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(Self, Serving), Unserved> {
-        // Every descriptor of the session is close-on-exec, so the guardian has
-        // only the clone it is handed.
         let ClonedConnection {
             connection: device,
             auto_unmount,
@@ -461,15 +388,11 @@ impl Guardian {
             .in_new_process_group()
             .spawn()
             .map_err(GuardianError::Spawn);
-        // The writer sees the guardian go only once no other copy of its end of
-        // the socket is open.
         drop(theirs);
         let mut process = spawned?;
         let exited = match ready(&process, &writer.socket, runtime) {
             Ok(exited) => exited,
             Err(error) => {
-                // A guardian that did not report is ended here, so that a mount
-                // that fails leaves no process behind.
                 if let Err(error) = process.kill() {
                     tracing::warn!(%error, "the guardian that did not report could not be ended");
                 }
@@ -502,8 +425,6 @@ impl Guardian {
         self.process.id()
     }
 
-    /// Ends the guardian of a mount whose pages are shown gone, and returns
-    /// once it has exited, which it does without dropping anything.
     pub(crate) fn end(mut self) {
         self.watch.abort();
         self.feed.end();
@@ -528,9 +449,6 @@ impl Serving {
         ended
     }
 
-    /// The session goes on until the [`Stopper`] is dropped or the kernel ends
-    /// the connection, so one thread can wait for its end while another stops
-    /// it.
     pub(crate) fn split(self) -> (SessionThread, Stopper) {
         let Self { thread, stopper } = self;
         (SessionThread(thread), stopper)
@@ -554,12 +472,6 @@ fn join_session(
 }
 
 impl Held {
-    /// Every callback of the mount hands its work to the runtime of the mount
-    /// and returns ([`crate::fuse`]), so one dispatch thread reads every
-    /// request the kernel sends. A callback holds that thread only to copy the
-    /// name or the data of a request, and a copy the host refuses memory for
-    /// parks the thread until a request in flight releases its memory. Returns
-    /// the pidfd of the dispatch thread with the hold.
     fn start<FS: Filesystem + Send + 'static>(
         session: Session<FS>,
     ) -> Result<(Self, OwnedFd), Unserved> {
@@ -574,8 +486,6 @@ impl Held {
             .spawn({
                 let (lifeline, reads) = (Arc::clone(&lifeline), Arc::clone(&reads));
                 move || {
-                    // The start waits for the hold, and stops the session
-                    // before it drops its receiver.
                     let _start_waits = held_by.send(lifeline.hold());
                     reads.wait();
                     session.serve(&stop)
@@ -610,8 +520,6 @@ impl Held {
 
     fn stop(self) {
         let Serving { thread, stopper } = self.session;
-        // Requested before the dispatch thread is let go, so that it reads no
-        // request that no guardian follows.
         drop(stopper);
         self.reads.call_once(|| ());
         if let Err(error) = join_session(thread) {
@@ -637,7 +545,6 @@ fn ready(
 }
 
 impl Unstarted {
-    /// The messages the feed holds take their room from `memory`.
     pub(crate) fn new(memory: &Arc<Memory>) -> Result<Self, GuardianError> {
         let (socket, theirs) = channel::pair().map_err(GuardianError::Socket)?;
         let (written, sent) = watch::channel(0);
@@ -671,9 +578,6 @@ impl Writer {
         );
     }
 
-    /// Every pass sends what was queued since the last one, and then tells the
-    /// waiters of its round, also of a round in which every message was taken
-    /// back.
     async fn write(self) -> io::Result<()> {
         let Self {
             socket,
@@ -730,17 +634,6 @@ async fn send_wire(socket: &AsyncFd<OwnedFd>, wire: &Wire) -> io::Result<()> {
     }
 }
 
-/// A guardian that took over replies to the requests of the mount until it has
-/// dropped the pages, and then closes the last descriptor of the connection,
-/// which ends the connection and leaves the mountpoint a dead endpoint. The
-/// guardian of a mount with auto-unmount then unmounts the mountpoint through
-/// the `fusermount3` helper that mounted, and its exit closes the copy of the
-/// socket of the helper.
-///
-/// # Errors
-///
-/// A [`GuardianError`] for a hand-over that cannot be read, a connection or
-/// lifeline that fails, or a mountpoint that cannot be released.
 pub fn serve() -> Result<(), GuardianError> {
     let socket = channel::from_stdin().map_err(GuardianError::Stdin)?;
     serve_over(&socket)
@@ -754,12 +647,7 @@ fn serve_over(socket: &OwnedFd) -> Result<(), GuardianError> {
         auto_unmount,
         dispatch_thread,
     } = HandOver::receive(socket)?;
-    // The copy of the socket of the helper in `auto_unmount` is closed when this
-    // returns, after the descriptor of the connection and the release.
     let device = Connection::new(device, negotiated).map_err(GuardianError::Connection)?;
-    // Made before the guardian reports ready, since a guardian that only
-    // returns an error for requests frees nothing that could wake a parked
-    // allocation.
     let room = Memory::host()
         .optional(|attempt| device.read_room(attempt))
         .ok_or(GuardianError::ReadBuffer)?;
@@ -781,29 +669,19 @@ fn serve_connection(
     let Waiting { gone, watcher } = lifeline::follow(lifeline, dispatch_thread)?;
     let ready = Wire::from(Event::Ready);
     match retry_on_intr(|| send(socket, ready.as_bytes(), SendFlags::NOSIGNAL)) {
-        // The client exited before its dispatch thread read, so the guardian
-        // takes over at once.
         Ok(_) | Err(Errno::PIPE | Errno::CONNRESET) => {}
         Err(errno) => return Err(GuardianError::Socket(errno)),
     }
     let notifier = device.notifier();
     let (stop, stopper) = voidport_fuse::stop().map_err(GuardianError::Stop)?;
     std::thread::scope(|scope| {
-        // Dropping this ends the thread that replies to the requests, which the
-        // scope waits for, also on every early return below.
         let stopper = stopper;
         let mut answering = None;
         let take_over = || {
             watcher.join().map_err(|_| GuardianError::WatchPanicked)??;
-            // The unmount of a mount that ends cleanly ends the connection before
-            // its dispatch thread ends, and the kernel ended every request of the
-            // connection then, so nothing is left to answer.
             if ended(device)? {
                 return Ok(());
             }
-            // The requests the client had read and not answered come again, to
-            // the thread below. Sent before that thread reads, the notification
-            // takes no request away from it between its read and its reply.
             if let Err(error) = notifier.resend() {
                 tracing::warn!(%error, "the kernel did not send the requests the client had read again");
             }
@@ -818,8 +696,6 @@ fn serve_connection(
         if let Outcome::ClientDied(nodes) = &outcome
             && !ended(device)?
         {
-            // A drop the kernel rejects is rejected because the connection is no
-            // longer connected, and so is every drop after it.
             if let Err(error) = nodes
                 .iter()
                 .try_for_each(|&node_id| notifier.invalidate_pages(node_id, 0, None))
@@ -869,8 +745,6 @@ fn follow(
             break;
         }
         let Some(event) = receive(socket)? else {
-            // The mount closed the socket without an end, so the pages are
-            // dropped once the client can no longer reply.
             retry_on_intr(|| poll(&mut [PollFd::new(gone, PollFlags::IN)], None))
                 .map(drop)
                 .map_err(GuardianError::Socket)?;
@@ -880,12 +754,6 @@ fn follow(
             return Ok(outcome);
         }
     }
-    // What the mount sent before is still in the socket, and so may be an end,
-    // which a mount that ends cleanly sends after its dispatch thread ended. The
-    // socket of a client that exits ends once the exit has closed its files.
-    // Closing a file of the mount waits for the answer to its flush, and a thread
-    // of the client may wait for the answer to a request the client had read, so
-    // the guardian takes over first.
     take_over()?;
     while let Some(event) = receive(socket)? {
         if let ControlFlow::Break(outcome) = apply(&mut nodes, event)? {
@@ -895,8 +763,6 @@ fn follow(
     Ok(Outcome::ClientDied(nodes))
 }
 
-/// A descriptor of a connection that is no longer connected polls as an error
-/// (`fuse_dev_poll`, `fs/fuse/dev.c`).
 fn ended(device: &Connection) -> Result<bool, GuardianError> {
     let mut polled = [PollFd::new(device, PollFlags::empty())];
     retry_on_intr(|| poll(&mut polled, Some(&Timespec::default())))
@@ -925,8 +791,6 @@ fn apply(nodes: &mut HashSet<u64>, event: Event) -> Result<ControlFlow<Outcome>,
 
 pub(crate) fn receive(socket: &OwnedFd) -> Result<Option<Event>, GuardianError> {
     let mut buffer = [0; size_of::<Wire>()];
-    // A peer that closed its end reports the end of the stream, or a reset when
-    // it closed with data it had not read.
     let received = match retry_on_intr(|| recv(socket, &mut buffer, RecvFlags::empty())) {
         Ok((0, _)) | Err(Errno::CONNRESET) => return Ok(None),
         Ok((received, _)) => received,
@@ -1161,8 +1025,6 @@ mod tests {
         let (mount, guardian) = socket_pair();
         let client = client();
         tell(&mount, &[Event::Cached(7)]);
-        // The unmount ended the session, and with it the dispatch thread, before
-        // the mount sends its end.
         die(&client);
 
         let take_over = || {
@@ -1217,8 +1079,6 @@ mod tests {
         tell(&mount, &[Event::Cached(7)]);
         die(&client);
 
-        // The socket of a dying client ends only once its exit got the answers it
-        // waits for, which the guardian gives once it took over.
         let mut exiting = Some(mount);
         let take_over = || {
             drop(exiting.take());
@@ -1233,8 +1093,6 @@ mod tests {
     #[test]
     fn a_guardian_whose_client_exited_before_it_reported_takes_over_and_ends() {
         let (mount, guardian) = socket_pair();
-        // A datagram socket in place of the kernel connection, which has no
-        // request to answer.
         let (device, _kernel) = socketpair(
             AddressFamily::UNIX,
             SocketType::DGRAM,

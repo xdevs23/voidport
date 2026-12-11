@@ -1,8 +1,3 @@
-//! The adapter has the sockets and tasks, and the decisions about them are
-//! made here, never by an adapter. The connection is the opaque value `C` of
-//! the adapter, so whether a connection is installed and which one it is are
-//! one fact under one lock.
-
 use crate::time::Instant;
 
 pub const FIRST_GENERATION: u64 = 1;
@@ -14,20 +9,10 @@ pub enum Phase {
     Closed,
 }
 
-/// The barrier of a teardown: aborting a task is not synchronous, and a
-/// connection dying during a teardown would otherwise start a fresh one behind
-/// it. Anything but [`Recovery::Running`] means nothing dials and nothing is
-/// installed, whatever the phase is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Recovery {
     Running,
-    /// A teardown is under way and may yet be refused. Nothing dials, but a
-    /// death still leaves the mount reconnecting, for the probe that
-    /// [`Machine::resume_recovery`] hands back to a refused teardown.
     Paused,
-    /// A teardown that never comes back. Nothing dials, and a death arriving
-    /// now ends the mount instead of leaving requests to wait for a probe that
-    /// never runs.
     Ended,
 }
 
@@ -38,49 +23,33 @@ enum State<C> {
     Closed,
 }
 
-/// The connection is lent and stays installed, so a caller takes a reference of
-/// its own while it holds the lock that the machine changes under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Serve<'a, C> {
-    Now {
-        connection: &'a C,
-    },
-    /// Until a session serves the mount, the server refuses the session, or
-    /// the mount closes.
+    Now { connection: &'a C },
     Wait,
     Fail,
 }
 
-/// How many refusals the mount had when a request started. A session that
-/// ends over a frame the protocol does not allow counts as one, since that
-/// server has answered as well.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refusals(u64);
 
-/// When a request that only a session answers goes out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Due {
     Now,
     At(Instant),
-    /// Once a session serves the mount, which none does.
     OnceServed,
 }
 
-/// What ended a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cause {
-    /// The server sent a frame the protocol does not allow.
     Protocol,
-    /// Any other end, after which the requests wait for the next session.
     Connection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lost {
-    /// An older generation, or a recovery already under way.
     Ignored,
     Reconnecting,
-    /// A teardown that never comes back was already under way.
     Closed,
 }
 
@@ -92,15 +61,10 @@ pub struct Machine<C> {
     next_probe: u64,
     probe: Option<u64>,
     refusals: u64,
-    /// Whether the session installed last replied to a request after its
-    /// handshake.
     replied: bool,
 }
 
 impl<C> Machine<C> {
-    /// Starts Connected over `connection` as generation 1, because a mount that
-    /// could not be established is a mount error, never one that starts
-    /// reconnecting.
     #[must_use]
     pub fn connected(connection: C) -> Self {
         Self {
@@ -126,8 +90,6 @@ impl<C> Machine<C> {
         }
     }
 
-    /// The phase alone cannot tell "never left Connected" from "died and came
-    /// back", and the monotonic generation can.
     #[must_use]
     pub fn connected_generation(&self) -> Option<u64> {
         match self.state {
@@ -136,9 +98,6 @@ impl<C> Machine<C> {
         }
     }
 
-    /// A FORGET or a RELEASE goes out only within the session that admitted the
-    /// reference: once that session ended, the server has dropped it, and a newer
-    /// session never counted it.
     #[must_use]
     pub fn serving(&self, generation: u64) -> Option<&C> {
         match &self.state {
@@ -163,10 +122,6 @@ impl<C> Machine<C> {
         Refusals(self.refusals)
     }
 
-    /// `since` is [`Self::refusals`] when the request started. A refusal while
-    /// it was pending fails it even when a session serves the mount by the
-    /// time it asks again, so an answer of the server ends every request that
-    /// was pending then, whatever the order it runs in.
     #[must_use]
     pub fn serve(&self, since: Refusals) -> Serve<'_, C> {
         if since.0 != self.refusals {
@@ -179,9 +134,6 @@ impl<C> Machine<C> {
         }
     }
 
-    /// When a request goes out that is due at `at` in the session of
-    /// `sent_in`, the one it last went out in. A later session never had it,
-    /// so there it is due at once.
     #[must_use]
     pub fn due(&self, sent_in: Option<u64>, at: Instant) -> Due {
         match self.connected_generation() {
@@ -191,11 +143,6 @@ impl<C> Machine<C> {
         }
     }
 
-    /// Death observations coalesce here, and only the one for the generation
-    /// installed in the mount has an effect.
-    ///
-    /// The dead connection is not handed back, because whoever reports a death
-    /// has it and buries it next.
     pub fn lost(&mut self, generation: u64, cause: Cause) -> Lost {
         if self.connected_generation() != Some(generation) {
             return Lost::Ignored;
@@ -211,11 +158,6 @@ impl<C> Machine<C> {
         Lost::Reconnecting
     }
 
-    /// A server that rejects the handshake is reachable and has answered, so
-    /// the requests waiting for a session fail. The probe continues.
-    ///
-    /// Only the current probe may fail them this way. The outcome of an old
-    /// attempt is discarded like the frames of an old connection.
     pub(crate) fn refuse(&mut self, probe: u64) -> bool {
         if !self.owns(probe) {
             return false;
@@ -224,17 +166,6 @@ impl<C> Machine<C> {
         true
     }
 
-    /// Only a mount that waits for a connection, and only its current probe,
-    /// may install one. Cancelling an attempt is not synchronous, so a
-    /// handshake can arrive after the mount was torn down, after a teardown
-    /// paused the recovery, or after a replacement attempt took the place.
-    /// `Err(connection)` hands the connection back for the adapter to bury, so
-    /// a mount never has two live sessions.
-    ///
-    /// # Errors
-    ///
-    /// The connection itself when the mount does not wait for one under
-    /// `probe`.
     pub fn install(&mut self, probe: u64, generation: u64, connection: C) -> Result<(), C> {
         if self.recovery != Recovery::Running || !self.waits_for_connection() || !self.owns(probe) {
             return Err(connection);
@@ -248,7 +179,6 @@ impl<C> Machine<C> {
         Ok(())
     }
 
-    /// A report of a session that is no longer installed is dropped.
     pub fn record_reply(&mut self, generation: u64) {
         if self.connected_generation() == Some(generation) {
             self.replied = true;
@@ -266,11 +196,6 @@ impl<C> Machine<C> {
         generation
     }
 
-    /// A probe starts only while the recovery runs and the mount is
-    /// reconnecting. A probe started for a connected mount would stop at once
-    /// without releasing the probe token, so the next loss would not start a
-    /// probe. `Some(token)` is the token under which the adapter spawns the
-    /// attempt.
     pub fn start_probe(&mut self) -> Option<u64> {
         if self.recovery != Recovery::Running
             || self.probe.is_some()
@@ -284,12 +209,6 @@ impl<C> Machine<C> {
         Some(token)
     }
 
-    /// A cancellation takes effect at the next suspension, so a task already past
-    /// its last one runs to its end. A refused teardown leaves such a task behind
-    /// ([`Machine::pause_recovery`] retires it and [`Machine::resume_recovery`]
-    /// starts its replacement), and the survivor must not install a connection,
-    /// fail the waiting requests, or clear the handle of its replacement.
-    /// Every transition of a probe checks this first.
     #[must_use]
     pub fn owns(&self, probe: u64) -> bool {
         self.probe == Some(probe)
@@ -304,13 +223,6 @@ impl<C> Machine<C> {
         }
     }
 
-    /// Cancels the reconnect attempt and ends the waits of requests, as the
-    /// first step of a teardown that finds the mount Reconnecting. Recovery
-    /// ends from here on from every phase, because this teardown never comes
-    /// back: a server breaking away afterwards must neither start a probe
-    /// behind it nor leave requests waiting for one. A Connected mount keeps
-    /// its connection, which the required teardown order closes after the
-    /// kernel unmount. Returns whether the mount closed here.
     pub fn stop_reconnecting(&mut self) -> bool {
         self.recovery = Recovery::Ended;
         self.probe = None;
@@ -321,22 +233,13 @@ impl<C> Machine<C> {
         closed
     }
 
-    /// Cancels the reconnect attempt and its backoff without ending the mount, as
-    /// the first step of an ordinary unmount. The bar is up until the pause is
-    /// lifted, so a connection dying mid-unmount cannot start a probe and an
-    /// attempt past its last suspension cannot install itself. The phase is left as
-    /// it was, because the teardown may yet be refused.
     pub fn pause_recovery(&mut self) {
-        // An ended recovery is never handed back, so it is never taken away either.
         if self.recovery == Recovery::Running {
             self.recovery = Recovery::Paused;
         }
         self.probe = None;
     }
 
-    /// Starts the recovery again after a refused teardown. Only a pause is lifted:
-    /// a Connected or Closed mount has nothing to recover, and an ended recovery is
-    /// never resumed. `Some(token)` is the replacement attempt to spawn.
     pub fn resume_recovery(&mut self) -> Option<u64> {
         if self.recovery != Recovery::Paused {
             return None;
@@ -498,8 +401,6 @@ mod tests {
         assert!(machine.owns(first));
         assert_eq!(machine.start_probe(), None, "one attempt at a time");
 
-        // A refused teardown leaves a cancelled attempt that may still be running.
-        // Only the replacement may transition the mount.
         machine.pause_recovery();
         assert!(!machine.owns(first), "the cancelled attempt is retired");
         assert_eq!(machine.recovery(), Recovery::Paused);

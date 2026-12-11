@@ -1,6 +1,3 @@
-//! What a file asks of an `O_DIRECT` transfer differs between filesystems and
-//! devices, so it is read from the kernel and never assumed.
-
 use std::fs;
 use std::io::{self, Write as _};
 use std::ops::{Deref, DerefMut};
@@ -12,19 +9,11 @@ use rustix::io::Errno;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectIoAlignment {
-    /// Where the buffer of a transfer may start in memory.
     pub memory: usize,
-    /// Where the offset and the length of a transfer may fall.
     pub offset: usize,
 }
 
 impl DirectIoAlignment {
-    /// As `statx` reports it with `STATX_DIOALIGN`, and the page size where
-    /// the kernel reports none.
-    ///
-    /// # Panics
-    ///
-    /// Panics where `path` cannot be stat'd.
     #[must_use]
     pub fn of(path: &Path) -> Self {
         let stat = statx(CWD, path, AtFlags::empty(), StatxFlags::DIOALIGN)
@@ -44,8 +33,6 @@ impl DirectIoAlignment {
     }
 }
 
-/// Zeroed bytes whose start in memory meets an alignment, for the buffer of an
-/// `O_DIRECT` transfer.
 #[derive(Debug)]
 pub struct AlignedBuffer {
     bytes: Vec<u8>,
@@ -54,9 +41,6 @@ pub struct AlignedBuffer {
 }
 
 impl AlignedBuffer {
-    /// # Panics
-    ///
-    /// Panics where `alignment` is not a power of two.
     #[must_use]
     pub fn zeroed(len: usize, alignment: usize) -> Self {
         let bytes = vec![0u8; len + alignment];
@@ -79,12 +63,6 @@ impl DerefMut for AlignedBuffer {
     }
 }
 
-/// Opens `path` for reading with `O_DIRECT`.
-///
-/// # Errors
-///
-/// Returns the error of the open, `EINVAL` where the filesystem refuses
-/// `O_DIRECT`.
 pub fn open_direct(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .read(true)
@@ -92,18 +70,6 @@ pub fn open_direct(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-/// Whether the filesystem of `directory` serves `O_DIRECT` reads. A probe file
-/// of its own is opened the way a server opens one and read through, because a
-/// filesystem may accept the flag and refuse the transfer. The probe holds data
-/// across the whole transfer, since a read at or past the end of a file returns
-/// before the kernel reaches its direct-I/O path.
-///
-/// # Panics
-///
-/// Panics where the probe file cannot be written or removed, where the read
-/// returns fewer bytes than the probe holds, and where the probe fails with an
-/// error other than `EINVAL`, the answer of a filesystem without direct I/O
-/// such as `tmpfs` before Linux 6.6.
 #[must_use]
 pub fn serves_direct_io(directory: &Path) -> bool {
     let probe = directory.join(".direct-io-probe");

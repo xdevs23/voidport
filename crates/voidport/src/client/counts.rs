@@ -5,9 +5,6 @@ use voidport_session::owed::{Lookups, Owed};
 use super::pool::Counted;
 use super::{Entry, Pages};
 
-/// What a reply value of type `T` counts on the server. `OWED` is what the
-/// session core owes for it, which `Client::call_on` checks against the
-/// opcode of the reply when the crate is built.
 pub(super) trait Counts<T> {
     const OWED: Owed;
 
@@ -24,7 +21,6 @@ impl<T> Counts<T> for Nothing {
     }
 }
 
-/// One lookup of the node the reply describes.
 pub(super) struct Lookup;
 
 impl Counts<Entry> for Lookup {
@@ -46,7 +42,6 @@ impl Counts<Granted<Entry>> for Lookup {
     }
 }
 
-/// The handle the reply opened.
 pub(super) struct Handle;
 
 impl Counts<(u64, Pages)> for Handle {
@@ -63,7 +58,6 @@ impl Counts<(u64, Pages)> for Handle {
     }
 }
 
-/// One lookup of the node the reply describes, and the handle it opened.
 pub(super) struct LookupAndHandle;
 
 impl Counts<(Entry, u64, Pages)> for LookupAndHandle {

@@ -26,8 +26,6 @@ impl Errno {
     }
 }
 
-/// The number of `ESTALE` differs between architectures, so the adapter maps
-/// its constant onto [`ServerErrno::Stale`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerErrno {
     Stale,
@@ -35,9 +33,6 @@ pub enum ServerErrno {
 }
 
 impl ServerErrno {
-    /// # Errors
-    ///
-    /// [`FramingError::InvalidStatus`] when `status` is not an error status.
     pub(crate) fn of_status(status: i32, estale: i32) -> Result<Self, FramingError> {
         let errno = Errno::of_status(status).ok_or(FramingError::InvalidStatus { status })?;
         Ok(if errno.get() == estale {
@@ -62,10 +57,6 @@ pub enum OutcomeAnswer {
 }
 
 impl OutcomeAnswer {
-    /// # Errors
-    ///
-    /// [`FramingError::InvalidStatus`] when the closing piece carries a status
-    /// that is neither 0 nor an error status.
     pub fn of_state(
         state: u32,
         closing: Option<Closing>,
@@ -79,9 +70,6 @@ impl OutcomeAnswer {
         Ok(Self::State { state, closing })
     }
 
-    /// # Errors
-    ///
-    /// [`FramingError::InvalidStatus`] when `status` is not an error status.
     pub fn of_refusal(status: i32, estale: i32) -> Result<Self, FramingError> {
         Ok(Self::Refused(ServerErrno::of_status(status, estale)?))
     }
@@ -93,7 +81,6 @@ pub enum Unsettled {
     Unanswerable,
 }
 
-/// `R` is the copy that the adapter made of the reply kept by the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum Fate<R> {
@@ -104,12 +91,6 @@ pub enum Fate<R> {
     Ended,
 }
 
-/// The pool asks only about a connection it has not retired, because it
-/// retires one only once everything of it is settled. So `ESTALE`, which
-/// refers to a connection that the session no longer has, means the server
-/// read no request from it and dropped it when it closed: none of its
-/// requests started. A state word this protocol does not define, and an
-/// answer whose pieces never ended, cannot be acted on.
 pub fn read_outcome<R>(answer: OutcomeAnswer, reply: R) -> Fate<R> {
     let state = match answer {
         OutcomeAnswer::Refused(refused)
@@ -143,9 +124,6 @@ pub fn read_outcome<R>(answer: OutcomeAnswer, reply: R) -> Fate<R> {
 #[must_use]
 pub enum AfterLoss {
     Settled(Unasked),
-    /// Ask the server what became of it with an outcome request on another
-    /// connection of the session, read the answer with [`read_outcome`], and
-    /// settle it with [`settled`].
     Ask,
 }
 
@@ -182,8 +160,6 @@ pub enum Settled<R> {
     Ended,
 }
 
-/// A request with a reply is never answered "applied", so that answer cannot
-/// be acted on, as an answer that cannot be read cannot.
 pub fn settled<R>(fate: Fate<R>) -> Settled<R> {
     match fate {
         Fate::NotStarted => Settled::Again,
@@ -197,26 +173,12 @@ pub fn settled<R>(fate: Fate<R>) -> Settled<R> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum Concluded<R> {
-    /// With the reply the server kept, which the adapter reads as the answer
-    /// to the request. A kept reply that cannot be read fails the request
-    /// with `EIO`.
     Answer(R),
     SendAgain,
     Fail,
     Moot,
 }
 
-/// `restartable` is whether the destination of the request can be made ready
-/// to be sent again while its session lives. A request whose destination
-/// cannot, such as a listing whose entries already reached the caller, fails
-/// in place of being sent again in that session, because what the destination
-/// took is still owed to it.
-///
-/// A request of a session that ended is sent again whatever its destination
-/// took. The session took its lookups and handles with it, so the destination
-/// drops what it took, and the next session answers the request anew: a
-/// request that contains an identifier of the ended session gets the stale
-/// errno of that identifier.
 pub fn conclude<R>(settled: Settled<R>, ended: Decision, restartable: bool) -> Concluded<R> {
     match settled {
         Settled::Answered(kept) => Concluded::Answer(kept),
@@ -235,8 +197,6 @@ pub fn conclude<R>(settled: Settled<R>, ended: Decision, restartable: bool) -> C
 pub enum ForgetSettled {
     Done,
     SendAgain,
-    /// What became of it remains unknown, for this reason. It is not sent
-    /// again, because a forget applied twice drops the lookups twice.
     Unknown(Unsettled),
     SessionEnded,
 }
@@ -251,8 +211,6 @@ pub fn forget_settled<R>(fate: &Fate<R>) -> ForgetSettled {
 }
 
 impl ForgetSettled {
-    /// How the settling of a loss counts the lookups of the forget it took,
-    /// or `None` for a forget sent again, which that new write counts.
     #[must_use]
     pub fn discharge(self) -> Option<Discharge> {
         match self {
@@ -266,19 +224,10 @@ impl ForgetSettled {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum ForgetSent {
-    /// It remains recorded on its connection until a reply there shows the server
-    /// read it, or a loss of the connection settles it.
     Written,
-    /// Its connection was lost first. The adapter withdraws it from the
-    /// record of its connection and reports the loss. It sends the forget
-    /// again on another connection only when the withdrawal found it there:
-    /// a loss handled meanwhile has already taken it to settle, so exactly
-    /// one of the two sends it again.
     Lost,
 }
 
-/// A forget is recorded on its connection before it is written, so a loss of
-/// that connection settles it by asking.
 pub fn forget_sent(sent: Sent) -> ForgetSent {
     match sent {
         Sent::Written => ForgetSent::Written,
@@ -293,10 +242,6 @@ pub enum Attempted<A> {
     SendAgain,
 }
 
-/// An outcome or a retire request is sent again after every loss of its
-/// connection, whatever that decision is, until a reply arrives or the session
-/// ends. An outcome request changes nothing on the server, and a second retire
-/// of a connection whose records the first one dropped gets an answer as well.
 pub fn attempted<A>(attempt: Result<A, Decision>) -> Attempted<A> {
     match attempt {
         Ok(answer) => Attempted::Answered(answer),

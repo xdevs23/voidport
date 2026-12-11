@@ -50,8 +50,6 @@ impl From<TryReserveError> for OomError {
     }
 }
 
-/// # Errors
-/// Returns [`OomError`] if the allocator cannot reserve `capacity` elements.
 pub fn try_vec_with_capacity<T>(capacity: usize) -> Result<Vec<T>, OomError> {
     let mut vec = Vec::new();
     vec.try_reserve_exact(capacity)
@@ -59,15 +57,11 @@ pub fn try_vec_with_capacity<T>(capacity: usize) -> Result<Vec<T>, OomError> {
     Ok(vec)
 }
 
-/// # Errors
-/// Returns [`OomError`] if reservation fails.
 pub fn try_reserve_vec<T>(vec: &mut Vec<T>, additional: usize) -> Result<(), OomError> {
     vec.try_reserve(additional)
         .map_err(|_| OomError::with_size(additional.saturating_mul(size_of::<T>())))
 }
 
-/// # Errors
-/// Returns [`OomError`] if growing `vec` fails.
 pub fn try_push_vec<T>(vec: &mut Vec<T>, value: T) -> Result<(), OomError> {
     if vec.len() == vec.capacity() {
         try_reserve_vec(vec, 1)?;
@@ -76,16 +70,12 @@ pub fn try_push_vec<T>(vec: &mut Vec<T>, value: T) -> Result<(), OomError> {
     Ok(())
 }
 
-/// # Errors
-/// Returns [`OomError`] if reservation fails.
 pub fn try_reserve_deque<T>(deque: &mut VecDeque<T>, additional: usize) -> Result<(), OomError> {
     deque
         .try_reserve(additional)
         .map_err(|_| OomError::with_size(additional.saturating_mul(size_of::<T>())))
 }
 
-/// # Errors
-/// Returns [`OomError`] if reservation fails.
 pub fn try_reserve_map<K: Eq + Hash, V, S: BuildHasher>(
     map: &mut HashMap<K, V, S>,
     additional: usize,
@@ -94,16 +84,12 @@ pub fn try_reserve_map<K: Eq + Hash, V, S: BuildHasher>(
         .map_err(|_| OomError::with_size(additional.saturating_mul(size_of::<(K, V)>())))
 }
 
-/// # Errors
-/// Returns [`OomError`] if reservation fails.
 pub fn try_box_slice<T: Clone>(len: usize, value: T) -> Result<Box<[T]>, OomError> {
     let mut vec = try_vec_with_capacity(len)?;
     vec.resize(len, value);
     Ok(vec.into_boxed_slice())
 }
 
-/// # Errors
-/// Returns [`OomError`] if reservation fails.
 pub fn try_clone_slice<T: Clone>(slice: &[T]) -> Result<Box<[T]>, OomError> {
     let mut vec = try_vec_with_capacity(slice.len())?;
     vec.extend_from_slice(slice);

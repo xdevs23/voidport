@@ -43,7 +43,6 @@ use zerocopy::FromBytes as _;
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
-/// The queue of a windowed device on which its sessions listen.
 const LISTENING: usize = 1;
 
 struct Server {
@@ -78,8 +77,6 @@ impl Server {
         Device::set_up(stream, memory, file, queues, features)
     }
 
-    /// A device whose frontend keeps a window for it, with a queue for the
-    /// requests and one for the notifications ([`LISTENING`]).
     fn windowed_device<'m>(&self, memory: &'m GuestMemoryMmap, file: &fs::File) -> Device<'m> {
         let stream = UnixStream::connect(&self.socket).expect("the listener accepts");
         Device::set_up_taking(stream, memory, file, 2, FEATURES, WINDOW_PROTOCOL)
@@ -116,8 +113,6 @@ impl Device<'_> {
         self.send(queue, &readable, &[], &[REPLY_LEN])
     }
 
-    /// The notification in the next listen chain of `listening` that the
-    /// device finishes on `queue`.
     fn notification(&mut self, server: &Server, queue: usize, listening: &[Sent]) -> Vec<u8> {
         let (head, written) = self.finished(server, queue);
         let sent = listening
@@ -390,9 +385,6 @@ fn a_frontend_that_goes_away_ends_the_sessions_of_its_device() {
     server.running.until(|| server.sessions().is_empty());
 }
 
-/// The frontend hands the device the regions another device maps, which the
-/// device leaves unmapped, and removes them again, while the device goes on
-/// serving its queue.
 #[test]
 fn regions_of_another_device_that_cannot_be_mapped_leave_the_device_serving() {
     let server = Server::start("virtio-foreign-regions");
@@ -475,7 +467,6 @@ fn a_chain_listed_through_a_table_of_its_own_is_served() {
     let sent = device.send_indirect(0, &readable, &[8, 20], &[REPLY_LEN]);
     let (head, written) = device.finished(&server, 0);
     assert_eq!(head, sent.head);
-    // The reply parses only when nothing was written after it.
     let reply = device.written(&sent.writable, written);
     assert_eq!(
         Frame::parse(&reply, &LIMITS).expect("a reply").status(),
@@ -659,8 +650,6 @@ fn a_channel_maps_ranges_of_an_open_file_into_the_window_and_takes_them_back() {
     );
 }
 
-/// The guest maps a slot of the window write-back, so it reads every mapped
-/// range whether or not the frontend maps it writable.
 #[test]
 fn a_mapping_needs_a_handle_that_reads_and_a_writable_one_a_handle_that_writes_too() {
     let server = Server::start("virtio-window-access");
@@ -704,8 +693,6 @@ fn a_mapping_needs_a_handle_that_reads_and_a_writable_one_a_handle_that_writes_t
     assert_eq!(window.requests().len(), 1);
 }
 
-/// No lease would recall a range before a host change of the file, which
-/// would fault the guest that maps it.
 #[test]
 fn a_handle_without_a_lease_maps_nothing_into_the_window() {
     let server = Server::start("virtio-window-unleased");
@@ -725,8 +712,6 @@ fn a_handle_without_a_lease_maps_nothing_into_the_window() {
     assert_eq!(window.requests(), [], "the frontend was asked for nothing");
 }
 
-/// The frontend would extend the file to the end of a range past its end, so
-/// such a range is refused before the frontend is asked.
 #[test]
 fn a_range_past_the_end_of_the_file_is_refused_and_leaves_the_file_as_it_was() {
     let server = Server::start("virtio-window-past-end");

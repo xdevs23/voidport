@@ -1,15 +1,3 @@
-//! The blocking control-socket client: one connection, one request line, one
-//! response line.
-//!
-//! A call blocks until the server sends the response line or closes the
-//! connection, because the server sends the response to a mutation only once
-//! the change is durable, which takes as long as the disk takes. A [`Closer`]
-//! ends a blocked call from another thread.
-//!
-//! [`Answer`] carries the response line exactly as the server wrote it, because
-//! `voidport-ctl --json` prints that line verbatim and re-serializing the
-//! parsed value would reshape it.
-
 use std::io::{self, BufReader, Write as _};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -55,20 +43,12 @@ pub struct Client {
 }
 
 impl Client {
-    /// A listener whose backlog is full makes the connect wait for room, and
-    /// only the listener or a signal ends that wait.
-    ///
-    /// # Errors
-    ///
-    /// Fails if nothing listens on the socket.
     pub fn connect(socket: &Path) -> Result<Self, ClientError> {
         let failed = |source: io::Error| ClientError::Connect {
             socket: socket.to_path_buf(),
             source,
         };
         let stream = UnixStream::connect(socket).map_err(failed)?;
-        // The reader owns its own descriptor for the same socket, so a read and
-        // a write never contend for one cursor.
         let read_half = stream.try_clone().map_err(failed)?;
         Ok(Self {
             socket: socket.to_path_buf(),
@@ -87,11 +67,6 @@ impl Client {
         Closer(Arc::clone(&self.stream))
     }
 
-    /// # Errors
-    ///
-    /// Fails on any I/O error, on a server that closes without answering
-    /// ([`ClientError::Closed`]), and on a line that is not a valid response
-    /// envelope ([`ClientError::Malformed`]).
     pub fn call(&mut self, request: &Request) -> Result<Answer, ClientError> {
         let line = serde_json::to_vec(request).map_err(ClientError::Encode)?;
         self.send_line(&line)?;
@@ -103,9 +78,6 @@ impl Client {
         Ok(Answer { line, response })
     }
 
-    /// # Errors
-    ///
-    /// Propagates the write failure.
     pub fn send_line(&mut self, line: &[u8]) -> Result<(), ClientError> {
         let mut framed = Vec::with_capacity(line.len() + 1);
         framed.extend_from_slice(line);
@@ -113,9 +85,6 @@ impl Client {
         self.send_bytes(&framed)
     }
 
-    /// # Errors
-    ///
-    /// Propagates the write failure.
     pub(crate) fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
         (&*self.stream)
             .write_all(bytes)
@@ -125,9 +94,6 @@ impl Client {
             })
     }
 
-    /// # Errors
-    ///
-    /// Propagates read errors and invalid UTF-8.
     pub fn read_line(&mut self) -> Result<Option<String>, ClientError> {
         read_line(&mut self.reader).map_err(|source| ClientError::Io {
             wait: Wait::Receive,
@@ -136,23 +102,15 @@ impl Client {
     }
 }
 
-/// Ends the connection of a [`Client`]: a call blocked on it returns at once
-/// with an error, and every later call fails.
 #[derive(Debug)]
 pub struct Closer(Arc<UnixStream>);
 
 impl Closer {
-    /// # Errors
-    ///
-    /// Propagates the failure of `shutdown(2)`.
     pub fn close(&self) -> io::Result<()> {
         self.0.shutdown(Shutdown::Both)
     }
 }
 
-/// `None` means the server closed the connection instead of answering,
-/// including partway through a line, because the newline ends an answer and
-/// bytes without one are an answer the server abandoned during shutdown.
 fn read_line<R: io::BufRead>(reader: &mut R) -> io::Result<Option<String>> {
     let mut line = Vec::new();
     let _read = reader.read_until(b'\n', &mut line)?;
@@ -162,8 +120,6 @@ fn read_line<R: io::BufRead>(reader: &mut R) -> io::Result<Option<String>> {
     decode(&line).map(Some)
 }
 
-/// A line that is not UTF-8 is an I/O failure, not a lossy conversion, because
-/// replacement characters could turn a corrupt line into one that parses.
 fn decode(line: &[u8]) -> io::Result<String> {
     let text = std::str::from_utf8(line).map_err(|_| {
         io::Error::new(
@@ -174,8 +130,6 @@ fn decode(line: &[u8]) -> io::Result<String> {
     Ok(text.trim_end_matches(['\n', '\r']).to_owned())
 }
 
-/// A rejected operation is not one of these: the server answered, and the
-/// answer carries a [`ControlError`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ClientError {
@@ -204,9 +158,6 @@ pub enum ClientError {
 }
 
 impl ClientError {
-    /// Whether the connection is dead: every variant but a malformed line and
-    /// an encoding failure. A caller that redialed on every failure would tear
-    /// down a healthy connection over one unreadable reply.
     #[must_use]
     pub fn is_disconnect(&self) -> bool {
         matches!(self, Self::Connect { .. } | Self::Io { .. } | Self::Closed)
@@ -220,8 +171,6 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use voidport_test_host::TempDir;
 
-    /// The socket lives in a scratch directory, which removes it after a
-    /// failing assertion unwinds past the cleanup of a case.
     #[derive(Debug)]
     struct Socket(TempDir);
 
@@ -239,8 +188,6 @@ mod tests {
         }
     }
 
-    /// The request line of the one call a fake server answers, without its
-    /// newline.
     fn read_request(stream: &UnixStream) -> String {
         let mut request = String::new();
         let read = BufReader::new(stream)

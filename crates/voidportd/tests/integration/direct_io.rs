@@ -1,11 +1,3 @@
-//! The server runs in the process of the test, so `/proc/self/fdinfo` is its
-//! descriptor table. The cached descriptor of a node is `O_PATH` and does no
-//! I/O, so it is not a backing open and is filtered out everywhere.
-//!
-//! A filesystem without `O_DIRECT` cannot prove the uncached postures, and the
-//! tests that need it print a skip. The transfers also run on an ext4 and a
-//! btrfs image, whose alignments and answers to a misaligned request differ.
-
 #![forbid(unsafe_code)]
 
 use voidport_test_server as support;
@@ -34,8 +26,6 @@ const NAMESPACES: [(&str, HostDirectIo); 3] = [
     ("uncached", HostDirectIo::Always),
 ];
 
-/// A server serving one namespace per posture, each grafting its own directory
-/// under `grafts`, so a descriptor census by path is a census of one posture.
 fn serve(directory: &TempDir, grafts: &Path) -> RunningServer {
     let mut state = String::from(
         r#"
@@ -107,8 +97,6 @@ fn only_backing(path: &Path) -> u32 {
     flags[0]
 }
 
-/// Whether the graft of `namespace` serves direct I/O, after a line on stderr
-/// naming the proof `label` skips where it does not.
 fn serves_uncached_io(grafts: &Path, namespace: &str, label: &str) -> bool {
     let graft = grafts.join(namespace);
     let served = serves_direct_io(&graft);
@@ -322,9 +310,6 @@ fn an_unaligned_request_answers_what_the_host_answers(grafts: &Path, server: &Ru
     let alignment = DirectIoAlignment::of(&path);
     let request_len = wire_length(alignment.offset);
 
-    // Refusal is the policy of one filesystem: ext4 returns `EINVAL`, btrfs
-    // serves the request from its buffered fallback, so the guest gets that
-    // same result whichever it is.
     let local = open_direct(&path).expect("the host file opens uncached");
     let mut window = AlignedBuffer::zeroed(alignment.offset, alignment.memory);
     let locally = local.read_at(&mut window, 1);
@@ -335,8 +320,6 @@ fn an_unaligned_request_answers_what_the_host_answers(grafts: &Path, server: &Ru
         .open(file.node_id, direct(OFlags::RDONLY))
         .expect("the file opens");
 
-    // The aligned buffer belongs to the server, and the offset and the length
-    // that the guest chose are never repaired.
     match locally {
         Err(refused) => {
             eprintln!("the backing filesystem refuses the misaligned offset");
@@ -466,8 +449,6 @@ fn a_misaligned_length_serves_aligned_pieces(grafts: &Path, server: &RunningServ
     let alignment = DirectIoAlignment::of(&path);
     let aligned_len = 2 * alignment.offset;
     let len = aligned_len + 100;
-    // The file reaches one alignment past the aligned pieces, so the tail lies
-    // inside it whatever the offset alignment is.
     fs::OpenOptions::new()
         .write(true)
         .open(&path)
@@ -515,9 +496,6 @@ fn a_misaligned_length_serves_aligned_pieces(grafts: &Path, server: &RunningServ
     guest.release(handle).expect("the handle releases");
 }
 
-/// Every transfer proof on a fresh ext4 and btrfs image, each grafted by a
-/// server of its own, so the alignment and the answer to a misaligned request
-/// come from each of them.
 #[test]
 fn direct_transfers_on_ext4_and_btrfs_answer_what_the_host_answers() {
     for_each_filesystem("posture-image", |filesystem, image| {

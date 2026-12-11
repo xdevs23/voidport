@@ -1,7 +1,5 @@
 use super::*;
 
-/// What `taking` does without an idle connection, leaving a dial it starts
-/// in progress.
 fn decided(pool: &mut TestPool, taking: &mut Taking) -> Next {
     match pool.take(taking, NOW) {
         Ok(Take::Next(next)) => next,

@@ -11,8 +11,6 @@ use voidport_torture::metrics::Class;
 use voidport_torture::mounts::GUARDIAN;
 use voidport_torture::{Length, Plan, Probe, Seed, Supervisor};
 
-/// The restart worker alternates its stops, so this is two graceful and two
-/// hard restarts, each with every other class under load around it.
 const ITERATIONS: u64 = 4;
 
 fn preflight() -> bool {
@@ -29,10 +27,6 @@ fn preflight() -> bool {
     }
 }
 
-/// `CARGO_BIN_EXE_*` is set only for binaries of the package under test, so
-/// this is the sibling target directory of a workspace build. `cargo test -p
-/// voidport-torture` does not build the binary of a library dependency, so the
-/// test is skipped there.
 fn daemon_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().expect("the test binary has a path");
     let mut directory = exe.parent().expect("the test binary lives somewhere");
@@ -51,10 +45,6 @@ fn daemon_binary() -> Option<PathBuf> {
     Some(binary)
 }
 
-/// The node descriptor budget is tiny, hundreds against a run that resolves far
-/// more names, so every class passes under a cache that evicts and opens
-/// descriptors again continuously. The other suites run the server at its
-/// derived budget.
 fn state_file(socket: &Path) -> String {
     format!(
         r#"

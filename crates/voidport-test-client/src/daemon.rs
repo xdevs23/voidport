@@ -21,11 +21,7 @@ use crate::{Guest, TempDir, daemon_binary, temp_dir_for_mounts};
 #[derive(Clone, Debug)]
 pub enum DataAddress {
     Unix(PathBuf),
-    /// Served on the wildcard cid and dialled on the loopback cid, so vsock needs no VM.
-    Vsock {
-        /// Recorded in the state file, so a restart uses it again.
-        port: u32,
-    },
+    Vsock { port: u32 },
 }
 
 impl DataAddress {
@@ -78,7 +74,6 @@ impl DataAddress {
     }
 }
 
-/// Port 0 asks the server for a free port.
 fn vsock_listener_block(port: u32) -> String {
     format!("[[server.listeners]]\ntransport = \"vsock\"\nport = {port}\n")
 }
@@ -93,7 +88,6 @@ fn reported_vsock_port(control: &Path) -> u32 {
     bound_vsock_port(&listeners)
 }
 
-/// A guest would name the cid of its host instead. A loopback connection exercises the same transport.
 pub const LOOPBACK_CID: u32 = vsock::VMADDR_CID_LOCAL;
 
 #[derive(Debug)]
@@ -115,16 +109,11 @@ impl Restartable {
         )
     }
 
-    /// Only the caller that wrote the state text knows the address.
     #[must_use]
     pub fn start_at(directory: &TempDir, state: &str, data: DataAddress) -> Self {
         Self::start_with(directory, state, |_| data)
     }
 
-    /// `state` builds the state text around a `[[server.listeners]]` block. Before
-    /// this returns, the state file contains the port reported by the server. A
-    /// change made through the control socket writes port 0 back, so a test that
-    /// restarts after one calls [`Self::rewrite_state`] again.
     #[must_use]
     pub fn start_on_any_vsock_port(directory: &TempDir, state: impl Fn(&str) -> String) -> Self {
         let server = Self::start_with(directory, &state(&vsock_listener_block(0)), |control| {
@@ -136,8 +125,6 @@ impl Restartable {
         server
     }
 
-    /// `address` is called with the control socket once the server has reported
-    /// readiness, so a server that chooses its port can be asked for it.
     fn start_with(
         directory: &TempDir,
         state: &str,
@@ -175,9 +162,6 @@ impl Restartable {
         &self.control
     }
 
-    /// # Panics
-    ///
-    /// Panics where the control socket does not accept the connection.
     #[must_use]
     pub fn connect(&self) -> ControlClient {
         ControlClient::connect(&self.control).expect("the control socket accepts connections")
@@ -188,9 +172,6 @@ impl Restartable {
         &self.data
     }
 
-    /// # Panics
-    ///
-    /// Panics where the data plane of the server is a vsock port.
     #[must_use]
     pub fn data_socket(&self) -> &Path {
         match &self.data {
@@ -209,9 +190,6 @@ impl Restartable {
         self.data.url(namespace, subpath)
     }
 
-    /// # Panics
-    ///
-    /// Panics where the state file cannot be written.
     pub fn rewrite_state(&self, state: &str) {
         std::fs::write(&self.state, state).expect("a writable state file");
     }
@@ -226,8 +204,6 @@ impl Restartable {
         self.launcher.running
     }
 
-    /// Whether no server runs: none was started again since the last stop, or
-    /// the one started has exited by itself.
     #[must_use]
     pub fn has_exited(&self) -> bool {
         self.launcher.running.is_none() || self.launcher.server_exited()
@@ -237,7 +213,6 @@ impl Restartable {
         until(|| self.has_exited(), condition);
     }
 
-    /// The socket file is left behind.
     pub fn kill(&mut self) {
         self.launcher.kill();
     }
@@ -246,10 +221,6 @@ impl Restartable {
         self.launcher.signal(Signal::TERM);
     }
 
-    /// # Panics
-    ///
-    /// Panics where a server is already running, or the started server does not
-    /// report readiness or accept connections.
     pub fn start_again(&mut self) {
         assert!(
             self.launcher.running.is_none(),
@@ -274,26 +245,15 @@ impl Drop for Restartable {
     }
 }
 
-/// A server is never started with `Command::spawn` from the test process. At
-/// `execve`, the forked child closes the descriptors it inherited on a mountpoint,
-/// and that mount is busy until `execve` returns. The shell started through
-/// [`voidport_spawn`] has no descriptor of a mount of this process.
 #[derive(Debug)]
 struct Launcher {
     shell: Child,
-    /// One line written here starts one server.
     commands: ChildStdin,
-    /// One line read back is the pid it started, and the next one its exit.
     started: BufReader<ChildStdout>,
     readiness: ReadinessSocket,
     running: Option<Pid>,
 }
 
-/// The input ends once this process has ended, however it ends. The shell then
-/// kills its process group, which contains every server it started.
-///
-/// The daemon binary and the paths arrive as `$0`, `$1` and `$2`, so no path is
-/// interpolated into the script.
 const LAUNCH: &str = "while IFS= read -r _command; do \
      { \"$0\" --state \"$1\" --control-socket \"$2\" </dev/null & \
      printf '{\"pid\":%s}\\n' \"$!\"; \
@@ -337,9 +297,6 @@ impl Launcher {
             .unwrap_or_else(|| panic!("expected a started process, received {event}"));
         let pid = Pid::from_raw(i32::try_from(raw).expect("a process id")).expect("a valid pid");
         self.running = Some(pid);
-        // The launcher writes nothing more until the server exits, so a line
-        // already read into the buffer, or a pipe that becomes readable, is the
-        // exit.
         if !self.started.buffer().is_empty()
             || self
                 .readiness
@@ -361,8 +318,6 @@ impl Launcher {
         self.exited();
     }
 
-    /// A voidportd whose first process is killed leaves the serving process to
-    /// finish its requests on its own, so that one is killed too.
     fn kill(&mut self) {
         let Some(pid) = self.running.take() else {
             return;
@@ -373,8 +328,6 @@ impl Launcher {
 
     fn signalled(pid: Pid, signalled: rustix::io::Result<()>) {
         match signalled {
-            // The launcher has reaped a server that exited by itself, and
-            // reports that exit.
             Ok(()) | Err(Errno::SRCH) => {}
             Err(error) => {
                 crate::cleanup_failed(format_args!("the server {pid} is not signalled: {error}"));
@@ -382,7 +335,6 @@ impl Launcher {
         }
     }
 
-    /// The launcher writes nothing after it reports the exit of the server.
     fn server_exited(&self) -> bool {
         !self.started.buffer().is_empty() || readable(self.started.get_ref())
     }
@@ -410,22 +362,17 @@ impl Launcher {
 }
 
 impl Drop for Launcher {
-    /// Killing the shell skips the `kill -s KILL 0` at the end of its script.
-    /// A server it started is therefore killed and its exit read first.
     fn drop(&mut self) {
         self.kill();
         crate::kill_and_reap(&mut self.shell);
     }
 }
 
-/// A killed server leaves its socket file behind, and connecting to it fails.
 #[must_use]
 pub fn accepts(path: &Path) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
-/// The end-to-end fixture is not reused here, because these suites need a fixed
-/// unix listener path and a tree they may change.
 #[must_use]
 fn state_file_serving(socket: &Path, rules: &str) -> String {
     format!(
@@ -483,8 +430,6 @@ path = "{socket}"
     )
 }
 
-/// A name hidden by the namespace cannot be created, and the server returns
-/// `EACCES`.
 #[must_use]
 pub fn state_file_hiding_children(tree: &Path, socket: &Path) -> String {
     state_file_serving(
@@ -521,7 +466,6 @@ target = "{tree}"
     )
 }
 
-/// A node id from the old session matches no node in the new one.
 #[must_use]
 pub fn state_file_retargeted(elsewhere: &Path, socket: &Path) -> String {
     state_file_serving(
@@ -540,8 +484,6 @@ target = "{elsewhere}"
 
 pub const CONTENTS: &[u8] = b"0123456789";
 
-/// `alpha` and `beta` differ in length, so an id that points at the wrong one of
-/// the two shows up in the data read.
 pub struct Ground {
     pub server: Restartable,
     pub directory: TempDir,
@@ -549,9 +491,6 @@ pub struct Ground {
 }
 
 impl Ground {
-    /// # Panics
-    ///
-    /// Panics where the tree cannot be written or the server does not start.
     #[must_use]
     pub fn start(label: &str) -> Self {
         let directory = temp_dir_for_mounts(label);
@@ -578,9 +517,6 @@ impl Ground {
         self.connect_to(runtime, &self.server.endpoint())
     }
 
-    /// # Panics
-    ///
-    /// Panics where the mount is not established.
     #[must_use]
     pub fn connect_to(
         &self,
@@ -602,9 +538,6 @@ impl Ground {
         self.mount_with_url(label, &self.server.url("work", ""), options)
     }
 
-    /// # Panics
-    ///
-    /// Panics where the URL does not parse or the mount cannot be made.
     #[must_use]
     pub fn mount_with_url(&self, label: &str, url: &str, options: &MountOptions) -> Guest {
         let mountpoint = self.directory.directory(&format!("mnt-{label}"));
@@ -625,15 +558,6 @@ pub fn state_is(client: &Client, ready: impl Fn(MountState) -> bool) {
     wait_until(client, |client| ready(client.state()));
 }
 
-/// Runs `ending`, which ends the session the client is connected over, and waits
-/// until the client is connected over a newer one. A client that has not yet
-/// noticed the loss still reports `Connected` over the ended session, so waiting
-/// for that state right after the loss can return before the session is replaced.
-///
-/// # Panics
-///
-/// Panics where the client was not connected when `ending` ran, or closes
-/// before it is connected over a newer session.
 pub fn reconnected_after(client: &Client, ending: impl FnOnce()) {
     let ended = client
         .connected_generation()
@@ -669,9 +593,6 @@ fn wait_until(client: &Client, reached: impl Fn(&Client) -> bool) {
         });
 }
 
-/// # Panics
-///
-/// Panics where the runtime cannot be built.
 #[must_use]
 pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()

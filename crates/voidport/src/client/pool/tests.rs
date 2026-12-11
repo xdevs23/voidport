@@ -104,11 +104,9 @@ async fn a_failed_dial_waits_for_an_idle_connection_without_dialing_again() {
     let pool = pool_at(&path, only).await;
     let busy = pool.take().await.expect("the idle connection");
 
-    // Nothing listens yet, so the dial fails at once, inside this poll.
     let mut taking = std::pin::pin!(pool.take());
     assert!(poll_once(taking.as_mut()).await.is_pending(), "it waits");
 
-    // From now on a dial would reach the listener's queue.
     let listener = std::os::unix::net::UnixListener::bind(&path).expect("a listener");
     listener.set_nonblocking(true).expect("non-blocking");
     pool.changed.notify_waiters();
@@ -137,8 +135,6 @@ async fn a_failed_dial_waits_for_an_idle_connection_without_dialing_again() {
     let _absent_on_a_fresh_run = std::fs::remove_file(&path);
 }
 
-/// The clock is paused and only the test moves it, so the delay between two
-/// dials is measured on that clock.
 #[tokio::test(start_paused = true)]
 async fn a_waiting_request_whose_pool_loses_its_last_connection_dials_until_one_joins() {
     let path = endpoint_path("dial-again");
@@ -156,11 +152,6 @@ async fn a_waiting_request_whose_pool_loses_its_last_connection_dials_until_one_
 
     busy.lost();
     assert!(!pool.is_ended());
-    // Two dials fail, and the third joins. The clock moves by one tick
-    // after each poll that brought no dial, so each dial is seen at the
-    // time it was made. The request takes in a failure at the time the
-    // failed dial was seen, so the time between two sightings is the
-    // delay the request waited out after the failure between them.
     let mut dials = Vec::new();
     let accepted = loop {
         let Some(accepted) = dial_after_a_poll(taking.as_mut(), &listener).await else {
@@ -173,8 +164,6 @@ async fn a_waiting_request_whose_pool_loses_its_last_connection_dials_until_one_
         }
         failing(taking.as_mut(), accepted).await;
     };
-    // The first pause of an outage is the same for every seed, and no later
-    // pause is shorter.
     let shortest = voidport_session::backoff::Pauses::seeded(0)
         .draw()
         .pause
@@ -258,8 +247,6 @@ async fn dial_after_a_poll<F: Future>(
     Some(stream)
 }
 
-/// It moves no clock. A dial that never comes hangs the test, which is the
-/// failure.
 async fn next_dial<F: Future>(
     mut future: std::pin::Pin<&mut F>,
     listener: &std::os::unix::net::UnixListener,
@@ -272,10 +259,6 @@ async fn next_dial<F: Future>(
     }
 }
 
-/// The join reads the end of the stream where the reply belongs, fails and
-/// closes the dialed socket in the same poll in which the request takes in the
-/// failure. The clock does not move meanwhile, so the request takes in the
-/// failure at the time the dial was seen, however many polls that takes.
 async fn failing<F: Future>(
     mut future: std::pin::Pin<&mut F>,
     mut accepted: std::os::unix::net::UnixStream,
@@ -310,8 +293,6 @@ async fn answering_a_join<F: Future>(
     joining(future, accepted, connection_id).await
 }
 
-/// Each step of the join is waited for with no deadline: a step that never
-/// happens hangs the test, which is the failure.
 async fn joining<F: Future>(
     mut future: std::pin::Pin<&mut F>,
     mut accepted: std::os::unix::net::UnixStream,
@@ -353,8 +334,6 @@ async fn joining<F: Future>(
     }
 }
 
-/// The millisecond resolution of Tokio's timer, so no deadline of a dial delay
-/// is passed by more than one step.
 const TICK: std::time::Duration = std::time::Duration::from_millis(1);
 
 pub(crate) fn join_reply(request_id: u64, connection_id: u64, token: &[u8]) -> Vec<u8> {
@@ -382,9 +361,6 @@ pub(crate) fn join_reply(request_id: u64, connection_id: u64, token: &[u8]) -> V
     buffer
 }
 
-/// The test runs on one thread, so no reader task runs between the death
-/// recorded below and the subscription: the connection taken first is one whose
-/// death is recorded and whose loss is not yet handled.
 #[tokio::test]
 async fn a_connection_lost_while_taken_for_the_subscription_is_never_installed() {
     let memory = Memory::host();
@@ -411,7 +387,6 @@ async fn a_connection_lost_while_taken_for_the_subscription_is_never_installed()
     );
     spare.watch();
     let living = add(&pool, living).await;
-    // Idle last, so it is the one taken first.
     let dying = add(&pool, dying).await;
 
     dying.bury(Death::Transport("lost while taken".to_owned()));
@@ -482,7 +457,6 @@ async fn connections_announced_with_the_same_id_are_told_apart() {
     assert!(!pool.is_ended());
 }
 
-/// Refuses the growth a pool of `lone` makes when `joining` joins it.
 async fn refusing_the_growth_for_a_second(
     lone: Established,
     joining: &Arc<Connection>,
@@ -567,10 +541,6 @@ async fn after_the_last_connection_is_lost_neither_a_waiter_nor_a_join_is_served
     let _absent_on_a_fresh_run = std::fs::remove_file(&path);
 }
 
-/// The pool is closed as the end of its session closes it before that end is
-/// reported to the mount, and the test reports nothing. A request that asked
-/// the mount again at once would be handed the ended session for ever and never
-/// return from its first poll, which hangs the test.
 #[tokio::test]
 async fn a_request_that_finds_its_session_ended_waits_for_the_mount() {
     use crate::client::{Origin, ROOT_NODE_ID};
@@ -600,9 +570,6 @@ async fn a_request_that_finds_its_session_ended_waits_for_the_mount() {
     let _absent_on_a_fresh_run = std::fs::remove_file(&path);
 }
 
-/// The endpoint is closed, so every dial fails at once. The clock is paused,
-/// so each delay before the next dial passes as soon as the test waits on the
-/// server end of the subscribed connection.
 #[tokio::test(start_paused = true)]
 async fn a_dial_that_cannot_reach_the_server_pings_the_last_subscribed_connection() {
     let path = endpoint_path("ping");

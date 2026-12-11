@@ -1,7 +1,5 @@
 use std::error::Error;
 
-/// The message of `error` followed by the message of each error in its chain of
-/// sources, joined by `: `.
 pub fn error_text(error: &dyn Error) -> String {
     std::iter::successors(Some(error), |error| (*error).source())
         .map(ToString::to_string)

@@ -156,8 +156,6 @@ const RETIRED_HANDLE_DEFAULT: usize = 16_384;
 const PACKAGES: usize = 100;
 const FILES: usize = 1_000;
 
-/// The entries of the tree built by `build_synthetic_tree`, counting each
-/// package directory.
 const SYNTHETIC_ENTRIES: usize = PACKAGES * (FILES + 1);
 
 fn build_synthetic_tree(root: &std::path::Path) {
@@ -226,8 +224,6 @@ fn a_walk_past_the_retired_defaults_succeeds() {
     assert!(session.nodes >= held, "the walk's nodes are still held");
 }
 
-/// The verdict rests on the answer, the idle fence and the node table, not on
-/// time or on how many threads the host gave.
 #[test]
 fn a_burst_of_forgets_is_served_and_leaves_no_node_behind() {
     let fixture = Fixture::start("forget-burst");
@@ -264,8 +260,6 @@ fn a_burst_of_forgets_is_served_and_leaves_no_node_behind() {
         );
         client.send_bytes(&forget);
     }
-    // The server applies a forget before it reads the next request, so the answer
-    // to the request behind the burst means every forget was applied.
     assert!(
         client.getattr(ROOT).is_ok(),
         "the request behind the burst is answered"
@@ -353,8 +347,6 @@ fn a_request_behind_more_parked_requests_than_the_old_bound_is_answered() {
     );
 }
 
-/// A response that does not decode is a different failure from a refusal, and
-/// fails here under its own name.
 fn refusal<R: ResponseBody, E: std::fmt::Debug>(
     id: u64,
     outcome: Result<ResponseOutcome<'_, R>, E>,
@@ -395,8 +387,6 @@ fn the_control_plane_lists_live_sessions_with_their_counts() {
     assert_eq!(sessions(&mut control).len(), 1);
 }
 
-/// The request is sent while a session is live, and the server replies only
-/// once its connection has ended, so the reply lists no session.
 #[test]
 fn the_session_list_once_disconnected_is_answered_after_the_last_connection_ended() {
     let fixture = Fixture::start("session-list-once-disconnected");
@@ -418,8 +408,6 @@ fn forget_ids_may_be_reused_freely_and_at_volume() {
     let fixture = Fixture::start("forget-volume");
     let mut client = fixture.server.mount("plain", "/tree");
 
-    // `forget` gets no answer, so its id retires the moment its frame is accepted
-    // and a client may use the same one forever.
     for _ in 0..500 {
         let entry = client.lookup(ROOT, "data.bin").expect("resolves");
         client.send_with_id(
@@ -513,7 +501,6 @@ fn a_downgrade_to_read_only_binds_at_the_next_lookup_and_spares_open_handles() {
         status::ROFS
     );
 
-    // The mode of a node binds at the lookup that admitted it.
     assert_eq!(
         client
             .write(handle, 1, b"B")
@@ -555,8 +542,6 @@ fn a_directory_graft_downgraded_to_read_only_binds_at_the_next_child_operation()
         ),
     });
 
-    // Children resolve under the current mode of the graft, so everything through
-    // that node is read-only now.
     assert_eq!(
         client
             .mkdir(tree.node_id, "after", 0o755)
@@ -656,8 +641,6 @@ fn re_targeting_a_directory_graft_reaches_a_mounted_session_at_its_next_child_lo
             .with_target(elsewhere.to_str().expect("a utf-8 fixture path").to_owned()),
     });
 
-    // The cached descriptor of the directory node names the old host directory,
-    // but what it resolves is decided by where the namespace points now.
     let moved = client
         .lookup(tree.node_id, "moved.bin")
         .expect("the new target's child resolves");
@@ -698,8 +681,6 @@ fn a_deleted_namespace_keeps_serving_the_sessions_that_mounted_it() {
         name: voidport_control::NamespaceName::new("plain").expect("valid"),
     });
 
-    // The registry has nothing left under the name, so the session falls back to
-    // the tombstone it captured at handshake time.
     assert!(client.read(handle, 0, 4).is_ok());
     assert!(client.lookup(ROOT, "sub").is_ok());
     assert_eq!(sessions(&mut control).len(), 1, "and it is still listed");

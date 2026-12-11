@@ -1,9 +1,3 @@
-//! An immutable rule over a writable one: what the immutable rule admits is
-//! cached by the guest without a lease or a delegation of the host, and what
-//! the writable rule admits keeps the leases of the host. A change that a
-//! session of the server makes to an immutable entry through another rule
-//! recalls what the guest was granted of it.
-
 #![forbid(unsafe_code)]
 
 use voidport_test_server as support;
@@ -21,8 +15,6 @@ use voidport_proto::ops::file::open_flags::{KEEP_CACHE, UNCACHED};
 use voidport_proto::ops::recall::Grants;
 use voidport_test_support::create_directory;
 
-/// `/tree/sub` is immutable over the writable `/tree`, and `/tree/alias` shows
-/// the host directory of `/tree/sub` writable.
 fn layered(label: &str) -> Fixture {
     let fixture = Fixture::start(label);
     let mut control = fixture.server.connect();
@@ -40,8 +32,6 @@ fn layered(label: &str) -> Fixture {
     fixture
 }
 
-/// A session whose recalls are delivered through a second connection, so no
-/// recall comes between a request of `mount` and its reply.
 struct Leasing {
     mount: WireClient,
     route: WireClient,
@@ -182,8 +172,6 @@ fn a_rule_change_recalls_the_pages_of_an_immutable_file_and_its_next_lookup_is_f
                 recall,
                 covers,
             } => (node_id, recall, covers),
-            // The listing of the subscription drops the removed rule, in no
-            // set order with the recalls.
             ShareNotification::Removed(path) => {
                 assert_eq!(path, "/sub", "the removed rule leaves the listing");
                 continue;

@@ -43,17 +43,12 @@ const UNIX_SOCKET: &str = "/vfs-unix/writable.sock";
 
 const ROOT: u64 = 1;
 pub(super) const FIRST_FILE: u64 = 2;
-/// The handle that the first open of a session returns.
 const FIRST_HANDLE: u64 = 1;
 
 const FLUSH: &str = "flush-withheld-";
 
-/// The bytes of file data in each piece of a reply of the peer.
 pub(super) const PIECE: usize = 65_536;
 
-/// The bytes a write with `seed` puts at `range` of a file, `seed` 0 being
-/// the bytes a file of a case starts with. No page size is a multiple of the
-/// period, so bytes placed at the wrong page differ.
 pub(super) fn pattern(seed: u8, range: Range<u64>) -> Vec<u8> {
     range
         .map(|offset| ((offset % 251) as u8).wrapping_add(seed))
@@ -74,7 +69,6 @@ pub(super) struct Read {
     pub(super) ahead: bool,
 }
 
-/// The reads of `node` among `received`.
 pub(super) fn reads_of(node: u64, received: &[Received]) -> Vec<Read> {
     received
         .iter()
@@ -104,8 +98,6 @@ pub(super) struct Mapping {
 unsafe impl Sync for Mapping {}
 
 impl Mapping {
-    /// A mapping of the first `len` bytes of `file` with `protection` and
-    /// `flags`, as `mmap` takes them.
     pub(super) fn new(
         file: &std::fs::File,
         len: usize,
@@ -134,7 +126,6 @@ impl Mapping {
         })
     }
 
-    /// A shared mapping that a case reads and writes.
     pub(super) fn shared(file: &std::fs::File, len: usize) -> std::io::Result<Self> {
         Self::new(
             file,
@@ -144,15 +135,12 @@ impl Mapping {
         )
     }
 
-    /// The bytes of a mapping created with `PROT_READ`.
     pub(super) fn bytes(&self) -> Vec<u8> {
         // SAFETY: the mapping is live and `len` bytes long, and the caller
         // created it readable.
         unsafe { std::slice::from_raw_parts(self.address, self.len) }.to_vec()
     }
 
-    /// The byte at `offset` of a mapping created with `PROT_READ`, read with
-    /// one load.
     pub(super) fn byte(&self, offset: usize) -> u8 {
         assert!(offset < self.len);
         // SAFETY: the offset is inside the live mapping, which the caller
@@ -160,8 +148,6 @@ impl Mapping {
         unsafe { self.address.add(offset).read_volatile() }
     }
 
-    /// Discards the pages the mapping maps, so the next access of each page
-    /// faults again, as `MADV_DONTNEED` does.
     pub(super) fn discard(&self) -> std::io::Result<()> {
         // SAFETY: the range is the whole live mapping, whose private pages
         // the process gives up.
@@ -186,9 +172,6 @@ impl Mapping {
         };
     }
 
-    /// Copies the byte at `offset` of the mapping into a pipe. A fault that
-    /// the module fails ends the copy with `EFAULT`, where a load would raise
-    /// `SIGBUS`.
     pub(super) fn copy_byte_at(&self, offset: usize) -> std::io::Result<()> {
         assert!(offset < self.len, "a byte of the mapping");
         let (reader, writer) = std::io::pipe()?;
@@ -201,14 +184,10 @@ impl Mapping {
         } else {
             Err(std::io::Error::last_os_error())
         };
-        // The open reader lets the write fill the pipe instead of failing
-        // with `EPIPE`.
         drop(reader);
         copied
     }
 
-    /// Changes the protection of the mapping to `protection`, a value of the
-    /// `prot` argument of `mprotect`.
     pub(super) fn protect(&self, protection: libc::c_int) -> std::io::Result<()> {
         // SAFETY: the range is the whole live mapping, and the callers hold no
         // slice of it.
@@ -219,8 +198,6 @@ impl Mapping {
         }
     }
 
-    /// The mapping, moved by `mremap` to a range that this process reserved,
-    /// with the pages that the mapping maps.
     pub(super) fn moved(self) -> std::io::Result<Self> {
         // SAFETY: an anonymous mapping at no fixed address changes no memory
         // of the process. Its result is checked before use.
@@ -255,7 +232,6 @@ impl Mapping {
             assert_eq!(unsafe { libc::munmap(reserved, self.len) }, 0);
             return Err(failure);
         }
-        // The move unmapped the old range, which this object no longer owns.
         let source = std::mem::ManuallyDrop::new(self);
         Ok(Self {
             address: address.cast(),
@@ -263,8 +239,6 @@ impl Mapping {
         })
     }
 
-    /// Locks the pages of the mapping in memory, which faults each of them
-    /// in first, as `mlock` does.
     pub(super) fn lock(&self) -> std::io::Result<()> {
         // SAFETY: the range is the whole live mapping.
         if unsafe { libc::mlock(self.address.cast(), self.len) } == 0 {
@@ -274,7 +248,6 @@ impl Mapping {
         }
     }
 
-    /// Whether a page of the mapped range of the file is in the page cache.
     pub(super) fn cached(&self) -> Result<bool> {
         let page = usize::try_from(page()?)?;
         let mut resident = vec![0; self.len.div_ceil(page)];
@@ -316,16 +289,9 @@ pub(super) struct Held {
     mode: u32,
     content: Vec<u8>,
     mtime: i64,
-    /// The flags of the reply to an open of the file, which set how long the
-    /// handle caches its pages.
     open_flags: u32,
-    /// Whether a getattr reply grants the attributes of the file, and a lookup
-    /// reply its name, until the peer recalls them.
     granted: bool,
-    /// The bytes of file data in each piece of a reply to a read of the file.
     piece: usize,
-    /// Whether the peer records the locks placed on the file and answers a
-    /// lock that conflicts with a lock of another holder with `EAGAIN`.
     refuses_conflicts: bool,
 }
 
@@ -343,11 +309,6 @@ impl Held {
         }
     }
 
-    /// The peer records the locks placed on the file, as a server does, and
-    /// answers a lock that conflicts with a lock of another holder with
-    /// `EAGAIN`. The holder of a `flock(2)` lock is the handle, the holder of
-    /// a record lock is the lock owner, and the Release of a handle ends the
-    /// locks of both.
     pub(super) fn refusing_conflicts(self) -> Self {
         Self {
             refuses_conflicts: true,
@@ -355,13 +316,10 @@ impl Held {
         }
     }
 
-    /// The replies to reads of the file carry its bytes in pieces of `len`
-    /// bytes.
     pub(super) fn in_pieces(self, len: usize) -> Self {
         Self { piece: len, ..self }
     }
 
-    /// The peer grants the attributes and the name of the file.
     pub(super) fn granted(self) -> Self {
         Self {
             granted: true,
@@ -369,7 +327,6 @@ impl Held {
         }
     }
 
-    /// The peer opens the file without a lease.
     pub(super) fn uncached(self) -> Self {
         Self {
             open_flags: open_flags::UNCACHED,
@@ -377,7 +334,6 @@ impl Held {
         }
     }
 
-    /// The peer leases the file for the lifetime of each handle.
     pub(super) fn until_close(self) -> Self {
         Self {
             open_flags: 0,
@@ -405,8 +361,6 @@ pub(super) enum Received {
         size: u32,
         ahead: bool,
     },
-    /// The mount ended the stream of a read of `node` that asked for
-    /// read-ahead.
     Cancel {
         node: u64,
     },
@@ -448,20 +402,13 @@ pub(super) enum Received {
         node: u64,
         recall: u64,
     },
-    /// A connection asked to join the session, and the peer delays the reply
-    /// to the join ([`Peer::hold_next_join`]).
     JoinHeld,
-    /// A connection asked to open a session, and the peer delays the reply to
-    /// the hello ([`Peer::hold_next_hello`]).
     HelloHeld,
 }
 
-/// The handshakes of a connection whose reply the peer can delay.
 #[derive(Clone, Copy)]
 enum Handshake {
-    /// The hello of a connection that opens a session.
     Hello,
-    /// The join of a connection to the session.
     Join,
 }
 
@@ -474,24 +421,16 @@ impl Handshake {
     }
 }
 
-/// The handshakes of one kind whose reply the peer delays.
 #[derive(Default)]
 struct HeldHandshakes {
-    /// Whether the peer delays the reply to the next one.
     hold_next: bool,
-    /// How many replies the peer delayed, and how many of those went out,
-    /// oldest first.
     held: usize,
     released: usize,
 }
 
-/// A Release of a handle of `node`, which ends the locks of
-/// `unlocks_owner`: the open file description that closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Released {
     pub(super) node: u64,
-    /// The lock owner of the request when it carries
-    /// [`release_flags::UNLOCK`], and `None` without it.
     pub(super) unlocks_owner: Option<u64>,
 }
 
@@ -511,9 +450,6 @@ pub(super) enum Answer {
     Failed(i32),
 }
 
-/// How the peer answers a read: with the bytes of the file from where the
-/// read starts up to `end`, as far as the read asks for them, and then with
-/// `closing`.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ReadAnswer {
     pub(super) end: u64,
@@ -523,51 +459,29 @@ pub(super) struct ReadAnswer {
 #[derive(Default)]
 struct Log {
     received: Vec<Received>,
-    /// Every Release, with the locks it ends, in the order of `received`.
     releases: Vec<Released>,
     seen: usize,
     withheld: Vec<Opcode>,
-    /// The connections whose request the peer withholds the reply to, until
-    /// that reply is among the withheld ones. The peer decides this before it
-    /// records the request, so once no connection is left here, the reply to
-    /// every request a case has seen withheld is among them.
     withholding: HashSet<u64>,
     answers: VecDeque<Answer>,
-    /// How the peer answers the next reads of a node, by the node, in the
-    /// order of the reads.
     read_answers: VecDeque<(u64, ReadAnswer)>,
     stop_at_data: bool,
     stopped: bool,
-    /// The window granted by the reply to a renewal, none when it is zero.
     window_ns: u64,
-    /// How many renewals the peer answered without a window.
     windowless_renewals: usize,
-    /// How many times the mount subscribed, by the session.
     subscriptions: HashMap<u64, usize>,
-    /// The bytes of file data in every reply to a read.
     data_bytes: u64,
-    /// The node and the byte of the file before which the reply to the next
-    /// read of that node that asks for read-ahead stops.
     stream_pause: Option<(u64, u64)>,
-    /// The request, keyed as [`Files::ahead`], whose reply stops after its
-    /// first bytes, and how many bytes those are.
     stopped_reply: Option<((u64, u64, u64), usize)>,
-    /// Whether the reply of a stream stopped, until the case resumes it.
     stream_paused: bool,
     joins: HeldHandshakes,
     hellos: HeldHandshakes,
-    /// The connections of each session that completed their handshake and
-    /// did not end, by the serial of the session.
     connections: HashMap<u64, usize>,
-    /// The serial of the latest session that opened.
     session: u64,
-    /// Whether an incoming `Cancel` answers a withheld `Setlk` with `EINTR`.
     cancel_locks: bool,
 }
 
 impl Log {
-    /// The connections of the latest session that completed their handshake
-    /// and did not end.
     fn session_connections(&self) -> usize {
         self.connections
             .get(&self.session)
@@ -595,23 +509,13 @@ struct Files {
     next_node: u64,
     handles: HashMap<u64, (u64, u32)>,
     next_handle: u64,
-    /// The bytes a writer on the host puts into a file as the peer receives
-    /// the reply to a recall, by the node and the recall.
     writes_at_reply: HashMap<(u64, u64), Vec<u8>>,
-    /// How many getattrs and lookups the peer received about each node.
     asked: HashMap<u64, usize>,
-    /// The node of each read that asked for read-ahead, keyed by the
-    /// session, the connection and the request, the three values a cancel
-    /// needs.
     ahead: HashMap<(u64, u64, u64), u64>,
-    /// The node that a create of each name opens, which a lookup does not
-    /// find.
     linked_at_create: HashMap<Vec<u8>, u64>,
-    /// The locks placed on the files that answer conflicts with `EAGAIN`.
     locks: Vec<PlacedLock>,
 }
 
-/// What a Setlk asks for the range it names.
 #[derive(Clone, Copy)]
 enum LockChange {
     Place(LockAccess),
@@ -635,12 +539,10 @@ enum LockAccess {
     Write,
 }
 
-/// A lock placed on a file that answers conflicts with `EAGAIN`.
 #[derive(Clone, Copy)]
 struct PlacedLock {
     node: u64,
     domain: LockDomain,
-    /// The handle of a `flock(2)` lock, the lock owner of a record lock.
     holder: u64,
     access: LockAccess,
     start: u64,
@@ -652,7 +554,6 @@ impl PlacedLock {
         self.node == node && self.domain == domain && self.start <= end && start <= self.end
     }
 
-    /// Whether `self` conflicts with a lock with `access` by another holder.
     fn excludes(&self, access: LockAccess) -> bool {
         access == LockAccess::Write || self.access == LockAccess::Write
     }
@@ -675,8 +576,6 @@ impl Files {
         Ok(self.held(node)?.attributes(node))
     }
 
-    /// Records a getattr or a lookup about `node`, and returns what its reply
-    /// grants: `grant` where the file is granted, and nothing otherwise.
     fn ask(&mut self, node: u64, grant: Grants) -> U32 {
         *self.asked.entry(node).or_default() += 1;
         let granted = self.held.get(&node).is_some_and(|file| file.granted);
@@ -724,8 +623,6 @@ impl Files {
             .ok_or_else(|| format!("unknown handle {handle}").into())
     }
 
-    /// Places or ends the lock of `body` on `node`, when the file answers
-    /// conflicts with `EAGAIN`. Returns the errno of a conflict.
     fn set_lock(&mut self, node: u64, body: &SetlkRequest) -> Result<Option<i32>> {
         if !self.held(node)?.refuses_conflicts {
             return Ok(None);
@@ -765,15 +662,11 @@ impl Files {
         Ok(None)
     }
 
-    /// Ends the locks of the session, and numbers the handles of the next
-    /// session from the first again.
     fn end_session(&mut self) {
         self.locks.clear();
         self.next_handle = FIRST_HANDLE;
     }
 
-    /// Ends the record locks of `owner` on `node`, and the `flock(2)` locks
-    /// of `handle` when one is given.
     fn end_locks(&mut self, node: u64, owner: Option<u64>, handle: Option<u64>) {
         self.locks.retain(|placed| {
             let holder = match placed.domain {
@@ -784,8 +677,6 @@ impl Files {
         });
     }
 
-    /// Changes the bytes of `node` as a writer on the host does, with the
-    /// size and the modification time the mount saw before.
     fn replace(&mut self, node: u64, content: Vec<u8>) -> Result {
         let file = self.held_mut(node)?;
         assert_eq!(file.content.len(), content.len());
@@ -794,7 +685,6 @@ impl Files {
     }
 }
 
-/// Connection numbers start again in each session.
 struct Subscription {
     session: u64,
     connection: u64,
@@ -823,14 +713,9 @@ pub(super) struct Peer {
     flushes: AtomicUsize,
     withheld: Mutex<Vec<Withheld>>,
     serving: OnceLock<Weak<State>>,
-    /// The connection the mount subscribed on, until it ends.
     subscription: Mutex<Option<Subscription>>,
-    /// Held while a reply on the connection of the subscription or a recall
-    /// is written, so the two never mix there.
     sending: Mutex<()>,
-    /// How many sessions the peer serves, the last one until the unmount.
     sessions: u64,
-    /// The serial of the session the mount is in, and the cut that ends it.
     cut: Mutex<Option<(u64, Box<dyn FnOnce() -> Result + Send>)>>,
 }
 
@@ -839,13 +724,10 @@ impl Peer {
         Self::with_window(files, WINDOW_NS)
     }
 
-    /// A peer that grants a window of `window_ns` to each renewal.
     pub(super) fn with_window(files: Vec<Held>, window_ns: u64) -> Arc<Self> {
         Self::serving(files, window_ns, 1)
     }
 
-    /// A peer that grants a window of `window_ns` to each renewal, and serves
-    /// a second session once [`Self::restart`] ended the first.
     pub(super) fn restarting(files: Vec<Held>, window_ns: u64) -> Arc<Self> {
         Self::serving(files, window_ns, 2)
     }
@@ -881,12 +763,6 @@ impl Peer {
         })
     }
 
-    /// Ends the session of the mount, as a server that restarts does, so the
-    /// mount goes on in the next session. The locks of the session end with
-    /// the session, and the next session numbers handles from the first
-    /// again. A request through a handle of the ended session finds the file
-    /// of that handle, unless an open in the next session got the same
-    /// number.
     pub(super) fn restart(&self) -> Result {
         match self.cut.lock().unwrap().take() {
             Some((serial, cut)) if serial < self.sessions => {
@@ -897,8 +773,6 @@ impl Peer {
         }
     }
 
-    /// Ends the last session of the mount and stops listening, as a server
-    /// that goes away does, so the mount has no session from then on.
     pub(super) fn leave(&self) -> Result {
         match self.cut.lock().unwrap().take() {
             Some((serial, cut)) if serial == self.sessions => cut(),
@@ -906,13 +780,10 @@ impl Peer {
         }
     }
 
-    /// Recalls the lease of `node` on the connection the mount subscribed on.
     pub(super) fn recall(&self, node: u64, recall: u64) -> Result {
         self.recall_covering(node, recall, Grants::PAGES)
     }
 
-    /// Recalls what `covers` lists of `node` on the connection the mount
-    /// subscribed on.
     pub(super) fn recall_covering(&self, node: u64, recall: u64, covers: Grants) -> Result {
         let mut bytes = [0; 64];
         let notification = Recall {
@@ -929,8 +800,6 @@ impl Peer {
         Ok(())
     }
 
-    /// Recalls the lease of `node` for a writer on the host, which replaces
-    /// the bytes of the file with `content` as the peer receives the reply.
     pub(super) fn recall_for_writer(&self, node: u64, recall: u64, content: Vec<u8>) -> Result {
         self.files
             .lock()
@@ -940,7 +809,6 @@ impl Peer {
         self.recall(node, recall)
     }
 
-    /// Ends the connection the mount subscribed on.
     pub(super) fn end_subscription(&self) -> Result {
         let subscription = self.subscription.lock().unwrap().take();
         subscription
@@ -950,8 +818,6 @@ impl Peer {
         Ok(())
     }
 
-    /// Waits until the mount subscribed `count` times in the session
-    /// `session`.
     pub(super) fn wait_subscribed(&self, session: u64, count: usize) -> Result {
         self.log.wait(|log| {
             log.subscriptions
@@ -960,8 +826,6 @@ impl Peer {
         })
     }
 
-    /// Answers every later renewal without a window, and waits until the peer
-    /// answered one.
     pub(super) fn withdraw_window(&self) -> Result {
         let mut answered = 0;
         self.log.update(|log| {
@@ -971,8 +835,6 @@ impl Peer {
         self.log.wait(|log| log.windowless_renewals > answered)
     }
 
-    /// Changes the bytes of `node` as a writer on the host does, with the
-    /// size and the modification time the mount saw before.
     pub(super) fn replace_content(&self, node: u64, content: Vec<u8>) -> Result {
         self.files.lock().unwrap().replace(node, content)
     }
@@ -1002,33 +864,22 @@ impl Peer {
         self.log.update(|log| log.cancel_locks = cancel);
     }
 
-    /// Delays the reply to the join of the next connection that asks to join
-    /// the session, which [`Received::JoinHeld`] records, until
-    /// [`Self::release_held_join`]. The request that dialed the connection
-    /// waits for the connection meanwhile.
     pub(super) fn hold_next_join(&self) {
         self.log.update(|log| log.joins.hold_next = true);
     }
 
-    /// Sends the reply to the oldest join that the peer delays.
     pub(super) fn release_held_join(&self) {
         self.log.update(|log| log.joins.released += 1);
     }
 
-    /// Delays the reply to the hello of the next connection that asks to open
-    /// a session, which [`Received::HelloHeld`] records, until
-    /// [`Self::release_held_hello`]. The mount has no session meanwhile.
     pub(super) fn hold_next_hello(&self) {
         self.log.update(|log| log.hellos.hold_next = true);
     }
 
-    /// Sends the reply to the oldest hello that the peer delays.
     pub(super) fn release_held_hello(&self) {
         self.log.update(|log| log.hellos.released += 1);
     }
 
-    /// Sends `reply` to the handshake of a connection of the session `serial`,
-    /// once the case released the reply when the peer was asked to delay it.
     fn complete_handshake(
         &self,
         handshake: Handshake,
@@ -1057,13 +908,6 @@ impl Peer {
         send(stream, reply)
     }
 
-    /// Leaves the cleanup worker of the mount waiting for a connection, with
-    /// a record taken. Opens the file `spare` once more than the session has
-    /// connections, and closes those opens one at a time while the peer
-    /// withholds the reply to each Release. Each withheld reply leaves a
-    /// connection busy, until the worker dials a connection for a Release and
-    /// the peer delays the reply to that join. The peer goes on withholding
-    /// the replies to Releases. Returns the opens of `spare` left open.
     pub(super) fn hold_cleanup_worker(&self, spare: &str) -> Result<Vec<File>> {
         let node = self
             .files
@@ -1098,7 +942,6 @@ impl Peer {
         self.log.update(|log| log.answers.extend(answers));
     }
 
-    /// Answers the next reads of `node` with `answers`, one each, in order.
     pub(super) fn answer_reads(&self, node: u64, answers: &[ReadAnswer]) {
         self.log.update(|log| {
             log.read_answers
@@ -1132,26 +975,17 @@ impl Peer {
         assert_eq!(found.unwrap_err().raw_os_error(), Some(libc::ENOENT));
     }
 
-    /// Sends the withheld replies from the calling thread and withholds no
-    /// more, for a case whose caller waits for a reply while it holds the
-    /// lock of the directory that the lookup of [`Self::send_withheld`]
-    /// waits for.
     pub(super) fn answer_withheld(&self) -> Result {
         self.withhold(&[]);
         self.write_withheld()
     }
 
-    /// Answers the oldest withheld reply and goes on withholding the others
-    /// and the replies to come.
     pub(super) fn answer_oldest_withheld(&self) -> Result {
         let (mut connection, reply) = self.take_oldest_withheld()?;
         connection.write_all(&reply)?;
         Ok(())
     }
 
-    /// Takes the oldest withheld reply, and the connection it is owed on,
-    /// for the case to send, and goes on withholding the others and the
-    /// replies to come.
     pub(super) fn take_oldest_withheld(&self) -> Result<(Box<dyn Handle>, Vec<u8>)> {
         self.log.wait(|log| log.withholding.is_empty())?;
         let mut withheld = self
@@ -1229,9 +1063,6 @@ impl Peer {
         self.log.read(|log| log.data_bytes)
     }
 
-    /// Stops the reply to the next read of `node` that asks for read-ahead
-    /// before the byte of the file at `at`, and before the length of the
-    /// piece that starts there, until [`Self::resume_stream`].
     pub(super) fn pause_stream(&self, node: u64, at: u64) {
         self.log.update(|log| log.stream_pause = Some((node, at)));
     }
@@ -1244,9 +1075,6 @@ impl Peer {
         self.log.update(|log| log.stream_paused = false);
     }
 
-    /// Links `name` to `node` as a writer on the host does between a lookup
-    /// of the mount and its create, so a lookup does not find the name, and
-    /// a create of it opens `node`.
     pub(super) fn link_at_create(&self, name: &str, node: u64) {
         self.files
             .lock()
@@ -1259,8 +1087,6 @@ impl Peer {
         self.log.update(|log| log.received.push(request));
     }
 
-    /// Records a Release as [`Received::Release`], which a case that waits
-    /// for it sees once the locks it ends are recorded too.
     fn record_release(&self, release: Released) {
         self.log.update(|log| {
             log.releases.push(release);
@@ -1359,8 +1185,6 @@ impl Behaviour for Peer {
             return send(stream, &reply[first..]);
         }
         if !self.log.read(|log| log.withholding.contains(&connection)) {
-            // Recalls go out only on the connection of the subscription, so
-            // only a reply there waits for a recall to be written whole.
             let subscribed = self
                 .subscription
                 .lock()
@@ -1391,8 +1215,6 @@ impl Behaviour for Peer {
         Ok(Flow::Next)
     }
 
-    /// The mount waits until both ends of a connection are closed, so the
-    /// subscription is dropped with its connection.
     fn end(&self, _state: &State, serial: u64, stream: &mut dyn Stream) -> Result {
         self.log.update(|log| {
             if let Some(connections) = log.connections.get_mut(&serial) {
@@ -1435,9 +1257,6 @@ fn reply(
             response(id, &reply, &[])?
         }
         Opcode::Statfs => response(id, &StatfsResponse::default(), &[])?,
-        // The kernel asks for the capabilities of a file before a change that
-        // removes them, and the files of this peer have no extended
-        // attributes.
         Opcode::Getxattr => {
             frame.request::<GetxattrRequest>()?;
             error_reply(id, opcode, libc::ENODATA)?
@@ -1531,8 +1350,6 @@ fn reply(
             let file = files.held(node)?;
             let content = &file.content;
             let start = usize::try_from(offset)?.min(content.len());
-            // As the server does, a read of a leased file that asks for
-            // read-ahead goes on to the end of the file.
             let end = if ahead && file.open_flags & open_flags::UNCACHED == 0 {
                 content.len()
             } else {
@@ -1783,7 +1600,6 @@ fn reply(
     }))
 }
 
-/// How the mount connects to the peer.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Transport {
     Tcp,
@@ -1824,7 +1640,6 @@ fn mount_on<L: Listener + Endpoint>(
         };
         let served = serve_sessions(&listener, serving.sessions, &state, keep, &|_| {})
             .map_err(SharedFailure::from);
-        // A wait for an event fails once no session can bring it.
         match &served {
             Ok(()) => serving.log.end(),
             Err(failure) => serving.log.fail(failure.clone()),

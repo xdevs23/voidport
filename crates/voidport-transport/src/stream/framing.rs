@@ -16,9 +16,6 @@ use zerocopy::FromBytes as _;
 
 use crate::callback::HelloLimits;
 
-/// # Errors
-/// Returns `Errno` matching protocol validation rules when fields are invalid
-/// or exceed configured limits.
 pub fn validate_hello_header(body: &HelloRequest, limits: HelloLimits) -> Result<(), Errno> {
     if body.protocol_version.get() != PROTOCOL_VERSION {
         return Err(Errno::PROTO);

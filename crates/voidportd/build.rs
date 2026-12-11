@@ -1,6 +1,3 @@
-//! `src/cli.rs` is compiled twice, once into the binary and once here, so the
-//! manual page and `--help` come from one definition.
-
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;

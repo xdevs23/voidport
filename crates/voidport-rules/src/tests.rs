@@ -1,6 +1,3 @@
-//! Properties that only exist across pieces: insertion-order independence over
-//! whole tables and alias directories.
-
 use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -59,9 +56,6 @@ fn the_worked_example_lists_as_documented() {
     let project = dir(&table, "/path/to/project");
     assert_eq!(
         listing(&list(&table, &project, host_listing())),
-        // Every name the host has is a literal child or hidden, so the
-        // listing is the literal children, in the order of their ids and not
-        // the order the host listing came in.
         [
             r#"bar Ro graft="/path/to/project" relative="bar""#.to_owned(),
             r#"file.txt Rw graft="/path/to/project" relative="file.txt""#.to_owned(),
@@ -75,9 +69,6 @@ fn the_worked_example_hides_secret_from_every_direction() {
     let table = worked_example();
     assert_eq!(table.walk(&path("/path/to/project/secret")), None);
     assert_eq!(table.walk(&path("/path/to/project/secret/inner")), None);
-    // A host-backed listing filters it from the supplied host names. Passing
-    // no host names leaves only the rule children, which still cannot surface
-    // the hidden literal.
     let project = dir(&table, "/path/to/project");
     for listed in [
         list(&table, &project, host_listing()),
@@ -270,8 +261,6 @@ fn insertion_order_never_changes_a_decision() {
     );
     for ordering in orderings {
         let permuted = table(ordering.clone());
-        // The built table itself is order-independent, so every decision that
-        // reads it is too. This asserts it directly as well.
         assert_eq!(
             permuted, reference,
             "table differs for ordering {ordering:?}"
@@ -289,9 +278,7 @@ fn insertion_order_never_changes_which_defect_is_reported() {
     let rules = vec![
         RuleSpec::new("/a", ShareMode::Rw).with_target("/srv/a"),
         RuleSpec::new("/a/secret", ShareMode::Hidden),
-        // Unreachable: it sits under a hidden rule.
         RuleSpec::new("/a/secret/key", ShareMode::Ro),
-        // Targetless: no enclosing graft supplies a backing.
         RuleSpec::new("/b/c", ShareMode::Ro),
     ];
     let expected = RuleTable::build(rules.clone()).expect_err("two defects");

@@ -16,8 +16,6 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use crate::model::view::View;
 use crate::model::{Connection, MIN_HEIGHT, MIN_WIDTH, Model, SCREENS, Screen, Tone};
 
-/// The size comes from [`Model::fits`], the value in the resize
-/// event, and not from a second measurement of the frame.
 pub fn draw(frame: &mut Frame, model: &Model) {
     let area = frame.area();
     if !model.fits() {

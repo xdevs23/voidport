@@ -16,10 +16,6 @@ use crate::node::inode_mount;
 use crate::task::NoFsScope;
 use crate::wire::Caller;
 
-/// Whether a request on `file` goes past the page cache: the request asks for
-/// it with `o_direct`, the mount that contains the file has `direct_io`, or
-/// the server opened the file without a lease.
-///
 /// # Safety
 ///
 /// `file` is a live voidport file.
@@ -32,15 +28,6 @@ pub(crate) unsafe fn bypasses_cache(file: *const bindings::file, o_direct: bool)
     o_direct || mount.direct_io() || handle.is_some_and(|handle| !handle.leased())
 }
 
-/// Reads into `to` from the position of `iocb`, and returns the bytes read.
-/// An error after some bytes returns those bytes.
-///
-/// A reply streams into the buffer of the read also after a fatal signal ended
-/// the caller, which only pages held in memory allow. A destination whose pages the
-/// extraction does not pin, such as the kernel iterator of a splice, or cannot
-/// take, such as a mapping of device memory, is read through a buffer of the
-/// module of at most one page, reused for each part of the length.
-///
 /// # Safety
 ///
 /// `iocb` is a live request on a voidport file, and `to` is its destination.
@@ -98,10 +85,6 @@ pub(crate) unsafe fn read(
     }
 }
 
-/// Reads from `offset` into `buffer`, which holds the pages of `to`, and
-/// returns the bytes read and the error that ended the read before the end of
-/// the buffer or of the file.
-///
 /// # Safety
 ///
 /// `to` is a live destination, whose pages `buffer` took.
@@ -119,12 +102,6 @@ unsafe fn read_in_place(
     Ok((fill.done, fill.end.failure()))
 }
 
-/// Reads `length` bytes from `offset` into `to` through one buffer of at most
-/// one page, the block size of the mount, a part of the length at a time, and
-/// returns the bytes read and the error that ended the read before the length
-/// or the end of the file. A destination that faults before its first byte
-/// fails the read with `EFAULT`.
-///
 /// # Safety
 ///
 /// `to` is a live destination, and the caller holds no lock that a fault on
@@ -164,26 +141,11 @@ unsafe fn read_bounced(
     Ok((total, failure))
 }
 
-/// Why a page of a file could not be read past the page cache.
 pub(crate) enum PageUnreadable {
-    /// No memory was left for the page or for the buffer of its read.
     OutOfMemory,
-    /// The write-back of the dirty cached pages of its bytes, or their read
-    /// from the server, failed.
     ReadFailed,
 }
 
-/// The page of `file` that starts at `offset`, read from the server past the
-/// page cache, with the bytes past the end of the file zero, or `None` when
-/// the file ends before the page. The dirty cached pages of its bytes are
-/// written back first, so the read returns the bytes written through them, as
-/// [`read`] does.
-///
-/// The page belongs to the caller alone. It is charged to the memory group
-/// of the task as kernel memory, it is on no list that reclaim scans, and
-/// nothing can move it, so it stays in memory until its last reference is
-/// dropped.
-///
 /// # Safety
 ///
 /// `file` is a live voidport file, and the caller holds no folio of it.
@@ -230,7 +192,6 @@ pub(crate) unsafe fn read_page(
     Ok(Some(page))
 }
 
-/// The bytes a fill of a buffer read, and what ended it.
 struct Fill {
     done: usize,
     end: FillEnd,
@@ -251,8 +212,6 @@ impl FillEnd {
     }
 }
 
-/// Reads the bytes `start..` of `buffer` from `offset` on, until they are
-/// full, the file ends, or a read fails.
 fn fill_buffer(reader: &Reader<'_>, buffer: &Arc<Buffer>, start: usize, offset: u64) -> Fill {
     let mut done = 0;
     let end = loop {
@@ -268,8 +227,6 @@ fn fill_buffer(reader: &Reader<'_>, buffer: &Arc<Buffer>, start: usize, offset: 
         if read.exhausted {
             break FillEnd::EndOfFile;
         }
-        // A reply that ends short without the end of the file made no
-        // progress.
         if read.filled == 0 {
             break FillEnd::Failed(EIO);
         }

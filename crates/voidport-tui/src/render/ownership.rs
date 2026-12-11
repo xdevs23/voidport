@@ -1,6 +1,3 @@
-//! Sentinels are shown as sentinels: a policy written as `uid` is not
-//! resolved for display.
-
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;

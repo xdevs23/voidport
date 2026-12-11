@@ -21,8 +21,6 @@ fn report_kernel_diagnostics() {
     }
 }
 
-/// The overlay must be removed before the FUSE mount that holds its upper
-/// directory, including when an assertion panics.
 struct Overlay {
     at: PathBuf,
     mounted: bool,

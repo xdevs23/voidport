@@ -27,8 +27,6 @@ fn attaching_reads_every_screen_and_quitting_leaves_the_server_serving() {
     let (_directory, server) = fixture("attach");
     let mut harness = Harness::attach(server.socket()).expect("the control socket accepts");
 
-    // The fixture configures port 0, so the bound endpoint can only come from
-    // the server.
     assert!(
         harness.until(|model| model.server.ready().is_some()),
         "the overview never arrived: {:?}",
@@ -369,11 +367,6 @@ fn a_restarted_server_is_reconnected_to_and_every_view_is_re_read() {
     );
 }
 
-/// No server ever comes back on the socket, so a quit that waited for the
-/// reconnection, or for the pause of the worker between two attempts to end
-/// in one, would never return: the stop returning at all shows it waited for
-/// neither. The event channel of the worker then closes without a
-/// reconnection, which shows that no attempt outlived the quit.
 #[test]
 fn quitting_ends_the_worker_while_a_reconnection_is_pending() {
     let (_directory, mut server) = fixture("quit-while-retrying");
@@ -428,8 +421,6 @@ fn quitting_ends_a_request_that_gets_no_response() {
     );
 }
 
-/// A reply this client cannot read is a fault of that one exchange, not of
-/// the socket: the view reports it and the connection stays up.
 #[test]
 fn a_reply_the_client_cannot_read_is_reported_without_dropping_the_connection() {
     let directory = TempDir::new("skewed");
@@ -480,7 +471,6 @@ fn attaching_tails_the_log_file_the_server_names() {
         "2026-08-16T10:11:12.345678Z  INFO voidportd: started\n",
     )
     .expect("a writable log file");
-    // The path is only reported to the server, never opened by it.
     let (_directory, server) = fixture_with("logs", |config| config.with_log_file(&log));
     let mut harness = Harness::attach(server.socket()).expect("the control socket accepts");
 
@@ -546,8 +536,6 @@ fn an_unreadable_log_file_is_named_and_the_interface_keeps_working() {
     harness.stop();
 }
 
-/// The other tests assert against the state file of the fixture, so a change
-/// to it would silently weaken them.
 #[test]
 fn the_fixture_serves_what_the_tests_assume() {
     assert!(STATE.contains("transport = \"tcp\""));

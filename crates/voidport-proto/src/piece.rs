@@ -1,12 +1,3 @@
-//! ```text
-//! piece   := [len u32 != 0][len bytes]
-//! closing := [0 u32][status i32][flags u32]
-//! ```
-//!
-//! The status is zero when the source gave what it had, and a negated errno
-//! when a later piece failed. Flag bit 0 shows that the source is exhausted,
-//! and every other bit is reserved.
-
 use core::mem::size_of;
 
 use zerocopy::byteorder::little_endian::{I32, U32};
@@ -21,8 +12,6 @@ use crate::ops::dir::DirEntryHeader;
 use crate::ops::share::ShareEntryHeader;
 use crate::stream::{StreamEntry, StreamItem};
 
-/// A directory with no more entries, or a file whose host gave zero bytes
-/// before the request was filled.
 pub(crate) const CLOSING_EXHAUSTED: u32 = 1 << 0;
 
 pub(crate) const CLOSING_RESERVED_MASK: u32 = !CLOSING_EXHAUSTED;
@@ -38,7 +27,6 @@ wire_struct! {
     }
 }
 
-/// A validated closing piece.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Closing {
     pub status: i32,
@@ -67,10 +55,6 @@ impl Closing {
 }
 
 impl ClosingBody {
-    /// # Errors
-    ///
-    /// When the status is neither 0 nor an error status, or a reserved flag is
-    /// set.
     pub(crate) fn closing(self) -> Result<Closing, FramingError> {
         let status = self.status.get();
         if status != 0 && !is_error_status(status) {
@@ -86,9 +70,6 @@ impl ClosingBody {
         })
     }
 
-    /// # Errors
-    ///
-    /// The errors of [`ClosingBody::closing`].
     pub fn parse(bytes: &[u8; CLOSING_LEN]) -> Result<Closing, FramingError> {
         let body = ClosingBody::read_from_bytes(bytes).map_err(|_| FramingError::BodyTooShort {
             needed: CLOSING_LEN,
@@ -98,9 +79,6 @@ impl ClosingBody {
     }
 }
 
-/// # Errors
-///
-/// [`FramingError::LengthOverflow`] when `len` passes `u32`.
 pub fn length(len: usize) -> Result<[u8; PIECE_LEN_LEN], FramingError> {
     let len = u32::try_from(len).map_err(|_| FramingError::LengthOverflow)?;
     Ok(len.to_le_bytes())
@@ -125,8 +103,6 @@ pub enum Stream {
 
 impl Stream {
     #[must_use]
-    /// `None` for file data, whose pieces are bounded by what remains of the
-    /// request.
     pub fn piece_bound(self, limits: &Limits) -> Option<u32> {
         let (header, tail) = match self {
             Self::Data => return None,
@@ -140,12 +116,6 @@ impl Stream {
     }
 }
 
-/// `remaining` is what is left of the request for a data piece, and the room
-/// that the receiver has for one entry for an entry piece.
-///
-/// # Errors
-///
-/// [`FramingError::PieceTooLong`] when `declared` passes `remaining`.
 pub fn check(declared: u32, remaining: u64) -> Result<(), FramingError> {
     if u64::from(declared) > remaining {
         return Err(FramingError::PieceTooLong {
@@ -156,10 +126,6 @@ pub fn check(declared: u32, remaining: u64) -> Result<(), FramingError> {
     Ok(())
 }
 
-/// # Errors
-///
-/// When `piece` is shorter than a header, or the tail that the header
-/// declares passes `tail_bound` or differs from the rest of `piece`.
 pub fn entry<H: StreamEntry + WireStruct>(
     piece: &[u8],
     tail_bound: u32,

@@ -1,14 +1,9 @@
-//! The threads of a scenario, started together once all of them exist.
-
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, Scope, ScopedJoinHandle};
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 
-/// Hands out a ticket to every thread of a scenario, and starts them all at
-/// one instant. Dropped without a start, it releases every waiting thread
-/// with an error, so a thread that fails to spawn leaves none waiting.
 #[derive(Default)]
 pub struct Start {
     waiting: Vec<Sender<Instant>>,
@@ -23,7 +18,6 @@ impl Start {
         Ticket(receiver)
     }
 
-    /// Returns the instant every thread starts at.
     pub fn go(self) -> Instant {
         let now = Instant::now();
         for thread in self.waiting {

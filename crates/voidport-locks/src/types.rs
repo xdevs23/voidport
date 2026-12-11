@@ -304,12 +304,8 @@ pub trait HostLockBackend: Send + Sync + 'static {
 
     fn new_interrupt(&self) -> Arc<Self::Interrupt>;
 
-    /// # Errors
-    /// Returns the host errno.
     fn ofd_set(&self, fd: &HostLockFd, kind: LockKind, range: LockRange) -> Result<(), Errno>;
 
-    /// # Errors
-    /// Returns the host errno.
     fn ofd_get(
         &self,
         fd: &HostLockFd,
@@ -317,8 +313,6 @@ pub trait HostLockBackend: Send + Sync + 'static {
         range: LockRange,
     ) -> Result<Option<LockConflict>, Errno>;
 
-    /// # Errors
-    /// Returns `EINTR` when ended by `interrupt`, or the host errno.
     fn ofd_set_waiting(
         &self,
         fd: &HostLockFd,
@@ -327,16 +321,10 @@ pub trait HostLockBackend: Send + Sync + 'static {
         interrupt: &Self::Interrupt,
     ) -> Result<(), Errno>;
 
-    /// # Errors
-    /// Returns the host errno.
     fn flock_set(&self, fd: &HostLockFd, mode: FlockMode) -> Result<(), Errno>;
 
-    /// # Errors
-    /// Returns the host errno.
     fn flock_unlock(&self, fd: &HostLockFd) -> Result<(), Errno>;
 
-    /// # Errors
-    /// Returns `EINTR` when ended by `interrupt`, or the host errno.
     fn flock_set_waiting(
         &self,
         fd: &HostLockFd,

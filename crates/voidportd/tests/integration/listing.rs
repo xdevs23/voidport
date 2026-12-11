@@ -1,8 +1,3 @@
-//! A listing reads the host directory from the position its cursor names at
-//! each request, then the children the rules add, so every page resumes the
-//! directory where the cursor of its last entry points, in any order of
-//! requests.
-
 #![forbid(unsafe_code)]
 
 use voidport_test_server as support;
@@ -20,13 +15,10 @@ use voidport_test_support::create_directory;
 
 use crate::data::host_order;
 
-/// The bytes a page needs for `entries` entries with names `name_len` bytes long.
 fn room_for(entries: usize, name_len: usize) -> u32 {
     u32::try_from(entries * (size_of::<DirEntryHeader>() + name_len)).expect("a small page")
 }
 
-/// Every page from `from` on, each asked for with `size` bytes, until the
-/// server says the directory is exhausted.
 fn walk(
     client: &mut WireClient,
     directory: u64,
@@ -90,9 +82,6 @@ fn a_large_directory_is_listed_whole_in_host_order_through_pages_of_a_few_entrie
     );
 }
 
-/// The host file system picks the `d_off` of each entry, which on a hashed
-/// directory is a large value with no order between entries, so the resumes
-/// go back and forth over cursors as `seekdir` does.
 #[test]
 fn a_listing_resumed_at_any_cursor_it_handed_out_lists_the_rest_of_the_directory() {
     let fixture = Fixture::start("listing-resume");
@@ -130,12 +119,6 @@ fn a_listing_resumed_at_any_cursor_it_handed_out_lists_the_rest_of_the_directory
     );
 }
 
-/// In the project namespace the host has `foo`, `bar` and `file.txt`, which
-/// literal rules name too, and a `secret` the wildcard hides, while the
-/// literal `new` has no host entry and `vendor` is grafted from elsewhere. A
-/// host entry a literal rule names is no host entry of the listing: the
-/// rule children list it, in the order of their ids, which a namespace
-/// published once numbers in name order.
 #[test]
 fn a_literal_rule_child_is_listed_once_after_the_host_entries_across_pages_of_one_entry() {
     let fixture = Fixture::start("listing-literals");
@@ -174,10 +157,6 @@ fn a_synthesized_directory_lists_its_rule_children_in_name_order_and_resumes_aft
     );
 }
 
-/// A listing resumes after the id of the last rule child it listed, and a
-/// child added later takes an id after every other, so adding or removing a
-/// rule child mid-listing moves no other one before or past the cursor. The
-/// root of `plain` has the rule children `readonly` and `tree`.
 #[test]
 fn a_rule_child_added_or_removed_mid_listing_never_shifts_skips_or_repeats_another() {
     let fixture = Fixture::start("listing-rules-change");

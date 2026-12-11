@@ -16,9 +16,6 @@ use crate::threads::{self, Start, Ticket};
 
 const MIB: f64 = 1024.0 * 1024.0;
 
-/// The writer is paced so that the latency is the visibility latency, not
-/// the depth of a queue that the readers drain. `writer_active_mib_per_second`
-/// in the extras is the append rate without the pacing.
 pub fn one_writer_many_readers(
     common: &Common,
     readers: usize,
@@ -106,14 +103,9 @@ pub fn one_writer_many_readers(
     })
 }
 
-/// The records one repetition appends, and when each one was appended.
 struct Stream {
     record_bytes: usize,
-    /// One for each record: 0 until the writer has appended it, then the
-    /// nanoseconds after the start that it took to append, plus one.
     stamps: Vec<AtomicU64>,
-    /// Set when the writer returns, so no reader waits for a record that
-    /// will not come.
     ended: AtomicBool,
 }
 
@@ -126,8 +118,6 @@ impl Stream {
         }
     }
 
-    /// Returns the visibility latency of each record seen before its
-    /// timeout.
     fn poll(
         &self,
         ticket: Ticket,
@@ -162,7 +152,6 @@ impl Stream {
         Ok(seen)
     }
 
-    /// Returns the duration of each append.
     fn append(&self, ticket: Ticket, mut file: File, interval: Duration) -> Result<Vec<Duration>> {
         let _ends_the_stream = Ending(&self.ended);
         let mut record = fsutil::filler(self.record_bytes);
@@ -184,10 +173,6 @@ impl Stream {
         Ok(appends)
     }
 
-    /// The store follows the write it timestamps, so a reader can observe
-    /// the data first. The window is a few instructions wide, so spinning
-    /// avoids a lock on the hot path. A writer that returned without the
-    /// store leaves the record without a time.
     fn appended(&self, stamp: &AtomicU64) -> Option<Duration> {
         loop {
             let ended = self.ended.load(Ordering::Acquire);
@@ -200,7 +185,6 @@ impl Stream {
     }
 }
 
-/// Sets its flag when dropped, whether the writer returns or unwinds.
 struct Ending<'a>(&'a AtomicBool);
 
 impl Drop for Ending<'_> {

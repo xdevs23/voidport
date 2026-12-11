@@ -1,23 +1,3 @@
-//! The glob is a separate syntax, never a path spelling: a rule path component
-//! containing `*` is a literal name.
-//!
-//! * `*` matches any run of bytes, including the empty run, so `project-*`
-//!   covers a child named exactly `project-`.
-//! * A `*` at the start of a match does not cover a name beginning with `.`, so
-//!   an un-hidden family never exposes `.git`, `.ssh` or `.env`. Only a match
-//!   whose first byte is a literal `.` covers dotfiles.
-//! * `?`, `[` and every other byte are literal bytes. There is no character
-//!   class, no escape and no recursive `**`.
-//! * A match of only `*`s is refused: that is the job of the bare-`*` wildcard
-//!   rule, and two spellings of match-everything at one level would be the
-//!   ambiguity the overlap rule exists to prevent.
-//!
-//! Comparing literal runs cannot decide an overlap: `ab*` and `*ba` share no
-//! run order yet both cover `aba`. [`Pattern::overlaps`] runs a product
-//! construction over the automata of the two patterns, with the leading-dot
-//! rule encoded inside the automata, because a checker that ignores it wrongly
-//! refuses `*x` beside `.x*`.
-
 use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::vec;
@@ -31,16 +11,10 @@ const STAR: u8 = b'*';
 
 const DOT: u8 = b'.';
 
-/// Stored as the operator wrote it, because the state file contains that form and
-/// error messages name it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pattern(String);
 
 impl Pattern {
-    /// # Errors
-    ///
-    /// Returns [`PatternError`] for an empty match, a match of only `*`s, and a
-    /// match carrying a `/` or a NUL.
     pub(crate) fn parse(raw: &str) -> Result<Self, PatternError> {
         if raw.is_empty() {
             return Err(PatternError::Empty);
@@ -62,9 +36,6 @@ impl Pattern {
         covers_bytes(self.0.as_bytes(), name.as_bytes())
     }
 
-    /// Reachability of an accepting pair over the product of the two automata
-    /// decides it. The empty string is not a witness, because a host name is
-    /// never empty.
     #[must_use]
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
         let (left, right) = (self.0.as_bytes(), other.0.as_bytes());
@@ -77,7 +48,6 @@ impl Pattern {
                 frontier.push(pair);
             }
         };
-        // The first byte is the one the leading-dot rule governs.
         for pair in successors(left, right, (0, 0), true) {
             discover(&mut frontier, &mut seen, pair);
         }
@@ -111,10 +81,6 @@ fn accepts(pattern: &[u8], position: usize) -> bool {
     *closure(pattern, position).end() == pattern.len()
 }
 
-/// Where consuming `byte` at `position` leads, or `None` if it cannot.
-///
-/// `start` marks the first byte of the name: only a match whose own first byte
-/// is a literal `.` may consume a leading `.`.
 fn step(pattern: &[u8], position: usize, byte: u8, start: bool) -> Option<usize> {
     if position >= pattern.len() {
         return None;
@@ -129,7 +95,6 @@ fn step(pattern: &[u8], position: usize, byte: u8, start: bool) -> Option<usize>
     }
 }
 
-/// Every pair of positions reachable without consuming anything.
 fn product(
     left: &[u8],
     right: &[u8],
@@ -139,8 +104,6 @@ fn product(
     closure(left, at_left).flat_map(move |a| closure(right, at_right).map(move |b| (a, b)))
 }
 
-/// Where one side is a `*` and the other a literal, the literal fixes the byte.
-/// Where both are `*`, every byte allowed by the dot rule leads to the same pair.
 fn successors(
     left: &[u8],
     right: &[u8],
@@ -219,7 +182,6 @@ mod tests {
         assert!(covers(".x*", ".x"));
         assert!(covers(".*", ".git"));
         assert!(!covers(".*", "git"));
-        // A `.` reached by skipping a leading `*` is not "the first byte".
         assert!(!covers("*.x", ".x"));
         assert!(covers("*.x", "a.x"));
         assert!(covers("a*", "a.b"));
@@ -257,8 +219,6 @@ mod tests {
         let disjoint = [
             ("a*b", "b*a"),
             ("proj-*", "project-*"),
-            // Disjoint only because of the leading-dot rule: a name both cover
-            // would have to start with `.` and be matched by a leading `*`.
             ("*x", ".x*"),
             ("a*", "b*"),
             ("*-src", "*-doc"),
@@ -333,9 +293,6 @@ mod tests {
     #[test]
     fn literal_run_membership_agrees_with_the_automaton_exhaustively() {
         let names = words(b"ab.", 5);
-        // Include empty inputs and catch-all globs without the restrictions of
-        // the child-pattern parser. Repeated stars and dots occur at every
-        // position.
         for raw in words(b"ab.*", 5) {
             for name in &names {
                 assert_eq!(

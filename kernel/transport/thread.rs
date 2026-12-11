@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0
-//! An owned kernel thread with cancellation and a mandatory join on drop.
-//!
-//! Returning from the closure exits the task; it does not park it. The handle
-//! takes its own task reference before waking the new thread and retains that
-//! reference through `kthread_stop`, including after a natural exit.
 
 use core::ptr::NonNull;
 
@@ -15,23 +10,8 @@ use kernel::task::Task;
 
 use crate::task::Killable;
 
-/// A kernel thread whose handle holder can cancel all waits performed by its closure.
-///
-/// Dropping the handle cancels and joins the worker, so it must run in
-/// sleepable context, outside locks needed by the worker or its cancellation
-/// callback.
-///
-/// # Invariants
-///
-/// `task` owns a reference acquired before the created task was woken. `data`
-/// is passed only to that task. If kthread_stop skips the trampoline, `discard`
-/// releases the unconsumed closure. Otherwise the trampoline releases it.
-/// `exited` is the completion the kthread's own storage carries, read once
-/// while the task cannot yet run and never reassigned; the owned reference
-/// keeps that storage alive, so the pointer stays valid past the task's death.
 pub struct Thread {
     task: ARef<Task>,
-    /// The kthread exit completion, retained by the owned task reference.
     exited: NonNull<bindings::completion>,
     cancel: KBox<dyn Fn() + Send>,
     data: *mut c_void,
@@ -43,10 +23,6 @@ pub struct Thread {
 unsafe impl Send for Thread {}
 
 impl Thread {
-    /// Starts `f`, retaining `cancel` to end its waits before every join.
-    ///
-    /// Cancellation must also cover a worker that has not started yet. It must
-    /// not join this worker itself or depend on the worker completing first.
     pub fn spawn<F, C>(name: &'static core::ffi::CStr, f: F, cancel: C) -> Result<Self>
     where
         F: FnOnce() + Send + 'static,
@@ -91,10 +67,6 @@ impl Thread {
         })
     }
 
-    /// Waits for the exit completion that `kthread_stop` also waits for,
-    /// without requesting cancellation. A fatal signal ends the wait early
-    /// with `ERESTARTSYS`. Call only after arranging for the worker to exit,
-    /// without holding a lock it needs.
     pub fn wait_exited_killable(&self, _killable: &Killable) -> Result {
         // SAFETY: creation captures vfork_done before the task can run. It is
         // the completion in the task's kthread allocation, freed only with the
@@ -108,7 +80,6 @@ impl Thread {
         Ok(())
     }
 
-    /// Whether the task has exited, so that joining it does not wait.
     pub fn exited(&self) -> bool {
         // SAFETY: as in wait_exited_killable, the completion is in the kthread
         // storage that the task reference of this handle keeps alive.
@@ -116,33 +87,25 @@ impl Thread {
         unsafe { bindings::completion_done(self.exited.as_ptr()) }
     }
 
-    /// Enable cancellation only on a dedicated I/O kthread. The caller must
-    /// then publish its owned task reference under its state mutex and check
-    /// the recorded cancellation request before I/O.
     pub fn allow_cancel() {
         crate::task::allow_worker_cancel();
     }
 
-    /// Signal a dedicated cancellation-enabled worker. Callers hold the state
-    /// mutex that publishes this owned task reference after `allow_cancel`.
     pub fn signal(task: &ARef<Task>) {
         // SAFETY: the owned reference keeps the task allocation alive, even
         // after natural exit. send_sig borrows it for this call only.
         let _ = unsafe { bindings::send_sig(bindings::SIGKILL as c_int, task.as_ptr(), 1) };
     }
 
-    /// Whether the current kthread has been asked to stop.
     pub fn should_stop() -> bool {
         // SAFETY: called on a kthread to read its own stop flag.
         unsafe { bindings::kthread_should_stop() }
     }
 
-    /// Cancels the worker's waits without joining it.
     pub fn cancel(&self) {
         (self.cancel)();
     }
 
-    /// Cancels the worker's waits and joins it, also releasing its task reference.
     pub fn stop(self) {
         drop(self);
     }
@@ -164,13 +127,11 @@ impl Drop for Thread {
     }
 }
 
-/// Releases a closure that was never invoked.
 unsafe fn discard<F>(data: *mut c_void) {
     // SAFETY: the caller owns this unconsumed KBox<F> allocation exclusively.
     drop(unsafe { KBox::from_raw(data.cast::<F>()) });
 }
 
-/// Takes ownership of the closure and returns its fixed successful exit code.
 unsafe extern "C" fn trampoline<F>(data: *mut c_void) -> c_int
 where
     F: FnOnce() + Send + 'static,

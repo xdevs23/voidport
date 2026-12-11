@@ -52,8 +52,6 @@ fn entry(share: &ShareEntry) -> Value {
     })
 }
 
-/// A path that is not UTF-8 is rendered with the replacement character instead
-/// of dropped.
 fn text(path: &[u8]) -> String {
     String::from_utf8_lossy(path).into_owned()
 }

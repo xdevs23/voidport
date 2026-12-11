@@ -1,5 +1,3 @@
-//! Renders `voidport.1` from `src/cli.rs` into `OUT_DIR`.
-
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;

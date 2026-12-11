@@ -19,8 +19,6 @@ fn a_child_gets_exactly_the_descriptors_given_at_their_numbers() {
     rustix::io::fcntl_setfd(&inherited, rustix::io::FdFlags::empty())
         .expect("close-on-exec is cleared");
 
-    // The shell reports once it waits for its input, and then opens nothing
-    // until that input ends, with which it succeeds.
     let mut child = Program::new("sh")
         .args(["-c", "echo waiting; read -r line || true"])
         .stdin(Stream::Piped)
@@ -92,8 +90,6 @@ fn a_program_run_through_a_wrapper_follows_the_arguments_of_the_wrapper() {
     assert_eq!(output.stdout, b"wrapper echo program\n");
 }
 
-/// Returns once the shell has started, so `/proc` shows the program that the
-/// child runs and no longer the process before its exec.
 fn waiting(program: Program<'_>) -> Child {
     let mut child = program
         .args(["-c", "echo started; read -r line || true"])
@@ -180,7 +176,6 @@ fn a_child_in_a_new_session_has_its_input_as_the_controlling_terminal() {
     rustix::pty::unlockpt(&terminal).expect("the pseudoterminal is unlocked");
     let input = rustix::pty::ioctl_tiocgptpeer(&terminal, flags).expect("its other end");
 
-    // `/dev/tty` opens only the terminal that controls the calling process.
     let mut child = Program::new("sh")
         .args(["-c", "echo controlled > /dev/tty"])
         .stdin(Stream::Descriptor(input.as_fd()))
@@ -190,8 +185,6 @@ fn a_child_in_a_new_session_has_its_input_as_the_controlling_terminal() {
     drop(input);
     assert!(child.wait().expect("the child ends").success());
 
-    // Once no process has the other end open, a read fails instead of
-    // returning an end of file.
     let mut shown = Vec::new();
     let _error = fs::File::from(terminal).read_to_end(&mut shown);
     assert!(

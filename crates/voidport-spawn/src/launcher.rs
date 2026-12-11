@@ -21,7 +21,6 @@ pub(crate) struct Launcher {
     requests: SyncSender<Asked>,
 }
 
-/// The thread that asks has the descriptors open until the answer arrives.
 #[derive(Debug)]
 pub(crate) struct Request {
     pub(crate) executable: OsString,
@@ -31,10 +30,7 @@ pub(crate) struct Request {
     pub(crate) environment: Vec<(OsString, Option<OsString>)>,
     pub(crate) user: Option<u32>,
     pub(crate) grouping: Grouping,
-    /// The standard input, output and error, in this order.
     pub(crate) streams: [Source; 3],
-    /// Each descriptor above the standard streams, as its number in the
-    /// child and its number in the table of the thread that asks.
     pub(crate) descriptors: Vec<(RawFd, RawFd)>,
 }
 
@@ -73,8 +69,6 @@ impl Launcher {
     fn start() -> Result<Self, SpawnError> {
         let (requests, received) = sync_channel(0);
         let (report, reported) = sync_channel(1);
-        // The thread serves the process until it ends. A panic of it drops
-        // `received`, so every later spawn fails with `LauncherGone`.
         let _thread = std::thread::Builder::new()
             .name("voidport-launcher".to_owned())
             .spawn(move || match empty_table() {
@@ -108,8 +102,6 @@ impl Launcher {
     }
 }
 
-/// While the returned standard streams are open, every descriptor opened later
-/// gets a number above them.
 fn empty_table() -> io::Result<[File; 3]> {
     let unshare = libc::CLOSE_RANGE_UNSHARE.cast_signed();
     // SAFETY: Unavoidable: neither std nor rustix unshares a descriptor table
@@ -137,9 +129,6 @@ fn serve(requests: &Receiver<Asked>) {
     }
 }
 
-/// Every copy is first made above the highest number that the child gets, so
-/// each of those numbers is free once the descriptor of `asker` is closed.
-/// Each copy is then put at its number without close-on-exec.
 fn start(request: &Request, asker: Pid) -> Result<Child, SpawnError> {
     let above = request
         .descriptors
@@ -223,9 +212,6 @@ fn lead_session_on_terminal() -> io::Result<()> {
     Ok(())
 }
 
-/// A copy at `number` without close-on-exec, for a child. The table of the
-/// launcher thread is not shared and between two starts contains only its
-/// standard streams, so no other child can inherit the descriptor.
 fn place(copied: &OwnedFd, number: RawFd) -> Result<OwnedFd, SpawnError> {
     let placed =
         fcntl_dupfd_cloexec(copied, number).map_err(|errno| SpawnError::Copy(errno.into()))?;

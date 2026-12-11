@@ -11,19 +11,13 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::Ordering;
 use voidport_proto::opcode::Opcode;
 
-/// The file the peer holds from the start, owned by user and group 0.
 const HELD: u64 = FIRST_FILE;
-/// The file an open creates with no signal on its way.
 const CREATED: u64 = FIRST_FILE + 1;
-/// The file an open creates while a signal arrives.
 const CREATED_SIGNALLED: u64 = FIRST_FILE + 2;
 
-/// A user and a group that own no file of the peer.
 const OTHER_USER: libc::uid_t = 65_534;
 const OTHER_GROUP: libc::gid_t = 65_534;
 
-/// An open that creates its file needs no right that the mode decides, so it
-/// asks the peer nothing about the file it created.
 fn created_file_opens_without_getattr(peer: &Peer) -> Result {
     let file = OpenOptions::new()
         .write(true)
@@ -39,10 +33,6 @@ fn created_file_opens_without_getattr(peer: &Peer) -> Result {
     peer.wait_for(&Received::Release { node: CREATED })
 }
 
-/// The body of a child that creates `path` exclusively, with a SIGUSR1
-/// handler that restarts the system call it lands in: 0 when the open returns
-/// the file it created and the handler ran once. The open is a single system
-/// call, since the open of `std` repeats one that fails with `EINTR`.
 fn create_with_restarting_signal(path: &CString) -> libc::c_int {
     if !count_sigusr1_restarting() {
         return 1;
@@ -64,10 +54,6 @@ fn create_with_restarting_signal(path: &CString) -> libc::c_int {
     }
 }
 
-/// A SIGUSR1 sent once the peer has the whole Create stays pending while the
-/// open waits for the reply, which only a fatal signal ends. The open sends
-/// nothing after the Create that the signal could end, so it returns the file
-/// it created, and no restart of it finds that file and fails with `EEXIST`.
 fn restarting_signal_keeps_the_created_file(peer: &Peer) -> Result {
     let name = "created-signalled";
     let created = CString::new(path(name))?;
@@ -90,13 +76,9 @@ fn restarting_signal_keeps_the_created_file(peer: &Peer) -> Result {
     })
 }
 
-/// A check of the held file, through a descriptor of it, so no lookup of its
-/// name brings attributes.
 #[derive(Clone, Copy, Debug)]
 enum Probe {
-    /// `faccessat2(2)` with the access mode, for the identity of the thread.
     Access(libc::c_int),
-    /// An open for reading through `/proc/self/fd`.
     Reopen,
 }
 
@@ -126,24 +108,18 @@ impl Probe {
     }
 }
 
-/// The path through which `/proc` reaches the file of the descriptor `held`.
 fn descriptor_path(held: &File) -> String {
     format!("/proc/self/fd/{}", held.as_raw_fd())
 }
 
 #[derive(Debug)]
 struct Step {
-    /// The permission bits the peer gives the file before the check.
     mode: u32,
     probe: Probe,
-    /// The error of the check, none when it passes.
     refused: Option<i32>,
-    /// How many requests about the file the check sends.
     asked: usize,
 }
 
-/// Sets the filesystem user and group of the calling thread, and returns the
-/// ones it had.
 fn set_filesystem_identity(
     user: libc::uid_t,
     group: libc::gid_t,
@@ -156,10 +132,6 @@ fn set_filesystem_identity(
     ))
 }
 
-/// Runs `check` with the filesystem identity of the calling thread changed to
-/// a user and a group that own no file of the peer, which also takes from the
-/// thread the capabilities that override the mode of a file. The identity
-/// belongs to the thread alone, so the threads of the peer keep theirs.
 fn as_other_user<T>(check: impl FnOnce() -> T) -> Result<T> {
     assert_eq!(set_filesystem_identity(OTHER_USER, OTHER_GROUP)?, (0, 0));
     let checked = check();
@@ -167,9 +139,6 @@ fn as_other_user<T>(check: impl FnOnce() -> T) -> Result<T> {
     Ok(checked)
 }
 
-/// Each check that reads, writes or executes asks the peer for the mode of
-/// the file once and decides by the mode the peer has just given it. A check
-/// for the file alone asks nothing, whatever the mode.
 fn checks_ask_for_the_current_mode(peer: &Peer) -> Result {
     let held = OpenOptions::new()
         .read(true)

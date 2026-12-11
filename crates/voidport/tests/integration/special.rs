@@ -28,7 +28,6 @@ fn mkfifo_and_socket_nodes_land_on_the_host_and_devices_are_refused() {
     let fixture = Fixture::start("special");
     let guest = fixture.mount("special", "plain", "/tree");
 
-    // The bits the guest asked for survive: the server's umask must not apply.
     mknod(&guest.path("pipe"), FileType::Fifo, 0o640).expect("mkfifo lands");
     let host = fixture.host("tree/pipe");
     let metadata = fs::symlink_metadata(&host).expect("the host entry exists");
@@ -81,12 +80,6 @@ fn a_fifo_carries_data_between_two_processes_of_one_guest() {
     let fifo = guest.path("rendezvous");
     mknod(&fifo, FileType::Fifo, 0o644).expect("mkfifo lands");
 
-    // The rendezvous happens entirely inside this guest's kernel; the server
-    // sees nothing. The read end is open before the writer starts, and opened
-    // without waiting for a writer, so the open of the writer finds it at once
-    // and neither side ever waits for the other: a writer that fails leaves an
-    // empty pipe behind, not a reader blocked in its open. The pipe holds the
-    // whole text, so the writer exits without waiting for a read.
     let mut reading = rustix::fs::open(&fifo, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty())
         .map(fs::File::from)
         .expect("a read end opens without a writer");
@@ -100,7 +93,6 @@ fn a_fifo_carries_data_between_two_processes_of_one_guest() {
         .wait()
         .expect("the writer exits");
     assert!(written.success(), "the writer failed: {written}");
-    // The writer has closed its end, so the read ends where the text does.
     let mut contents = String::new();
     reading
         .read_to_string(&mut contents)
@@ -124,7 +116,6 @@ fn two_mounts_of_one_host_fifo_are_two_independent_pipes() {
     let second = fixture.mount("fifo-b", "plain", "/tree");
     mknod(&first.path("shared"), FileType::Fifo, 0o644).expect("mkfifo lands");
 
-    // A non-blocking read end opens whether or not a writer exists.
     let reader = rustix::fs::open(
         first.path("shared"),
         OFlags::RDONLY | OFlags::NONBLOCK,
@@ -141,7 +132,6 @@ fn two_mounts_of_one_host_fifo_are_two_independent_pipes() {
         .expect("a writer on the same mount finds the reader"),
     );
 
-    // `ENXIO`: there is no reader on this mount's pipe.
     assert_eq!(
         rustix::fs::open(
             second.path("shared"),

@@ -20,7 +20,6 @@ pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
         let keys = model.namespace_keys();
         let visible = model.namespace_selection.visible(&keys);
         let index = model.namespace_selection.index(&visible);
-        // Two border rows, one header, and the filter line when there is one.
         let height = usize::from(area.height)
             .saturating_sub(3 + usize::from(model.namespace_selection.filter().is_some()));
         if visible.is_empty() {

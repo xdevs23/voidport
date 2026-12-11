@@ -26,7 +26,6 @@ pub(crate) struct Through {
 }
 
 impl Through {
-    /// The Setlk that places or ends `lock` in `domain` through the handle.
     pub(crate) fn setlk(self, lock: FileLock, wait: LockWait, domain: LockDomain) -> SetlkRequest {
         let waits = match wait {
             LockWait::Try => 0,
@@ -41,8 +40,6 @@ impl Through {
     }
 }
 
-/// The Setlk that gives back the lock `placing` places: one of the same
-/// owner, range, handle and lock domain that does not wait.
 pub(crate) fn unlock_of(placing: &SetlkRequest) -> SetlkRequest {
     SetlkRequest {
         lock: FileLock {
@@ -54,8 +51,6 @@ pub(crate) fn unlock_of(placing: &SetlkRequest) -> SetlkRequest {
     }
 }
 
-/// The Setlk that gives back every lock of the owner of `placing` in the lock
-/// domain of `placing`: an unlock of the whole file through the same handle.
 pub(crate) fn whole_file_unlock_of(placing: &SetlkRequest) -> SetlkRequest {
     unlock_of(&SetlkRequest {
         lock: FileLock {
@@ -67,40 +62,28 @@ pub(crate) fn whole_file_unlock_of(placing: &SetlkRequest) -> SetlkRequest {
     })
 }
 
-/// What became of an unlock sent in one session.
 #[derive(Clone, Copy)]
 pub(crate) enum UnlockSent {
-    /// The server answered the unlock, with a success or with an error.
     Answered,
-    /// The session ended, and the server ended the locks with it.
     SessionEnded,
-    /// No answer arrived while the session lasted: a fatal signal ended the
-    /// wait, the connection was lost, or the request failed locally.
     Unanswered,
 }
 
-/// Whether a write keeps the setuid and setgid bits of its file, or has the
-/// server clear them.
 #[derive(Clone, Copy)]
 pub(crate) enum Privileged {
     Keep,
     Strip,
 }
 
-/// What an fsync puts on stable storage: everything of the file, or its data
-/// and what reading the data needs.
 #[derive(Clone, Copy)]
 pub(crate) enum SyncScope {
     Full,
     DataOnly,
 }
 
-/// Whether a Setlk waits while a lock of another owner is in the way.
 #[derive(Clone, Copy)]
 pub(crate) enum LockWait {
-    /// It fails at once.
     Try,
-    /// Its reply comes once no such lock is in the way.
     Block,
 }
 
@@ -133,8 +116,6 @@ impl Operation for WriteRequest {
 
 impl Operation for GetlkRequest {
     type Response = GetlkResponse;
-    /// The lock of another owner in the way, or the lock asked about marked
-    /// unlocked.
     type Output = FileLock;
 
     fn extract(
@@ -161,10 +142,6 @@ impl Operation for SetlkRequest {
         }
     }
 
-    /// Reserves the record of the lock the reply places, as
-    /// `owed::setlk_leaves_lock` returns: an unlock of the same owner, range,
-    /// handle and lock domain gives it back when the caller left before the
-    /// reply.
     fn cleanup(&self, caller: Caller, node_id: u64) -> Result<Option<KBox<Cleanup>>> {
         if !owed::setlk_leaves_lock(self.lock.lock_type.get()) {
             return Ok(None);
@@ -209,8 +186,6 @@ impl Session {
         )
     }
 
-    /// Sends the server a notice that a descriptor of a handle closed, which
-    /// releases the record locks of `lock_owner`.
     pub(crate) fn flush(&self, through: Through, lock_owner: u64) -> Result {
         let body = FlushRequest {
             handle: U64::new(through.handle),
@@ -239,14 +214,10 @@ impl Session {
         self.call(Request::new(through.caller, through.node_id, body))
     }
 
-    /// Sends `body`, which [`Through::setlk`] made for `through`.
     pub(crate) fn setlk(&self, through: Through, body: SetlkRequest) -> Result {
         self.call(Request::new(through.caller, through.node_id, body))
     }
 
-    /// As [`Self::setlk`], telling a Setlk that the server answered with an
-    /// error, which placed nothing, apart from one that may have placed a
-    /// lock.
     pub(crate) fn setlk_telling(
         &self,
         through: Through,
@@ -256,8 +227,6 @@ impl Session {
             .map(|(output, _)| output)
     }
 
-    /// Sends `unlock`, an unlock of locks placed through `through`, in the
-    /// session of `generation` only.
     pub(crate) fn unlock_in(
         &self,
         generation: u64,

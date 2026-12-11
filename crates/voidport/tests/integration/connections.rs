@@ -137,21 +137,16 @@ impl Rig {
         })
     }
 
-    /// A forget applied later than this call is still applied, and one never
-    /// applied ends the test only when the server ends.
     fn nodes_become(&self, nodes: usize) {
         self.ground.server.until(|| self.session().nodes == nodes);
     }
 
-    /// As [`Self::nodes_become`], for a release.
     fn handles_become(&self, handles: usize) {
         self.ground
             .server
             .until(|| self.session().handles == handles);
     }
 
-    /// Waits until every connection of the pool is idle, and makes the server
-    /// read everything the client wrote on them so far.
     fn fence(&self) {
         self.relay.fence(&self.runtime, &self.client);
     }
@@ -291,9 +286,6 @@ fn a_write_cut_off_mid_data_is_a_short_write_and_the_rest_is_sent_again() {
             data: piece + piece / 2,
         },
     ));
-    // The outcome request closes the lost connection on the server, and one
-    // that arrived before the first piece reached the file would find the
-    // write never started. It is held until the piece is there.
     let latch = Latch::default();
     let asked = rig
         .relay
@@ -326,7 +318,6 @@ fn a_write_cut_off_mid_data_is_a_short_write_and_the_rest_is_sent_again() {
         .expect("joined")
         .expect("settled") as usize;
     assert_eq!(written, piece, "the server wrote one piece before the cut");
-    // As after any short write: the rest, from where it stopped.
     assert_eq!(
         rig.write(file, written as u64, &data[written..]),
         Ok(wire_len(data.len() - written).expect("a count the write reports"))
@@ -359,9 +350,6 @@ fn a_write_cut_off_before_any_byte_or_never_read_is_sent_again_once() {
 fn a_write_lost_where_the_server_read_nothing_is_sent_again_once() {
     let rig = rig("connections-write-stale");
     let file = rig.open(b"beta", O_RDWR);
-    // The session's one connection carries a request whose reply waits at
-    // the relay, so the write joins a connection of its own, and the relay
-    // drops the write before the server reads it.
     let latch = Latch::default();
     let held = rig
         .relay
@@ -440,8 +428,6 @@ fn appends_lost_at_every_point_end_in_the_file_once() {
     let appending = O_RDWR | rustix::fs::OFlags::APPEND.bits();
     let file = rig.open(b"beta", appending);
 
-    // Each loss takes a connection of the pool; the pool is widened before
-    // each, so none of them is the session's last.
     drop(rig.relay.arm(Opcode::Write, Cut::DiscardReply));
     assert_eq!(rig.write(file, 0, b"one;"), Ok(4));
     rig.widen();
@@ -501,8 +487,6 @@ fn a_lost_lookup_and_open_leave_the_counts_as_the_client_knows_them() {
         .expect("settled from the kept reply");
     assert_eq!(rig.session().handles, before.handles + 1);
 
-    // One release and one forget balance them: had either been applied twice,
-    // a count would be left over.
     rig.runtime
         .block_on(
             rig.client
@@ -533,11 +517,6 @@ fn a_lost_release_is_settled_and_not_moot() {
     assert_eq!(rig.session().handles, before.handles);
 }
 
-/// Each case looks the node up twice before it writes a forget of one lookup,
-/// so a forget applied twice removes the node. Each case waits until every
-/// connection of the pool is idle and the server read everything sent on it,
-/// and asserts that the server still has the node. One more forget of one
-/// lookup must then remove it, which proves the lost forget was applied at all.
 #[test]
 fn a_forget_lost_with_its_connection_is_applied_once() {
     let rig = rig("connections-forget");
@@ -564,8 +543,6 @@ fn a_forget_lost_with_its_connection_is_applied_once() {
         assert_eq!(rig.session().nodes, base, "applied once");
     };
 
-    // Read, and the connection lost right after: the relay passed the forget on
-    // whole, and nothing after it.
     let node = held_twice();
     let latch = Latch::default();
     let read = rig
@@ -581,9 +558,6 @@ fn a_forget_lost_with_its_connection_is_applied_once() {
     latch.release();
     recovered(&retired, node);
 
-    // Read, followed by a request on the same connection that was answered,
-    // and then lost while it is sending the next request. The answer proves the
-    // server applied the forget, which it read first.
     let node = held_twice();
     let written = rig
         .relay
@@ -617,8 +591,6 @@ fn a_forget_lost_with_its_connection_is_applied_once() {
     );
     recovered(&retired, node);
 
-    // Never read: the relay dropped it before the server could read it, and
-    // it is sent again.
     let node = held_twice();
     let retired = rig
         .relay
@@ -632,11 +604,6 @@ fn a_forget_lost_with_its_connection_is_applied_once() {
     recovered(&retired, node);
 }
 
-/// The only connection of the session waits for a reply that the relay
-/// withholds, and the relay closes every new connection, so the first forget
-/// waits for a connection of the session and the second one is queued behind
-/// it. The relay then ends that connection, which ends the session, and sends
-/// new connections to another server.
 #[test]
 fn a_queued_forget_of_an_ended_session_never_reaches_the_newer_one() {
     let rig = rig("connections-queued-forget");
@@ -828,8 +795,6 @@ fn a_waiting_lock_whose_connection_closes_is_sent_again() {
     cut.recv()
         .map(drop)
         .expect("the waiting request's connection was lost");
-    // Sent again once never started: the first holder's, the lost one, and the
-    // one sent again.
     rig.ground
         .server
         .until(|| rig.relay.carried(Opcode::Setlk) >= 3);
@@ -940,9 +905,6 @@ fn raised_by(interrupt: &Interrupt) -> Origin<'_> {
     }
 }
 
-/// The relay holds the reply to the request until the returned latch is
-/// released, so the server has applied the request and the client receives
-/// nothing. The interrupt is raised once the reply is held.
 fn interrupted_while_held<R, F>(
     rig: &Rig,
     opcode: Opcode,
@@ -980,8 +942,6 @@ fn an_interrupted_lookup_ends_with_eintr_and_its_late_lookup_is_forgotten() {
     rig.nodes_become(before.nodes);
 }
 
-/// The reply comes to the client only through the outcome that the client asks
-/// for on another connection, after the connection of the lookup ended.
 #[test]
 fn an_interrupted_lookup_whose_reply_is_lost_is_forgotten_after_its_outcome() {
     let rig = rig("connections-interrupted-lost-lookup");
@@ -1067,8 +1027,6 @@ fn an_interrupted_listing_ends_with_eintr_and_its_late_entries_are_forgotten() {
     rig.nodes_become(before.nodes);
 }
 
-/// A mkdir may have taken effect by the time the interrupt comes, so the
-/// caller waits for the answer after the cancel and learns the outcome.
 #[test]
 fn an_interrupted_mkdir_waits_for_its_answer() {
     let rig = rig("connections-interrupted-mkdir");
@@ -1284,8 +1242,6 @@ fn a_subscription_owns_its_connection() {
         ShareEvent::Snapshot { .. }
     ));
 
-    // A pool connection lost: the request is sent again, and the stream goes
-    // on without a break.
     drop(rig.relay.arm(Opcode::Getattr, Cut::DiscardReply));
     rig.runtime
         .block_on(rig.client.getattr(Origin::default(), rig.tree, None))
@@ -1306,7 +1262,6 @@ fn a_subscription_owns_its_connection() {
         "the subscribed connection carries no request after its subscribe: {beside:?}"
     );
 
-    // Its own connection lost: taken up again on another.
     rig.relay.end_carriers(Opcode::Subscribe);
     assert_eq!(next(&rig, &mut subscription), ShareEvent::Disconnected);
     assert_eq!(next(&rig, &mut subscription), ShareEvent::Resumed);
@@ -1351,8 +1306,6 @@ fn losing_the_last_pool_connection_while_dials_fail_keeps_the_session() {
         .server
         .until(|| rig.relay.refused() >= refused + 3);
     assert_eq!(rig.client.state(), MountState::Connected);
-    // The server sees the lost connection close in its own time, and then
-    // holds only the subscribed connection.
     rig.ground.server.until(|| rig.session().connections == 1);
     assert_eq!(
         rig.session().id,
@@ -1384,16 +1337,12 @@ fn losing_the_last_pool_connection_while_dials_fail_keeps_the_session() {
 #[test]
 fn a_refused_join_ends_the_session_and_the_mount_reconnects() {
     let rig = rig("connections-refused-join");
-    // Another server behind the same endpoint, which never saw the session:
-    // a connection that joins there is refused.
     let other = Ground::start("connections-refused-join-other");
     rig.relay.redirect(other.server.data_socket());
     let hellos = rig.relay.carried(Opcode::Hello);
     let root = ROOT_NODE_ID;
 
     reconnected_after(&rig.client, || {
-        // One request holds the session's one connection, so the next one joins
-        // another, and is refused.
         let latch = Latch::default();
         let held = rig
             .relay

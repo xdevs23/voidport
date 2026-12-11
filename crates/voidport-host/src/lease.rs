@@ -16,8 +16,6 @@ use signal_hook_registry::SigId;
 
 use crate::{c_int_of, last_errno, retry_eintr, retry_eintr_io, u16_of};
 
-// Linux 6.19 UAPI (include/uapi/linux/fcntl.h): F_GETDELEG = F_LINUX_SPECIFIC_BASE + 15,
-// F_SETDELEG = F_LINUX_SPECIFIC_BASE + 16.
 const F_GETDELEG: libc::c_int = c_int_of(linux_raw_sys::general::F_LINUX_SPECIFIC_BASE + 15);
 const F_SETDELEG: libc::c_int = c_int_of(linux_raw_sys::general::F_LINUX_SPECIFIC_BASE + 16);
 const F_SETSIG: libc::c_int = c_int_of(linux_raw_sys::general::F_SETSIG);
@@ -94,8 +92,6 @@ impl LeaseError {
     }
 }
 
-/// # Errors
-/// Returns [`LeaseError::Blocked`] on `EAGAIN` or [`LeaseError::Unavailable`] for any other errno.
 pub fn take(file: BorrowedFd<'_>, kind: LeaseKind, signalled: Pid) -> Result<(), LeaseError> {
     let prior = get_lease(file).unwrap_or(libc::F_UNLCK);
     placed(
@@ -110,8 +106,6 @@ pub fn take(file: BorrowedFd<'_>, kind: LeaseKind, signalled: Pid) -> Result<(),
     )
 }
 
-/// # Errors
-/// Returns [`LeaseError::Blocked`] on `EAGAIN` or [`LeaseError::Unavailable`] for any other errno.
 pub fn delegate(file: BorrowedFd<'_>, signalled: Pid) -> Result<(), LeaseError> {
     let prior = delegation(file, F_GETDELEG, Delegated::None).unwrap_or(Delegated::None);
     placed(
@@ -163,8 +157,6 @@ fn get_lease(file: BorrowedFd<'_>) -> Result<libc::c_int, Errno> {
     })
 }
 
-/// # Errors
-/// Returns the host errno from `F_GETLEASE` (for example `EBADF`).
 pub fn is_broken(file: BorrowedFd<'_>, kind: LeaseKind) -> Result<bool, Errno> {
     Ok(get_lease(file)? != kind.lock_type())
 }
@@ -180,8 +172,6 @@ pub fn delegates(any: BorrowedFd<'_>) -> bool {
     delegation(any, F_GETDELEG, Delegated::None).is_ok()
 }
 
-/// # Errors
-/// Returns the host errno from `F_GETDELEG` (for example `EBADF` or `EINVAL`).
 pub fn is_undelegated(file: BorrowedFd<'_>) -> Result<bool, Errno> {
     Ok(delegation(file, F_GETDELEG, Delegated::None)? != Delegated::Read)
 }
@@ -215,8 +205,6 @@ fn delegation(
     })
 }
 
-/// # Errors
-/// Returns an I/O error if `/proc/sys/fs/lease-break-time` cannot be read or parsed as seconds.
 pub fn break_time() -> io::Result<Duration> {
     let text = retry_eintr_io(|| std::fs::read_to_string("/proc/sys/fs/lease-break-time"))?;
     text.trim()
@@ -234,9 +222,6 @@ pub struct Breaks {
 }
 
 impl Breaks {
-    /// # Errors
-    /// Returns an I/O error if creating the socket pair or eventfd or registering signal actions
-    /// fails.
     pub fn install() -> io::Result<Self> {
         let (sender, descriptors) = UnixDatagram::pair()?;
         sender.set_nonblocking(true)?;

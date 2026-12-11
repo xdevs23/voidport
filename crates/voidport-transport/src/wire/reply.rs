@@ -27,8 +27,6 @@ pub trait Out: Send {
     }
 }
 
-/// # Errors
-/// Returns an `io::Error` if the underlying writer fails or returns `0`.
 pub async fn write_all_vectored<W: AsyncWrite + Unpin + Send>(
     writer: &mut W,
     mut parts: &mut [IoSlice<'_>],
@@ -86,8 +84,6 @@ pub struct ReplySink<'o, O> {
 }
 
 impl<'o, O: Out> ReplySink<'o, O> {
-    /// # Errors
-    /// Returns [`FramingError`] if the fixed response head cannot be encoded.
     pub fn new<M: ResponseBody + Default>(
         out: &'o mut O,
         request_id: u64,
@@ -106,8 +102,6 @@ impl<'o, O: Out> ReplySink<'o, O> {
         self.out
     }
 
-    /// # Errors
-    /// Returns an `io::Error` if writing to `out` fails.
     pub async fn start(&mut self) -> io::Result<()> {
         if !self.started {
             self.out.put(&self.head).await?;
@@ -116,8 +110,6 @@ impl<'o, O: Out> ReplySink<'o, O> {
         Ok(())
     }
 
-    /// # Errors
-    /// Returns an `io::Error` if encoding the length or writing fails.
     pub async fn piece(&mut self, piece: &[u8]) -> io::Result<()> {
         self.start().await?;
         let length = length_word(piece.len())?;
@@ -126,15 +118,11 @@ impl<'o, O: Out> ReplySink<'o, O> {
             .await
     }
 
-    /// # Errors
-    /// Returns an `io::Error` if encoding the length or writing fails.
     pub async fn placed(&mut self, len: usize) -> io::Result<()> {
         self.start().await?;
         self.out.put(&length_word(len)?).await
     }
 
-    /// # Errors
-    /// Returns an `io::Error` if encoding or writing fails.
     pub async fn close(&mut self, ended: Ended) -> io::Result<()> {
         match ended {
             Ended::Failed(errno) if !self.started => {
@@ -152,8 +140,6 @@ impl<'o, O: Out> ReplySink<'o, O> {
         }
     }
 
-    /// # Errors
-    /// Returns an `io::Error` on socket failure or write failure.
     pub async fn finish(&mut self, ending: Ending) -> io::Result<()> {
         match ending {
             Ending::Failed(End::Socket(error)) => Err(error),

@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! A store marks its folio dirty under the invalidate lock of the file held
-//! shared, so no folio turns dirty while a write or an invalidation holds it
-//! exclusively. Writeback acquires no invalidate lock: a write sends the dirty
-//! folios of its range under it. Writeback does not lock a folio while it
-//! waits for the connection, and a folio under writeback remains in the page
-//! cache, where the send looks it up.
-//!
-//! A task that no signal can reach, such as the flusher, never waits for a
-//! session: a folio it finds no session for is dirty again, and the wait
-//! happens in fsync, msync or close, which a fatal signal ends.
-
 use core::ops::{ControlFlow, Range};
 
 use kernel::bindings;
@@ -44,9 +33,6 @@ pub(crate) unsafe extern "C" fn writepages(
             break;
         }
         error = 0;
-        // The size is read under the lock of the folio, which a store holds
-        // while it dirties the folio, so the size covers every byte that the
-        // store found inside the file, also after the file grew.
         let Ok(size) = u64::try_from(inode.size()) else {
             // SAFETY: the iteration returns the folio locked and no longer
             // dirty, and it stays dirty for a later writeback.
@@ -60,7 +46,6 @@ pub(crate) unsafe extern "C" fn writepages(
         // SAFETY: as above.
         let extent = unsafe { extent(folio) };
         if extent.start >= size {
-            // The truncation that moved the end of the file drops it.
             // SAFETY: as above.
             unsafe { bindings::folio_unlock(folio) };
             continue;
@@ -72,7 +57,6 @@ pub(crate) unsafe extern "C" fn writepages(
         }
         let end = extent.end.min(size);
         match run.take() {
-            // The count of bytes of a Write has 32 bits.
             Some(previous)
                 if previous.end == extent.start && u32::try_from(end - previous.start).is_ok() =>
             {
@@ -96,10 +80,6 @@ pub(crate) unsafe extern "C" fn writepages(
     }
 }
 
-/// Sends the bytes `run` of the folios under writeback, and ends their
-/// writeback. A folio that was not sent, as [`unsent`] decides, is dirty
-/// again.
-///
 /// # Safety
 ///
 /// `mapping` is a live mapping of a voidport inode, `wbc` is the control of
@@ -134,19 +114,10 @@ unsafe fn send_run(
     }
 }
 
-/// Whether a send that failed with `error` left its bytes to a later one: a
-/// fatal signal ended it, or it found no session in a task that no signal can
-/// reach.
 fn unsent(error: Error) -> bool {
     error == ERESTARTSYS || error == EAGAIN
 }
 
-/// Sends a dirty folio before an invalidation drops it from the page cache.
-/// A folio that was not sent, as [`unsent`] decides, remains, dirty, and fails
-/// the invalidation.
-///
-/// An invalidation locks the folio before it unmaps it and unlocks it once it
-/// has dropped it, so no store marks it dirty again before then.
 pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_int {
     // SAFETY: the invalidation passes a locked folio of a voidport mapping.
     // The lock leaves it in the page cache while it is sent.
@@ -172,11 +143,6 @@ pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_
     }
 }
 
-/// Sends the bytes `range` of the file of `inode` from its folios, through a
-/// handle of the file that writes in place, until `write::next` ends the
-/// write. An error of a send that [`unsent`] does not leave to a later one
-/// goes to the mapping.
-///
 /// # Safety
 ///
 /// `inode` is a live voidport inode, and every folio of `range` remains in its
@@ -192,8 +158,6 @@ unsafe fn write_back(inode: *mut bindings::inode, range: Range<u64>) -> Result {
     let sent = match writer {
         // SAFETY: as above.
         Some(writer) => unsafe { send_through(&writer, inode, range, unserved) },
-        // A store outlived every handle that writes in place, as one into
-        // pages that a program holds with `pin_user_pages` does.
         None => Err(EIO),
     };
     match sent {
@@ -225,7 +189,6 @@ unsafe fn send_through(
             },
         )
     };
-    // The errno of the last reply that failed, for a write that stops short.
     let mut failure = EIO;
     let sent = send_until_written(length, |from| {
         let rest = Folios {
@@ -251,7 +214,6 @@ struct Folios {
 
 impl Data for Folios {
     fn len(&self) -> usize {
-        // A run fits the 32-bit count of a Write.
         (self.range.end - self.range.start) as usize
     }
 

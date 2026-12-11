@@ -15,9 +15,6 @@ use voidport_test_support::{
 
 use crate::page_cache::{PAGE, page_at_zero};
 
-/// Rewrites a host file in place without changing its length. The server holds
-/// a descriptor open for the guest's handle, and replacing the file would leave
-/// that descriptor on the old inode.
 fn rewrite(path: &Path, byte: u8) {
     let file = fs::OpenOptions::new()
         .write(true)
@@ -56,8 +53,6 @@ fn a_file_the_server_cannot_lease_is_read_past_the_guest_page_cache() {
     );
 }
 
-/// Reads in whole pages at page-aligned offsets, which an uncached backing file
-/// takes as they are.
 fn read_to_end(path: &Path) -> Vec<u8> {
     const CHUNK: usize = 16 * PAGE;
     let file = fs::File::open(path).expect("the file opens");
@@ -135,9 +130,6 @@ fn an_uncached_append_answers_what_a_local_appender_gets() {
     an_uncached_append_answers_what_a_local_one_gets(&host, &guest);
 }
 
-/// ext4 refuses an `O_DIRECT` append of a misaligned length and btrfs serves it
-/// buffered, so each image is grafted under a namespace that reads and writes
-/// its host files with `O_DIRECT`.
 #[test]
 fn an_uncached_append_on_ext4_and_btrfs_answers_what_a_local_appender_gets() {
     support::preflight();
@@ -153,8 +145,6 @@ fn an_uncached_append_on_ext4_and_btrfs_answers_what_a_local_appender_gets() {
     });
 }
 
-/// What a local uncached appender in `host` gets back is what the guest is
-/// owed, and `guest` mounts `host` uncached.
 fn an_uncached_append_answers_what_a_local_one_gets(host: &Path, guest: &Guest) {
     let appended = host.join("appended.bin");
     fs::write(&appended, b"").expect("writable");

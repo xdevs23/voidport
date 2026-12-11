@@ -27,8 +27,6 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Closing {
     pub(crate) flags: u32,
-    /// The lock owner whose `flock(2)` lock and record locks on the file end
-    /// with the handle.
     pub(crate) lock_owner: Option<u64>,
 }
 
@@ -54,9 +52,7 @@ enum Kind {
 }
 
 pub(crate) enum Retiring {
-    /// `count` lookups of the node `id`.
     Nodes { id: u64, count: u64 },
-    /// The open handle `id`, whose release sends `closing`.
     Handle { id: u64, closing: Closing },
 }
 
@@ -73,8 +69,6 @@ type References = Option<KBox<Cleanup>>;
 type BySession = RBTree<u64, Arc<Group>>;
 type ByIdentity = RBTree<(Kind, u64), Arc<Group>>;
 
-/// The storage the first admission of an identity in a session fills: the
-/// nodes of both indexes and the group with the count.
 struct IndexReservation {
     identity: RBTreeNodeReservation<(Kind, u64), BySession>,
     session: RBTreeNodeReservation<u64, ByIdentity>,
@@ -104,8 +98,6 @@ impl IndexReservation {
     }
 }
 
-/// One session's count for one identity. Its work record alternates between
-/// this object and the worker, so eviction never allocates a queue entry.
 #[pin_data]
 struct Group {
     #[pin]
@@ -126,8 +118,6 @@ impl Drop for Retained {
     }
 }
 
-/// The references of a session that ended, completed without the mount's
-/// records mutex.
 #[derive(Default)]
 pub(crate) struct EndedSession(ByIdentity);
 
@@ -182,8 +172,6 @@ impl Scalar {
 enum Ownership {
     Node {
         scalar: Scalar,
-        /// While the worker has the record of the owed count of the node, the
-        /// group with that count.
         group: Option<Arc<Group>>,
     },
     Handle {
@@ -195,12 +183,6 @@ enum Ownership {
         visit: VisitDirectory,
         listing: Listing,
     },
-    /// A lock that a Setlk on the node `node_id` places, which `unlock` gives
-    /// back with `reply` when the reply placed it after its caller left, or
-    /// the locks of an open file description in one lock domain, which
-    /// `unlock` gives back through the handle `through` when the release of
-    /// the description could not. Only a lock that is `placed` may be on the
-    /// server.
     Lock {
         node_id: u64,
         unlock: SetlkRequest,
@@ -208,9 +190,6 @@ enum Ownership {
         through: Option<Arc<Handle>>,
         reply: Option<Arc<Reply>>,
     },
-    /// The Flush of the node `node_id` for the lock owner of `flush`, which
-    /// the worker sends with `reply` through the handle `through` when the
-    /// process that placed a lock died while it closed a descriptor.
     Flush {
         node_id: u64,
         flush: FlushRequest,
@@ -223,7 +202,6 @@ enum Ownership {
 enum Admission {
     Reserved,
     Admitted(u64),
-    /// Their session ended, which ended them on the server too.
     Ended,
 }
 
@@ -236,9 +214,6 @@ impl Admission {
     }
 }
 
-/// Ownership storage reserved before admission and retained until cleanup
-/// completes. A failed RELEASE retains its reply and its session for the next
-/// pass of the worker.
 pub(crate) struct Cleanup {
     caller: Caller,
     ownership: Ownership,
@@ -280,9 +255,6 @@ impl Cleanup {
         )
     }
 
-    /// The unlock `unlock` of a lock on the node `node_id`, reserved before
-    /// a Setlk may place the lock: the lock of that Setlk, or the locks in one
-    /// lock domain of the open file description that places them.
     pub(crate) fn lock(caller: Caller, node_id: u64, unlock: SetlkRequest) -> Result<KBox<Self>> {
         Self::new(
             caller,
@@ -296,8 +268,6 @@ impl Cleanup {
         )
     }
 
-    /// Records that a lock of the record may be on the server: the server did
-    /// not answer a Setlk that may have placed one with an error.
     pub(crate) fn mark_placed(&mut self) {
         if let Ownership::Lock { placed, .. } = &mut self.ownership {
             *placed = true;
@@ -319,9 +289,6 @@ impl Cleanup {
         )
     }
 
-    /// The Setlk of the unlock of a lock that may be on the server, through
-    /// the handle that the unlock names, for the caller and the node of the
-    /// record. `None` for any other record.
     pub(crate) fn unlock_request(&self) -> Option<(Through, SetlkRequest)> {
         let Ownership::Lock {
             node_id,
@@ -376,13 +343,10 @@ impl Cleanup {
         self
     }
 
-    /// The paired record, which receives the reply once this one is admitted.
     pub(crate) fn take_paired(&mut self) -> References {
         self.paired.take()
     }
 
-    /// What the statistics count the references of this record as. The
-    /// unlock of a lock and a Flush give back none.
     fn reference(&self) -> Option<Reference> {
         match self.ownership {
             Ownership::Node { .. } | Ownership::Directory { .. } => Some(Reference::Node),
@@ -391,8 +355,6 @@ impl Cleanup {
         }
     }
 
-    /// Whether a pass attempts the record before the forgets of lookups: a
-    /// record that gives back a handle, a lock or the locks of a process.
     fn goes_ahead(&self) -> bool {
         match self.ownership {
             Ownership::Handle { .. } | Ownership::Lock { .. } | Ownership::Flush { .. } => true,
@@ -408,9 +370,6 @@ impl Cleanup {
         }
     }
 
-    /// Whether the reply leaves something on the server for the worker to
-    /// give back, when it goes where `disposition` sends it. A caller that
-    /// kept the reply of a Setlk took the lock it placed with it.
     pub(crate) fn owes(&self, disposition: Disposition) -> bool {
         match self.ownership {
             Ownership::Lock { placed, .. } => placed && disposition == Disposition::GiveBack,
@@ -449,12 +408,10 @@ impl Cleanup {
         }
     }
 
-    /// Transfer the complete reply, including entries not copied or delivered.
     pub(crate) fn carry(&mut self, landing: Landing) {
         self.filled = Some(landing);
     }
 
-    /// Validate before publication and resolve single-reference identities once.
     fn prepare(&mut self) -> core::result::Result<(), FramingError> {
         let (Some(landing), Admission::Admitted(_)) = (&self.filled, self.admission) else {
             return Ok(());
@@ -482,7 +439,6 @@ impl Cleanup {
         Ok(())
     }
 
-    /// Visit scalar references directly; only complete directory batches decode.
     pub(crate) fn visit(
         &self,
         mut reference: impl FnMut(u64),
@@ -501,9 +457,6 @@ impl Cleanup {
         Ok(())
     }
 
-    /// Visits the references the worker has not given back yet: those of
-    /// [`Self::visit`], past the entries of a directory batch that earlier
-    /// passes forgot.
     fn visit_unforgotten(
         &self,
         mut reference: impl FnMut(u64),
@@ -534,8 +487,6 @@ impl Cleanup {
         })
     }
 
-    /// Complete references whose session ended, which ended them on the server
-    /// too, retaining only scalar identities for later inode/handle retirement.
     fn session_ended(&mut self) {
         let _ = self.visit_unforgotten(|_| {
             if let Some(reference) = self.reference() {
@@ -549,9 +500,6 @@ impl Cleanup {
         self.detach_session();
     }
 
-    /// Detaches the record from the session that ended: drops the generation,
-    /// and the reply and the storage for a RELEASE reply, which only that
-    /// session could use.
     fn detach_session(&mut self) {
         self.admission = Admission::Ended;
         self.filled = None;
@@ -560,8 +508,6 @@ impl Cleanup {
         }
     }
 
-    /// Puts back the reserved reply of a record whose request no connection
-    /// took.
     fn keep_reply(&mut self, kept: Arc<Reply>) {
         if let Ownership::Handle { reply, .. }
         | Ownership::Lock { reply, .. }
@@ -571,9 +517,6 @@ impl Cleanup {
         }
     }
 
-    /// Ends the references of a record that was refused again after the mount
-    /// closed, unsent: the close ended their session. The record of a node
-    /// count ends what its node owes.
     fn end_unsent(&mut self) {
         match self.take_owed_for() {
             Some(group) => stats::record(Event::Discharged {
@@ -586,8 +529,6 @@ impl Cleanup {
     }
 }
 
-/// The storage of the reply to a request of the cleanup worker, whose body
-/// fits in `R`.
 fn callerless_reply<R: ResponseBody>() -> Result<Arc<Reply>> {
     Reply::new(crate::wire::reply_capacity::<R>(0), Pieces::None, None)
 }
@@ -602,10 +543,7 @@ pub(crate) struct Notice {
 #[derive(Clone, Copy)]
 enum NoticeBody {
     Release(ReleaseRequest),
-    /// The unlock of a lock that a Setlk placed after its caller left, or of
-    /// the locks of an open file description that closed.
     Unlock(SetlkRequest),
-    /// The Flush of a descriptor that a process closed as it died.
     Flush(FlushRequest),
 }
 
@@ -620,15 +558,8 @@ impl Notice {
     }
 }
 
-/// Marks a reply as the reply to a request of the cleanup worker, which no
-/// caller waits for. Taking the marker out of the reply ends the request
-/// once: when the reply arrives, when the loss of its connection is settled,
-/// or when its session ends.
 pub(crate) struct Callerless {
     notice: Notice,
-    /// The handle a Flush or the unlock of an open file description goes
-    /// through. It is given back once the request ended, so that the release
-    /// of the handle comes after it.
     through: Option<Arc<Handle>>,
 }
 
@@ -637,7 +568,6 @@ impl Callerless {
         self.notice
     }
 
-    /// Cleanup has no waiting caller to check its typed response.
     pub(crate) fn validate(&self, bytes: &[u8]) -> core::result::Result<(), FramingError> {
         let frame = Frame::parse(bytes, &crate::wire::LIMITS)?;
         match self.notice.body {
@@ -647,8 +577,6 @@ impl Callerless {
         }
     }
 
-    /// Ends the request. A release counts its handle as given back, by the
-    /// request when `answered` and by the end of the session otherwise.
     pub(crate) fn finish(self, answered: bool) {
         if let NoticeBody::Release(_) = self.notice.body {
             stats::record(Event::Discharged {
@@ -661,22 +589,16 @@ impl Callerless {
                 },
             });
         }
-        // The Release of the handle that the Flush or the unlock went through
-        // follows the request from here on.
         drop(self.through);
     }
 }
 
-/// Identity lookup and session teardown have separate indexes over the same
-/// counts. All index nodes and worker queue storage precede admission.
 pub(crate) struct Records {
     live: RBTree<(Kind, u64), BySession>,
     sessions: RBTree<u64, ByIdentity>,
     backlog: Backlog<Batch>,
 }
 
-/// Empty records, whose retries of refused records pause with a jitter of
-/// their own.
 impl Default for Records {
     fn default() -> Self {
         Self {
@@ -692,22 +614,14 @@ impl Records {
         self.backlog.step(now)
     }
 
-    /// The records that arrived during the pass in progress and go ahead of
-    /// the forgets left in it.
     pub(crate) fn take_ahead(&mut self) -> ArrivedAhead {
         self.backlog.take_ahead()
     }
 
-    /// The refused records are attempted at the next step of the worker:
-    /// those of a session that ended end with it, and the others may be
-    /// written on a session or connection that started.
     pub(crate) fn retry_refused_now(&mut self) {
         self.backlog.retry_refused_now();
     }
 
-    /// Moves a record after its attempt to where the core sends it: the record
-    /// of a node count to its group, to the worker again or to the refused
-    /// records, and any other record to the refused records.
     pub(crate) fn finish_cleanup(&mut self, mut cleanup: KBox<Cleanup>) {
         let Some(group) = cleanup.take_owed_for() else {
             self.refuse(cleanup);
@@ -733,17 +647,12 @@ impl Records {
         }
     }
 
-    /// Hands a record whose attempt was refused to the backlog, or ends its
-    /// references unsent once the mount closed.
     fn refuse(&mut self, cleanup: KBox<Cleanup>) {
         if let Some(mut cleanup) = self.backlog.refuse(cleanup) {
             cleanup.end_unsent();
         }
     }
 
-    /// Retains the record of a reply in the count of the session that admitted
-    /// it until the identity it admitted is retired, unless the backlog has the
-    /// worker attempt it at once.
     pub(crate) fn insert(&mut self, mut cleanup: KBox<Cleanup>, disposition: Disposition) {
         let retained = cleanup.key().filter(|_| self.backlog.retains(disposition));
         let (Some(key), Some(generation)) = (retained, cleanup.admission.generation()) else {
@@ -759,9 +668,6 @@ impl Records {
         let (group, first) = match indexed {
             Some(group) => (group, false),
             None => {
-                // Only a key that is not live yet uses the index reservation.
-                // A repeat admission does not use the reservation, so the
-                // record still contains it.
                 let Some(IndexReservation {
                     identity,
                     session,
@@ -796,9 +702,6 @@ impl Records {
         match state.count.admit() {
             SessionState::Ended => cleanup.session_ended(),
             SessionState::Lasting => {
-                // Each open of a handle has a separate record, which sends a
-                // RELEASE for that open alone. The first record of a node sends
-                // the count of every lookup of the node.
                 if first || !state.count.aggregates() {
                     cleanup.next = state.work.take();
                     state.work = Some(cleanup);
@@ -807,10 +710,6 @@ impl Records {
         }
     }
 
-    /// Retires the references of `retiring`, charged to the sessions in which
-    /// they are live in the order that the core returns, with one operation
-    /// for each session. A record that the worker is attempting still
-    /// accumulates retirements.
     pub(crate) fn release(&mut self, retiring: Retiring, caller: Caller) -> bool {
         let (key, count) = retiring.key_and_count();
         let mut retirement = Retirement::new(count);
@@ -871,10 +770,6 @@ impl Records {
         }
     }
 
-    /// Hands the worker `record`, the record of a Flush or of an unlock of
-    /// locks of an open file description through the handle `handle`, in the
-    /// session of `generation`. Returns the record once that session ended or
-    /// the handle went back in it.
     pub(crate) fn after_close(
         &mut self,
         mut record: KBox<Cleanup>,
@@ -893,8 +788,6 @@ impl Records {
         None
     }
 
-    /// One indexed removal detaches exactly the session of `generation`.
-    /// Completion happens after the caller releases the records mutex.
     pub(crate) fn session_ended(&mut self, generation: u64) -> EndedSession {
         self.sessions
             .remove(&generation)
@@ -902,8 +795,6 @@ impl Records {
             .unwrap_or_default()
     }
 
-    /// The mount closes: the worker gets every record that the core returns
-    /// as owed, and the indexes empty.
     pub(crate) fn close(&mut self) {
         self.backlog.close();
         while let Some(front) = self.live.cursor_front_mut() {
@@ -926,8 +817,6 @@ impl Records {
     }
 }
 
-/// Records linked through [`Cleanup::next`], taken from the front. A chain
-/// drops one record at a time, so a long chain never recurses.
 #[derive(Default)]
 struct RecordChain(References);
 
@@ -947,9 +836,6 @@ impl RecordChain {
         self.0.is_none()
     }
 
-    /// The records of `older` and then those of `newer`, given newest first,
-    /// oldest first. Orders detached chains outside the records mutex without
-    /// allocating.
     fn oldest_first(older: Self, newer: Self) -> Self {
         let mut ordered = Self::default();
         for mut chain in [newer, older] {
@@ -967,9 +853,6 @@ impl Drop for RecordChain {
     }
 }
 
-/// The records that arrive in the backlog, newest first. The records that
-/// give back a handle, a lock or the locks of a process go ahead of the
-/// forgets of lookups ([`Pass`](voidport_session::cleanup::Pass)).
 #[derive(Default)]
 pub(crate) struct Batch {
     ahead: RecordChain,
@@ -977,8 +860,6 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    /// The records of `refused` and then those of `arrived`, in the order of
-    /// a pass.
     pub(crate) fn into_pass(refused: Self, arrived: Self) -> PassBatch {
         PassBatch {
             ahead: RecordChain::oldest_first(refused.ahead, arrived.ahead),
@@ -1012,8 +893,6 @@ impl List for Batch {
     }
 }
 
-/// The records that arrived during a pass to go ahead of the forgets left in
-/// it, newest first.
 pub(crate) struct ArrivedAhead(RecordChain);
 
 impl ArrivedAhead {
@@ -1022,7 +901,6 @@ impl ArrivedAhead {
     }
 }
 
-/// The records of one pass, each kind oldest first.
 pub(crate) struct PassBatch {
     ahead: RecordChain,
     forgets: RecordChain,
@@ -1041,8 +919,6 @@ impl PassList for PassBatch {
     }
 }
 
-/// The records that arrived during a pass to go ahead of the forgets left in
-/// it, oldest first.
 #[derive(Default)]
 pub(crate) struct AheadBatch(RecordChain);
 
@@ -1054,24 +930,15 @@ impl Iterator for AheadBatch {
     }
 }
 
-/// Where cleanup is written: on the connections of the session that
-/// admitted the references.
 pub(crate) trait Connections {
     fn lasts(&self, generation: u64) -> bool;
 
-    /// Writes one cleanup frame with `write` on a connection of the session
-    /// of `generation`. `write` returns whether a reply is still owed on that
-    /// connection, which the thread of the connection then reads.
     fn write_cleanup(
         &self,
         generation: u64,
         write: &mut dyn FnMut(&Arc<Connection>) -> Result<bool>,
     ) -> Written;
 
-    /// Writes a forget of `nlookup` lookups of `node_id` for `caller` with
-    /// [`Connections::write_cleanup`]. Counts the lookups when `count` is
-    /// owed and the write decided how they were given back, and leaves them
-    /// to the settling of a loss that took the forget.
     fn write_forget(
         &self,
         generation: u64,
@@ -1092,10 +959,6 @@ pub(crate) trait Connections {
     }
 }
 
-/// Discharges a departed caller's cleanup: the reply the reader filled carries
-/// a server-side reference, and this gives it back on a connection of the
-/// session of that reply. Once that session ended, the reference ended with
-/// it. Cleanup that was not written returns to the worker for a later pass.
 pub(crate) fn discharge(
     cleanup: KBox<Cleanup>,
     connections: &impl Connections,
@@ -1115,9 +978,6 @@ pub(crate) fn discharge(
     }
 }
 
-/// What is owed for a node becomes one FORGET. Retirements during the I/O
-/// accumulate for the next pass, and a count that was not written waits for
-/// the pass over refused records.
 fn discharge_count(
     cleanup: KBox<Cleanup>,
     generation: u64,
@@ -1183,12 +1043,6 @@ fn discharge_handle(
     }
 }
 
-/// Sends the unlock of a lock that a Setlk placed after its caller left, with
-/// the same owner, range and handle, the unlock of the locks of an open file
-/// description whose release could not send it, or the Flush of
-/// a descriptor that a process closed as it died, on a connection of the
-/// session of the record. Once that session ended, the lock ended with it on
-/// the server.
 fn discharge_notice(
     mut cleanup: KBox<Cleanup>,
     generation: u64,
@@ -1234,9 +1088,6 @@ fn discharge_notice(
     }
 }
 
-/// Sends the request of `completion`, armed with `reply`, on a connection of
-/// the session `generation`, and takes the completion back out of a reply
-/// that no connection took.
 fn write_callerless(
     reply: &Arc<Reply>,
     completion: Callerless,
@@ -1254,14 +1105,11 @@ fn write_callerless(
     written
 }
 
-/// One FORGET for every entry of a directory batch, from the first one a
-/// pass has not written yet.
 fn discharge_nodes(
     mut cleanup: KBox<Cleanup>,
     generation: u64,
     connections: &impl Connections,
 ) -> Option<KBox<Cleanup>> {
-    // An ended session needs no temporary storage and no peer I/O.
     if !connections.lasts(generation) {
         cleanup.session_ended();
         return None;
@@ -1277,9 +1125,6 @@ fn discharge_nodes(
         cleanup.session_ended();
         return None;
     }
-    // Nothing of the entries left has been sent in this pass. Retain the
-    // batch for a later pass if the host cannot supply temporary identity
-    // storage.
     if collected.is_err() {
         return Some(cleanup);
     }

@@ -1,6 +1,5 @@
 use voidport_proto::ops::dir::EntryType;
 
-/// `S_ISUID | S_ISGID`.
 pub const PRIVILEGED: u32 = 0o6000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,23 +9,17 @@ pub struct MaskedChmod {
 }
 
 impl MaskedChmod {
-    /// The server takes the privileged bits of the received mode as their new
-    /// value. The mount shows the file without them, so sending the bits `held`
-    /// by the server leaves them as they are.
     #[must_use]
     pub fn mode(self, held: u32) -> u32 {
         self.requested | (held & PRIVILEGED)
     }
 }
 
-/// `None` when the mount rejects the chmod with `EPERM` before any request: a
-/// mount that shows no privileged bits sets none either.
 #[must_use]
 pub fn chmod_mode(requested: u32) -> Option<MaskedChmod> {
     (requested & PRIVILEGED == 0).then_some(MaskedChmod { requested })
 }
 
-/// `None` when the client rejects the mknod with `EPERM` before any request.
 #[must_use]
 pub fn mknod_kind(mode: u32) -> Option<EntryType> {
     EntryType::of_mode(mode).filter(|kind| matches!(kind, EntryType::Fifo | EntryType::Socket))

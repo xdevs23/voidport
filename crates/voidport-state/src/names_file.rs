@@ -14,10 +14,6 @@ use voidport_rules::{HostTarget, Name, NameError};
 
 use crate::build::normalize_path;
 
-/// # Errors
-/// Returns [`NamesFileError`] if the file cannot be opened or read, is not a regular file,
-/// exceeds the protocol line or name length limit, points outside `target`, or contains
-/// an invalid entry name.
 pub fn read_child_names(
     file: &Path,
     target: &HostTarget,

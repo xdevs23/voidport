@@ -1,12 +1,3 @@
-//! The tests read through a unix connection, whose unread bytes count against
-//! the send buffer of the server socket. Each file is larger than that buffer
-//! and two pieces, so a stream cannot reach the end of the file while the test
-//! reads nothing. Both ends of a unix connection start with the same buffer
-//! size, so the size of the client end stands for the server end.
-//!
-//! Whether a filesystem grants a lease depends on the filesystem, so every test
-//! that needs one asks it first, on a separate file in the same directory.
-
 #![forbid(unsafe_code)]
 
 use voidport_test_server as support;
@@ -45,22 +36,12 @@ impl Written {
     }
 }
 
-/// Where the file `NAME` ends.
 #[derive(Clone, Copy, Debug)]
 enum FileEnd {
-    /// Two pieces past twice the send buffer.
     Full,
-    /// Half a piece and a byte before [`FileEnd::Full`], inside a piece.
     InsideAPiece,
 }
 
-/// A session that looked `NAME` up, then subscribed, with a window, so that
-/// the server leases files to the session. A lookup under a window would
-/// delegate the tree and the file to the session, and every host change of
-/// them, such as the write of the file or an open of it for writing, would
-/// then wait for the reply to a recall that the thread of the test sends only
-/// after the change. The file is written and looked up before the window, so
-/// the session holds no delegation.
 fn mounted(fixture: &Fixture, end: FileEnd) -> (WireClient, Written) {
     let mut guest =
         WireClient::unix(fixture.server.data_unix()).expect("the unix listener accepts");
@@ -113,8 +94,6 @@ fn replied(guest: &mut WireClient, request: u64) -> (Vec<u8>, Closing) {
     (received.pieces.concat(), closing)
 }
 
-/// The namespace reads and writes the host files with `O_DIRECT` from the next
-/// open on.
 fn uncached_on_the_host(fixture: &Fixture) {
     fixture.server.connect().apply(&Request::DirectIoSet {
         namespace: NamespaceName::new("plain").expect("a valid namespace name"),
@@ -122,10 +101,6 @@ fn uncached_on_the_host(fixture: &Fixture) {
     });
 }
 
-/// Runs `check` on a fixture whose namespace reads its host files with
-/// `O_DIRECT`: on the scratch filesystem where it serves `O_DIRECT`, and on an
-/// ext4 and a btrfs image, which differ in what they do with a misaligned
-/// transfer.
 fn under_host_direct_io(label: &str, mut check: impl FnMut(&Fixture)) {
     let scratch = Fixture::start(label);
     if serves_direct_io(scratch.graft_root()) {
@@ -143,7 +118,6 @@ fn under_host_direct_io(label: &str, mut check: impl FnMut(&Fixture)) {
     });
 }
 
-/// Blocks until `name` is created in the watched directory.
 fn created(watch: &OwnedFd, name: &str) {
     let mut buffer = [MaybeUninit::<u8>::uninit(); 4096];
     let mut events = inotify::Reader::new(watch, &mut buffer);
@@ -190,8 +164,6 @@ fn a_read_ahead_of_a_handle_without_a_lease_returns_its_size() {
     drop(host_writer);
 }
 
-/// The server reads the requests of a connection in order, so the directory
-/// made by the request behind the cancel shows that the cancel was read.
 #[test]
 fn a_cancel_closes_a_read_ahead_and_the_connection_goes_on() {
     let fixture = Fixture::start("readahead-cancel");
@@ -230,8 +202,6 @@ fn a_cancel_closes_a_read_ahead_and_the_connection_goes_on() {
     );
 }
 
-/// The requests go through a connection joined to the subscribed one, which
-/// receives the recall while the stream waits for its socket.
 #[test]
 fn a_host_writer_stops_a_read_ahead_and_waits_for_the_reply_to_the_recall() {
     let fixture = Fixture::start("readahead-recall");
@@ -286,8 +256,6 @@ fn a_host_writer_stops_a_read_ahead_and_waits_for_the_reply_to_the_recall() {
     );
 }
 
-/// The file ends inside a piece, so the last piece read with `O_DIRECT` is
-/// short and ends the file.
 #[test]
 fn a_read_ahead_under_host_direct_io_returns_the_rest_of_the_file() {
     under_host_direct_io("readahead-direct", |fixture| {
@@ -301,9 +269,6 @@ fn a_read_ahead_under_host_direct_io_returns_the_rest_of_the_file() {
     });
 }
 
-/// A read of one byte with `O_DIRECT` is misaligned: some filesystems refuse it
-/// and others read it through the page cache. The server relays the answer of
-/// the host, and in neither case reads past the byte.
 #[test]
 fn a_read_ahead_under_host_direct_io_with_an_unaligned_end_returns_its_size() {
     under_host_direct_io("readahead-direct-unaligned", |fixture| {

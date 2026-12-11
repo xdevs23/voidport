@@ -36,8 +36,6 @@ pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
         }
         for position in window(visible.len(), index, height) {
             let key = visible[position];
-            // By the whole key, path and match: two rules on one directory differ only
-            // in the match.
             let Some(rule) = spec
                 .rules
                 .iter()

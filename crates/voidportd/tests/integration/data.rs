@@ -143,8 +143,6 @@ fn a_mount_may_land_on_a_synthesized_directory() {
 
 #[test]
 fn a_synthesized_directory_carries_the_server_start_time() {
-    // Observed before the server exists, so the time it captures at startup can
-    // only be at or after it.
     let before = std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .expect("a host clock at or after the epoch")
@@ -184,8 +182,6 @@ fn a_synthesized_directory_carries_the_server_start_time() {
     assert_eq!(fresh.getattr(ROOT).expect("the root stats"), attr);
 }
 
-/// The refusal arrives although the declared bytes never do, which shows each
-/// check runs on the declared length, before the part is read.
 fn refused_hello(namespace_len: u32, subpath_len: u32, auth_len: u32) -> i32 {
     let fixture = Fixture::start("hello-checks");
     let mut client = fixture.server.dial();
@@ -197,8 +193,6 @@ fn refused_hello(namespace_len: u32, subpath_len: u32, auth_len: u32) -> i32 {
         auth_len: U32::new(auth_len),
         token_len: U32::ZERO,
     };
-    // The fixed part only, assembled by hand: an encoder would insist on the
-    // declared bytes this test never sends.
     let header = voidport_proto::frame::FrameHeader::new(
         voidport_proto::opcode::Opcode::Hello.as_u16(),
         0,
@@ -464,9 +458,6 @@ fn every_write_class_operation_through_a_read_only_node_is_refused() {
 #[test]
 fn a_read_only_node_cannot_be_given_a_writable_name_by_a_hard_link() {
     let fixture = Fixture::start("link-across-policy");
-    // `plain` grafts one host tree twice, so a mount of the namespace root has both
-    // policies in one session: a read-only source node and a read-write destination
-    // parent.
     let mut client = fixture.server.mount("plain", "/");
     let readonly = client.lookup(ROOT, "readonly").expect("resolves");
     let protected = client
@@ -518,11 +509,6 @@ fn a_create_lands_with_reverse_mapped_ownership_and_presents_forward() {
     assert!(!fixture.join("project/invisible").exists());
 }
 
-/// A directory and a special file are chowned after the syscall that made them,
-/// which the regular-file create never runs. `plain` is passthrough, so the
-/// reverse of guest 4242 is host 4242, which a server without `CAP_CHOWN` cannot
-/// apply. `project` maps one id and 4242 is in neither table, so the create
-/// falls to the server identity.
 #[test]
 fn every_created_kind_carries_the_ownership_contract_into_the_host() {
     let fixture = Fixture::start("create-ownership-kinds");
@@ -589,11 +575,8 @@ fn made_by(
     ]
 }
 
-/// The chown is never followed through to the target of the link.
 #[test]
 fn a_created_symlink_carries_the_ownership_contract_too() {
-    /// `plain` is passthrough ownership, so these are also the host ids the
-    /// entries must have.
     const GUEST: (u32, u32) = (4242, 4243);
 
     let fixture = Fixture::start("symlink-ownership");
@@ -617,8 +600,6 @@ fn a_created_symlink_carries_the_ownership_contract_too() {
         let metadata = fs::symlink_metadata(fixture.tree(name)).expect("the host entry exists");
         (metadata.uid(), metadata.gid())
     };
-    // The file named by the link is a pre-existing entry, and its ids are
-    // unchanged.
     assert_eq!(
         owner("data.bin"),
         (
@@ -631,14 +612,10 @@ fn a_created_symlink_carries_the_ownership_contract_too() {
     if rustix::process::getuid().is_root() {
         assert_eq!(owner("link"), GUEST);
     } else {
-        // Without `CAP_CHOWN` no other id is applicable, and the entries keep the
-        // ids of the server.
         assert_eq!(owner("link").0, rustix::process::getuid().as_raw());
     }
 }
 
-/// No filesystem promises an order, so the expectation is read from the host
-/// each time.
 pub(crate) fn host_order(directory: &std::path::Path) -> Vec<String> {
     fs::read_dir(directory)
         .expect("listable")
@@ -655,8 +632,6 @@ pub(crate) fn host_order(directory: &std::path::Path) -> Vec<String> {
 #[test]
 fn a_listing_keeps_the_order_the_host_returned() {
     let fixture = Fixture::start("listing-order");
-    // Created in an order that is neither the name order nor, on a filesystem that
-    // hashes names, likely to be the order they come back in.
     for index in (0..300).rev() {
         let name = format!("{:x}-entry-{index}", index * 2_654_435_761_u64 % 4093);
         fs::write(fixture.tree(&name), b"").expect("writable");
@@ -713,7 +688,6 @@ fn a_symlink_is_returned_as_a_symlink_and_never_followed() {
     ] {
         let entry = client.lookup(ROOT, name).expect("the symlink resolves");
         assert!(entry.is_symlink(), "{name} must resolve as a symlink");
-        // An escaping target comes back verbatim, for the client kernel to resolve.
         assert_eq!(
             client.readlink(entry.node_id).expect("readable"),
             target.as_bytes()
@@ -766,8 +740,6 @@ fn a_rule_that_names_a_link_presents_the_link() {
             ),
         });
     }
-    // What the path names is the state of the host, so the table is not refused for
-    // it.
     control.apply(&Request::RuleAdd {
         namespace,
         rule: Rule::new("/deep/to-directory/sub", ShareMode::Ro),
@@ -904,8 +876,6 @@ fn a_mkdir_modes_the_directory_it_created_and_no_other() {
     let fixture = Fixture::start("mkdir-replaced");
     let mut client = fixture.server.mount("plain", "/tree");
 
-    // A directory node is keyed by its namespace path, so the session still has the
-    // old inode under that name.
     let sub = client.lookup(ROOT, "sub").expect("resolves");
     fs::rename(fixture.tree("sub"), fixture.tree("moved")).expect("writable");
     let moved = host_permissions(&fixture.tree("moved"));
@@ -921,8 +891,6 @@ fn a_mkdir_modes_the_directory_it_created_and_no_other() {
         moved,
         "and on nothing else — least of all a directory the guest never named"
     );
-    // A key whose entry was replaced on the host retires its node and the
-    // resolution creates a fresh one. The old id fails with `ESTALE`.
     assert_ne!(created.node_id, sub.node_id);
     assert_eq!(
         client
@@ -932,10 +900,6 @@ fn a_mkdir_modes_the_directory_it_created_and_no_other() {
     );
 }
 
-/// The old node of a directory replaced on the host still has its descriptor.
-/// Once a lookup has found the replacement, the old id fails with `ESTALE`, so
-/// the guest kernel walks the path again instead of resolving names in the
-/// directory that was moved away.
 #[test]
 fn a_directory_replaced_on_the_host_answers_stale_to_its_resident_old_node() {
     let fixture = Fixture::start("host-replaced-directory");
@@ -962,10 +926,6 @@ fn a_directory_replaced_on_the_host_answers_stale_to_its_resident_old_node() {
     assert!(client.lookup(replacement.node_id, "fresh").is_ok());
 }
 
-/// A directory node is keyed by the namespace path it was reached at. A new
-/// entry at the old name of a directory renamed through the mount is another
-/// node, and the moved directory must still work under the id the guest holds
-/// for it, such as through an open directory.
 #[test]
 fn a_new_entry_at_the_old_name_of_a_renamed_directory_leaves_it_working() {
     let fixture = Fixture::start("rename-reused-name");
@@ -990,10 +950,6 @@ fn a_new_entry_at_the_old_name_of_a_renamed_directory_leaves_it_working() {
     assert!(fixture.tree("finished").join("written").is_file());
 }
 
-/// A rename through the mount moves the namespace paths at which the nodes of
-/// the renamed directory are keyed. A directory reached through the renamed one
-/// and a directory reached through a new entry at the old name are two nodes,
-/// and each keeps its id.
 #[test]
 fn directories_beneath_a_renamed_directory_and_beneath_its_old_name_keep_their_ids() {
     let fixture = Fixture::start("rename-rekeys");
@@ -1093,8 +1049,6 @@ fn a_request_naming_a_node_and_a_handle_must_name_one_file() {
         .open(sub.node_id, OFlags::RDONLY)
         .expect("the subdirectory opens");
 
-    // A listing contains the names of its directory, so walking it under another
-    // node would resolve them in a directory they do not belong to.
     assert_eq!(
         client
             .readdirplus(sub.node_id, root_listing, DirCursor::START, 64 * 1024)
@@ -1137,8 +1091,6 @@ fn a_disconnect_releases_the_session_behind_a_blocking_lock_request() {
         .setlk(held_handle, lock(1, lock_type::WRITE, 0, u64::MAX), false)
         .expect("the range is free");
 
-    // The reference of the session on this unrelated node is what its teardown has
-    // to release.
     let sub = fixture.tree("sub");
     client.lookup(ROOT, "sub").map(drop).expect("resolves");
     assert!(open_descriptors(&sub) > 0, "the session pinned it");
@@ -1156,10 +1108,8 @@ fn a_disconnect_releases_the_session_behind_a_blocking_lock_request() {
         &[],
     );
     client.send_bytes(&request);
-    // A reply to a later request shows the server has read the lock request.
     client.fence();
 
-    // Teardown may not wait for the lock request.
     client.disconnect(&fixture.server);
     assert_eq!(
         open_descriptors(&sub),
@@ -1179,8 +1129,6 @@ fn a_listing_entry_hidden_before_its_reply_gives_its_lookup_back() {
     let mut control = fixture.server.connect();
     let mut client = fixture.server.mount("plain", "/tree");
 
-    // The session already has a node for this entry, so the walk meets it again
-    // and counts its lookup against the node instead of opening one.
     let entry = client.lookup(ROOT, "data.bin").expect("resolves");
     let handle = client.open(ROOT, OFlags::RDONLY).expect("the root opens");
 
@@ -1200,8 +1148,6 @@ fn a_listing_entry_hidden_before_its_reply_gives_its_lookup_back() {
         .expect("the listing walks");
     assert!(entries.is_empty(), "the walk emitted {entries:?}");
 
-    // A lookup that no entry reply describes can never be given back by the client,
-    // so the walk gave it back itself.
     client.forget(entry.node_id, 1);
     client.fence();
     let path = fixture.tree("data.bin");
@@ -1212,9 +1158,6 @@ fn a_listing_entry_hidden_before_its_reply_gives_its_lookup_back() {
     );
 }
 
-/// The guest kernel binds each name of a listing to the node in the entry. The
-/// second name makes the old file a node of the session, as a guest does that
-/// still caches it.
 #[test]
 fn a_listing_entry_names_the_file_its_name_has_when_the_listing_is_read() {
     let fixture = Fixture::start("listing-rename-over");
@@ -1250,7 +1193,6 @@ fn a_listing_entry_names_the_file_its_name_has_when_the_listing_is_read() {
     assert_eq!(listed.entry.attr.nlink.get(), looked_up.attr.nlink.get());
 }
 
-/// A file the session has no node for, and a directory it has one for.
 #[test]
 fn a_listing_entry_replaced_on_the_host_after_the_listing_was_opened_is_the_new_entry() {
     let fixture = Fixture::start("listing-host-replaced");
@@ -1284,7 +1226,6 @@ fn a_listing_entry_replaced_on_the_host_after_the_listing_was_opened_is_the_new_
     assert_ne!(replaced.node_id, sub.node_id);
 }
 
-/// A rule removed and a rule turned read-only after the listing was opened.
 #[test]
 fn a_listing_entry_is_resolved_under_the_rules_the_namespace_has_when_the_listing_is_read() {
     let fixture = Fixture::start("listing-rules-replaced");
@@ -1371,8 +1312,6 @@ fn overlapping_requests_complete_out_of_order() {
         },
         &[],
     );
-    // The blocked request cannot finish before the lock is released, whether or
-    // not it has parked yet.
     let quick = client.send(
         ROOT,
         &GetattrRequest {
@@ -1399,12 +1338,6 @@ fn overlapping_requests_complete_out_of_order() {
     assert_eq!(status, 0);
 }
 
-/// A blocking `SETLKW` served on the pool would park one pool thread per
-/// request, so this is only observable at scale. The requests are spread over
-/// sessions, one each, because the pool is a resource of the whole process. The
-/// server reads the next request of a connection only once the one before it has
-/// a thread, so the test waits until a request sent after every lock request is
-/// replied to.
 #[test]
 fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
     const REQUESTS: usize = 700;
@@ -1415,9 +1348,6 @@ fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
     let mut bystander = fixture.server.mount("plain", "/tree");
     let path = fixture.tree("data.bin");
 
-    // The first range conflicts with every request of the fleet, the second with
-    // exactly one, so releasing the second shows whether a release grants a request
-    // while the first range is still held.
     let held = holder.lookup(ROOT, "data.bin").expect("resolves");
     let held_handle = holder.open(held.node_id, OFlags::RDWR).expect("opens");
     holder
@@ -1427,8 +1357,6 @@ fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
         .setlk(held_handle, lock(1, lock_type::WRITE, 100, 200), false)
         .expect("the range is free");
 
-    // The bystander works before the storm, so the storm is measured and not a
-    // first-time resolution.
     bystander
         .lookup(ROOT, "data.bin")
         .map(drop)
@@ -1471,8 +1399,6 @@ fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
         },
         &[],
     );
-    // A reply to a later request on its connection shows the server has read every
-    // lock request.
     for storm in &mut fleet {
         storm.fence();
     }
@@ -1492,7 +1418,6 @@ fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
         answered, witness_request,
         "the reply belongs to that session's request"
     );
-    // Every session has ended before the descriptors are counted.
     witness.disconnect(&fixture.server);
     for storm in fleet {
         storm.disconnect(&fixture.server);
@@ -1504,8 +1429,6 @@ fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
     );
 }
 
-/// The descriptors on `path` that can be synced: opened for reading as a
-/// directory, which the `O_PATH` descriptor of a node is not.
 fn syncable_descriptors(path: &std::path::Path) -> usize {
     support::descriptor_flags(path)
         .into_iter()
@@ -1571,8 +1494,6 @@ fn two_sessions_see_each_others_writes_through_the_server() {
         "the server is the single point of truth"
     );
 
-    // Identity is server-global even though node ids are per session (both mounts
-    // call their root 1).
     assert_eq!(written.attr.ino.get(), read.attr.ino.get());
     assert_eq!(
         reader.getattr(ROOT).expect("stats").ino.get(),
@@ -1585,8 +1506,6 @@ fn an_unknown_opcode_closes_the_connection() {
     let fixture = Fixture::start("unknown-opcode");
     let mut client = fixture.server.mount("plain", "/tree");
 
-    // Without a length in the header, an opcode the reader does not know leaves
-    // nothing to skip by.
     let mut frame = vec![0u8; FRAME_HEADER_LEN + 24];
     let header = voidport_proto::frame::FrameHeader::new(0x7FFF, 0, 4242);
     frame[..FRAME_HEADER_LEN].copy_from_slice(zerocopy::IntoBytes::as_bytes(&header));
@@ -1636,8 +1555,6 @@ fn a_framing_error_closes_the_connection() {
         "a second handshake poisons the stream, and the connection closes"
     );
 
-    // The first request has to be in flight for the id to be a duplicate at all,
-    // so another session blocks it.
     let mut holder = fixture.server.mount("plain", "/tree");
     let held = holder.lookup(ROOT, "data.bin").expect("resolves");
     let held_handle = holder.open(held.node_id, OFlags::RDWR).expect("opens");
@@ -1674,7 +1591,6 @@ fn a_framing_error_closes_the_connection() {
         "an id that is already outstanding poisons the stream"
     );
 
-    // Lets the blocked request finish, so no host lock outlives the test.
     holder
         .setlk(held_handle, lock(1, lock_type::UNLOCK, 0, u64::MAX), false)
         .expect("releases");
@@ -1705,8 +1621,6 @@ fn user_xattrs_round_trip_and_the_default_write_denials_hold() {
     let mut client = fixture.server.mount("plain", "/tree");
     let file = client.lookup(ROOT, "data.bin").expect("resolves");
 
-    // A read reaches the host and comes back with its answer (`ENODATA` where the
-    // filesystem stores the namespace, `EOPNOTSUPP` where it does not).
     let host = fixture.tree("data.bin");
     for name in ["trusted.thing", "security.capability", "system.nfs4_acl"] {
         let directly = rustix::fs::getxattr(&host, name, &mut [0u8; 16][..])
@@ -1739,9 +1653,6 @@ fn user_xattrs_round_trip_and_the_default_write_denials_hold() {
     );
 
     if !supports_user_xattrs(fixture.directory.path()) {
-        // tmpfs cannot store `user.*` attributes before Linux 6.6. The skip is
-        // printed, so a passing run that asserted only the refusals above is not
-        // mistaken for coverage.
         eprintln!(
             "skipping the user.* xattr round trip: {} does not support user extended attributes",
             fixture.directory.path().display()
@@ -1769,7 +1680,6 @@ fn user_xattrs_round_trip_and_the_default_write_denials_hold() {
     let (guest_size, mut names) = client.listxattr(file.node_id, 1024).expect("lists");
     names.sort();
     assert_eq!(names, ["user.first", "user.second"]);
-    // The guest size counts a NUL per name, not the headers of this wire.
     assert_eq!(guest_size, name_list_size(&names));
     let (probed, names) = client.listxattr(file.node_id, 0).expect("probes");
     assert_eq!((probed, names.len()), (guest_size, 0));
@@ -1785,8 +1695,6 @@ fn user_xattrs_round_trip_and_the_default_write_denials_hold() {
     );
 }
 
-/// The size of a list of attribute names as the guest counts it: a NUL after
-/// each name.
 fn name_list_size(names: &[String]) -> u32 {
     names
         .iter()
@@ -1802,13 +1710,7 @@ fn assert_acl_write_is_refused(
     let before = fs::metadata(host).expect("stat").mode();
     assert_eq!(
         client
-            .setxattr(
-                file.node_id,
-                "system.posix_acl_access",
-                // A valid minimal ACL granting the owner rwx rewrites the mode
-                // when it is set.
-                &acl_blob(),
-            )
+            .setxattr(file.node_id, "system.posix_acl_access", &acl_blob(),)
             .expect_err("the guard is unconditional"),
         status::PERM
     );
@@ -1819,9 +1721,6 @@ fn assert_acl_write_is_refused(
     );
 }
 
-/// The `security.*` allow lets the attempt reach the host, so the result comes
-/// from the host. The server runs in this process, so the same call made
-/// directly has identical credentials.
 fn assert_allowed_write_carries_the_host_answer(
     client: &mut support::wire::WireClient,
     file: support::wire::Entry,
@@ -1889,8 +1788,6 @@ fn xattr_rules_govern_reads_and_writes_by_specificity() {
         .expect("readable");
     assert_eq!(value, b"7");
 
-    // The attribute is on the host, which makes this a hiding test and not a
-    // missing-attribute one.
     rustix::fs::setxattr(
         &host,
         "user.hidden.key",
@@ -1946,9 +1843,6 @@ fn xattr_rules_govern_reads_and_writes_by_specificity() {
     );
 }
 
-/// A minimal `system.posix_acl_access` value: version 2, then one entry each for
-/// the owner, the owning group and others. The owner entry grants `rwx`, so a
-/// successful write rewrites the mode.
 fn acl_blob() -> Vec<u8> {
     let mut blob = vec![2u8, 0, 0, 0];
     for (tag, permissions) in [(0x0001u16, 0x0007u16), (0x0004, 0x0007), (0x0020, 0x0007)] {
@@ -2003,11 +1897,6 @@ fn mknod_creates_fifos_and_sockets_and_refuses_device_nodes() {
         status::ROFS
     );
 
-    // The kernel permits `user.*` on regular files and directories only. The
-    // refusal is `EPERM` on an ordinary filesystem and `EOPNOTSUPP` in a sandbox
-    // that refuses every `setxattr`, so the answer is asserted by making the same
-    // call as the server, in this process, with identical credentials and syscall
-    // filter.
     let pipe = client.lookup(ROOT, "pipe").expect("resolves");
     let host_pipe = fixture.tree("pipe");
     let directly = rustix::fs::setxattr(
@@ -2166,9 +2055,6 @@ fn a_read_only_handle_takes_no_write_lock() {
         .setlk(handle, lock(1, lock_type::READ, 0, u64::MAX), false)
         .expect("a read lock through a read-only handle");
 
-    // The kernel refuses a write lock on a description that cannot be written. The
-    // server must not reopen the file of a read-only graft for writing to grant
-    // one.
     assert_eq!(
         client
             .setlk(handle, lock(1, lock_type::WRITE, 0, u64::MAX), false)
@@ -2202,8 +2088,6 @@ fn a_lock_query_costs_no_host_descriptor() {
     let path = fixture.tree("data.bin");
     let baseline = open_descriptors(&path);
 
-    // Asking whether a lock could be taken must not make the server hold an open
-    // file description per lock holder id asked about.
     for owner in 1..=256u64 {
         let free = client
             .getlk(handle, lock(owner, lock_type::WRITE, 0, 3))

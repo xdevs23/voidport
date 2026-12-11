@@ -51,8 +51,6 @@ impl Storage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Connections {
-    /// The connections of its pool: idle ones, busy ones, and ones whose
-    /// death is recorded and whose loss is not yet reported.
     pub pooled: usize,
     pub subscribed: bool,
 }
@@ -67,12 +65,7 @@ pub struct Pool {
     memory: Arc<Memory>,
     origin: tokio::time::Instant,
     state: Mutex<Core>,
-    /// Raised on every change a waiting request may be waiting for: a
-    /// connection given back, lost or added, and the end of the session.
     changed: Notify,
-    /// The tasks of the session: the readers of its connections, the settling
-    /// and retiring of a lost connection, the receiving of the answers of
-    /// requests whose callers left, and the ping of the subscribed connection.
     tasks: Tasks,
     replied: AtomicBool,
 }
@@ -93,7 +86,6 @@ impl From<Open<'_, Arc<Connection>>> for Placed {
 }
 
 impl Placed {
-    /// For a holder that retains the connection past its checkout.
     pub(crate) fn connection(&self) -> &Arc<Connection> {
         &self.connection
     }
@@ -107,10 +99,6 @@ impl Deref for Placed {
     }
 }
 
-/// Dropped before it is given back, it reports that the request departed from
-/// the connection ([`voidport_session::pool::Pool::departed`]). A request
-/// written to it may still be in transmission or owed its reply, so a living
-/// connection is left out of use, and a lost one counts its request as settled.
 #[derive(Debug)]
 pub struct Checkout {
     pool: Arc<Pool>,
@@ -135,8 +123,6 @@ impl Checkout {
     }
 }
 
-/// The connection of a stream goes back once the reply of the stream ended,
-/// and the bytes read ahead have then left the socket buffers.
 impl Release for Checkout {
     fn release(self: Box<Self>, ended: StreamEnd) {
         if ended == StreamEnd::Lost {
@@ -163,8 +149,6 @@ impl Drop for Checkout {
     }
 }
 
-/// The pool is opened before [`Pool`] is, because [`Pool`] is opened where
-/// nothing may wait for memory.
 #[derive(Debug)]
 pub(crate) struct First {
     placed: Placed,
@@ -178,7 +162,6 @@ impl First {
         let connection = Arc::new(connection);
         let (core, place) = memory
             .obtain(|attempt| {
-                // One cell for the first connection.
                 let storage = Storage(Grown::new(attempt.reserved(1)?, attempt.memory()));
                 Core::first_with(
                     storage,
@@ -197,10 +180,6 @@ impl First {
     }
 }
 
-/// The mount starts reading the first connection once it holds the pool, so that
-/// a first connection the server closed right after the handshake is reported to
-/// a mount that acts on it, instead of ending a session the mount goes on
-/// serving requests in.
 #[derive(Debug)]
 #[must_use = "nothing reads the first connection until it is watched"]
 pub(crate) struct Unwatched {
@@ -334,9 +313,6 @@ impl Pool {
         }
     }
 
-    /// The pool reserves its growth under its lock without waiting. A failed
-    /// reservation parks with the lock released and then joins again.
-    /// `None` once the session ended.
     async fn join(&self, connection: &Arc<Connection>) -> Option<Place> {
         let joined = retry_with_room(&self.memory, |attempt| {
             let mut state = self.lock();
@@ -378,17 +354,11 @@ impl Pool {
         Ok(self.checkout(placed))
     }
 
-    /// The window of the leases of the session was renewed as `renewal`
-    /// answered, which may end the period that an idle connection stayed
-    /// idle for.
     pub(crate) fn renewed(&self, renewal: Renewal) {
         self.lock().renewed(renewal);
         self.close_idle();
     }
 
-    /// Closes every connection that the core finds no request needed for a
-    /// while ([`voidport_session::pool::Pool::idle_to_close`]), and its reader
-    /// reports its loss as that of any other.
     fn close_idle(&self) {
         loop {
             let idle = self
@@ -418,8 +388,6 @@ impl Pool {
         self.close_idle();
     }
 
-    /// No connection becomes idle, so nothing a waiting request waits for
-    /// changes.
     fn departed(self: &Arc<Self>, placed: &Placed) {
         let departed = self.lock().departed(placed.place);
         self.retire_if(departed);
@@ -438,12 +406,9 @@ impl Pool {
         let reason = connection
             .death()
             .unwrap_or_else(|| Death::Transport("the connection ended".to_owned()));
-        // Shut down whatever way it was noticed, so its reader ends too.
         connection.bury(reason.clone());
         let (forgets, loss) = {
             let mut state = self.lock();
-            // Taken in the same lock hold as the report, so a second report
-            // of this loss finds no forgets.
             let forgets = connection.take_forgets();
             let loss = state.lost(placed.place, forgets.len());
             (forgets, loss)
@@ -454,8 +419,6 @@ impl Pool {
             Ok(Loss::Left { remaining }) => remaining,
             Ok(Loss::SubscriptionEnded { remaining }) => {
                 if let Some(client) = self.client.upgrade() {
-                    // The subscription ended with its connection; the stream
-                    // takes it up again on another.
                     client.touch();
                 }
                 remaining
@@ -470,8 +433,6 @@ impl Pool {
         }
     }
 
-    /// Settles the forgets of lost connection `placed` from a separate task,
-    /// and carries out the verdict of the core once they are settled.
     fn spawn_settle_forgets(self: &Arc<Self>, placed: &Placed, forgets: Vec<Forgotten>) {
         let pool = Arc::clone(self);
         let place = placed.place;
@@ -483,8 +444,6 @@ impl Pool {
         });
     }
 
-    /// The subscribed connection is closed too, which ends the session on the
-    /// server as well.
     fn end(&self, reason: Death) {
         self.close(&reason);
         if let Some(client) = self.client.upgrade() {
@@ -492,16 +451,10 @@ impl Pool {
         }
     }
 
-    /// Runs `work` until it ends or the session closes.
     pub(crate) fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
         self.tasks.spawn_on(work, &self.runtime);
     }
 
-    /// Ends the session, unless a decision of the core already did, and
-    /// closes every connection still open in it, one at a time with the lock
-    /// of the core let go, without reporting anything to the mount. The tasks
-    /// of the session are aborted: a late answer has nothing to give back to
-    /// a session that ended, and a lost connection is not reported.
     pub(crate) fn close(&self, death: &Death) {
         self.tasks.abort_all();
         self.lock().end();
@@ -515,9 +468,6 @@ impl Pool {
         }
     }
 
-    /// Ends the session over a record of the pool of the session core that no
-    /// sequence of reports produces, as a broken request table ends its
-    /// connection.
     fn inconsistent(&self) {
         tracing::error!("the records of the connection pool are inconsistent");
         self.end(Death::Local("inconsistent connection pool".to_owned()));
@@ -527,11 +477,6 @@ impl Pool {
         self.lock().after_loss(opcode)
     }
 
-    /// Whether a subscription is used is decided by the session core: one
-    /// whose connection died is reported lost, which ends it. A connection
-    /// taken for the subscription is installed only as the session core
-    /// returns, checked under the same lock its loss is recorded under, and
-    /// one it does not install is given back.
     pub async fn subscription(self: &Arc<Self>) -> Result<Placed, Ended> {
         loop {
             let dead = match self.lock().subscription() {
@@ -588,7 +533,6 @@ impl Pool {
         });
     }
 
-    /// The mount hears of the first reply of the session only.
     fn record_reply(&self) {
         if !self.replied.swap(true, Ordering::Relaxed)
             && let Some(client) = self.client.upgrade()
@@ -611,9 +555,6 @@ enum Dialed {
     Ended,
 }
 
-/// A request that takes a connection of the pool. Once it ends, with a
-/// connection or without, also when its future is dropped, the core no
-/// longer counts it among the requests that wait for one.
 struct Taker<'a> {
     pool: &'a Pool,
     taking: Taking,
@@ -628,9 +569,6 @@ impl Drop for Taker<'_> {
     }
 }
 
-/// A dial that [`Pool::take`] started, which the core counts until it is
-/// dropped, also when the future of the request is dropped mid-dial. Its
-/// end lets a request that waits for the pool dial.
 struct DialInProgress<'a> {
     pool: &'a Pool,
 }

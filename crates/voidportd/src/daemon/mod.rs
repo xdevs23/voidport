@@ -77,8 +77,6 @@ impl DaemonConfig {
     }
 }
 
-/// # Errors
-/// Returns a [`StartupError`] naming the step that failed.
 pub fn acquire(config: &DaemonConfig) -> Result<(Held, StateDocument), StartupError> {
     let lock = InstanceLock::acquire(&config.state_file)?;
     if create_if_missing(&lock)? {
@@ -117,8 +115,6 @@ impl std::fmt::Debug for Daemon {
 }
 
 impl Daemon {
-    /// # Errors
-    /// Returns a [`StartupError`] naming the step that failed.
     pub async fn start_on(
         config: &DaemonConfig,
         handed: Handed,
@@ -182,8 +178,6 @@ impl Daemon {
         self.control.path()
     }
 
-    /// # Errors
-    /// Returns an error if the bound control socket cannot be handed to the async reactor.
     pub async fn serve(self, shutdown: impl Future<Output = ()> + Send) -> io::Result<()> {
         let Self {
             service: _service,

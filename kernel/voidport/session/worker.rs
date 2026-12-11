@@ -30,19 +30,11 @@ impl Session {
         Ok(())
     }
 
-    /// Has the cleanup worker attempt the refused records now, instead of
-    /// after their pause: a session ended, started, or a connection joined
-    /// one ([`crate::cleanup::Records::retry_refused_now`]).
     pub(crate) fn retry_refused_cleanup(&self) {
         self.records.lock().retry_refused_now();
         self.cleanup_ready.notify_one();
     }
 
-    /// Ends the cleanup worker once the mount closed: closes the records,
-    /// which has the worker run a last pass over them and return, and joins
-    /// it. A stop can end the worker before it ever ran, so this task runs the
-    /// last pass too, which finds nothing left after a worker that ran it.
-    /// The closed mount sends nothing, so the pass does not wait.
     pub(super) fn end_cleanup(&self) {
         self.records.lock().close();
         self.cleanup_ready.notify_all();
@@ -54,16 +46,6 @@ impl Session {
     }
 }
 
-/// The one teardown-owned cleanup worker. A detached batch is reversed to
-/// process oldest first, with Releases, unlocks and Flushes ahead of forgets.
-/// Once the pass arrives at the forgets, each forget record is followed by one
-/// Release, unlock or Flush that arrived during the pass, oldest first. Such
-/// an arrival waits for at most one forget record beyond the arrivals before
-/// it, where the record of the forgets of a directory listing counts as one,
-/// and at least every other attempt is a forget record of the pass, so
-/// arrivals at any rate leave every other attempt to the forgets. Forgets that
-/// arrive wait for the next pass, and so do the Releases, unlocks and Flushes
-/// that arrive once the forgets of the pass ran out.
 fn cleanup(session: &Session) {
     let _scope = crate::task::NoFsScope::enter();
     let mut sleeps = Sleeps::Interruptible;
@@ -97,23 +79,13 @@ fn cleanup(session: &Session) {
     }
 }
 
-/// How the worker sleeps. An idle worker sleeps interruptibly: an
-/// uninterruptible sleep counts toward the load average and trips the hung
-/// task check on a mount that is idle for a long time. This thread does not
-/// receive signals, but one that reached it would stay pending and end every
-/// later interruptible sleep at once. From then on the worker sleeps until an
-/// arrival or the close of the records notifies it, also through the delay of
-/// a retry.
 #[derive(Clone, Copy)]
 enum Sleeps {
     Interruptible,
-    /// A signal ended a sleep of the worker.
     Uninterruptible,
 }
 
 impl Sleeps {
-    /// Sleeps on `ready` until it is notified, and returns how the next sleep
-    /// sleeps.
     fn until_notified<T: ?Sized, B: Backend>(
         self,
         ready: &CondVar,
@@ -129,8 +101,6 @@ impl Sleeps {
         }
     }
 
-    /// Sleeps on `ready` until it is notified or `remaining` passed, and
-    /// returns how the next sleep sleeps.
     fn until<T: ?Sized, B: Backend>(
         self,
         ready: &CondVar,
@@ -156,10 +126,6 @@ impl Connections for Session {
         self.serving(generation).is_some()
     }
 
-    /// Uses a connection of the pool of that session for the frame, and
-    /// another one while a connection died before it took the frame or the
-    /// write of the frame ended it. A refusal of memory or a signal leaves the
-    /// frame to a later pass. Teardown ends the session of the frame.
     fn write_cleanup(
         &self,
         generation: u64,
@@ -177,18 +143,13 @@ impl Connections for Session {
             };
             match write(lent.connection()) {
                 Ok(owed) => {
-                    // A reply owed on the connection leaves it to its
-                    // thread, which gives it back after that reply.
                     if owed {
                         lent.leave_to_thread();
                     }
                     return Written::Sent;
                 }
                 Err(error) if error == EIO => {}
-                // A signal ended the wait for the connection, or memory was
-                // refused, and the connection lives on.
                 Err(error) if error == ERESTARTSYS || error == ENOMEM => return Written::Later,
-                // A frame that cannot be written ends its connection.
                 Err(error) => lent.connection().bury(Death::Transport(error)),
             }
         }

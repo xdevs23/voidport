@@ -1,6 +1,3 @@
-//! Every unprivileged caller here is a thread that dropped its effective uid,
-//! and every mount such a thread reaches is mounted with `allow_other`.
-
 use voidport_test_client as support;
 
 use std::io::{Read, Write};
@@ -21,21 +18,12 @@ use voidport_proto::ops::node::{SetattrRequest, setattr_valid};
 
 const PERMISSIONS: u32 = 0o7777;
 
-/// Group-execute makes setgid a real setgid instead of the mandatory-locking
-/// mark. The write bits are open to the group because the unprivileged caller
-/// keeps the group membership of the process and the files are group-owned by
-/// it: the group class decides.
 const BOTH_BITS: u32 = 0o6777;
 
-/// The same, with group-execute cleared: setgid here is mandatory locking, and
-/// only setuid goes.
 const LOCKING_SETGID: u32 = 0o6767;
 
-/// The frame bound is one mebibyte, so four of them cannot be one request.
 const SPLIT_WRITE: usize = 4 * 1024 * 1024;
 
-/// An id no caller in this suite is a member of, used as a file's group so that
-/// a chmod by its owner is a chmod by somebody outside its group.
 const FOREIGN_GROUP: u32 = 65534;
 
 fn mode_of(path: &Path) -> u32 {
@@ -46,9 +34,6 @@ fn mode_of(path: &Path) -> u32 {
         & PERMISSIONS
 }
 
-/// The mode is set explicitly after the create, because no umask may decide
-/// what the case starts from, and a create cannot carry setuid through
-/// `File::create`.
 fn seed(directory: &Path, name: &str, mode: u32) -> PathBuf {
     let path = directory.join(name);
     std::fs::write(&path, b"0123456789")
@@ -80,7 +65,6 @@ impl Arena {
         }
     }
 
-    /// Each place gets a separate file name, so the control is a separate file.
     fn compare(&self, name: &str, mode: u32, sequence: impl Fn(&Path)) -> (u32, u32) {
         let run = |directory: &Path, label: &str| {
             let path = seed(directory, &format!("{name}-{label}.bin"), mode);
@@ -101,9 +85,6 @@ fn agrees(what: &str, (local, mounted): (u32, u32)) {
     );
 }
 
-/// The predicate of the kernel is mode-only: setuid always goes, setgid goes
-/// only where group-execute is set. The kernel applies it and sends the
-/// resulting mode, and the control directory shows what it does locally.
 #[test]
 fn a_write_strips_what_a_local_directory_strips() {
     support::preflight();
@@ -139,9 +120,6 @@ fn a_write_strips_what_a_local_directory_strips() {
     );
     agrees("a write without group-execute", locking);
 
-    // Every chunk of a split write carries the mark, and stripping is
-    // idempotent, so a write the kernel had to cut into several frames leaves
-    // exactly what a one-byte write leaves.
     let split = arena.compare("split", BOTH_BITS, |path| {
         let path = path.to_path_buf();
         as_unprivileged(move || {
@@ -156,8 +134,6 @@ fn a_write_strips_what_a_local_directory_strips() {
     agrees("a write the kernel split", split);
 }
 
-/// Truncate is not the write path: the kernel turns the kill into an explicit
-/// mode change and sends it as a `setattr`. Nothing in the client is involved.
 #[test]
 fn a_truncate_clears_what_a_local_directory_clears() {
     support::preflight();
@@ -192,18 +168,10 @@ fn a_truncate_clears_what_a_local_directory_clears() {
     agrees("a truncate without group-execute", locking);
 }
 
-/// No wire field could carry this predicate: whether the caller is a member of
-/// the file's group. `default_permissions` makes the guest kernel evaluate it
-/// under the full credentials of the caller and hand the server the post-VFS
-/// mode. The test observes that the delivered mode arrives without the bit, as
-/// the mode the mount presents afterwards.
 #[test]
 fn an_out_of_group_chmod_arrives_stripped_by_the_guest_kernel() {
     support::preflight();
     let fixture = Fixture::start("privbits-out-of-group");
-    // Owned by the unprivileged caller so that the chmod is permitted, and
-    // grouped somewhere that caller is not a member of. Both are set on the
-    // host: the namespace passes ownership through.
     let host = fixture.host("tree/grouped.bin");
     std::fs::write(&host, b"grouped").expect("writable");
     std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o0755))
@@ -233,9 +201,6 @@ fn an_out_of_group_chmod_arrives_stripped_by_the_guest_kernel() {
         "the guest kernel dropped setgid before the mode reached the wire, so nothing recorded it"
     );
 
-    // The bit the group predicate does not govern: setuid arrives, is recorded
-    // and is presented, so the case above is a stripped mode and not a refused
-    // chmod.
     let asked = path.clone();
     as_unprivileged(move || {
         std::fs::set_permissions(&asked, std::fs::Permissions::from_mode(0o4755))
@@ -255,8 +220,6 @@ enum Sent {
     Setattr { valid: u32, mode: u32 },
 }
 
-/// A claim about what the kernel sent cannot be checked against the bookkeeping
-/// of the client, because the client is what would be at fault.
 struct WireCensus {
     listener: LoopbackListener,
     sent: Arc<Mutex<Vec<Sent>>>,
@@ -310,8 +273,6 @@ impl WireCensus {
     }
 }
 
-/// Whichever direction ends first ends the other, so neither pump is left
-/// parked on a peer that has gone away.
 fn serve(client: &TcpStream, server: &Path, sent: &Arc<Mutex<Vec<Sent>>>) {
     let Ok(upstream) = UnixStream::connect(server) else {
         let _peer_may_be_gone = client.shutdown(Shutdown::Both);
@@ -343,7 +304,6 @@ fn serve(client: &TcpStream, server: &Path, sent: &Arc<Mutex<Vec<Sent>>>) {
 }
 
 fn record(frame: &[u8], sent: &Arc<Mutex<Vec<Sent>>>) {
-    // A write's data follows its frame; the frame is what is counted.
     let Ok(Parsed::Frame(parsed)) = Frame::parse_prefix(frame, &voidport_linux_limits::LIMITS)
     else {
         return;
@@ -367,7 +327,6 @@ fn record(frame: &[u8], sent: &Arc<Mutex<Vec<Sent>>>) {
     sent.lock().expect("unpoisoned").push(record);
 }
 
-/// Returns once either side ends.
 fn pump(mut from: impl Read, mut to: impl Write, seen: impl Fn(&[u8])) {
     while let Ok(frame) = support::read_message(&mut from) {
         seen(&frame);
@@ -377,12 +336,6 @@ fn pump(mut from: impl Read, mut to: impl Write, seen: impl Fn(&[u8])) {
     }
 }
 
-/// A kernel told that the server handles the kill would stop doing its own: the
-/// page-cached write would carry the mark instead of an explicit mode change.
-/// The mark on the uncached path and the mode change of the kernel on the
-/// cached path only hold together when nothing was negotiated. A file is
-/// uncached while a host writer has it open, because the server cannot lease it
-/// then.
 #[test]
 fn the_wire_census_finds_the_mark_on_uncached_writes_and_the_kernel_still_strips_its_own() {
     support::preflight();
@@ -445,7 +398,6 @@ fn the_wire_census_finds_the_mark_on_uncached_writes_and_the_kernel_still_strips
         "a caller holding CAP_FSETID is marked by nobody: {privileged:?}"
     );
 
-    // A truncate of an uncached file sends an explicit mode instead of a mark.
     let path = seed(mounted.root(), "census-truncate.bin", BOTH_BITS);
     let _truncate_host_writer = std::fs::OpenOptions::new()
         .write(true)
@@ -491,10 +443,6 @@ fn the_wire_census_finds_the_mark_on_uncached_writes_and_the_kernel_still_strips
     );
 }
 
-/// The last part needs two mounts to show: the opted-out mount was shown a mode
-/// without the bits, so a chmod carrying the mode it read back would tell the
-/// server to delete a record the other mount still presents. The client puts
-/// the bits the server has back into the mode it sends.
 #[test]
 fn an_opted_out_mount_masks_refuses_and_keeps_the_record() {
     support::preflight();

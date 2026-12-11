@@ -1,15 +1,3 @@
-//! The addresses of the queues come as addresses in the frontend, so a region
-//! is mapped together with its translation into guest addresses.
-//!
-//! A frontend hands every device the regions of all its devices, such as a
-//! region another device maps from a character device, from a memory file
-//! that can still shrink, or from a shared file on a file system without
-//! seals, as for a range another device maps into a window. Such a region is
-//! left unmapped: the device never reaches it through its queues, and
-//! mapping it could end the process with `SIGBUS`. So is a range of a file a
-//! window of the backend maps, which the frontend hands over as a region too
-//! ([`crate::window_files`]).
-
 use std::fs::File;
 use std::sync::Arc;
 
@@ -41,8 +29,6 @@ impl Translation {
     }
 }
 
-/// The translations of the regions of guest memory, in the order of their
-/// guest addresses.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Translations(Vec<Translation>);
 
@@ -66,16 +52,12 @@ impl Translations {
         self.0.insert(at, translation);
     }
 
-    /// Removes the translation of the region at the guest address `guest`
-    /// of `size` bytes, which the guest memory had.
     fn remove(&mut self, guest: u64, size: u64) {
         self.0
             .retain(|held| held.guest != guest || held.size != size);
     }
 }
 
-/// The guest addresses a region covers, from `start` up to but not
-/// including `end`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Span {
     start: u64,
@@ -102,9 +84,6 @@ impl Span {
     }
 }
 
-/// The regions a frontend gave besides their mappings: the translation of
-/// each region mapped, and the guest addresses of each region left unmapped,
-/// which the frontend names again to remove it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegionTable {
     translations: Translations,
@@ -117,8 +96,6 @@ impl RegionTable {
         &self.translations
     }
 
-    /// Whether `region` is one the table left unmapped, by its guest address
-    /// and size.
     #[must_use]
     pub fn left_unmapped(&self, region: &VhostUserMemoryRegion) -> bool {
         Span::of(region).is_some_and(|span| self.unmapped.contains(&span))
@@ -128,8 +105,6 @@ impl RegionTable {
         self.unmapped.iter().any(|left| left.overlaps(span))
     }
 
-    /// Forgets the region left unmapped at the guest address and of the size
-    /// of `region`, and tells whether the table had one.
     fn forget_unmapped(&mut self, region: &VhostUserMemoryRegion) -> bool {
         let position =
             Span::of(region).and_then(|span| self.unmapped.iter().position(|left| *left == span));
@@ -137,25 +112,12 @@ impl RegionTable {
     }
 }
 
-/// What a region the frontend added or removed did to the guest memory.
 #[derive(Debug)]
 pub enum MemoryChange {
-    /// The region is mapped: the guest memory with the region added, or
-    /// without it once removed.
     Mapped(GuestMemoryMmap),
-    /// The file of the region cannot be mapped safely, so the region is left
-    /// unmapped and the guest memory stays as it was.
     LeftUnmapped,
 }
 
-/// The guest memory of `regions`, each mapped from the file at the same
-/// position in `files` or left unmapped as [`add_region`] does with
-/// `windows`, and the table of the regions.
-///
-/// # Errors
-///
-/// [`Error`] when a region has no file, or a region fails as in
-/// [`add_region`].
 pub fn map(
     regions: &[VhostUserMemoryRegion],
     files: Vec<File>,
@@ -178,18 +140,6 @@ pub fn map(
     Ok((memory, table))
 }
 
-/// Adds `region` to the guest memory `memory`, mapped from `file`, with its
-/// translation added to `table`. A region whose part of `file` is not
-/// [`mappable`], or that the kernel does not map, is left unmapped instead:
-/// it is logged and recorded in `table`, and `memory` stays as it was. A
-/// region of a file one of `windows` maps is left unmapped and recorded the
-/// same way without a log, since every writable map of a window adds one.
-/// Neither changes when the region cannot be added.
-///
-/// # Errors
-///
-/// [`Error`] when the region lies past the end of the address space,
-/// overlaps a region of `memory`, or is mapped over a region left unmapped.
 pub fn add_region(
     memory: &GuestMemoryMmap,
     table: &mut RegionTable,
@@ -252,15 +202,6 @@ pub fn add_region(
     }
 }
 
-/// Removes the region at the guest address and of the size of `region`: a
-/// region left unmapped from `table`, or a mapped region from `memory` with
-/// its translation. Neither changes when there is no such region. The
-/// mapping of a mapped region ends once nothing holds it any more.
-///
-/// # Errors
-///
-/// [`Error::RemoveRegion`] when no region of `memory` and no region left
-/// unmapped starts at that guest address with that size.
 pub fn remove_region(
     memory: &GuestMemoryMmap,
     table: &mut RegionTable,
@@ -279,11 +220,6 @@ pub fn remove_region(
     Ok(MemoryChange::Mapped(remaining))
 }
 
-/// Whether the `len` bytes from `offset` on of `file` can be mapped without a
-/// later access past the end of the file: the file is a regular file that
-/// long, sealed against shrinking. Any process with a file open for writing
-/// can shrink a file on a file system without seals, such as a shared file
-/// another device maps into a window, so such a file is never mappable.
 pub(crate) fn mappable(file: &File, offset: u64, len: u64) -> Result<(), Unmappable> {
     let metadata = file.metadata().map_err(Unmappable::Inspect)?;
     if !metadata.is_file() {

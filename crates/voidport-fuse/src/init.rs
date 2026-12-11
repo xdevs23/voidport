@@ -1,7 +1,3 @@
-//! The kernel delays every request until `FUSE_INIT` is answered
-//! (`fuse_block_alloc` in `fs/fuse/dev.c`, Linux 7.3), so the exchange runs
-//! before any dispatch thread exists.
-
 use std::io;
 use std::mem::offset_of;
 use std::sync::Arc;
@@ -16,25 +12,12 @@ use crate::device::Device;
 use crate::flags::InitFlags;
 use crate::request::Message;
 
-/// [`InitFlags::ASYNC_READ`] is not asked for. With it the kernel sends the
-/// reads that fill the page cache in the background, and the program waiting
-/// for one waits on the lock of the page, which only a fatal signal ends. As a
-/// result, the kernel never interrupts that read (`fuse_send_readpages` in
-/// `fs/fuse/file.c` and `filemap_update_page` in `mm/filemap.c`, Linux 7.2).
-/// Without it the program sends those reads itself, and a signal interrupts
-/// them as it interrupts any other request.
 const ASKED_ALWAYS: InitFlags = InitFlags::BIG_WRITES.union(InitFlags::MAX_PAGES);
 
-/// The most pages one request may contain on kernels without the
-/// `fs.fuse.max_pages_limit` setting, which fix it at this value
-/// (`FUSE_MAX_MAX_PAGES` in `fs/fuse/fuse_i.h` before Linux 6.13).
 const FIXED_MAX_PAGES: u16 = 256;
 
 const MAX_PAGES_LIMIT: &str = "/proc/sys/fs/fuse/max_pages_limit";
 
-/// The fields of `FUSE_INIT` that announce them are 16 and 32 bits wide
-/// (`fuse_init_out` in `include/uapi/linux/fuse.h`, Linux 7.3), so a host that
-/// allows more is announced the most those fields carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Limits {
     max_pages: u16,
@@ -60,9 +43,6 @@ impl Limits {
         Self::new(max_pages, rustix::param::page_size())
     }
 
-    /// As many of `max_pages` as fit `max_write` whole. A page wider than
-    /// `max_write` can carry, which no architecture has, leaves one page of
-    /// the widest `max_write`.
     fn new(max_pages: u16, page_size: usize) -> Self {
         let page_size = u32::try_from(page_size).unwrap_or(u32::MAX);
         let fitting = u32::MAX
@@ -76,9 +56,6 @@ impl Limits {
     }
 }
 
-/// The pages one request may contain under a `fs.fuse.max_pages_limit` of
-/// `limit`. A limit of zero leaves no room for the data of a request, so it
-/// is taken as the fixed limit of older kernels.
 fn announced_pages(limit: u64) -> u16 {
     match limit {
         0 => FIXED_MAX_PAGES,
@@ -97,10 +74,6 @@ pub struct Init {
 pub struct MissingCapabilities(pub InitFlags);
 
 impl Init {
-    /// # Errors
-    ///
-    /// The capabilities the kernel did not offer, in which case none of
-    /// `capabilities` is asked for.
     pub fn require(&mut self, capabilities: InitFlags) -> Result<(), MissingCapabilities> {
         let missing = capabilities.difference(self.offered);
         if !missing.is_empty() {
@@ -110,9 +83,6 @@ impl Init {
         Ok(())
     }
 
-    /// Asks for those of `capabilities` that the kernel offers, and returns
-    /// them. A capability the kernel does not offer is left out without an
-    /// error.
     pub fn request_if_offered(&mut self, capabilities: InitFlags) -> InitFlags {
         let offered = capabilities.intersection(self.offered);
         self.asked |= offered;
@@ -120,14 +90,9 @@ impl Init {
     }
 }
 
-/// What the `FUSE_INIT` exchange settled that every connection of the mount
-/// needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Negotiated {
-    /// The most bytes of data one write request contains.
     pub max_write: u32,
-    /// Whether the kernel takes [`Notifier::expire_names`](crate::Notifier::expire_names),
-    /// which no `FUSE_INIT` flag signals.
     pub expires_names: bool,
 }
 
@@ -150,10 +115,6 @@ pub enum InitError {
     Reply(#[source] Errno),
 }
 
-/// The size of a buffer that takes every request a connection may send
-/// when it writes at most `max_write` bytes at once: the kernel rejects
-/// every read into a smaller one (`fuse_dev_do_read` in `fs/fuse/dev.c`,
-/// Linux 7.3).
 pub(crate) fn read_size(max_write: u32) -> usize {
     let write = size_of::<abi::InHeader>() + size_of::<abi::WriteIn>() + max_write as usize;
     write.max(abi::MIN_READ_BUFFER)
@@ -174,8 +135,6 @@ pub(crate) fn exchange<F>(
             return Err(InitError::NotInit(message.opcode()));
         }
         let kernel = init_in(message.arguments)?;
-        // A kernel of a newer major version waits for the version this side
-        // speaks and then sends FUSE_INIT again in it.
         if kernel.major.get() > abi::MAJOR {
             let version = init_out(&kernel, InitFlags::empty(), None);
             write(
@@ -225,16 +184,12 @@ fn write(device: &Device, unique: u64, reply: &[u8]) -> Result<(), InitError> {
         .map_err(InitError::Reply)
 }
 
-/// A failure to write the error ends the connection as well, so it is only
-/// logged.
 fn answer(device: &Device, unique: u64, error: Errno) {
     if let Err(failure) = device.reply_error(unique, error) {
         tracing::debug!(%failure, "the refusal of FUSE_INIT could not be written");
     }
 }
 
-/// The arguments of `FUSE_INIT`. Kernels before 7.36 send only the first four
-/// fields, and every field they do not send is zero.
 fn init_in(arguments: &[u8]) -> Result<abi::InitIn, InitError> {
     if arguments.len() < offset_of!(abi::InitIn, flags2) {
         return Err(InitError::Malformed);
@@ -251,10 +206,6 @@ fn offered(kernel: &abi::InitIn) -> InitFlags {
     InitFlags::from_words(low, if extended { kernel.flags2.get() } else { 0 })
 }
 
-/// The kernel uses its default for every field left at zero, such as how many
-/// requests may wait in the background and the time granularity
-/// (`process_init_limits` and `process_init_reply` in `fs/fuse/inode.c`,
-/// Linux 7.3).
 fn init_out(kernel: &abi::InitIn, flags: InitFlags, limits: Option<Limits>) -> abi::InitOut {
     let (low, high) = flags.words();
     let mut reply = abi::InitOut::new_zeroed();

@@ -22,8 +22,6 @@ impl Signals {
             latched: Arc::new(AtomicBool::new(false)),
             registrations: Vec::new(),
         };
-        // The flag also observes signals during synchronous ingestion/publication,
-        // when the async reactor cannot dispatch its wakeup yet.
         for number in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
             signals.registrations.push(signal_hook::flag::register(
                 number,
@@ -54,9 +52,6 @@ impl Drop for Signals {
 
 pub(super) const INTERRUPTION: &str = "acquisition interrupted by signal";
 
-/// A signal that ended the collection. Its message contains the failure to
-/// publish the signal in the attempt ended by the signal. That failure is
-/// not its source, so the message is one line.
 #[derive(Debug)]
 pub struct Cancelled {
     pub publication: Option<UnconfirmedPublication>,

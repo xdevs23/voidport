@@ -27,16 +27,12 @@ pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
         lines.push(Line::from(format!("  sessions        {}", sessions(model))));
         lines.push(Line::from(""));
 
-        // The set is live: `voidport-ctl listener add` and `listener remove` change
-        // it while the server runs, and the refresh tick re-reads it.
         lines.push(header("Bound endpoints".to_owned()));
         if facts.listeners.is_empty() {
             lines.push(Line::from(
                 "  none — this server serves only its control socket",
             ));
         } else {
-            // `voidport-ctl` prints the same `Display` of `ListenerInfo`, so a
-            // field added to it shows in both.
             for listener in &facts.listeners {
                 lines.push(Line::from(format!("  {listener}")));
             }

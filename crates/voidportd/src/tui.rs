@@ -156,8 +156,6 @@ impl Logging {
         }
     }
 
-    /// # Errors
-    /// Fails if the log file cannot be opened, leaving the destination unchanged.
     pub fn redirect(&self) -> Result<()> {
         let next = self.open()?.map_or(Destination::Discard, Destination::File);
         let (tx, rx) = mpsc::sync_channel(1);
@@ -175,8 +173,6 @@ impl Logging {
         }
     }
 
-    /// # Errors
-    /// Fails if the log file cannot be opened.
     pub fn redirect_serving(&self) -> Result<ServingLog> {
         self.redirect()?;
         self.open().map(ServingLog)
@@ -221,8 +217,6 @@ pub fn notes(summary: &LaunchSummary) -> LaunchNotes {
     }
 }
 
-/// # Errors
-/// Returns an error if the control socket is unreachable or the terminal fails.
 pub async fn attach(
     socket: PathBuf,
     terminated: impl Future<Output = ()> + Send + 'static,
@@ -281,8 +275,6 @@ const SERVING_FAILED: &str =
     "serving process ended before ready; fix the cause in the log file, then start voidportd again";
 
 impl Presenting {
-    /// # Errors
-    /// Returns an error if the terminal interface fails.
     pub async fn finish(self, ended: Ended) -> Result<(), voidport_tui::Error> {
         if let Ok(stopper) = self.stopper.await {
             let outcome = match ended {

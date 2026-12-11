@@ -1,16 +1,3 @@
-//! A subscribed session receives, in this order:
-//!
-//! ```text
-//! ShareSnapshotBegin              the entries that follow supersede everything
-//! ShareSnapshotPart               the entries, one per streamed piece
-//! ShareSnapshotEnd                the snapshot is complete
-//! ShareAdded | ShareRemoved | ShareChanged | ShareEnded   …
-//! ```
-//!
-//! An **unsolicited** `ShareSnapshotBegin` — one the consumer did not just
-//! subscribe for — is the lapse signal: the server dropped a notification queue
-//! a slow consumer had let fill, and this snapshot replaces everything.
-
 use zerocopy::byteorder::little_endian::{U16, U32};
 
 use crate::macros::{wire_body, wire_struct};
@@ -21,8 +8,6 @@ use crate::stream::StreamEntry;
 pub const SHARE_MODE_RW: u16 = 1;
 pub const SHARE_MODE_RO: u16 = 2;
 
-/// Target kind on the wire: the build does not know it without host I/O the
-/// subscription contract does not allow, so the consumer tries and sees.
 pub const SHARE_KIND_UNKNOWN: u16 = 0;
 pub const SHARE_KIND_DIRECTORY: u16 = 1;
 pub const SHARE_KIND_FILE: u16 = 2;
@@ -31,7 +16,6 @@ pub const SHARE_END_NAMESPACE_REMOVED: u32 = 1;
 
 wire_struct! {
     pub struct ShareEntryHeader {
-        /// [`SHARE_MODE_RW`] or [`SHARE_MODE_RO`]. Hidden never appears.
         pub mode: U16,
         pub kind: U16,
         pub path_len: U32,
@@ -57,8 +41,6 @@ impl StreamEntry for ShareEntryHeader {
 
 wire_struct! {
     pub struct ShareSnapshotBegin {
-        /// How many entries the server sends after this frame. Nothing checks
-        /// it, so a peer never sizes an allocation from it.
         pub entries: U32,
         pub reserved: U32,
     }

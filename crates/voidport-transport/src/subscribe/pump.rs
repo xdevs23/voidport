@@ -43,9 +43,6 @@ pub trait NoticeProvider: Send + Sync {
     fn take_removed_name(&self, queue: &NotificationQueue) -> Option<RemovedName>;
 }
 
-/// # Errors
-/// Returns [`NoticeError`] if encoding, allocation, or writing fails, or if the
-/// connection is stopping.
 pub async fn pump_notifications<S: NoticeSink, P: NoticeProvider + ?Sized>(
     queue: &NotificationQueue,
     sink: &S,

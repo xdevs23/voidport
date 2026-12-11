@@ -33,9 +33,6 @@ pub enum HandedWriter {
     Vsock(voidport_vsock::WriteHalf),
 }
 
-/// # Errors
-/// Returns an `io::Error` if the transport is unsupported for framed streams or
-/// registering the descriptor with Tokio fails.
 pub fn handed_stream_from_fd(transport: Transport, fd: OwnedFd) -> io::Result<HandedStream> {
     match transport {
         Transport::Tcp => {

@@ -32,8 +32,6 @@ fn render_reply(reply: &Reply) -> String {
             format!("listeners:      {}", render_listeners(listeners)),
             format!("node fd cache:  {node_descriptors} / {node_descriptor_budget}"),
             format!("removed nodes:  {unnamed_node_descriptors} fds outside the cache"),
-            // A server logging to its own stderr names no file, which is a
-            // fact about that server, not a blank.
             format!(
                 "log file:       {}",
                 log_file.as_deref().unwrap_or("none (stderr)")
@@ -63,9 +61,6 @@ fn render_reply(reply: &Reply) -> String {
         }
         Reply::Namespace { namespace } => render_namespace(namespace),
         Reply::SessionList { sessions } => render_sessions(sessions),
-        // The endpoint as bound, which is also the name `listener remove`
-        // takes. For a `:0` configuration this is the only place the port is
-        // shown.
         Reply::Listener { listener } => format!("listening on {listener}"),
         Reply::Resolution { resolution } => match resolution {
             PathResolution::Host { mode, host_path } => format!("{mode} {host_path}"),
@@ -168,8 +163,6 @@ fn render_namespace(namespace: &NamespaceSpec) -> String {
     lines.join("\n")
 }
 
-/// An unstated verdict is shown as `-`, because a rule that says nothing about
-/// reads is not a rule that allows them.
 fn render_xattr_rule(rule: &XattrRule) -> String {
     let verdict = |stated: Option<XattrVerdict>| {
         stated.map_or_else(|| "-".to_owned(), |verdict| verdict.to_string())

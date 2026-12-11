@@ -59,7 +59,6 @@ use voidport_proto::ops::xattr::{
 use voidport_proto::piece::{self, CLOSING_LEN, Closing, ClosingBody, PIECE_LEN_LEN};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
-/// No bound on any part, for encoding requests that the server rejects.
 const UNBOUNDED: Limits = Limits {
     name_max: u32::MAX,
     path_max: u32::MAX,
@@ -68,12 +67,10 @@ const UNBOUNDED: Limits = Limits {
     xattr_list_max: u32::MAX,
 };
 
-/// A length of a part of a message, as the wire carries it.
 fn wire_len<T: From<u32>>(length: usize) -> T {
     length::wire_len(length).expect("a part that the wire can carry")
 }
 
-/// The errnos the tests assert on, as the wire carries them: negated.
 pub mod status {
     pub const PERM: i32 = -1;
     pub const NOENT: i32 = -2;
@@ -146,7 +143,6 @@ impl AsFd for Transport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub node_id: u64,
-    /// The protocol fixes the generation at 0.
     pub generation: u64,
     pub attr: Attr,
 }
@@ -199,9 +195,6 @@ pub struct Received {
 }
 
 impl Received {
-    /// # Panics
-    ///
-    /// Panics where the frame is not well-framed.
     #[must_use]
     pub fn parsed(&self) -> Frame<'_> {
         Frame::parse(&self.frame, &LIMITS).expect("a well-framed message")
@@ -245,30 +238,16 @@ pub enum Settled {
 }
 
 impl WireClient {
-    /// # Errors
-    ///
-    /// Returns why the connection cannot be made.
     pub fn tcp(address: SocketAddr) -> io::Result<Self> {
         let stream = TcpStream::connect(address)?;
-        // A request held back by Nagle waits for a delayed ACK, which turns a
-        // microsecond round trip into forty milliseconds.
         stream.set_nodelay(true)?;
         Ok(Self::new(Transport::Tcp(stream)))
     }
 
-    /// # Errors
-    ///
-    /// Returns why the connection cannot be made.
     pub fn unix(path: &Path) -> io::Result<Self> {
         Ok(Self::new(Transport::Unix(UnixStream::connect(path)?)))
     }
 
-    /// Dials the local cid, because the loopback transport connects to a listener on
-    /// the wildcard cid.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the connection cannot be made.
     pub fn vsock(port: u32) -> io::Result<Self> {
         Ok(Self::new(Transport::Vsock(
             vsock::VsockStream::connect_with_cid_port(vsock::VMADDR_CID_LOCAL, port)?,
@@ -297,16 +276,10 @@ impl WireClient {
         self.connection_id
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn join(&mut self, token: &[u8]) -> Result<HelloReply, i32> {
         self.join_with(token, &[], &[])
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn join_with(
         &mut self,
         token: &[u8],
@@ -333,13 +306,6 @@ impl WireClient {
         self.connection_id = reply.connection_id.get();
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the outcome reply is malformed.
     pub fn outcome(&mut self, connection_id: u64, request_id: u64) -> Result<Settled, i32> {
         let body = OutcomeRequest {
             connection_id: U64::new(connection_id),
@@ -374,9 +340,6 @@ impl WireClient {
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn retire(&mut self, connection_id: u64) -> Result<(), i32> {
         let body = RetireRequest {
             connection_id: U64::new(connection_id),
@@ -384,35 +347,23 @@ impl WireClient {
         self.call::<_, RetireResponse, _>(0, &body, &[], |_, _| ())
     }
 
-    /// # Panics
-    ///
-    /// Panics where the queue of the socket cannot be read.
     #[must_use]
     pub fn unread(&self) -> usize {
         let unread = rustix::io::ioctl_fionread(self.stream.as_fd()).expect("the socket's queue");
         usize::try_from(unread).expect("a queue length")
     }
 
-    /// # Panics
-    ///
-    /// Panics where the send buffer size of the socket cannot be read.
     #[must_use]
     pub fn send_buffer_size(&self) -> usize {
         rustix::net::sockopt::socket_send_buffer_size(self.stream.as_fd())
             .expect("the send buffer size of the socket")
     }
 
-    /// # Panics
-    ///
-    /// Panics where the socket cannot shut its write side down.
     pub fn shutdown_write(&self) {
         rustix::net::shutdown(self.stream.as_fd(), rustix::net::Shutdown::Write)
             .expect("the write side of the connection shuts down");
     }
 
-    /// Closes the connection and waits until `server` has dropped its session from
-    /// the registry. The server drops a session only after every request read from
-    /// its connections has ended.
     pub fn disconnect(self, server: &crate::RunningServer) {
         let token = self.token.clone();
         drop(self);
@@ -424,20 +375,10 @@ impl WireClient {
         });
     }
 
-    /// The server reads the requests of a connection in order and applies a forget
-    /// before it reads the next request, so any reply to the getattr sent after it
-    /// shows that the forget was applied, an error reply included.
     pub fn fence(&mut self) {
         let _any_reply_fences = self.getattr(ROOT);
     }
 
-    /// For a test that shows the connection is served while earlier requests
-    /// of it wait.
-    ///
-    /// # Panics
-    ///
-    /// Panics unless the server answers a getattr of `node` with its
-    /// attributes.
     pub fn assert_getattr_answered(&mut self, node: u64) {
         self.getattr(node)
             .map(drop)
@@ -449,9 +390,6 @@ impl WireClient {
         self.gid = gid;
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn hello(&mut self, namespace: &str, subpath: &str) -> Result<HelloReply, i32> {
         self.hello_versioned(
             namespace,
@@ -462,9 +400,6 @@ impl WireClient {
         )
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn hello_versioned(
         &mut self,
         namespace: &str,
@@ -483,11 +418,6 @@ impl WireClient {
         )
     }
 
-    /// A hello that asks for a session beneath which nothing changes.
-    ///
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn hello_immutable(&mut self, namespace: &str, subpath: &str) -> Result<HelloReply, i32> {
         self.hello_asking(
             namespace,
@@ -531,18 +461,10 @@ impl WireClient {
         Ok(reply)
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn lookup(&mut self, parent: u64, name: &str) -> Result<Entry, i32> {
         self.lookup_granted(parent, name).map(|(entry, _)| entry)
     }
 
-    /// [`Self::lookup`], with what the reply grants the guest to cache.
-    ///
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn lookup_granted(&mut self, parent: u64, name: &str) -> Result<(Entry, Grants), i32> {
         match self.looked_up(parent, name)? {
             (Some(entry), grants) => Ok((entry, grants)),
@@ -550,12 +472,6 @@ impl WireClient {
         }
     }
 
-    /// The entry of the name, none where an immutable session answered that
-    /// it has none, with what the reply grants the guest to cache.
-    ///
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn looked_up(&mut self, parent: u64, name: &str) -> Result<(Option<Entry>, Grants), i32> {
         let body = LookupRequest {
             name_len: wire_len(name.len()),
@@ -569,12 +485,10 @@ impl WireClient {
         })
     }
 
-    /// No response comes back. [`Self::fence`] returns once the server applied it.
     pub fn forget(&mut self, node: u64, count: u64) {
         let _request_id = self.forget_counted(node, count);
     }
 
-    /// No response comes back: the effect shows in the reply to the request.
     pub fn cancel(&mut self, request_id: u64) {
         let _cancel_id = self.send(
             0,
@@ -595,77 +509,46 @@ impl WireClient {
         )
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn getattr(&mut self, node: u64) -> Result<Attr, i32> {
         self.getattr_granted(node).map(|(attr, _)| attr)
     }
 
-    /// [`Self::getattr`], with what the reply grants the guest to cache.
-    ///
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn getattr_granted(&mut self, node: u64) -> Result<(Attr, Grants), i32> {
         self.call::<_, GetattrResponse, _>(node, &getattr_request(None), &[], |body, _| {
             (body.attr, Grants::from_wire(body.grants))
         })
     }
 
-    /// The getattr of an `fstat`, flagged with the handle it is made through.
-    ///
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn getattr_through(&mut self, node: u64, handle: u64) -> Result<Attr, i32> {
         self.call::<_, GetattrResponse, _>(node, &getattr_request(Some(handle)), &[], |body, _| {
             body.attr
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn setattr(&mut self, node: u64, request: SetattrRequest) -> Result<Attr, i32> {
         self.call::<_, SetattrResponse, _>(node, &request, &[], |body, _| body.attr)
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn readlink(&mut self, node: u64) -> Result<Vec<u8>, i32> {
         self.call::<_, ReadlinkResponse, _>(node, &ReadlinkRequest {}, &[], |_, payload| {
             payload.to_vec()
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn statfs(&mut self, node: u64) -> Result<StatfsResponse, i32> {
         self.call::<_, StatfsResponse, _>(node, &StatfsRequest {}, &[], |body, _| *body)
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn open(&mut self, node: u64, flags: OFlags) -> Result<u64, i32> {
         self.open_replying(node, flags).map(|(handle, _)| handle)
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn open_replying(&mut self, node: u64, flags: OFlags) -> Result<(u64, u32), i32> {
         self.call::<_, OpenResponse, _>(node, &open_request(flags), &[], |body, _| {
             (body.handle.get(), body.flags.get())
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn create(
         &mut self,
         parent: u64,
@@ -684,26 +567,14 @@ impl WireClient {
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn read(&mut self, handle: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
         let (data, closing) = self.read_closing(handle, offset, size)?;
         match closing.status {
-            // Like a client, a read that failed after some pieces returns the
-            // bytes it received.
             status if status != 0 && data.is_empty() => Err(status),
             _ => Ok(data),
         }
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the reply is not a streamed reply.
     pub fn read_closing(
         &mut self,
         handle: u64,
@@ -716,8 +587,6 @@ impl WireClient {
         Ok((received.pieces.concat(), closing))
     }
 
-    /// Sends a read that asks for read-ahead and returns its request id; the
-    /// reply is read with [`Self::receive_message`].
     pub fn read_ahead(&mut self, handle: u64, offset: u64, size: u32) -> u64 {
         self.send(
             0,
@@ -726,32 +595,16 @@ impl WireClient {
         )
     }
 
-    /// Subscribes and takes a window, so that the server leases files to the
-    /// session.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the session cannot subscribe or renew its window, or the
-    /// snapshot is malformed.
     pub fn lease_files(&mut self) {
         self.subscribe().expect("the session subscribes");
         drop(self.share_snapshot());
         let _window = self.renew().expect("the window renews");
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn write(&mut self, handle: u64, offset: u64, data: &[u8]) -> Result<u32, i32> {
         self.write_marked(0, handle, offset, data, 0)
     }
 
-    /// The node id matters only here: the strip that a marked write asks for is
-    /// applied to the node that the request head names.
-    ///
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn write_marked(
         &mut self,
         node: u64,
@@ -771,19 +624,10 @@ impl WireClient {
         self.call::<_, WriteResponse, _>(node, &body, data, |body, _| body.written.get())
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn release(&mut self, handle: u64) -> Result<(), i32> {
         self.send_release(handle, None)
     }
 
-    /// A release that also ends the record locks of the open file description
-    /// `lock_owner`, as the close of the last descriptor of it does.
-    ///
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn release_unlocking(&mut self, handle: u64, lock_owner: u64) -> Result<(), i32> {
         self.send_release(handle, Some(lock_owner))
     }
@@ -802,9 +646,6 @@ impl WireClient {
         self.call::<_, ReleaseResponse, _>(0, &body, &[], |_, _| ())
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn flush(&mut self, handle: u64, lock_owner: u64) -> Result<(), i32> {
         let body = FlushRequest {
             handle: U64::new(handle),
@@ -813,9 +654,6 @@ impl WireClient {
         self.call::<_, FlushResponse, _>(0, &body, &[], |_, _| ())
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn fsync(&mut self, handle: u64, datasync: bool) -> Result<(), i32> {
         let body = FsyncRequest {
             handle: U64::new(handle),
@@ -825,9 +663,6 @@ impl WireClient {
         self.call::<_, FsyncResponse, _>(0, &body, &[], |_, _| ())
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn readdirplus(
         &mut self,
         node: u64,
@@ -839,14 +674,6 @@ impl WireClient {
             .map(|(entries, _)| entries)
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the reply is not a streamed reply or an entry in it is
-    /// malformed.
     pub fn readdirplus_page(
         &mut self,
         node: u64,
@@ -863,8 +690,6 @@ impl WireClient {
         let received = self.exchange(node, &body, &[])?;
         let closing = received.closing.expect("a streamed reply");
         if closing.status != 0 {
-            // A reply that ends in an errno: every entry it carried counted a
-            // lookup, and the receiver gives each back.
             for piece in &received.pieces {
                 let item = piece::entry::<DirEntryHeader>(piece, LIMITS.name_max)
                     .expect("one well-formed entry per piece");
@@ -889,13 +714,6 @@ impl WireClient {
         Ok((entries, closing.exhausted))
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
-    ///
-    /// # Panics
-    ///
-    /// Panics where a listing that is not exhausted makes no progress.
     pub fn list(&mut self, node: u64) -> Result<Vec<DirEntry>, i32> {
         let handle = self.open(node, OFlags::RDONLY)?;
         let mut entries = Vec::new();
@@ -918,9 +736,6 @@ impl WireClient {
         Ok(entries)
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn mkdir(&mut self, parent: u64, name: &str, mode: u32) -> Result<Entry, i32> {
         let body = MkdirRequest {
             mode: U32::new(mode),
@@ -933,11 +748,6 @@ impl WireClient {
         })
     }
 
-    /// The kind is in the file-type bits of the mode.
-    ///
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn mknod(&mut self, parent: u64, name: &str, mode: u32) -> Result<Entry, i32> {
         let body = MknodRequest {
             mode: U32::new(mode),
@@ -950,9 +760,6 @@ impl WireClient {
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn unlink(&mut self, parent: u64, name: &str) -> Result<(), i32> {
         let body = UnlinkRequest {
             name_len: wire_len(name.len()),
@@ -960,9 +767,6 @@ impl WireClient {
         self.call::<_, UnlinkResponse, _>(parent, &body, name.as_bytes(), |_, _| ())
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn rmdir(&mut self, parent: u64, name: &str) -> Result<(), i32> {
         let body = RmdirRequest {
             name_len: wire_len(name.len()),
@@ -970,9 +774,6 @@ impl WireClient {
         self.call::<_, RmdirResponse, _>(parent, &body, name.as_bytes(), |_, _| ())
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn rename(
         &mut self,
         parent: u64,
@@ -983,9 +784,6 @@ impl WireClient {
         self.rename_with(parent, old, new_parent, new, 0)
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn rename_with(
         &mut self,
         parent: u64,
@@ -1006,9 +804,6 @@ impl WireClient {
         self.call::<_, RenameResponse, _>(parent, &body, &payload, |_, _| ())
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn link(&mut self, parent: u64, target: u64, name: &str) -> Result<Entry, i32> {
         let body = LinkRequest {
             target_node_id: U64::new(target),
@@ -1020,9 +815,6 @@ impl WireClient {
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn symlink(&mut self, parent: u64, name: &str, target: &str) -> Result<Entry, i32> {
         let body = SymlinkRequest {
             name_len: wire_len(name.len()),
@@ -1035,9 +827,6 @@ impl WireClient {
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn getxattr(&mut self, node: u64, name: &str, size: u32) -> Result<(u32, Vec<u8>), i32> {
         let body = GetxattrRequest {
             size: U32::new(size),
@@ -1048,9 +837,6 @@ impl WireClient {
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn setxattr(&mut self, node: u64, name: &str, value: &[u8]) -> Result<(), i32> {
         let body = SetxattrRequest {
             flags: U32::ZERO,
@@ -1063,13 +849,6 @@ impl WireClient {
         self.call::<_, SetxattrResponse, _>(node, &body, &payload, |_, _| ())
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the stream of names is malformed.
     pub fn listxattr(&mut self, node: u64, size: u32) -> Result<(u32, Vec<String>), i32> {
         let body = ListxattrRequest {
             size: U32::new(size),
@@ -1086,9 +865,6 @@ impl WireClient {
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn removexattr(&mut self, node: u64, name: &str) -> Result<(), i32> {
         let body = RemovexattrRequest {
             name_len: wire_len(name.len()),
@@ -1096,9 +872,6 @@ impl WireClient {
         self.call::<_, RemovexattrResponse, _>(node, &body, name.as_bytes(), |_, _| ())
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn getlk(&mut self, handle: u64, lock: FileLock) -> Result<FileLock, i32> {
         let body = GetlkRequest {
             handle: U64::new(handle),
@@ -1107,18 +880,10 @@ impl WireClient {
         self.call::<_, GetlkResponse, _>(0, &body, &[], |body, _| body.lock)
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn setlk(&mut self, handle: u64, lock: FileLock, wait: bool) -> Result<(), i32> {
         self.send_setlk(handle, lock, wait, LockDomain::Record)
     }
 
-    /// A Setlk of a `flock(2)` lock, whose range is the whole file.
-    ///
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn flock(&mut self, handle: u64, lock: FileLock, wait: bool) -> Result<(), i32> {
         self.send_setlk(handle, lock, wait, LockDomain::Flock)
     }
@@ -1140,12 +905,6 @@ impl WireClient {
         self.call::<_, SetlkResponse, _>(0, &body, &[], |_, _| ())
     }
 
-    /// The confirm is read here, so what the caller reads next is the first snapshot
-    /// frame.
-    ///
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn subscribe(&mut self) -> Result<(), i32> {
         self.call::<_, SubscribeResponse, _>(
             0,
@@ -1157,9 +916,6 @@ impl WireClient {
         )
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn recalled(&mut self, node: u64, recall: u64) -> Result<(), i32> {
         self.call::<_, RecalledResponse, _>(
             node,
@@ -1171,25 +927,16 @@ impl WireClient {
         )
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn renew(&mut self) -> Result<(u64, u64), i32> {
         self.call::<_, RenewResponse, _>(0, &RenewRequest::default(), &[], |granted, _| {
             (granted.window_ns.get(), granted.period_ns.get())
         })
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn relinquish(&mut self) -> Result<(), i32> {
         self.call::<_, RelinquishResponse, _>(0, &RelinquishRequest::default(), &[], |_, _| ())
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
     pub fn unsubscribe(&mut self) -> Result<(), i32> {
         self.call::<_, UnsubscribeResponse, _>(
             0,
@@ -1201,11 +948,6 @@ impl WireClient {
         )
     }
 
-    /// # Panics
-    ///
-    /// Panics where the server sends no notification, or one that breaks the
-    /// reserved-class rules: a notification carries `request_id` 0, has the response
-    /// flag clear and parses as an ordinary frame.
     pub fn share_event(&mut self) -> ShareNotification {
         let received = self
             .receive_message()
@@ -1213,10 +955,6 @@ impl WireClient {
         decode_notification(&received)
     }
 
-    /// # Panics
-    ///
-    /// Panics where the server does not answer, or the reply that follows the
-    /// notifications is not a getattr reply.
     pub fn getattr_draining(&mut self, node: u64) -> usize {
         let request_id = self.take_request_id();
         let frame = self.encode(request_id, node, &getattr_request(None), &[]);
@@ -1240,10 +978,6 @@ impl WireClient {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics where what follows is not a snapshot: a begin marker, parts, an
-    /// end marker and a begin marker that counts what the parts carry.
     pub fn share_snapshot(&mut self) -> Vec<ShareLine> {
         let ShareNotification::SnapshotBegin { entries } = self.share_event() else {
             panic!("a snapshot starts with its begin marker");
@@ -1264,13 +998,6 @@ impl WireClient {
         lines
     }
 
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the server does not answer or the reply is malformed.
     pub fn call<M, R, T>(
         &mut self,
         node_id: u64,
@@ -1291,16 +1018,6 @@ impl WireClient {
         Ok(extract(response.body(), response.payload()))
     }
 
-    /// The closing piece is left to the caller.
-    ///
-    /// # Errors
-    ///
-    /// Returns the negated errno of an error reply.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the server does not answer, or the reply does not echo the
-    /// id of the request or is malformed.
     pub fn exchange<M: RequestBody>(
         &mut self,
         node_id: u64,
@@ -1349,10 +1066,6 @@ impl WireClient {
         self.encoded(0, &body, data)
     }
 
-    /// # Panics
-    ///
-    /// Panics where the server does not answer or the reply is not a write
-    /// reply.
     pub fn receive_written(&mut self) -> (u64, Result<u32, i32>) {
         let received = self.receive_message().expect("the server answers");
         let frame = received.parsed();
@@ -1378,33 +1091,18 @@ impl WireClient {
     }
 
     pub fn send_bytes(&mut self, bytes: &[u8]) {
-        // The server may close the connection while the bytes are written.
         drop(self.stream.write_all(bytes));
         drop(self.stream.flush());
     }
 
-    /// Pieces streamed after the frame are read and dropped.
     pub fn receive(&mut self) -> Option<Vec<u8>> {
         self.receive_message().map(|received| received.frame)
     }
 
-    /// Returns `None` where the connection ends before a whole message.
-    ///
-    /// # Panics
-    ///
-    /// Panics where a read gets neither a reply nor the end of the connection, so a
-    /// test asserting that the connection closes cannot pass on a server that sends
-    /// nothing, and where a message is malformed.
     pub fn receive_message(&mut self) -> Option<Received> {
         self.receive_message_observed(|_| {})
     }
 
-    /// [`Self::receive_message`] that hands each piece to `on_piece` before it
-    /// reads the next one.
-    ///
-    /// # Panics
-    ///
-    /// As [`Self::receive_message`].
     pub fn receive_message_observed(
         &mut self,
         mut on_piece: impl FnMut(&[u8]),
@@ -1466,9 +1164,6 @@ impl WireClient {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics where the server does not answer or the reply is malformed.
     pub fn receive_status<R: ResponseBody>(&mut self) -> (u64, i32) {
         let received = self.receive_message().expect("the server answers");
         let frame = received.parsed();
@@ -1487,7 +1182,6 @@ impl WireClient {
         payload: &[u8],
     ) -> Vec<u8> {
         let head = RequestHead::new(node_id, self.uid, self.gid, self.pid);
-        // A write's data follows its frame on the socket, outside it.
         let data = matches!(body.follows(), Follows::Data(_));
         let mut buffer = vec![0u8; FrameWriter::request_len::<M>(payload.len())];
         let mut writer = FrameWriter::request(&mut buffer, &UNBOUNDED, request_id, &head, body)
@@ -1509,12 +1203,6 @@ impl WireClient {
     }
 }
 
-/// The handle is read through, which shows the server that the guest kernel
-/// finished the open.
-///
-/// # Panics
-///
-/// Panics when the open, read or release fails.
 pub fn read_reply(guest: &mut WireClient, file: u64) -> u32 {
     let (handle, flags) = guest
         .open_replying(file, OFlags::RDONLY)
@@ -1524,12 +1212,6 @@ pub fn read_reply(guest: &mut WireClient, file: u64) -> u32 {
     flags
 }
 
-/// Opens `path` for writing without waiting for a lease to break. The open
-/// fails with `EWOULDBLOCK` while a lease is held, and starts the break.
-///
-/// # Errors
-///
-/// The error of the host open.
 pub fn host_writer(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
@@ -1537,11 +1219,6 @@ pub fn host_writer(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Takes the next recall and checks that it names `file`.
-///
-/// # Panics
-///
-/// Panics when the next share notification is not a recall of `file`.
 pub fn recall_of(guest: &mut WireClient, file: u64) -> u64 {
     let ShareNotification::Recall {
         node_id, recall, ..
@@ -1615,10 +1292,6 @@ pub enum ShareNotification {
     },
 }
 
-/// # Panics
-///
-/// Panics where the message is not a share notification of a subscribed
-/// session.
 #[must_use]
 pub fn decode_notification(received: &Received) -> ShareNotification {
     let frame = received.parsed();
@@ -1762,8 +1435,6 @@ pub fn open_request(flags: OFlags) -> OpenRequest {
     }
 }
 
-/// Every field outside `valid` is zero, for the caller to set the ones `valid`
-/// names.
 #[must_use]
 pub fn setattr_request(valid: u32) -> SetattrRequest {
     SetattrRequest {

@@ -1,17 +1,10 @@
-//! When the link thread dials voidportd: at once as it starts and once
-//! voidportd let go of the device, after a pause that follows a failed dial,
-//! and at once when the socket file of voidportd may have appeared during that
-//! pause.
-
 use std::time::Instant;
 
 use rustix::event::Timespec;
 use voidport_session::backoff::Pause;
 
-/// When the link thread dials voidportd next.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NextDial {
-    /// Once voidportd lets go of the device it runs.
     OnLoss,
     At(Instant),
 }
@@ -21,9 +14,6 @@ impl NextDial {
         Self::At(now + pause.duration())
     }
 
-    /// How long the link thread waits for a descriptor, or `None` until one
-    /// is ready. A dial too far ahead for a timeout waits for a descriptor
-    /// too.
     pub(crate) fn timeout(self, now: Instant) -> Option<Timespec> {
         match self {
             Self::At(at) => Timespec::try_from(at.saturating_duration_since(now)).ok(),
@@ -36,25 +26,18 @@ impl NextDial {
     }
 }
 
-/// How a dial that was due ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Dialed {
-    /// voidportd runs the device.
     Connected,
-    /// A pause follows, which the socket file appearing ends.
     Failed,
 }
 
-/// The next dial, and the watch of the socket file of voidportd that ends
-/// the pause before it. `W` is the watch.
 pub(crate) struct DialSchedule<W> {
     next: NextDial,
-    /// Set while a pause runs, where the directory can be watched.
     appearing: Option<W>,
 }
 
 impl<W> DialSchedule<W> {
-    /// Dials at `now`.
     pub(crate) fn new(now: Instant) -> Self {
         Self {
             next: NextDial::At(now),
@@ -66,14 +49,10 @@ impl<W> DialSchedule<W> {
         self.next
     }
 
-    /// The watch of the socket file, while a pause runs.
     pub(crate) fn appearing(&self) -> Option<&W> {
         self.appearing.as_ref()
     }
 
-    /// Takes what the watch read once it readied the wait of the link
-    /// thread. A socket file that may have appeared ends the pause, and a
-    /// watch that cannot be read is dropped, with its error returned.
     pub(crate) fn read_watch<E>(
         &mut self,
         appeared: Result<bool, E>,
@@ -92,8 +71,6 @@ impl<W> DialSchedule<W> {
         }
     }
 
-    /// Makes a dial that waited for voidportd to let go of the device due at
-    /// `now`, and tells whether one waited, so the pauses start over.
     pub(crate) fn dial_after_loss(&mut self, now: Instant) -> bool {
         let waited = matches!(self.next, NextDial::OnLoss);
         if waited {
@@ -102,9 +79,6 @@ impl<W> DialSchedule<W> {
         waited
     }
 
-    /// Dials with `dial` where the dial is due at `now`. The watch `watch`
-    /// makes comes first, so a socket file that appears after a refusal ends
-    /// the pause that follows it, which `pause` sets.
     pub(crate) fn dial_if_due(
         &mut self,
         now: Instant,
@@ -135,7 +109,6 @@ mod tests {
 
     use super::*;
 
-    /// A stand-in for the watch of the socket file.
     #[derive(Debug, Eq, PartialEq)]
     struct Watch;
 
@@ -145,7 +118,6 @@ mod tests {
         Dial,
     }
 
-    /// A schedule whose dial failed at `now`, with a pause until `until`.
     fn paused(now: Instant, until: Instant) -> DialSchedule<Watch> {
         let mut schedule = DialSchedule::new(now);
         let dialed = schedule.dial_if_due(now, || Some(Watch), || false, || NextDial::At(until));

@@ -80,20 +80,12 @@ impl Worker {
         }
     }
 
-    /// A command issued while the socket is down waits for the reconnection.
     pub fn send(&self, command: Command) {
         if let Some(commands) = &self.commands {
             let _worker_ended = commands.send(command);
         }
     }
 
-    /// A thread inside a connect is left behind instead of joined, because only
-    /// the listener or a signal ends a connect, and it returns without a trace
-    /// once the connect does.
-    ///
-    /// # Errors
-    ///
-    /// The panic of the worker thread, whose message the panic hook printed.
     pub fn stop(&mut self) -> std::thread::Result<()> {
         self.commands = None;
         let joinable = self.stop.trigger();
@@ -112,7 +104,6 @@ impl Drop for Worker {
     }
 }
 
-/// What [`Worker::stop`] has to end.
 #[derive(Debug)]
 enum Phase {
     Connected(Closer),
@@ -121,7 +112,6 @@ enum Phase {
     Stopped,
 }
 
-/// A connection made after [`Stop::trigger`] is never served.
 #[derive(Debug)]
 struct Stop {
     phase: Mutex<Phase>,
@@ -136,8 +126,6 @@ impl Stop {
         }
     }
 
-    /// Ends the call the worker waits on, and returns whether the worker thread
-    /// then returns by itself, which it does unless it is inside a connect.
     fn trigger(&self) -> bool {
         let previous = std::mem::replace(&mut *self.lock(), Phase::Stopped);
         self.stopped.notify_all();
@@ -151,7 +139,6 @@ impl Stop {
         }
     }
 
-    /// False once the worker is stopped, and then the phase stays stopped.
     fn enter(&self, next: Phase) -> bool {
         let mut phase = self.lock();
         if matches!(*phase, Phase::Stopped) {
@@ -165,7 +152,6 @@ impl Stop {
         matches!(*self.lock(), Phase::Stopped)
     }
 
-    /// False when the worker was stopped during the nap.
     fn nap(&self, wait: Duration) -> bool {
         let phase = self
             .stopped
@@ -215,8 +201,6 @@ fn run(mut state: Run) {
     }
 }
 
-/// A call ended by [`Worker::stop`] is not reported, so a stopped worker emits
-/// nothing more.
 fn serve(state: &mut Run) -> bool {
     while let Ok(command) = state.commands.recv() {
         let (event, failure) = answer(&mut state.session, command);
@@ -233,10 +217,6 @@ fn serve(state: &mut Run) -> bool {
     false
 }
 
-/// A reply that this client cannot read, or a request it cannot encode, is a
-/// fault of that one exchange: it is reported to the view and the connection
-/// stays. Dropping a healthy connection would loop on reconnecting to the
-/// server whose answers cannot be read.
 fn answer(session: &mut Session, command: Command) -> (Event, Option<String>) {
     let request = match &command {
         Command::Fetch(fetch) => fetch.request(),

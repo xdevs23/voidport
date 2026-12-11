@@ -11,8 +11,6 @@ use crate::message::{
 use crate::opcode::Opcode;
 use crate::table;
 
-/// A frame without a payload. Every such frame fits in place, so building one
-/// does not allocate.
 pub struct FixedFrame {
     bytes: [u8; LONGEST],
     len: usize,
@@ -54,10 +52,6 @@ fn reject_payload(body: &impl WirePayload) -> Result<(), FramingError> {
 }
 
 impl FixedFrame {
-    /// # Errors
-    ///
-    /// [`FramingError::IncompletePayload`] for a body that declares a payload,
-    /// and the errors of [`FrameWriter::request`].
     pub fn request<M: RequestBody>(
         request_id: u64,
         head: &RequestHead,
@@ -71,10 +65,6 @@ impl FixedFrame {
         })
     }
 
-    /// # Errors
-    ///
-    /// [`FramingError::IncompletePayload`] for a body that declares a payload,
-    /// and the errors of [`FrameWriter::response`].
     pub fn response<M: ResponseBody>(request_id: u64, body: &M) -> Result<Self, FramingError> {
         reject_payload(body)?;
         Self::written(|into| {
@@ -84,10 +74,6 @@ impl FixedFrame {
         })
     }
 
-    /// # Errors
-    ///
-    /// [`FramingError::IncompletePayload`] for a body that declares a payload,
-    /// and the errors of [`FrameWriter::notification`].
     pub fn notification<M: NotificationBody>(body: &M) -> Result<Self, FramingError> {
         reject_payload(body)?;
         Self::written(|into| {
@@ -97,9 +83,6 @@ impl FixedFrame {
         })
     }
 
-    /// # Errors
-    ///
-    /// The errors of [`FrameWriter::error_response`].
     pub fn error_response(
         request_id: u64,
         opcode: Opcode,

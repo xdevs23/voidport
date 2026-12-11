@@ -80,8 +80,6 @@ pub trait DataStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 
     fn split(self) -> (Self::Reader, Self::Writer);
 
-    /// # Errors
-    /// Returns an `io::Error` if extracting the underlying file descriptor fails.
     fn into_owned_fd(self) -> io::Result<OwnedFd>;
 }
 
@@ -186,8 +184,6 @@ impl<W: Socket, H: RequestHandler> StreamCtx<W, H> {
     }
 }
 
-/// # Errors
-/// Returns an `io::Error` if the transport fails with an I/O or framing error.
 pub async fn serve_stream<S: DataStream, H: RequestHandler>(
     mut stream: S,
     peer: Peer,
@@ -238,8 +234,6 @@ pub async fn serve_stream<S: DataStream, H: RequestHandler>(
     }
 }
 
-/// # Errors
-/// Returns an `io::Error` if the transport fails with an I/O or framing error.
 pub async fn serve_stream_after_hello<S: DataStream, H: RequestHandler>(
     stream: S,
     peer: Peer,

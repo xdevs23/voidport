@@ -82,8 +82,6 @@ fn tail(model: &Model) -> Vec<Effect> {
 
 fn tailed(model: &mut Model, read: LogRead) {
     let path = read.path.display().to_string();
-    // Another file is the history of another server, so the old lines are not
-    // kept under the new path.
     if model.logs.source.as_deref() != Some(path.as_str()) {
         model.logs.restart(path);
     }
@@ -129,8 +127,6 @@ fn fetch_all(model: &mut Model, fetches: Vec<Fetch>) -> Vec<Effect> {
     fetches.into_iter().map(Effect::Fetch).collect()
 }
 
-/// A failed re-read replaces the view with the failure instead of drawing
-/// old rows as current.
 fn fetched(model: &mut Model, fetch: &Fetch, result: Result<Reply, Failure>) {
     let result = match result {
         Ok(reply) => reply,
@@ -142,8 +138,6 @@ fn fetched(model: &mut Model, fetch: &Fetch, result: Result<Reply, Failure>) {
     match (fetch, result) {
         (
             Fetch::ServerInfo,
-            // The descriptor-cache counters are diagnostic fields that the overview does
-            // not render.
             Reply::ServerInfo {
                 version,
                 state_file,
@@ -206,8 +200,6 @@ fn fail(model: &mut Model, fetch: &Fetch, failure: &Failure) {
     }
 }
 
-/// An answer whose correlation no longer matches the pending mutation
-/// belongs to something the model has moved on from, and is dropped.
 fn answered(
     model: &mut Model,
     correlation: Correlation,
@@ -228,8 +220,6 @@ fn answered(
             }
             refresh_both(model, pending.origin)
         }
-        // A rejection changes nothing else: no view is invalidated, no selection
-        // moves, no form reopens.
         Err(failure) => {
             model.status = Status::failure(format!("{}: {failure}", pending.description));
             Vec::new()
@@ -237,9 +227,6 @@ fn answered(
     }
 }
 
-/// Every view is invalidated first, because the server may be a different
-/// one after a restart. Every view is then re-read, so no view stays invalid
-/// until its screen is entered.
 fn connected(model: &mut Model) -> Vec<Effect> {
     model.connection = Connection::Connected;
     model.status = Status::info("connected");

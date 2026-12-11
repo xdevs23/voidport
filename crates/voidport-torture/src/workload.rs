@@ -33,16 +33,10 @@ const STREAM_BLOCKS: u64 = 4;
 
 pub const LOCK_OWNERS_PER_WORKER: u64 = 64;
 
-/// Every add and removal persists the state file, so an unpaced listener
-/// worker would be a `fsync` storm and not listener churn.
 const LISTENER_CADENCE: Duration = Duration::from_millis(200);
 
-/// This is what a restart worker's operation costs in a soak when no restart
-/// is due, so it is also how long the teardown waits for that worker.
 const RESTART_SLICE: Duration = Duration::from_millis(250);
 
-/// A sample: the ownership policy is a property of the presentation of the
-/// server, not of the individual node.
 const OWNER_SAMPLE: u64 = 16;
 
 pub mod names {
@@ -81,13 +75,6 @@ impl Seed {
         self.tree_dirs * (self.tree_files + 1) + self.crowded + self.contended + 16
     }
 
-    /// Everything is created through the filesystem under test, because a working
-    /// set written behind the back of the mount would never be admitted by the
-    /// server.
-    ///
-    /// # Errors
-    ///
-    /// Returns why a directory or a file of the working set cannot be created.
     pub fn build(&self, root: &Path) -> io::Result<()> {
         for directory in [names::TREE, names::CROWDED, names::SHARED, names::WORK] {
             fs::create_dir_all(root.join(directory))?;
@@ -187,22 +174,13 @@ pub struct Storm {
     unlocking: Vec<(u64, u64)>,
 }
 
-/// When the restart worker restarts the server, and where its hard stop falls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cadence {
-    /// A soak restarts once per interval, and its kill walks across the
-    /// persist of the server, one offset per hard stop.
     Every(Duration),
-    /// A run measured in operations restarts at every operation of the
-    /// restart worker, which the run paces, and kills as soon as its mutation
-    /// is on the wire.
     EachOperation,
 }
 
 impl Cadence {
-    /// A soak waits a slice first, so the operation is short whenever no
-    /// restart is due and the teardown collects the worker as promptly as any
-    /// other.
     fn restart_due(self, due: &mut Option<Instant>) -> bool {
         match self {
             Self::EachOperation => true,
@@ -237,12 +215,9 @@ pub struct Site<'a> {
     pub findings: &'a Findings,
     pub connections: &'a Arc<Connections>,
     pub outage: &'a Outage,
-    /// Judges a state of the server that never arrives.
     pub(crate) reference: &'a Reference,
     pub started: Instant,
     pub cadence: Cadence,
-    /// Set once the load ends. A wait that is still under way then gives up,
-    /// so the worker returns.
     pub stop: &'a AtomicBool,
 }
 
@@ -255,10 +230,6 @@ impl Site<'_> {
         self.mounts[mount_index(self.index + 1, self.mounts.len())].root()
     }
 
-    /// Taken from the mount and never from the fleet by worker index: when the
-    /// two lengths do not divide, a worker that indexed the URLs itself would add
-    /// rules to one namespace while looking for their effect through a mount of
-    /// another.
     fn url(&self) -> &MountUrl {
         self.mounts[mount_index(self.index, self.mounts.len())].url()
     }
@@ -273,8 +244,6 @@ impl Site<'_> {
         Ok(path)
     }
 
-    /// A mount is a namespace subpath, so the name a rule is keyed by is the name
-    /// of the guest with the subpath in front.
     fn namespace_path(&self, relative: &str) -> String {
         let subpath = String::from_utf8_lossy(&self.url().subpath).into_owned();
         format!("{}/{relative}", subpath.trim_end_matches('/'))
@@ -296,8 +265,6 @@ impl Site<'_> {
         });
     }
 
-    /// A cycle whose two halves saw two different server lifetimes proves nothing
-    /// about either, so it is abandoned instead of judged.
     fn server_generation(&self) -> u64 {
         self.outage.generation()
     }
@@ -310,17 +277,6 @@ impl Site<'_> {
         self.stop.load(Ordering::SeqCst)
     }
 
-    /// Looks at `condition` again after every yield until it holds, because no
-    /// descriptor reports the state it waits for. While another worker
-    /// restarts the server, a lookup can fail with an errno that shows nothing
-    /// about the state, so the wait goes on through it.
-    ///
-    /// Fails once the run stops or a server lifetime other than `generation`
-    /// serves: the state arriving after either says nothing about this cycle.
-    /// Files `never_arrived` as a violation of `class` and fails once the
-    /// reference has done as much work again as during the whole run, judged
-    /// as [`Ending`] judges an operation, with the same server serving
-    /// throughout.
     fn wait_within(
         &self,
         class: Class,
@@ -344,8 +300,6 @@ impl Site<'_> {
         Ok(())
     }
 
-    /// Whether a mount can still heal: only the restart arm stops the server
-    /// on purpose, and it does not while it waits for the mounts.
     fn healing(&self, server: &Supervisor) -> Healing {
         if self.stopping() {
             return Healing::Abandoned;
@@ -363,11 +317,6 @@ impl Site<'_> {
         }
     }
 
-    /// A connection or transport failure is an ordinary operation failure,
-    /// since the server may be going away underneath. A structured refusal is
-    /// not: answering "no" to a mutation this class may make is the server-side
-    /// error class the run forbids. `tolerated` lists the codes this call may
-    /// be refused with anyway.
     fn control_call(
         &self,
         class: Class,
@@ -377,9 +326,6 @@ impl Site<'_> {
         let socket = self
             .control
             .ok_or_else(|| io::Error::other("this run has no control socket"))?;
-        // The server sends the reply to a mutation only once the mutation is on
-        // the disk, so the lock stays held until then and the restart arm never
-        // takes its picture while a mutation is still on its way to the disk.
         let _mutating = self.server.map(Supervisor::mutating);
         let mut control = self.connections.connect_control(socket)?;
         let answer = control.client.call(request).map_err(io::Error::other)?;
@@ -408,12 +354,6 @@ impl Site<'_> {
     }
 }
 
-/// Returns the result of the filesystem call. The caller records it, and almost
-/// none of the errors are violations.
-///
-/// # Errors
-///
-/// Returns the error of the filesystem call that the class makes.
 pub fn step(class: Class, site: &Site<'_>, state: &mut State) -> io::Result<()> {
     match class {
         Class::Walk => walk(site, state),
@@ -440,8 +380,6 @@ fn walk(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     let directory = stack.pop().unwrap_or(root);
     for entry in fs::read_dir(&directory)? {
         let entry = entry?;
-        // A name another class is churning may already be gone, which is the
-        // filesystem being right.
         if let Ok(metadata) = entry.metadata()
             && metadata.is_dir()
         {
@@ -468,10 +406,6 @@ fn churn(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     fs::remove_file(&path)
 }
 
-/// The worker keeps [`LOCK_OWNERS_PER_WORKER`] blocking requests stacked on
-/// the shared file: whenever a lock is granted it is released and the owner
-/// re-queues. One operation is one acquisition, and replies to the releases
-/// are consumed on the way past.
 fn locks(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     let State::Storm(storm) = state else {
         unreachable!("a lock worker carries a storm");
@@ -502,9 +436,6 @@ fn locks(site: &Site<'_>, state: &mut State) -> io::Result<()> {
 
     let outcome = one_acquisition(storm);
     if outcome.is_err() {
-        // A worker whose connection ended starts a fresh session. Dropping the
-        // session releases every lock it held, so a failure does not wedge
-        // every other worker.
         storm.session = None;
     }
     outcome
@@ -553,13 +484,6 @@ fn append(site: &Site<'_>) -> io::Result<()> {
     file.write_all(&[b'a'; APPEND_RECORD])
 }
 
-/// A rule change is a live reconfiguration, so a name that was writable when
-/// the cycle started may be denied when the write arrives: `EPERM` is a policy
-/// decision arriving. `ENODATA` is the same fact on the read side, since a
-/// denied read is hidden. `EOPNOTSUPP` is the host filesystem not storing the
-/// namespace at all (tmpfs before 6.6 for `user.*`), and `EPERM` also covers
-/// the refusal of the kernel of `user.*` on a FIFO or a socket. The transport
-/// errnos are absent: those still fail the run.
 const XATTR_POLICY_ERRNOS: [rustix::io::Errno; 3] = [
     rustix::io::Errno::PERM,
     rustix::io::Errno::NODATA,
@@ -574,11 +498,6 @@ fn tolerating(outcome: Result<(), rustix::io::Errno>) -> io::Result<()> {
     }
 }
 
-/// The class uses rule-governed names: `user.*`, which the defaults allow
-/// writing, and one reserved-namespace name, which they deny, so changing
-/// rules mid-run flips real outcomes. Each step tolerates the policy errnos
-/// and carries on. Nothing opens the FIFO, because a reader with no writer
-/// blocks forever.
 fn xattr(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     let scratch = site.scratch(Class::Xattr)?;
     let counter = state.next();
@@ -589,7 +508,6 @@ fn xattr(site: &Site<'_>, state: &mut State) -> io::Result<()> {
 
     for name in [
         format!("user.torture-{}", counter % 8),
-        // A name outside `user.*` is allowed only where a rule allows it.
         format!("security.torture-{}", counter % 4),
     ] {
         tolerating(rustix::fs::setxattr(
@@ -607,8 +525,6 @@ fn xattr(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     special_files(&scratch, counter).map(|_| ())
 }
 
-/// Returns what it stat'd, so a caller whose subject is the ownership of what
-/// it made can look at it.
 fn special_files(scratch: &Path, counter: u64) -> io::Result<Vec<(PathBuf, fs::Metadata)>> {
     let mut made = Vec::with_capacity(2);
     for (kind, label) in [
@@ -623,8 +539,6 @@ fn special_files(scratch: &Path, counter: u64) -> io::Result<Vec<(PathBuf, fs::M
             rustix::fs::Mode::from_bits_truncate(0o644),
             0,
         ) {
-            // Another cycle left the name behind, or the mount is going down under the
-            // remount class. The removal below cleans up either way.
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(errno) => return Err(io::Error::from_raw_os_error(errno.raw_os_error())),
         }
@@ -642,16 +556,11 @@ fn special_files(scratch: &Path, counter: u64) -> io::Result<Vec<(PathBuf, fs::M
     Ok(made)
 }
 
-/// The link target is a relative name that is not there: a symbolic link is a
-/// string the server stores, and resolving it is the business of the guest
-/// kernel.
 fn symbolic_link(scratch: &Path, counter: u64) -> io::Result<(PathBuf, fs::Metadata)> {
     let path = scratch.join(format!("link-{counter}"));
     let target = format!("target-{counter}");
     match std::os::unix::fs::symlink(&target, &path) {
         Ok(()) => {}
-        // A previous cycle of this worker left the name, which the removal below
-        // cleans up.
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
@@ -675,10 +584,6 @@ fn symbolic_link(scratch: &Path, counter: u64) -> io::Result<(PathBuf, fs::Metad
     Ok((path, metadata))
 }
 
-/// On a sample of the cycles it checks the ownership contract: what the
-/// server presents for a node just made must be what it presents for the
-/// working set made earlier by the same session. That holds whatever
-/// ownership policy the namespace has, unlike a fixed uid.
 fn special(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     let scratch = site.scratch(Class::Special)?;
     let counter = state.next();
@@ -706,9 +611,6 @@ fn special(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     Ok(())
 }
 
-/// The file is renamed and then removed with the descriptor still open, and
-/// written and read through afterwards: the handle must still work after the
-/// name it was opened by is gone.
 fn rename(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     let scratch = site.scratch(Class::Rename)?;
     let counter = state.next();
@@ -785,16 +687,10 @@ fn contend(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     Ok(())
 }
 
-/// The read is made with nothing flushed and nothing synced: the write
-/// returned, so the bytes are the server's. The other mount opens the file
-/// while this handle still writes it, so the server lets it cache nothing and
-/// the read crosses the wire.
 fn streamed_write(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     let counter = state.next();
     let scratch = site.scratch(Class::Stream)?;
 
-    // Bytes whose value depends on position and round, so a wrong offset or a
-    // stale byte fails the comparison.
     let round = u8::try_from(counter % 251).map_err(io::Error::other)?;
     let block: Vec<u8> = (1..=251)
         .cycle()
@@ -826,8 +722,6 @@ fn streamed_write(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     Ok(())
 }
 
-/// Everything is keyed by the index of this worker, so several workers change
-/// one namespace without contending for a rule.
 fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     let _cycle = state.next();
     let generation = site.server_generation();
@@ -835,8 +729,6 @@ fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     let directory = site.namespace_path(&site.scratch_name(Class::Rules));
     let hidden_path = format!("{directory}/hidden");
 
-    // A cycle whose server died halfway left rules behind that would stop the
-    // next cycle, so a cycle starts by removing its own.
     for path in [&hidden_path, &directory] {
         drop(site.control_call(
             Class::Rules,
@@ -866,9 +758,6 @@ fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     };
 
     drop(site.control_call(Class::Rules, &hide, &[ErrorCode::AlreadyExists])?);
-    // `ENOENT` and nothing else: a lookup that fails `EIO` because the transport
-    // broke does not show anything about the rule. Any other errno makes the
-    // wait continue.
     let vanished = || matches!(fs::symlink_metadata(&file), Err(error) if error.kind() == io::ErrorKind::NotFound);
     let hidden = site.wait_within(
         Class::Rules,
@@ -876,8 +765,6 @@ fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
         format!("{} still resolved after adding hidden rule", file.display()),
         vanished,
     );
-    // The removal runs whatever the wait found, because a rule left behind
-    // would hide the name from every later cycle.
     drop(site.control_call(Class::Rules, &reveal, &[ErrorCode::NotFound])?);
     hidden?;
     site.wait_within(
@@ -897,9 +784,6 @@ fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     attribute_rule(site, generation, &namespace, &scratch)
 }
 
-/// The control plane has no modify operation, so a change is a removal and an
-/// addition. The directory belongs to this worker, so nothing else writes under
-/// it while it is read-only.
 fn re_mode(site: &Site<'_>, namespace: &NamespaceName, path: &str) -> io::Result<()> {
     for mode in [ShareMode::Ro, ShareMode::Rw] {
         drop(site.control_call(
@@ -924,9 +808,6 @@ fn re_mode(site: &Site<'_>, namespace: &NamespaceName, path: &str) -> io::Result
     Ok(())
 }
 
-/// A denied read is hidden: the get fails with `ENODATA`, as for an
-/// attribute that was never set. A denied attribute whose value can still be
-/// read is a leak.
 fn attribute_rule(
     site: &Site<'_>,
     generation: u64,
@@ -955,8 +836,6 @@ fn attribute_rule(
     )
     .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
 
-    // `ENODATA` and nothing else, as for the share rule: `EIO` from a mount is not
-    // an answer about the rule, so it makes the wait continue.
     let denied_read = || {
         let mut buffer = [0u8; 64];
         matches!(
@@ -986,11 +865,6 @@ fn attribute_rule(
     tolerating(rustix::fs::removexattr(target.as_str(), &attribute))
 }
 
-/// The port is picked by binding one and letting go, so two workers never ask
-/// for the same one: the server rejects a duplicate source form, and
-/// `127.0.0.1:0` is one source form however many callers write it. Losing the
-/// race to another process between the pick and the bind of the server is
-/// tolerated. The port is reserved for the whole cycle.
 fn listeners(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     let State::Listeners(held) = state else {
         unreachable!("a listener worker carries the endpoints it added");
@@ -1078,10 +952,6 @@ fn one_listener(site: &Site<'_>, generation: u64, endpoint: &str) -> io::Result<
             format!("a session accepted at {endpoint} stopped serving when the listener was removed: {error:#}"),
         );
     }
-    // Asked of the live listener list of the control plane and not of the
-    // address: a refused dial proves nothing a closed socket does not give, and a
-    // dial that succeeds need not be this listener, since the freed port returns
-    // to the ephemeral range.
     site.wait_within(
         Class::Listeners,
         generation,
@@ -1090,8 +960,6 @@ fn one_listener(site: &Site<'_>, generation: u64, endpoint: &str) -> io::Result<
     )
 }
 
-/// An unreachable server is not "still listed": it is the business of the
-/// restart arm, which the generation check beside every assertion covers.
 fn still_listed(site: &Site<'_>, endpoint: &str) -> bool {
     matches!(
         site.control_call(Class::Listeners, &Request::ServerInfo {}, &[]),
@@ -1115,9 +983,6 @@ fn endpoint_url(site: &Site<'_>, endpoint: &str) -> io::Result<MountUrl> {
     })
 }
 
-/// A port freed by a cycle is back in the ephemeral range at once, so without
-/// this two workers can be handed the same one. A port is in the set for the
-/// length of a cycle.
 static IN_USE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u16>>> =
     std::sync::LazyLock::new(std::sync::Mutex::default);
 
@@ -1143,10 +1008,6 @@ impl Drop for ReservedPort {
 
 const PORT_ATTEMPTS: usize = 16;
 
-/// Found by binding it and letting go, the same small race as every
-/// ephemeral-port fixture in the workspace. A port another worker holds is
-/// not taken: the rejected bindings are kept open until a free one comes
-/// back, which makes the kernel offer a different one.
 fn spare_port() -> io::Result<ReservedPort> {
     let mut rejected = Vec::new();
     for _ in 0..PORT_ATTEMPTS {
@@ -1167,8 +1028,6 @@ fn spare_port() -> io::Result<ReservedPort> {
     ))
 }
 
-/// The two stops alternate: `SIGTERM`, where the server finishes what it was
-/// doing, and `SIGKILL`, where it does not.
 fn restart(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     let State::Restarts { due, performed } = state else {
         unreachable!("a restart worker carries its own clock");
@@ -1199,8 +1058,6 @@ fn restart(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     outcome
 }
 
-/// An ordered shutdown must leave the state file exactly as it found it, and
-/// a crash must leave a whole document whatever it interrupted.
 fn one_restart(site: &Site<'_>, server: &Supervisor, stop: Stop, attempt: u64) -> io::Result<()> {
     match stop {
         Stop::Graceful => graceful_stop(site, server)?,
@@ -1211,9 +1068,6 @@ fn one_restart(site: &Site<'_>, server: &Supervisor, stop: Stop, attempt: u64) -
     Ok(())
 }
 
-/// The picture is taken under the quiet lock, so the last persisted mutation
-/// is well-defined: an ordered shutdown publishes nothing new, so the file
-/// after the stop is the file before it, byte for byte.
 fn graceful_stop(site: &Site<'_>, server: &Supervisor) -> io::Result<()> {
     let (before, stopped) = {
         let _quiet = server.quiesce();
@@ -1246,30 +1100,14 @@ fn graceful_stop(site: &Site<'_>, server: &Supervisor) -> io::Result<()> {
     Ok(())
 }
 
-/// Nothing else in the run uses it and nothing is ever created there: a rule
-/// on a name that does not exist changes what the server persists and nothing
-/// any other worker can see.
 const CRASH_PROBE: &str = "torture-crash-probe";
 
 const KILL_OFFSETS: u64 = 8;
 
-/// The window the kill has to fall inside is one write and one rename behind
-/// a durable flush, hundreds of microseconds wide. A single delay would
-/// always fall short of the rename or always past it, so the delay walks
-/// across the window.
 fn kill_offset(attempt: u64) -> Duration {
     Duration::from_micros(200 * ((attempt / 2) % KILL_OFFSETS))
 }
 
-/// A kill with nothing in flight proves nothing a crash could violate, so the
-/// arm issues a mutation of its own, one rule on a name nothing else uses,
-/// and signals between the request and the reply, the interval of the
-/// write-and-rename persist of the server.
-///
-/// The quiet lock is still held, so no other persist can happen in the window
-/// and the file afterwards is either the document from before the mutation or
-/// the whole document it published. A truncation or a half-written table is
-/// neither.
 fn hard_stop(site: &Site<'_>, server: &Supervisor, attempt: u64) -> io::Result<()> {
     let socket = site.control.ok_or_else(|| {
         io::Error::other("the restart class kills the server inside a mutation of its own")
@@ -1278,9 +1116,6 @@ fn hard_stop(site: &Site<'_>, server: &Supervisor, attempt: u64) -> io::Result<(
     let probe = site.namespace_path(CRASH_PROBE);
     let _quiet = server.quiesce();
 
-    // The rule of the previous cycle comes out first, so this addition is a
-    // change that the server must persist and not a duplicate it can reject
-    // without writing.
     drop(one_call(
         site,
         socket,
@@ -1297,8 +1132,6 @@ fn hard_stop(site: &Site<'_>, server: &Supervisor, attempt: u64) -> io::Result<(
         namespace,
         rule: Rule::new(&probe, ShareMode::Hidden),
     };
-    // A mutation that fails before its request is on the wire drops the
-    // sender, which ends the wait for it.
     let (sender, receiver) = sync_channel(0);
     let report_sent = move || sender.send(()).map_err(io::Error::other);
     let (stopped, inside) = std::thread::scope(|scope| {
@@ -1311,8 +1144,6 @@ fn hard_stop(site: &Site<'_>, server: &Supervisor, attempt: u64) -> io::Result<(
         let answered = mutation
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("the mutation could not be carried out")));
-        // The request was on the wire and no reply came, so the signal fell between
-        // them, the only placement that proves anything about a persist.
         (stopped, on_the_wire && answered.is_err())
     });
     match stopped.map_err(io::Error::other)? {
@@ -1331,15 +1162,10 @@ fn hard_stop(site: &Site<'_>, server: &Supervisor, attempt: u64) -> io::Result<(
     Ok(())
 }
 
-/// The restart arm holds the quiet lock exclusively while it works, so its
-/// calls cannot go through [`Site::control_call`], which would wait for a lock
-/// the caller holds.
 fn one_call(site: &Site<'_>, socket: &Path, request: &Request) -> io::Result<()> {
     one_call_from(site, socket, request, || Ok(()))
 }
 
-/// `on_the_wire` runs once the request is on the wire and before its reply is
-/// read, the interval the restart arm signals in.
 fn one_call_from(
     site: &Site<'_>,
     socket: &Path,
@@ -1360,9 +1186,6 @@ fn one_call_from(
     Ok(())
 }
 
-/// A persist is a write to a temporary and a rename over the name, so a
-/// signal leaves either the document from before the mutation or the whole
-/// document it published, which is what [`parses_as_state`] checks.
 fn crash_consistent(
     before: &[u8],
     after: &[u8],
@@ -1400,8 +1223,6 @@ fn holds_rule(bytes: &[u8], namespace: &str, path: &str) -> bool {
         })
 }
 
-/// Parsed here, independently of the server, because "the server started
-/// again" and "the file survived" are two facts.
 fn parses_as_state(bytes: &[u8], namespace: &str) -> Result<(), String> {
     let text = std::str::from_utf8(bytes).map_err(|error| format!("not valid text: {error}"))?;
     let document: toml::Table = text
@@ -1422,13 +1243,6 @@ fn parses_as_state(bytes: &[u8], namespace: &str) -> Result<(), String> {
     }
 }
 
-/// A path-based operation is what the `ESTALE` retry of the kernel heals, so
-/// a fresh listing and a fresh stat from each mount root show a healed mount.
-/// Descriptors held across the gap are supposed to surface their stale errno.
-///
-/// Only the restart arm stops the server on purpose, so a server found gone
-/// here exited on its own, which is filed against the server and not against
-/// the mounts that waited for it.
 fn heal(site: &Site<'_>, server: &Supervisor) {
     heal_with(site, || site.healing(server), probe_mount);
 }
@@ -1450,26 +1264,13 @@ fn file_server_exited(site: &Site<'_>) {
     });
 }
 
-/// Whether a mount that does not serve yet can still heal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Healing {
     Possible,
-    /// The run is ending and judges nothing more.
     Abandoned,
-    /// The server the mounts wait for has exited, so nothing they could heal
-    /// against serves.
     ServerGone,
 }
 
-/// All of them together, because mounts waited out one after another would
-/// multiply the healing term of a restart by the mount count. A mount that
-/// still fails once the reference has done as much work again as during the
-/// whole run, judged as [`Ending`] judges an operation, while its server runs,
-/// is filed. One whose heal the end of the run or the exit of the server cut
-/// short is not judged, since such a heal says nothing about the mount.
-///
-/// Each mount is probed again after every yield until it serves, because no
-/// descriptor reports a mount healing.
 fn heal_all_with<F>(
     roots: &[&Path],
     findings: &Findings,
@@ -1620,9 +1421,6 @@ mod tests {
         );
     }
 
-    /// Every first probe waits at the barrier for the first probes of all the
-    /// other mounts, so mounts healed one after another would never get past
-    /// the first.
     #[test]
     fn every_mount_heals_at_once_and_not_one_after_another() {
         let findings = Findings::default();
@@ -1670,10 +1468,6 @@ mod tests {
         assert_eq!(findings.drain(), Vec::new());
     }
 
-    /// Every failed probe is one operation of the reference, so a mount that
-    /// never serves fails past the span of [`Ending`]. A heal that the end of
-    /// the run or the exit of the server cut short says nothing about the
-    /// mount, so it is not filed.
     #[test]
     fn only_a_mount_still_failing_past_the_stall_span_while_its_server_runs_is_filed() {
         let findings = Findings::default();
@@ -1711,10 +1505,6 @@ mod tests {
         );
     }
 
-    /// The server exits while its mount still fails to heal. The mount gives
-    /// up its heal, and the exit is filed once, against the server and not
-    /// against the mount. The reference stays idle, so no heal is judged
-    /// stalled.
     #[test]
     fn a_server_that_exits_while_its_mounts_heal_is_filed_as_exited() {
         let urls = ["voidport://127.0.0.1:9000/@one".to_owned()];
@@ -1773,9 +1563,6 @@ mod tests {
         );
     }
 
-    /// The two orderings agree only when the mount count and the URL count
-    /// divide, and a worker that took the URL by its own index would key rules by
-    /// a namespace its mount is not a view of.
     #[test]
     fn a_worker_takes_its_url_from_the_mount_it_works_through() {
         let urls = [

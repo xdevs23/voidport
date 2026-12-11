@@ -155,8 +155,6 @@ fn take_idle(pool: &mut TestPool) -> (Place, &'static str) {
     }
 }
 
-/// What `taking` does without an idle connection. A dial it starts ends at
-/// once, as one that the caller runs before it reports what became of it.
 fn next(pool: &mut TestPool, taking: &mut Taking, now: Instant) -> Next {
     let next = match pool.take(taking, now) {
         Ok(Take::Next(next)) => next,
@@ -364,8 +362,6 @@ fn a_dial_the_kernel_refused_takes_a_connection_given_back_during_its_pause() {
     );
 }
 
-/// A busy connection can carry a request that waits for the refused one, so
-/// the refused request dials again whether or not the pool has connections.
 #[test]
 fn a_dial_the_kernel_refused_dials_again_after_each_pause_whatever_the_pool_has() {
     type Case = (TestPool, usize, fn(Instant) -> Next);
@@ -405,10 +401,6 @@ fn a_dial_the_kernel_refused_dials_again_after_each_pause_whatever_the_pool_has(
     }
 }
 
-/// A connection held by a stream that reads ahead comes back only once that
-/// stream ends, so the request of a refused dial waits for the pool, which
-/// ends those streams, while the pool has a connection. Once the pool has
-/// none, nothing can come back, and the request waits out the pause alone.
 #[test]
 fn a_dial_the_kernel_refused_waits_for_the_pool_only_while_the_pool_has_a_connection() {
     let (mut pool, _, _) = opened(8);

@@ -129,8 +129,6 @@ impl fmt::Debug for Signer {
 }
 
 impl Signer {
-    /// # Errors
-    /// Returns [`KeyError`] if reading, parsing, generating, or validating token bounds fails.
     pub fn load(setting: Option<&Path>) -> Result<Self, KeyError> {
         match setting {
             Some(path) => Self::from_file(path),
@@ -138,8 +136,6 @@ impl Signer {
         }
     }
 
-    /// # Errors
-    /// Returns [`KeyError`] if the file is unreadable, not an Ed25519 private key, or fails signing.
     pub fn from_file(path: &Path) -> Result<Self, KeyError> {
         let pem = std::fs::read(path).map_err(|source| KeyError::Read {
             path: path.to_path_buf(),
@@ -158,8 +154,6 @@ impl Signer {
         Self::with_instance(encoding, key, instance)
     }
 
-    /// # Errors
-    /// Returns [`KeyError`] if the OS random source or key encoding fails.
     pub fn generated() -> Result<Self, KeyError> {
         let seed = WorkerSeed {
             key: SigningKey::from_bytes(&random_bytes::<32>()?),
@@ -168,8 +162,6 @@ impl Signer {
         Self::from_seed_and_instance(&seed, instance)
     }
 
-    /// # Errors
-    /// Returns [`KeyError`] if encoding, signing, or protocol token-length validation fails.
     pub fn from_seed_and_instance(seed: &[u8; 32], instance: Uuid) -> Result<Self, KeyError> {
         let key = SigningKey::from_bytes(seed);
         let der = key
@@ -224,8 +216,6 @@ impl Signer {
         self.longest
     }
 
-    /// # Errors
-    /// Returns [`Errno::IO`] if token signing fails.
     pub fn mint(&self, session: u64) -> Result<String, Errno> {
         self.encode_session(session).map_err(|error| {
             tracing::error!(%error, "a session token could not be signed");
@@ -241,9 +231,6 @@ impl Signer {
         jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &claims, &self.encoding)
     }
 
-    /// # Errors
-    /// Returns [`Refused::Unverified`] (`EACCES`) on signature/format failure, or
-    /// [`Refused::Ended`] (`ENOENT`) when signed by the same key under a different `iss`.
     pub fn verify(&self, token: &[u8]) -> Result<u64, Refused> {
         let data = jsonwebtoken::decode::<Claims>(token, &self.decoding, &self.validation)
             .map_err(|_| Refused::Unverified)?;

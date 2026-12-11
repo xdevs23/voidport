@@ -37,8 +37,6 @@ fn main() -> ExitCode {
     }
 }
 
-/// The server is started first, before the plan is handed to the engine, so
-/// before anything is mounted.
 fn torture(arguments: &cli::Run) -> anyhow::Result<bool> {
     let control_socket = arguments.control_socket();
     let server = match (&arguments.server_binary, &arguments.server_state) {
@@ -52,7 +50,6 @@ fn torture(arguments: &cli::Run) -> anyhow::Result<bool> {
                     .first()
                     .ok_or_else(|| anyhow::anyhow!("a run needs a URL"))?,
             )?;
-            // The directory is the operator's, so the run removes nothing.
             let directory = TempDir::owned_elsewhere(state.parent().unwrap_or(state));
             Some(Arc::new(Supervisor::start(
                 binary,

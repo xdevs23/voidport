@@ -2,20 +2,12 @@ use core::mem::size_of;
 
 use crate::error::FramingError;
 
-/// A length as a length field of the wire carries it: a `u32`, or its
-/// little-endian form.
-///
-/// # Errors
-///
-/// Returns [`FramingError::LengthOverflow`] for a length past `u32::MAX`.
 pub fn wire_len<T: From<u32>>(len: usize) -> Result<T, FramingError> {
     u32::try_from(len)
         .map(T::from)
         .map_err(|_| FramingError::LengthOverflow)
 }
 
-/// The size of `T` as a length field of the wire carries it. A type past
-/// `u32::MAX` bytes stops the build.
 pub(crate) const fn wire_size_of<T>() -> u32 {
     let size = size_of::<T>();
     let bytes = size.to_le_bytes();

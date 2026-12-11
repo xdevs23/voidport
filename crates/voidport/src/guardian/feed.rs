@@ -1,13 +1,3 @@
-//! The messages the guardian is owed wait here, one entry per node, until the
-//! writer sends them. A node forgotten before the guardian was sent that it is
-//! cached costs the guardian neither message, so the entries grow with the
-//! nodes whose messages are unsent, never with the messages.
-//!
-//! The room of the entries comes from the memory of the mount. A node to be
-//! told cached reserves its place before it takes the lock ([`Feed::place`]),
-//! and that place stays reserved for the forget of the node once the guardian
-//! has it, so a forget never allocates.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -16,12 +6,10 @@ use voidport_memory::{Attempt, Memory, Places, Promise, Refused, Reserved, Room 
 
 use super::{Event, Wire};
 
-/// What the guardian has not been sent of one node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unsent {
     Cached,
     Forgot,
-    /// Forgotten once the guardian had it, and cached again since.
     ForgotThenCached,
 }
 
@@ -40,28 +28,22 @@ impl Unsent {
     }
 }
 
-/// `unsent` keeps spare room for every place `spare` accounts, and for the
-/// forget of every node in `kept`, whenever the lock is free.
 #[derive(Debug)]
 struct Pending {
     unsent: HashMap<u64, Unsent>,
     spare: Spare,
-    /// The nodes the guardian has and the feed holds no entry of.
     kept: usize,
-    /// The round the next drain ends.
     round: u64,
     end: bool,
     closed: bool,
 }
 
 impl Pending {
-    /// Frees the room beyond the accounted places and the kept forgets.
     fn credit(&mut self) {
         let spare = self.unsent.spare().saturating_sub(self.kept);
         self.spare.credit(spare);
     }
 
-    /// Room for one more node, kept apart from the forgets.
     fn promise(&mut self, attempt: &Attempt<'_>) -> Result<Promise, Refused> {
         let Self {
             unsent,
@@ -75,10 +57,6 @@ impl Pending {
         })
     }
 
-    /// The forget of a node the guardian has takes the room kept for it. A
-    /// forget the kept room does not count, which only a fault of that count
-    /// leaves, reserves room of its own without waiting, so that the
-    /// guardian still hears of it.
     fn queue_forgot(&mut self, node_id: u64, memory: &Arc<Memory>) {
         if let Some(left) = self.kept.checked_sub(1) {
             self.kept = left;
@@ -96,13 +74,6 @@ impl Pending {
         debug_assert!(earlier.is_none(), "a node has one entry");
     }
 
-    /// Room for one more entry beyond the accounted places and the kept
-    /// forgets, which only a fault of their count needs, reserved without
-    /// waiting.
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] when the host refuses the room.
     fn reserve_unaccounted(&mut self, memory: &Arc<Memory>) -> Result<(), Refused> {
         let room = self
             .spare
@@ -115,8 +86,6 @@ impl Pending {
             .ok_or(Refused)
     }
 
-    /// Gives back the room of the entries a drain took, beyond the accounted
-    /// places and the kept forgets.
     fn shrink(&mut self) {
         let keep = self.spare.kept().saturating_add(self.kept);
         self.unsent.shrink_to(keep);
@@ -133,17 +102,13 @@ pub(crate) struct Feed {
     memory: Arc<Memory>,
 }
 
-/// Room for one node in the feed, reserved by [`Feed::place`] and spent by
-/// [`Feed::cached`].
 #[derive(Debug)]
 pub(crate) struct Place(Promise);
 
-/// The messages one pass of the writer sends.
 #[derive(Debug)]
 pub(super) struct Round {
     pub(super) wires: Reserved<Wire>,
     pub(super) number: u64,
-    /// The feed closed, so nothing follows.
     pub(super) last: bool,
 }
 
@@ -166,7 +131,6 @@ impl Feed {
         }
     }
 
-    /// Parks while the host refuses the room, and holds no lock meanwhile.
     pub(crate) async fn place(&self) -> Place {
         let promise = self
             .places
@@ -175,9 +139,6 @@ impl Feed {
         Place(promise)
     }
 
-    /// Queues that node `node_id` is cached, and returns the round
-    /// [`Self::written`] waits for until the guardian has the node: 0 once
-    /// the feed is closed.
     pub(crate) fn cached(&self, node_id: u64, place: Place) -> u64 {
         let Place(mut promise) = place;
         let mut pending = self.lock();
@@ -212,8 +173,6 @@ impl Feed {
         round
     }
 
-    /// Queues that node `node_id` is forgotten. A cached message of the node
-    /// still unsent is taken back instead, and its room freed.
     pub(crate) fn forgot(&self, node_id: u64) {
         let mut pending = self.lock();
         if pending.closed {
@@ -233,7 +192,6 @@ impl Feed {
         self.queued.notify_one();
     }
 
-    /// Closes the feed with [`Event::End`] after every message queued.
     pub(crate) fn end(&self) {
         let mut pending = self.lock();
         pending.end = !pending.closed;
@@ -242,7 +200,6 @@ impl Feed {
         self.queued.notify_one();
     }
 
-    /// The writer sends what was queued before, and then closes the socket.
     pub(crate) fn close(&self) {
         self.lock().closed = true;
         self.queued.notify_one();
@@ -255,8 +212,6 @@ impl Feed {
         }
     }
 
-    /// Takes every message queued, which parks while the host refuses the
-    /// room of their wires, and holds no lock meanwhile.
     pub(super) async fn drain(&self) -> Round {
         self.memory
             .obtain(|attempt| {

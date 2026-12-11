@@ -115,7 +115,6 @@ fn applied_forget(cutting: &Cutting, state: &State) -> Result {
     fs::write("/proc/sys/vm/drop_caches", "3")?;
     let settled = state.wait_retired(1, 1)?;
     require_settled(&settled, outcome_state::APPLIED, 1);
-    // A second forget of the node would fail the peer.
     assert_eq!(state.forgotten(1, 9), 1);
     cutting.withhold.flush()?;
     join_readers(readers)

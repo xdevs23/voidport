@@ -73,57 +73,34 @@ macro_rules! counters {
 
 counters! {
     requests_in_flight,
-    /// The most requests that ever waited at once.
     requests_peak,
-    /// The requests in flight that read file data.
     reads_in_flight,
-    /// The most reads that ever waited at once.
     reads_peak,
     replies_live,
     connections_live,
-    /// Connections that ended by failure.
     connections_lost,
-    /// Requests cancelled by a signal before the module sent them.
     cancelled,
-    /// Callers taken away by a signal after the request was sent.
     interrupted,
-    /// Replies consumed for callers that had left.
     orphans,
-    /// Lookup counts granted by entry replies.
     nodes_admitted,
     nodes_forgotten,
-    /// Handles granted by open replies.
     handles_opened,
     handles_released,
-    /// References given back by a FORGET that was sent or a RELEASE that was
-    /// answered.
     cleanup_sent,
-    /// References given back because the connection that granted them ended.
     cleanup_teardown,
-    /// Reconnect pauses that a change of the network ended before their end.
     pauses_ended_by_network,
-    /// Ranges of files the server mapped into the DAX window.
     dax_maps,
-    /// The bytes of those ranges.
     dax_mapped_bytes,
-    /// Ranges the server took back from the DAX window on request.
     dax_unmaps,
-    /// Reads at a byte no DAX extent maps that the server served.
     dax_misses_rented,
-    /// Reads at a byte no DAX extent maps that mapped its range.
     dax_misses_bought,
-    /// Reads whose map of the range of a byte failed, so the server read the
-    /// rest.
     dax_map_fallbacks,
-    /// Rents of such reads that found no memory to be recorded, so the next
-    /// such read of the file rents again.
     dax_rents_unrecorded,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Gauge {
     Requests,
-    /// A request that reads file data. It is counted in [`Gauge::Requests`] too.
     Reads,
     Replies,
     Connections,
@@ -166,7 +143,6 @@ impl Drop for Counted {
     }
 }
 
-/// What the server granted and the module gives back later.
 #[derive(Clone, Copy)]
 pub(crate) enum Reference {
     Node,

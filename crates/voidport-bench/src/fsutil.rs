@@ -17,7 +17,6 @@ pub fn work_path(base: &Path, scenario: &str) -> PathBuf {
     base.join("voidport-bench").join(scenario)
 }
 
-/// Does not evict tmpfs contents, because tmpfs pages are the storage.
 pub fn drop_caches() -> Result<()> {
     rustix::fs::sync();
     fs::write("/proc/sys/vm/drop_caches", b"3\n").context("cannot drop the page cache (needs root)")
@@ -39,7 +38,6 @@ pub fn write_file(path: &Path, size: u64, chunk: usize) -> Result<()> {
     Ok(())
 }
 
-/// `chunk`, or what remains of a file when that is less.
 pub fn clamp_chunk(chunk: usize, remaining: u64) -> usize {
     usize::try_from(remaining).map_or(chunk, |remaining| chunk.min(remaining))
 }
@@ -54,20 +52,16 @@ pub fn populate(directory: &Path, count: usize, size: u64) -> Result<Vec<PathBuf
     Ok(paths)
 }
 
-/// A buffer of non-zero bytes, so nothing measured can be a hole.
 pub fn filler(size: usize) -> Vec<u8> {
     (0..251u8).cycle().take(size).map(|byte| byte | 1).collect()
 }
 
-/// The same seed gives every backend the same access pattern, and the
-/// offsets are unpredictable to readahead heuristics.
 #[derive(Debug)]
 pub struct Rng {
     state: u64,
 }
 
 impl Rng {
-    /// Seeds the generator; 0 is a fixed point of xorshift and is replaced.
     pub fn new(seed: u64) -> Self {
         Self {
             state: seed | 0x9E37_79B9_7F4A_7C15,
@@ -83,7 +77,6 @@ impl Rng {
         state.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// `bound` must be nonzero.
     pub fn below(&mut self, bound: u64) -> u64 {
         self.next_u64() % bound
     }

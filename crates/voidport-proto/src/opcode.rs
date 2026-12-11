@@ -64,10 +64,7 @@ pub mod notifications {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u16)]
-/// Exhaustive on purpose, so a total match flags an unhandled operation when
-/// the set grows.
 pub enum Opcode {
-    /// Session handshake; must be the first frame on a connection.
     Hello = values::HELLO,
     Lookup = values::LOOKUP,
     Forget = values::FORGET,
@@ -95,39 +92,17 @@ pub enum Opcode {
     Create = values::CREATE,
     Getlk = values::GETLK,
     Setlk = values::SETLK,
-    /// Start or restart the share subscription of the session. The server
-    /// confirms, then sends a snapshot, then deltas.
     Subscribe = values::SUBSCRIBE,
-    /// End the session's share subscription. A no-op on a session that has
-    /// none, which is what makes it idempotent across a reconnect.
     Unsubscribe = values::UNSUBSCRIBE,
-    /// Create a FIFO or a socket file. A device node is rejected.
     Mknod = values::MKNOD,
-    /// What became of a request whose connection was lost while its session
-    /// lives on.
     Outcome = values::OUTCOME,
-    /// End the records the server keeps for a lost connection.
     Retire = values::RETIRE,
-    /// Answer a recall: the guest dropped the pages it was asked to.
     Recalled = values::RECALLED,
-    /// Renew the window in which the pages the guest keeps are valid.
     Renew = values::RENEW,
-    /// End a request of the same connection that waits in the server. Like a
-    /// forget, a cancel gets no reply.
     Cancel = values::CANCEL,
-    /// Give every lease of the session up: the guest caches no page of the
-    /// session any more, and fills none.
     Relinquish = values::RELINQUISH,
-    /// Returns a reply and changes nothing else, so that a connection with
-    /// nothing else to write shows whether the peer is alive. Sent only when
-    /// the handshake reply sets
-    /// [`hello_flags::PING`](crate::ops::handshake::hello_flags::PING).
     Ping = values::PING,
-    /// Map a range of an open file into the shared memory window of the
-    /// device, at an offset the guest chooses. Only a virtio channel has a
-    /// window.
     MapWindow = values::MAP_WINDOW,
-    /// Take back a range of the window that the same channel mapped.
     UnmapWindow = values::UNMAP_WINDOW,
 }
 
@@ -287,10 +262,7 @@ impl TryFrom<u16> for Opcode {
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u16)]
-/// A separate registry from [`Opcode`]: a notification has request id 0
-/// and expects no reply.
 pub enum NotificationOpcode {
-    /// The share snapshot starts here; every delta before it is superseded.
     ShareSnapshotBegin = notifications::SHARE_SNAPSHOT_BEGIN,
     ShareSnapshotPart = notifications::SHARE_SNAPSHOT_PART,
     ShareSnapshotEnd = notifications::SHARE_SNAPSHOT_END,
@@ -298,12 +270,8 @@ pub enum NotificationOpcode {
     ShareRemoved = notifications::SHARE_REMOVED,
     ShareChanged = notifications::SHARE_CHANGED,
     ShareEnded = notifications::SHARE_ENDED,
-    /// Drop the pages cached for a file, then reply.
     Recall = notifications::RECALL,
-    /// Drop a cached name, without a reply.
     NameRemoved = notifications::NAME_REMOVED,
-    /// Take back the ranges of a file mapped into the window from an offset
-    /// on, then reply.
     WindowRecall = notifications::WINDOW_RECALL,
 }
 

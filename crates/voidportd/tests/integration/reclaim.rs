@@ -1,6 +1,3 @@
-//! Checks the ownership ledger, not resident memory, which is allocator and
-//! host telemetry.
-
 #![forbid(unsafe_code)]
 
 use voidport_test_server as support;

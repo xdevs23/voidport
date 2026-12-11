@@ -126,8 +126,6 @@ fn kill_at_the_reservation_is_interrupted_and_retried() {
 #[test]
 #[ignore = "needs /dev/fuse and runs under tests/filesystem-check"]
 fn signal_at_the_reservation_with_an_uncertain_terminal_publication_is_retried() {
-    // The collector handles the signal when the delayed sync returns, before it
-    // starts the client.
     let (fixture, earlier, collector) =
         collect_with_delayed_reservation(QUERIES, |filesystem, collector| {
             filesystem.fail_next_sync();

@@ -29,10 +29,6 @@ fn unix_path_max() -> usize {
         .len()
 }
 
-/// A listener at a path that fills a unix socket address, with no byte left
-/// for a terminator. The standard library rejects such a path, so the address
-/// is passed in socket address storage, as the kernel's own system calls pass
-/// it, which leaves the kernel the byte after the path to terminate it in.
 fn full_unix_listener(path: &str) -> Result<UnixListener> {
     clear_socket_path(path)?;
     let raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
@@ -76,9 +72,6 @@ fn unix_full_path() -> Result {
         let (stream, _) = listener.accept()?;
         let mut end = stream.try_clone()?;
         serve(stream, 1, serving)?;
-        // The peer reads the end of file only after the module freed its
-        // socket. A unix socket freed with the RELEASE reply unread would reset
-        // instead, so the module must read the reply first.
         end.shutdown(std::net::Shutdown::Write)?;
         socket_freed.recv()?;
         eof(&mut end)
@@ -153,8 +146,6 @@ fn unmount_fatal_signal() -> Result {
     mount_unix();
     let child = fork_child(unmount_without_peer_end);
     late.wait_end()?;
-    // A killed task does not return to user space, so the unmount cannot
-    // have returned to the child before the kill.
     Supervision::new().kill_and_reap(child, "the unmount")?;
     require_zero(&["connections_live", "requests_in_flight", "replies_live"])?;
     release_peer(&late, peer)?;
@@ -190,7 +181,6 @@ fn unmount_handled_signal() -> Result {
 fn unmount_reset() -> Result {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
-    // The connection the listener accepts inherits its linger time.
     let linger = libc::linger {
         l_onoff: 1,
         l_linger: 0,
@@ -281,7 +271,6 @@ pub(crate) fn unix_chroot() -> Result {
     let supervision = Supervision::new();
     let (peer, first) = spawn_vfs_peer(listener, &state, 2, &supervision);
     let decoy = Decoy::watch(decoy, "the socket inside the changed root", &supervision);
-    // A child makes the mount from the changed root.
     let jail = CString::new(JAIL)?;
     let options = unix_options(UNIX_SOCKET)?;
     let child = fork_child(|| {
@@ -305,10 +294,6 @@ pub(crate) fn unix_chroot() -> Result {
     Ok(())
 }
 
-/// Runs `setup` on a thread that has moved into a new network namespace, and
-/// returns what `setup` returns with a file that refers to the namespace. The
-/// namespace exists while that file or a socket that `setup` made is open, so
-/// it exists after the thread has exited too.
 pub(super) fn in_new_network<T: Send + 'static>(
     setup: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<(T, File)> {
@@ -333,7 +318,6 @@ pub(super) fn listen_on_loopback(port: u16) -> Result<TcpListener> {
     Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, port))?)
 }
 
-/// Runs `/bin/ip` with `arguments` in the network namespace `network`.
 pub(super) fn ip_in(network: &File, arguments: &[&str]) -> Result {
     let namespace = network.as_raw_fd();
     std::thread::scope(|scope| {
@@ -472,7 +456,6 @@ pub(crate) fn peer_failure() -> Result {
             peer.join().map_err(|_| "the peer thread failed")?.is_err(),
             "the failing peer passed"
         );
-        // A mount whose first session failed is never made.
         if failing == 2 {
             assert_eq!(unsafe { libc::umount(c"/vfs-options".as_ptr()) }, 0);
         }

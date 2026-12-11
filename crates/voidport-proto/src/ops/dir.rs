@@ -33,9 +33,6 @@ wire_struct! {
 wire_body!(response MkdirResponse => Opcode::Mkdir);
 
 wire_struct! {
-    /// A server creates FIFOs and socket files and returns `EPERM` for
-    /// everything else. `rdev` is needed because `mknod(2)` expects a device
-    /// number, and a server that does not allow device nodes never reads it.
     pub struct MknodRequest {
         pub mode: U32,
         pub umask: U32,
@@ -144,9 +141,6 @@ wire_struct! {
 wire_body!(response RenameResponse => Opcode::Rename);
 
 wire_struct! {
-    /// The link and its target have one `ino`, but each share mode that can
-    /// reach them has a node id of its own, so the node id in the reply can
-    /// differ from `target_node_id`.
     pub struct LinkRequest {
         pub target_node_id: U64,
         pub name_len: U32,
@@ -189,7 +183,6 @@ impl<'a> Request<'a, SymlinkRequest> {
         split_region(self.payload(), self.body().name_len.get()).0
     }
 
-    /// The target is stored verbatim.
     #[must_use]
     pub fn target(&self) -> &'a [u8] {
         let rest = split_region(self.payload(), self.body().name_len.get()).1;
@@ -205,15 +198,6 @@ wire_struct! {
 
 wire_body!(response SymlinkResponse => Opcode::Symlink);
 
-/// A position in a listing, whose bytes only the server that handed it out
-/// reads. [`DirCursor::START`] is the start of the listing, and every other
-/// cursor is the [`DirEntryHeader::next_cookie`] of an entry the server sent.
-/// A client resumes from a cursor and compares cursors, and nothing else. For
-/// an entry of the host directory the server passes the `d_off` the host file
-/// system gave it through verbatim, so two such entries hand out one cursor
-/// wherever that file system gives them one `d_off`, as a hashed directory
-/// may for two names whose hashes collide. A reply whose entry hands back the
-/// cursor it was asked from has made no progress.
 #[derive(
     Clone,
     Copy,
@@ -255,11 +239,7 @@ impl DirCursor {
 wire_struct! {
     pub struct ReaddirplusRequest {
         pub handle: U64,
-        /// [`DirCursor::START`] starts at the beginning, otherwise the
-        /// [`DirEntryHeader::next_cookie`] of the last entry consumed.
         pub cookie: DirCursor,
-        /// The server stops before an entry that would take the entries it
-        /// sent past this, and it allocates nothing by it.
         pub size: U32,
         pub reserved: U32,
     }
@@ -268,19 +248,11 @@ wire_struct! {
 wire_body!(request ReaddirplusRequest => Opcode::Readdirplus);
 
 wire_struct! {
-    /// The exhausted bit of the closing piece shows that the directory has no
-    /// more entries. A reader never infers the end from a short batch. A
-    /// listing that fails partway ends with the errno in the closing piece.
-    /// Every entry has passed rule resolution and ownership mapping, so a
-    /// hidden entry is absent.
     pub struct ReaddirplusResponse;
 }
 
 wire_body!(response ReaddirplusResponse => Opcode::Readdirplus, pieces = DirEntries);
 
-/// Each entry is at least a [`DirEntryHeader`] long, so a reply has at most
-/// `size` divided by that many length words. A reply is never longer, so a
-/// client receives it into a buffer of this size.
 #[must_use]
 pub const fn listing_reply_bound(size: u32) -> usize {
     let size = size as usize;
@@ -303,7 +275,6 @@ pub enum EntryType {
 }
 
 impl EntryType {
-    /// The same mapping as `IFTODT` of the C library.
     #[must_use]
     pub fn of_mode(mode: u32) -> Option<Self> {
         match mode & 0o170_000 {
@@ -338,22 +309,15 @@ impl TryFrom<u32> for EntryType {
 }
 
 wire_struct! {
-    /// Each entry has a node id whose lookup count the client balances
-    /// with `forget`.
     pub struct DirEntryHeader {
         pub entry: EntryOut,
         pub next_cookie: DirCursor,
-        /// Unvalidated wire storage, read through [`DirEntryHeader::entry_type`].
         entry_type: U32,
         pub name_len: U32,
     }
 }
 
 impl DirEntryHeader {
-    /// # Errors
-    ///
-    /// [`FramingError::InvalidEntryType`](crate::error::FramingError::InvalidEntryType)
-    /// when the stored number names no type.
     pub fn entry_type(&self) -> Result<EntryType, crate::error::FramingError> {
         EntryType::try_from(self.entry_type.get())
     }

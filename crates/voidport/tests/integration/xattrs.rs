@@ -11,8 +11,6 @@ use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request, Response, R
 use voidport_spawn::Program;
 use voidport_test_support::{create_directory, for_each_filesystem};
 
-/// One host tree, shared read-write at `/tree` and read-only at `/readonly`, so
-/// the `EROFS`-before-policy order is observable on the same file.
 fn namespace(fixture: &Fixture) -> NamespaceSpec {
     let target = fixture.host("attrs").display().to_string();
     NamespaceSpec {
@@ -225,8 +223,6 @@ fn precedence_hiding_and_the_acl_guard_hold_through_a_mount() {
     let guest = fixture.mount("xattr-policy", "attrs", "/tree");
     let path = guest.path("file.bin");
     let host = fixture.host("attrs/file.bin");
-    // Only the sections that store a `user.*` attribute on the host need the
-    // backing to hold one; every other section runs whatever the backing is.
     let user_xattrs = host_stores_user_xattrs(&host);
     if !user_xattrs {
         eprintln!(
@@ -239,8 +235,6 @@ fn precedence_hiding_and_the_acl_guard_hold_through_a_mount() {
         user_namespace_specificity_and_hiding(&path, &host);
     }
     let mut value = [0u8; 8];
-    // The ACL check overrules the explicit `system.*` write allow, and the mode
-    // bits are unchanged afterwards.
     let before = fs::metadata(&host).expect("stat").mode();
     assert_eq!(
         rustix::fs::setxattr(
@@ -258,9 +252,6 @@ fn precedence_hiding_and_the_acl_guard_hold_through_a_mount() {
         "a refused ACL write may not change the permission bits"
     );
 
-    // No rule covers `security.*` here, so a write of one is denied by the
-    // defaults, while reads reach the host and the guest gets back exactly what
-    // the server gets asking the host itself.
     let unruled = rustix::fs::setxattr(&path, "security.voidport", b"label", XattrFlags::empty())
         .expect_err("no rule allows it, so the defaults deny the write");
     assert_eq!(unruled, Errno::PERM);
@@ -271,8 +262,6 @@ fn precedence_hiding_and_the_acl_guard_hold_through_a_mount() {
         "a read the rules allow carries the host's own answer, whatever it is"
     );
 
-    // A non-`user.*` attribute the host already carries is visible through the
-    // mount, where the host filesystem can hold one at all.
     let preexisting = "trusted.voidport-probe";
     if rustix::fs::setxattr(&host, preexisting, b"host", XattrFlags::empty()).is_ok() {
         let read = rustix::fs::getxattr(&path, preexisting, &mut value[..])
@@ -445,7 +434,6 @@ fn user_namespace_specificity_and_hiding(path: &Path, host: &Path) {
         rustix::fs::removexattr(path, "user.other").expect_err("removal is a write"),
         Errno::PERM
     );
-    // Reads were never stated on those rules, so they fall to the default.
     let read = rustix::fs::getxattr(path, "user.build.id", &mut value[..]).expect("readable");
     assert_eq!(&value[..read], b"7");
 
@@ -494,7 +482,6 @@ fn listed(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether the host filesystem stores `user.*` attributes at all. tmpfs does so only from Linux 6.6.
 fn host_stores_user_xattrs(host: &Path) -> bool {
     let supported = rustix::fs::setxattr(host, "user.probe", b"1", XattrFlags::empty()).is_ok();
     if supported {
@@ -503,23 +490,16 @@ fn host_stores_user_xattrs(host: &Path) -> bool {
     supported
 }
 
-/// What one extended attribute call answered.
 #[derive(Debug, PartialEq, Eq)]
 enum XattrAnswer {
     Applied,
     Value(Vec<u8>),
     Length(usize),
-    /// The `user.*` names of a listing, sorted.
     UserNames(Vec<Vec<u8>>),
 }
 
 type Answered = Result<XattrAnswer, Errno>;
 
-/// The defaults let a guest read and write `user.*` attributes, so every call
-/// answers through the mount what the host filesystem answers on a sibling
-/// file of the same image. ext4 and btrfs differ in how large a value they
-/// store, so the value one byte past a block is refused by one and stored by
-/// the other.
 #[test]
 fn user_xattrs_on_ext4_and_btrfs_answer_what_the_host_answers() {
     support::preflight();
@@ -617,10 +597,6 @@ fn user_names(path: &Path) -> Answered {
     Ok(XattrAnswer::UserNames(names))
 }
 
-/// A version-2 POSIX ACL with five entries: owning user (0x0001), named user
-/// (0x0002), owning group (0x0004), mask (0x0010), and other (0x0020). The
-/// named user requires the mask, so the access attribute stays stored instead
-/// of reduced to mode bits.
 fn acl_blob() -> Vec<u8> {
     let mut blob = vec![2u8, 0, 0, 0];
     for (tag, permissions, id) in [

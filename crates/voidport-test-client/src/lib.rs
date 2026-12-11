@@ -1,5 +1,3 @@
-//! Linking this crate moves a test binary into a mount namespace of its own.
-
 pub mod daemon;
 mod lines;
 mod loopback;
@@ -27,17 +25,12 @@ use voidport_control::{Reply, Request, Response, SessionSummary};
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::{RunningServer, create_directory, daemon_config, open_descriptors};
 
-/// Translates to guest uid 1000, so the forward direction of the map is visible
-/// in a `stat`.
 pub const MAPPED_HOST_ID: u32 = 1234;
 
 pub const MAPPED_GUEST_ID: u32 = 1000;
 
 pub const NOBODY_ID: u32 = 65534;
 
-/// # Panics
-///
-/// Panics where `/dev/fuse` cannot be opened.
 pub fn preflight() {
     own_namespace::expect_own_namespace();
     if let Err(error) = fs::OpenOptions::new()
@@ -55,24 +48,10 @@ pub use own_namespace::{run_in_own_network_namespace, this_test_binary};
 pub use voidport_test_support::vsock::preflight as vsock_preflight;
 pub use voidport_test_support::{KilledOnDrop, TempDir, cleanup_failed, kill_and_reap};
 
-/// The kernel sends a forget for every node of a mount whose dentry it drops.
-/// The write evicts the unused inodes of every mount on the machine, also those
-/// of tests running in parallel, so a test that counts the reads served from
-/// cached pages has the file open across those reads.
-///
-/// # Panics
-///
-/// Panics where the dentry cache cannot be dropped, which needs root.
 pub fn drop_dentry_cache() {
     fs::write("/proc/sys/vm/drop_caches", b"2\n").expect("a prunable dentry cache (needs root)");
 }
 
-/// Wraps `condition` for a wait whose state a dentry cache drop brings about.
-/// The cache is dropped before the first check and again each time the count
-/// of checks doubles: the kernel skips a superblock that a parallel test holds
-/// locked during a drop, so one drop can miss the mount, and a drop at every
-/// check would evict the dentries of every parallel test thousands of times a
-/// second.
 pub fn dropping_the_dentry_cache(mut condition: impl FnMut() -> bool) -> impl FnMut() -> bool {
     let mut checks = 0_u64;
     move || {
@@ -84,8 +63,6 @@ pub fn dropping_the_dentry_cache(mut condition: impl FnMut() -> bool) -> impl Fn
     }
 }
 
-/// Reads one directory per line until its input ends, which happens once this
-/// process has ended, then detaches every mount below one of them.
 const DETACH: &str = r#"while IFS= read -r directory; do set -- "$@" "$directory"; done
 findmnt --list --noheadings --output TARGET | while IFS= read -r target; do
     for directory; do
@@ -109,8 +86,6 @@ fn detach_mounts_below(directory: &Path) {
                 .arg("-c")
                 .arg(DETACH)
                 .stdin(Stream::Piped)
-                // A Ctrl-C sent to the process group of the test does not
-                // end the detacher before it has detached anything.
                 .in_new_process_group()
                 .spawn()
                 .expect("a shell that detaches the mounts of the test"),
@@ -128,12 +103,6 @@ fn detach_mounts_below(directory: &Path) {
         .expect("the detacher takes a directory");
 }
 
-/// A temporary directory every mount below which is detached once this process
-/// has ended, so that a server of such a mount is not kept busy by it.
-///
-/// # Panics
-///
-/// Panics where the directory cannot be created.
 #[must_use]
 pub fn temp_dir_for_mounts(label: &str) -> TempDir {
     let directory = TempDir::new(label);
@@ -158,18 +127,11 @@ impl Fixture {
         Self::start_with(label, "")
     }
 
-    /// `extra` goes before the listeners, so a bare key belongs to `[server]`.
     #[must_use]
     pub fn start_with(label: &str, extra: &str) -> Self {
         Self::start_over(label, extra, None)
     }
 
-    /// Adds the namespace `image`, which grafts `graft` at `/fs`, so that a suite can
-    /// put a host filesystem of its choosing behind a mount.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the server does not start.
     #[must_use]
     pub fn start_over(label: &str, extra: &str, graft: Option<&Path>) -> Self {
         let directory = temp_dir_for_mounts(label);
@@ -177,7 +139,6 @@ impl Fixture {
         let state = state_file(directory.path(), extra, graft);
         let state_file = directory.write("state.toml", &state);
 
-        // Only the identity of the server can be applied without CAP_CHOWN.
         let config = daemon_config(&state_file);
         Self {
             server: RunningServer::start(&config, &directory).expect("the server starts"),
@@ -214,9 +175,6 @@ impl Fixture {
         self.mount_with(label, url, &MountOptions::default())
     }
 
-    /// # Panics
-    ///
-    /// Panics where the URL does not parse or the mount cannot be made.
     #[must_use]
     pub fn mount_with(&self, label: &str, url: &str, options: &MountOptions) -> Guest {
         let mountpoint = self.directory.directory(&format!("mnt-{label}"));
@@ -240,9 +198,6 @@ impl Fixture {
         Guest { mount, mountpoint }
     }
 
-    /// # Panics
-    ///
-    /// Panics where the CLI binary does not start or run.
     #[must_use]
     pub fn ctl(&self, arguments: &[&str]) -> Output {
         Program::new(ctl_binary())
@@ -257,9 +212,6 @@ impl Fixture {
             .expect("the CLI binary runs")
     }
 
-    /// # Panics
-    ///
-    /// Panics where the CLI binary fails or writes output that is not UTF-8.
     #[must_use]
     pub fn expect_ctl(&self, arguments: &[&str]) -> String {
         let output = self.ctl(arguments);
@@ -272,9 +224,6 @@ impl Fixture {
         String::from_utf8(output.stdout).expect("utf-8 output")
     }
 
-    /// # Panics
-    ///
-    /// Panics where the server does not answer with a session list.
     #[must_use]
     pub fn sessions(&self) -> Vec<SessionSummary> {
         let response = self.control(&Request::SessionList {});
@@ -329,16 +278,10 @@ impl Guest {
         self.mount.guardian_id()
     }
 
-    /// # Errors
-    ///
-    /// Returns why the mount cannot be unmounted.
     pub fn unmount(&mut self) -> Result<(), TeardownError> {
         self.mount.unmount()
     }
 
-    /// # Errors
-    ///
-    /// Returns why the mount cannot be taken down.
     pub fn unmount_once_unused(&mut self) -> Result<(), TeardownError> {
         let mountpoint = &self.mountpoint;
         self.mount.unmount_once_unused(|| {
@@ -351,8 +294,6 @@ impl Guest {
 }
 
 impl Drop for Guest {
-    /// A stale FUSE mount would break every later run, so a failure is reported
-    /// loudly.
     fn drop(&mut self) {
         if let Err(error) = self.unmount_once_unused() {
             eprintln!(
@@ -371,12 +312,6 @@ pub fn guardian() -> Launch {
     }
 }
 
-/// The FUSE client program.
-///
-/// # Panics
-///
-/// Panics where `voidport mount` mounts through the voidport kernel module,
-/// which this process can, because these tests exercise the FUSE client.
 #[must_use]
 pub fn fuse_client() -> Program<'static> {
     assert_ne!(
@@ -399,9 +334,6 @@ pub fn daemon_binary() -> PathBuf {
     workspace_binary("voidportd")
 }
 
-/// # Panics
-///
-/// Panics where the binary is not built next to the test binary.
 #[must_use]
 pub fn workspace_binary(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary has a path");
@@ -429,8 +361,6 @@ fn build_tree(root: &Path) {
     fs::write(project.join("bar/note.txt"), b"read only").expect("writable");
     make(&project.join("file.txt"), Kind::File, 0o600);
     fs::write(project.join("file.txt"), b"worked example").expect("writable");
-    // World-readable, so a test can show an unprivileged guest caller reading a
-    // file it is allowed and failing on one it is not.
     make(&project.join("public.txt"), Kind::File, 0o644);
     fs::write(project.join("public.txt"), b"public").expect("writable");
 
@@ -442,11 +372,8 @@ fn build_tree(root: &Path) {
     create_directory(&tree.join("sub"));
     fs::write(tree.join("data.bin"), b"0123456789").expect("writable");
     fs::write(tree.join("sub/inner"), b"inner").expect("writable");
-    // A file whose host uid the map translates, so the forward direction of
-    // ownership mapping is observable through the mount.
     fs::write(tree.join("mapped"), b"mapped").expect("writable");
 
-    // Somewhere for a rule added at runtime to point at.
     create_directory(&root.join("added"));
     fs::write(root.join("added/inside"), b"added").expect("writable");
 }
@@ -457,7 +384,6 @@ enum Kind {
     Directory,
 }
 
-/// Creates an entry with exactly the mode asked for, whatever the umask is.
 fn make(path: &Path, kind: Kind, mode: u32) {
     match kind {
         Kind::File => {
@@ -578,9 +504,6 @@ pub fn mode_string(mode: u32) -> String {
     rendered
 }
 
-/// # Panics
-///
-/// Panics where the path does not exist.
 #[must_use]
 pub fn presented_mode(path: &Path) -> String {
     let metadata = fs::symlink_metadata(path)
@@ -588,16 +511,6 @@ pub fn presented_mode(path: &Path) -> String {
     mode_string(metadata.permissions().mode())
 }
 
-/// Whether a write through `path` fails with `EROFS`, whatever bits it shows.
-///
-/// The probe leaves nothing behind. For a file it opens the file for writing.
-/// For a directory it creates a fresh name in the directory and removes it
-/// again.
-///
-/// # Panics
-///
-/// Panics where the path does not exist, or where the probe fails with an
-/// error other than `EROFS`.
 #[must_use]
 pub fn refuses_writes(path: &Path) -> bool {
     let metadata = fs::metadata(path)
@@ -615,13 +528,6 @@ pub fn refuses_writes(path: &Path) -> bool {
     }
 }
 
-/// Per-thread credentials: only this thread drops privilege. Dropping the
-/// effective uid also empties the effective capability set, and `CAP_FSETID` is
-/// what the strip predicate of the kernel asks about.
-///
-/// # Panics
-///
-/// Panics where the thread cannot drop privilege or `work` panics.
 pub fn as_unprivileged<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::spawn(move || {
         rustix::thread::set_thread_res_uid(
@@ -636,8 +542,6 @@ pub fn as_unprivileged<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'sta
     .expect("the unprivileged thread finishes")
 }
 
-/// A caller other than the one that mounted reaches such a mount, so what
-/// refuses it is the permission check and never the owner check of FUSE.
 #[must_use]
 pub fn allow_other_options() -> MountOptions {
     MountOptions {
@@ -651,12 +555,6 @@ pub fn errno(error: &io::Error) -> i32 {
     error.raw_os_error().unwrap_or_default()
 }
 
-/// Returns the bytes that arrived, as the mount does for a read that failed after
-/// some pieces.
-///
-/// # Errors
-///
-/// Returns the errno of a read that received nothing.
 pub async fn read(
     client: &voidport::client::Client,
     caller: voidport::client::Caller,
@@ -692,10 +590,6 @@ pub async fn read(
     }
 }
 
-/// # Errors
-///
-/// Returns the error of reading the message, and an error where its frame is
-/// malformed.
 pub fn read_message(from: &mut impl io::Read) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0u8; voidport_proto::frame::FRAME_HEADER_LEN];
     from.read_exact(&mut bytes)?;

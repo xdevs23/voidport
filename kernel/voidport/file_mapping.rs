@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! The mappings of a voidport file: which pages each kind of mapping shows,
-//! and how a fault of a mapping that shows the page cache waits for the
-//! server.
-
 use kernel::bindings;
 use kernel::prelude::*;
 use kernel::sync::Arc;
@@ -33,29 +29,10 @@ static FILE_VM_OPS: Table<bindings::vm_operations_struct> =
         ..pin_init::zeroed()
     });
 
-/// What a fault that released the lock of its mapping left for its retry:
-/// the folio it read into the page cache after it dropped one that the host
-/// may have changed behind the cache, nothing when it only asked the server
-/// for the size or its page starts past the end of the file, or why it
-/// failed. The reference keeps reclaim from evicting the folio until the
-/// retry maps it. A truncation or an invalidation still removes it, and the
-/// retry then reads the page again.
 type Refreshed = core::result::Result<Option<ReadCached>, FaultFailure>;
 
-/// The pages that faults of the mapping refreshed with its lock released.
 type RefreshedPages = Pending<Refreshed>;
 
-/// The server stores the access time, so the mapping does not change the
-/// times of the file. A shared mapping of a file of a mount with a DAX window
-/// maps the pages of the host through the window when
-/// [`crate::dax::shared_offer`] offers it. Any other shared mapping of a file
-/// that the server leases shows and changes the cached pages of the file, so
-/// it fails while a shared mapping of the file maps the pages of the host. A
-/// mapping of a file that the server opened without a lease reads each page
-/// from the server as the page faults, past the page cache, as
-/// [`crate::uncached_mapping`] describes, when the mapping is private or can
-/// never write. A shared mapping of such a file through a descriptor that may
-/// write fails with `ENODEV`, as [`vma_may_write`] describes.
 pub(crate) unsafe extern "C" fn mmap(
     file: *mut bindings::file,
     vma: *mut bindings::vm_area_struct,
@@ -109,8 +86,6 @@ unsafe fn set_up_mapping(file: *mut bindings::file, vma: *mut bindings::vm_area_
     Ok(())
 }
 
-/// Makes `vma` a mapping of the page cache of its file.
-///
 /// # Safety
 ///
 /// `vma` is a new mapping of an open voidport file that `f_op->mmap` is
@@ -124,9 +99,6 @@ unsafe fn attach(vma: *mut bindings::vm_area_struct, refreshed: Arc<RefreshedPag
     }
 }
 
-/// A copy of a mapping shares its refreshed pages, and a copy of a shared
-/// mapping reaches the bytes of the file through the page cache, as the
-/// mapping does.
 unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes the new copy of a mapping that `attach`
     // set up, of a voidport file whose inode lives as long, and which `mmap`
@@ -139,8 +111,6 @@ unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
     }
 }
 
-/// A mapping that is closed gives up its refreshed pages, and a shared one no
-/// longer reaches the bytes of the file.
 unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes a mapping that ends, which `attach` set
     // up or `open` copied, of a voidport file whose inode lives as long, and
@@ -153,11 +123,6 @@ unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     }
 }
 
-/// Maps the cached folios around a fault, on a mount without a DAX window.
-/// On a mount with one, the window may change the bytes of a file on the host
-/// behind its folios, which only [`crate::dax::writes_bypass_page_cache`]
-/// tells, under a lock that this, which runs under the RCU read lock, cannot
-/// take: each page faults, which drops such a folio first.
 unsafe extern "C" fn map_pages(
     vmf: *mut bindings::vm_fault,
     start_pgoff: c_ulong,
@@ -174,17 +139,6 @@ unsafe extern "C" fn map_pages(
     unsafe { bindings::filemap_map_pages(vmf, start_pgoff, end_pgoff) }
 }
 
-/// A fault past the end of the file fails, and a fault inside it reads the
-/// file up to its end, so a fault asks the server for the size once a recall
-/// or a lapse let the host change it. A fault of a file whose bytes on the
-/// host may have changed behind its page cache through the DAX window drops
-/// the folio of its page first, so it reads the page from the server.
-///
-/// A fault that may release its lock releases it for the request, reads the
-/// page into the page cache after such a drop, and leaves what it did to its
-/// retry, which maps the folio it read whatever its flags, as
-/// [`crate::fault::pending`] describes. A fault that may not release its lock
-/// refreshes and drops while it holds it.
 unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {
     // SAFETY: the fault code passes a live fault in a mapping that `attach`
     // set up, of a voidport file, which the mapping has open, and holds the
@@ -221,7 +175,6 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         return bindings::vm_fault_reason_VM_FAULT_RETRY;
     }
     let _scope = NoFsScope::enter();
-    // Another signal would fail the fault.
     let _signals = FatalSignalsOnly::enter();
     let fresh = || -> Result {
         // SAFETY: as above.
@@ -269,9 +222,6 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
     }
 }
 
-/// Whether the page at `pgoff` of the file of `inode` starts before the end
-/// of the file.
-///
 /// # Safety
 ///
 /// `inode` is a live inode.
@@ -283,12 +233,6 @@ unsafe fn starts_inside(inode: *mut bindings::inode, pgoff: c_ulong) -> bool {
         .is_some_and(|(offset, size)| offset < size)
 }
 
-/// Drops the folio of the page at `pgoff` of the file of `inode` from its
-/// page cache, after it sent the folio to the server when it is dirty. The
-/// invalidate lock is held exclusively, before the lock of the folio and the
-/// send lock that the drop takes, so no fill or store of the file runs
-/// meanwhile.
-///
 /// # Safety
 ///
 /// `inode` is a live voidport inode, and the caller holds no folio and no
@@ -300,9 +244,6 @@ unsafe fn drop_folio(inode: *mut bindings::inode, pgoff: c_ulong) -> Result {
     unsafe { invalidate_page_range(inode, pgoff, pgoff) }
 }
 
-/// The folio of the page at `pgoff` of `file`, read from the server into the
-/// page cache under the invalidate lock held shared, as a fault fills it.
-///
 /// # Safety
 ///
 /// `file` is a live voidport file, and the caller holds no folio and no lock
@@ -323,7 +264,6 @@ unsafe extern "C" fn page_mkwrite(vmf: *mut bindings::vm_fault) -> bindings::vm_
     if !unsafe { file_handle(file) }.is_some_and(Handle::writes_in_place) {
         return bindings::vm_fault_reason_VM_FAULT_SIGBUS;
     }
-    // A fatal signal ends the wait for the lock, and the task with it.
     // SAFETY: as above. The inode of an open file lives as long.
     let Ok(_invalidate) = (unsafe { Locked::invalidate((*file).f_inode, Hold::Shared) }) else {
         return bindings::vm_fault_reason_VM_FAULT_SIGBUS;

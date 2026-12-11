@@ -54,9 +54,6 @@ impl LockRange {
         Self::new(0, u64::MAX)
     }
 
-    /// # Errors
-    /// Returns `EINVAL` when `start` or `end` (other than `u64::MAX`) exceeds `off_t::MAX` or
-    /// `end < start`.
     pub fn as_held(self) -> Result<Self, Errno> {
         let (start, length) = self.as_raw()?;
         let (start, last) = (start.unsigned_abs(), libc::off_t::MAX.unsigned_abs());
@@ -117,15 +114,11 @@ pub const fn is_conflict(error: Errno) -> bool {
     matches!(error, Errno::AGAIN | Errno::ACCESS)
 }
 
-/// # Errors
-/// Returns the host errno from `F_OFD_SETLK` (`EAGAIN` on conflict, `EINVAL` on invalid range).
 pub fn set(fd: BorrowedFd<'_>, kind: LockKind, range: LockRange) -> Result<(), Errno> {
     let mut lock = make_flock(kind, range)?;
     retry_eintr(|| fcntl_ofd(fd, libc::F_OFD_SETLK, &mut lock))
 }
 
-/// # Errors
-/// Returns the host errno from `F_OFD_GETLK`.
 pub fn test(
     fd: BorrowedFd<'_>,
     kind: LockKind,
@@ -179,21 +172,14 @@ impl FlockMode {
     }
 }
 
-/// # Errors
-/// Returns the host errno from non-blocking `flock`.
 pub fn set_flock(fd: BorrowedFd<'_>, mode: FlockMode) -> Result<(), Errno> {
     retry_eintr(|| rustix::fs::flock(fd, mode.nonblocking_op()))
 }
 
-/// # Errors
-/// Returns the host errno from unlocking `flock`.
 pub fn remove_flock(fd: BorrowedFd<'_>) -> Result<(), Errno> {
     retry_eintr(|| rustix::fs::flock(fd, FlockOperation::NonBlockingUnlock))
 }
 
-/// # Errors
-/// Returns `EINTR` if cancelled or preempted via `interrupt`, `EBUSY` if `interrupt` is already
-/// armed by another waiter, or the host errno from `F_OFD_SETLKW`.
 pub fn set_waiting(
     fd: BorrowedFd<'_>,
     kind: LockKind,
@@ -206,9 +192,6 @@ pub fn set_waiting(
     })
 }
 
-/// # Errors
-/// Returns `EINTR` if cancelled or preempted via `interrupt`, `EBUSY` if `interrupt` is already
-/// armed by another waiter, or the host errno from `flock`.
 pub fn set_flock_waiting(
     fd: BorrowedFd<'_>,
     mode: FlockMode,

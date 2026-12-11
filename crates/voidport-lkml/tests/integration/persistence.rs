@@ -32,7 +32,6 @@ fn rerun(test: &str) -> Program<'static> {
         .stderr(Stream::Inherit)
 }
 fn run_with_write_limit(test: &str, corpus: &Path, terminate: bool) {
-    // Pipes are not files, so the limit leaves the output of the copy alone.
     let output = rerun(test)
         .env("LKML_LIMITED_CORPUS", corpus)
         .envs(terminate.then_some(("LKML_LIMIT_TERMINATES", "1")))
@@ -49,20 +48,11 @@ fn limited_corpus() -> Option<PathBuf> {
     std::env::var_os("LKML_LIMITED_CORPUS").map(PathBuf::from)
 }
 fn limit_writes() {
-    // A write past the limit raises SIGXFSZ, which ends the process. When the
-    // signal is handled, the write fails with EFBIG instead.
     if std::env::var_os("LKML_LIMIT_TERMINATES").is_none() {
         signal_hook::flag::register(signal_hook::consts::SIGXFSZ, Arc::default())
             .map(drop)
             .unwrap();
     }
-    // SIGXFSZ dumps core, and the kernel starts the helper of a
-    // `core_pattern` pipe whatever the core-dump limit is, but not for a
-    // process that is not dumpable (`coredump_skip` in `fs/coredump.c`,
-    // Linux 7.2.10). `systemd-coredump`, such a helper, copies every mount
-    // of the machine into a namespace of its own and makes them busy for a
-    // while. An `execve` makes a process dumpable again, so this applies
-    // only to the code that runs in this process.
     set_dumpable_behavior(DumpableBehavior::NotDumpable).unwrap();
     setrlimit(
         Resource::Fsize,
@@ -269,9 +259,6 @@ fn failed_raw_store_is_uncommitted_and_retryable() {
     }
     let bytes = raw(false);
     let key = digest(&bytes);
-    // A failed or ended write leaves an empty staging file. A stop after the
-    // write leaves the whole staging file, and a stop after its rename leaves
-    // an unreferenced blob.
     for (failure, leftover, content) in [
         ("write error", format!("raw/{key}.partial"), vec![]),
         ("write termination", format!("raw/{key}.partial"), vec![]),
@@ -334,9 +321,6 @@ fn concurrent_initializers_and_shared_readers_keep_one_lock_inode() {
             temp.path().join(format!("race-{round}"))
         };
         let start = Barrier::new(CONTENDERS);
-        // Each contender retains the file it opened until all have returned, so a
-        // second exclusive opener would have to succeed while the first still has
-        // its lock.
         let returned = Barrier::new(CONTENDERS);
         let results: Vec<_> = std::thread::scope(|scope| {
             let contenders: Vec<_> = (0..CONTENDERS)
@@ -383,8 +367,6 @@ fn mode(path: &Path) -> u32 {
 
 #[test]
 fn a_created_corpus_is_for_its_account_only() {
-    // The child creates the corpus under an empty umask, which takes no bit
-    // away, so the mode is the one the collector asks for.
     if let Some(path) = std::env::var_os("LKML_UNMASKED_CORPUS") {
         let _previous_umask_ends_with_this_child = umask(Mode::empty());
         drop(Writer::open(Path::new(&path), configuration(&["q"])).unwrap());

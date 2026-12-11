@@ -27,7 +27,6 @@ const RESIZED: u64 = FIRST_FILE + 6;
 const REOPENED: u64 = FIRST_FILE + 7;
 const RECREATED: u64 = FIRST_FILE + 8;
 const UNLEASED: u64 = FIRST_FILE + 9;
-/// Past the readahead window of the guest kernel, and ending inside a page.
 const SIZE: u64 = (1 << 20) + 1000;
 
 fn file(name: &str) -> Held {
@@ -58,8 +57,6 @@ fn open_direct(name: &str) -> Result<File> {
     Ok(file)
 }
 
-/// Opens `name` to be read through the page cache one page per read, with
-/// no readahead of the guest kernel past it.
 pub(super) fn open_by_page(name: &str) -> Result<File> {
     let file = File::open(path(name))?;
     // SAFETY: the descriptor is open, and posix_fadvise does not read through
@@ -69,7 +66,6 @@ pub(super) fn open_by_page(name: &str) -> Result<File> {
     Ok(file)
 }
 
-/// Reads the page at `index` of `file`, of a file of the pattern 0.
 fn read_page(file: &File, index: u64) -> Result {
     let page = page()?;
     let range = index * page..(index + 1) * page;
@@ -77,15 +73,10 @@ fn read_page(file: &File, index: u64) -> Result {
     Ok(())
 }
 
-/// Where the second piece of the reply that starts a stream begins, since
-/// the second read of a file starts it.
 fn second_piece() -> Result<u64> {
     Ok(page()? + u64::try_from(PIECE)?)
 }
 
-/// Starts the stream of `file`, the leased file `node`: the read of the first
-/// page goes out plain, and the read of the second one asks for read-ahead.
-/// Returns the position of the stream.
 fn start_stream(peer: &Peer, file: &File, node: u64) -> Result<u64> {
     let page = page()?;
     peer.take();
@@ -99,9 +90,6 @@ fn start_stream(peer: &Peer, file: &File, node: u64) -> Result<u64> {
     Ok(2 * page)
 }
 
-/// A mount reads a leased file ahead on the connection that a read uses,
-/// over each stream socket, and ends the stream at each event that can
-/// change the bytes in it, and at each read elsewhere.
 pub(crate) fn run(transport: Transport) -> Result {
     load_module()?;
     let peer = Peer::new(vec![
@@ -137,8 +125,6 @@ pub(crate) fn run(transport: Transport) -> Result {
     unload_module()
 }
 
-/// The reply to the second read of a sequential read goes on to the end of
-/// the file, and every later read gets its bytes from it.
 fn sequential_read_streams_the_file_once(peer: &Peer) -> Result {
     let sent = peer.data_bytes();
     let file = File::open(path("sequential"))?;
@@ -160,8 +146,6 @@ fn sequential_read_streams_the_file_once(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// The read at the position of the stream gets its bytes from it without a
-/// request. A read elsewhere and a release end the stream.
 fn read_from_the_stream_sends_no_request(peer: &Peer) -> Result {
     let page = page()?;
     let size = u32::try_from(page)?;
@@ -188,9 +172,6 @@ fn read_from_the_stream_sends_no_request(peer: &Peer) -> Result {
     })
 }
 
-/// A recall for a writer on the host ends the stream before the mount sends
-/// its reply, so the second half of a sequential read shows the bytes of the
-/// writer.
 fn host_writer_between_two_halves(peer: &Peer) -> Result {
     let half = SIZE / 2;
     let file = File::open(path("written"))?;
@@ -208,20 +189,12 @@ fn host_writer_between_two_halves(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// When a signal arrives during a read from a stream.
 #[derive(Clone, Copy)]
 enum Signal {
-    /// As the read enters the kernel, before the thread of the connection
-    /// fills its page: the read fails with EINTR.
     BeforeTheFill,
-    /// While the thread of the connection fills its page: the read returns
-    /// the page.
     DuringTheFill,
 }
 
-/// Reads the page at `index` of `file`, of a file of the pattern 0, in a
-/// child that counts SIGUSR1. The child exits with 0 when the read ends as
-/// `signal` sets and the child handled one signal.
 fn signalled_read(file: &File, index: u64, signal: Signal) -> Result<libc::pid_t> {
     let page = page()?;
     let range = index * page..(index + 1) * page;
@@ -251,13 +224,8 @@ fn signalled_read(file: &File, index: u64, signal: Signal) -> Result<libc::pid_t
     }))
 }
 
-/// A signal that arrives before the thread of the connection fills the page
-/// of a read ends the read and leaves the stream as it was, so the next read
-/// of that page gets its bytes from the stream.
 fn signal_before_the_fill_leaves_the_stream(peer: &Peer) -> Result {
     let page = page()?;
-    // The thread of the connection waits for the next piece, past the pages
-    // read so far, and cannot fill the page of the signalled read.
     let boundary = second_piece()?;
     peer.pause_stream(WITHDRAWN, boundary);
     let file = open_by_page("withdrawn")?;
@@ -276,39 +244,24 @@ fn signal_before_the_fill_leaves_the_stream(peer: &Peer) -> Result {
     peer.wait_for(&Received::Release { node: WITHDRAWN })
 }
 
-/// A signal that arrives while the thread of the connection fills the page of
-/// a read ends the stream. The thread fills the page, which the read then
-/// returns, and the next read goes out as a request of its own.
 fn signal_during_the_fill_ends_the_stream(peer: &Peer) -> Result {
     let page = page()?;
     let size = u32::try_from(page)?;
-    // The reply stops inside the page of the signalled read, after the bytes
-    // of the pages read before it.
     peer.pause_stream(LEFT, 3 * page + page / 2);
     let file = open_by_page("left")?;
     start_stream(peer, &file, LEFT)?;
     let stream_thread = thread_handing_back(|| read_page(&file, 2))?;
     peer.wait_stream_paused()?;
-    // Between two reads, the thread of the stream reads its socket only to
-    // fill the page of a read. Other connection threads can still read
-    // theirs, such as one that drains the stream of the case before.
     let mut socket_reads =
         ProbeHits::record_of("vfs_options/stream_fill", "kernel_recvmsg", stream_thread)?;
     let child = signalled_read(&file, 3, Signal::DuringTheFill)?;
     socket_reads.next_hit_while_running(child)?;
-    // The read sees the signal only once it runs again, and the thread of
-    // the stream could fill the page before that once the reply goes on. A
-    // read that the signal ends leaves its page to that thread and waits for
-    // the fill in a sleep that the signal does not end, so the reply goes on
-    // only after that sleep.
     let mut sleeps = socket_reads.then_uninterruptible_sleeps_of(child)?;
     assert_eq!(unsafe { libc::kill(child, libc::SIGUSR1) }, 0);
     sleeps.next_hit_while_running(child)?;
     drop(sleeps);
     peer.resume_stream();
     assert_eq!(Supervision::new().reap(child)?, 0, "the signalled read");
-    // A stream still open would give the page without a request, and would
-    // never send its cancel.
     read_page(&file, 4)?;
     peer.wait(|fresh| {
         reads_of(LEFT, fresh).is_empty() || fresh.contains(&Received::Cancel { node: LEFT })
@@ -321,15 +274,9 @@ fn signal_during_the_fill_ends_the_stream(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// The connection thread that hands the page of `read`, a read from a
-/// stream, back to this thread: the thread of the stream.
 fn thread_handing_back(read: impl FnOnce() -> Result) -> Result<libc::pid_t> {
     // SAFETY: gettid reads no memory and cannot fail.
     let reader = unsafe { libc::gettid() };
-    // The read holds the lock of the handoff of the stream until it waits,
-    // so the thread of the stream sees the range only after that, and its
-    // handing back wakes the read. Other tasks that wake it are no
-    // connection threads.
     let wakeups = Probe::wakeups_of(reader)?;
     read()?;
     Ok(find_task_named_in(
@@ -343,8 +290,6 @@ fn open_writer(name: &str, options: &mut OpenOptions) -> Result<File> {
     Ok(options.write(true).open(path(name))?)
 }
 
-/// A write through the mount before the position of the stream leaves the
-/// stream, and one at its position ends it.
 fn write_at_the_position_ends_the_stream(peer: &Peer) -> Result {
     let page = page()?;
     let size = u32::try_from(page)?;
@@ -367,8 +312,6 @@ fn write_at_the_position_ends_the_stream(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// A size change ends the stream, and the next read goes out as a request of
-/// its own.
 fn size_change_ends_the_stream(peer: &Peer) -> Result {
     let page = page()?;
     let size = u32::try_from(page)?;
@@ -381,8 +324,6 @@ fn size_change_ends_the_stream(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// An open that truncates the file ends the stream, and the next read shows
-/// the empty file.
 fn truncating_open_ends_the_stream(peer: &Peer) -> Result {
     let file = open_direct("reopened")?;
     let position = start_stream(peer, &file, REOPENED)?;
@@ -392,8 +333,6 @@ fn truncating_open_ends_the_stream(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// A create that truncates a file that another name of it opens ends the
-/// stream of that file, and the next read shows the empty file.
 fn truncating_create_ends_the_stream(peer: &Peer) -> Result {
     let file = open_direct("recreated")?;
     let position = start_stream(peer, &file, RECREATED)?;
@@ -407,8 +346,6 @@ fn truncating_create_ends_the_stream(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// A file without a lease is read as asked: no read asks for read-ahead, and
-/// the replies carry the bytes of the file once.
 fn unleased_file_is_read_as_asked(peer: &Peer) -> Result {
     let sent = peer.data_bytes();
     peer.take();
@@ -422,8 +359,6 @@ fn unleased_file_is_read_as_asked(peer: &Peer) -> Result {
     Ok(())
 }
 
-/// Once the peer stops granting a window, the lapse ends the stream, and the
-/// next read returns the bytes the host has.
 fn lapse_ends_the_stream(transport: Transport) -> Result {
     let peer = Peer::with_window(vec![file("lapsed")], SHORT_WINDOW_NS);
     let session = mount_over(&peer, transport, "")?;
@@ -439,15 +374,11 @@ fn lapse_ends_the_stream(transport: Transport) -> Result {
     unmount(session)
 }
 
-/// The loss of the connection of a stream ends the stream, and the next read
-/// goes out as a request of its own in the next session.
 fn lost_connection_ends_the_stream(transport: Transport) -> Result {
     let peer = Peer::restarting(vec![file("lost")], WINDOW_NS);
     let session = mount_over(&peer, transport, "")?;
     let page = page()?;
     let size = u32::try_from(page)?;
-    // The peer stops the reply after the pages read, so after the loss the
-    // next read cannot get a byte of the stream from the connection.
     let boundary = second_piece()?;
     peer.pause_stream(FIRST_FILE, boundary);
     let file = open_direct("lost")?;
@@ -464,15 +395,11 @@ fn lost_connection_ends_the_stream(transport: Transport) -> Result {
     unmount(session)
 }
 
-/// Reads the page at `index` of `file` in a child, which exits with 0 when it
-/// read the bytes of `seed` there.
 fn read_in_child(file: &File, index: u64, seed: u8) -> Result<libc::pid_t> {
     let page = page()?;
     let range = index * page..(index + 1) * page;
     let offset = libc::off_t::try_from(range.start)?;
     let expected = pattern(seed, range);
-    // The child allocates nothing: another thread of the case may hold the
-    // lock of the allocator as the child is forked.
     let mut bytes = vec![0; expected.len()];
     let descriptor = file.as_raw_fd();
     Ok(fork_child(move || {
@@ -487,34 +414,21 @@ fn read_in_child(file: &File, index: u64, seed: u8) -> Result<libc::pid_t> {
     }))
 }
 
-/// The bytes that a stream put into the page of a read before its
-/// connection was lost count for nothing: the read asks for the whole page
-/// in the next session, and returns the bytes the host has by then.
 fn lost_stream_leaves_no_bytes_in_a_read(transport: Transport) -> Result {
     let page = page()?;
     let size = u32::try_from(page)?;
-    // A read takes in the bytes of a piece that lie in its range at once, so
-    // pieces of half a page let the stream fill half of a page whole.
     let half = file("half-lost").in_pieces(usize::try_from(page / 2)?);
     let peer = Peer::restarting(vec![half], WINDOW_NS);
     let session = mount_over(&peer, transport, "")?;
-    // The reply stops after the piece that fills the first half of the page
-    // of the read after the pages that start the stream and the one after
-    // them, before the length of the next piece.
     peer.pause_stream(FIRST_FILE, 3 * page + page / 2);
     let file = open_by_page("half-lost")?;
     start_stream(&peer, &file, FIRST_FILE)?;
     let stream_thread = thread_handing_back(|| read_page(&file, 2))?;
     peer.wait_stream_paused()?;
-    // The host changes the file after the stream sent its first half page,
-    // so a page made of the bytes of the stream and of a later read shows.
     peer.replace_content(FIRST_FILE, pattern(1, 0..SIZE))?;
     let mut socket_reads =
         ProbeHits::record_of("vfs_options/stream_fill", "kernel_recvmsg", stream_thread)?;
     let child = read_in_child(&file, 3, 1)?;
-    // Between two reads, the thread of the stream reads its socket only to
-    // fill the page of a read, and the piece of the first half of the page
-    // waits in the socket whole.
     socket_reads.next_hit_while_running(child)?;
     drop(socket_reads);
     peer.restart()?;

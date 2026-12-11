@@ -1,26 +1,9 @@
-//! Read-ahead on one handle. A read request that starts where the last read of
-//! the handle ended asks the server for the bytes that follow it, and those
-//! bytes wait on the connection of that request, which is the stream of the
-//! handle. A later read at the position of the stream gets its bytes from there
-//! and sends no request. One read at a time reads from the stream, and every
-//! other read of the handle is sent as a request of its own meanwhile.
-//!
-//! The first read after an open, a read elsewhere, and the first read after an
-//! event that ends the stream are sent as requests of their own. A stream that
-//! a read starts or reads from while an event ends it is ended once that read
-//! is done with it.
-//!
-//! The adapter ends the stream when this core returns it.
-
-/// The position of a handle and its stream.
 #[derive(Debug)]
 pub struct Reads<S> {
-    /// Where the last read of the handle ended.
     end: Option<u64>,
     stream: StreamState<S>,
 }
 
-/// A stream together with the offset of its next byte.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Positioned<S> {
     pub next: u64,
@@ -30,25 +13,15 @@ pub struct Positioned<S> {
 #[derive(Debug)]
 enum StreamState<S> {
     None,
-    /// The request that asked for read-ahead waits for its reply. An event
-    /// that ends the stream meanwhile clears `kept`.
-    Starting {
-        kept: bool,
-    },
+    Starting { kept: bool },
     Open(Positioned<S>),
-    /// A read gets its bytes from the stream.
-    Taking {
-        kept: bool,
-    },
+    Taking { kept: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Read<S> {
-    /// Sent as a request of its own, once `ended` is ended.
     Plain { ended: Option<S> },
-    /// Sent as a request of its own that asks for read-ahead.
     Start,
-    /// Read from the stream, which comes back through [`Reads::back`].
     Take(S),
 }
 
@@ -62,7 +35,6 @@ impl<S> Default for Reads<S> {
 }
 
 impl<S> Reads<S> {
-    /// A read of `len` bytes at `offset`.
     pub fn read(&mut self, offset: u64, len: u64) -> Read<S> {
         let sequential = self.end == Some(offset);
         self.end = offset.checked_add(len);
@@ -86,9 +58,6 @@ impl<S> Reads<S> {
         }
     }
 
-    /// The read that started the stream or read from it is done. `open` is
-    /// the stream, or `None` once it closed or was lost. Returns the stream to
-    /// end, when an event ended it meanwhile.
     pub fn back(&mut self, open: Option<Positioned<S>>) -> Option<S> {
         let kept = match self.stream {
             StreamState::Starting { kept } | StreamState::Taking { kept } => kept,
@@ -104,9 +73,6 @@ impl<S> Reads<S> {
         }
     }
 
-    /// A recall, a lapse of the window, a change of the size and a release end
-    /// the stream. Returns an open stream to end. A stream that a read starts
-    /// or reads from is ended once that read gives it back.
     pub fn end(&mut self) -> Option<S> {
         self.end = None;
         match core::mem::replace(&mut self.stream, StreamState::None) {
@@ -123,10 +89,6 @@ impl<S> Reads<S> {
         }
     }
 
-    /// A write of `len` bytes at `offset` through this client ends the stream
-    /// when it reaches the bytes from the position of the stream on. A stream
-    /// that a read starts or reads from has no known position, so the write
-    /// ends it.
     pub fn write(&mut self, offset: u64, len: u64) -> Option<S> {
         match &self.stream {
             StreamState::Open(open) if offset.saturating_add(len) <= open.next => None,
@@ -139,7 +101,6 @@ impl<S> Reads<S> {
 mod tests {
     use super::*;
 
-    /// A stream that the tests tell apart by its number.
     type Reads = super::Reads<u32>;
 
     fn at(next: u64, stream: u32) -> Positioned<u32> {

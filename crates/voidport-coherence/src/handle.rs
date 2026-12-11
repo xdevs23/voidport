@@ -31,15 +31,11 @@ pub struct CoherenceHandle {
 
 macro_rules! ask {
     ($vis:vis async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty => ok $build:expr) => {
-        /// # Errors
-        /// Returns [`CoherenceError`] if the coherence actor has stopped.
         $vis async fn $name(&self $(, $arg: $ty)*) -> Result<$ret, CoherenceError> {
             Ok(self.inner.ask($build).await?)
         }
     };
     ($vis:vis async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty => res $build:expr) => {
-        /// # Errors
-        /// Returns [`CoherenceError`] on host, lease, allocation, or actor-stop failure.
         $vis async fn $name(&self $(, $arg: $ty)*) -> Result<$ret, CoherenceError> {
             self.inner.ask($build).await?
         }
@@ -110,8 +106,6 @@ pub struct CoherenceRunner {
 }
 
 impl CoherenceRunner {
-    /// # Errors
-    /// Returns [`ActorJoinError`] if the actor task panicked or was cancelled.
     pub async fn stop(mut self) -> Result<(), ActorJoinError> {
         let res = self.runner.stop().await;
         if let Some(mut bridge) = self.bridge.take()
@@ -128,8 +122,6 @@ impl CoherenceRunner {
     }
 }
 
-/// # Errors
-/// Returns an I/O error if the I/O pool or host break bridge cannot start.
 pub fn spawn_coherence_actor<N: NoticeSink, D: DaxWindowBackend>(
     sink: Arc<N>,
     dax_backend: Arc<D>,
@@ -138,8 +130,6 @@ pub fn spawn_coherence_actor<N: NoticeSink, D: DaxWindowBackend>(
     spawn_inner(None, sink, dax_backend, config, None)
 }
 
-/// # Errors
-/// Returns an I/O error if the I/O pool or host break bridge cannot start.
 pub fn spawn_coherence_actor_with_memory<N: NoticeSink, D: DaxWindowBackend>(
     sink: Arc<N>,
     dax_backend: Arc<D>,
@@ -149,8 +139,6 @@ pub fn spawn_coherence_actor_with_memory<N: NoticeSink, D: DaxWindowBackend>(
     spawn_inner(None, sink, dax_backend, config, Some(memory))
 }
 
-/// # Errors
-/// Returns an I/O error if the host break bridge cannot start.
 pub fn spawn_coherence_actor_with_pool<N: NoticeSink, D: DaxWindowBackend>(
     io_pool: IoPool,
     sink: Arc<N>,

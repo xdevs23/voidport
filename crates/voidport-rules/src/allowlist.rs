@@ -1,11 +1,3 @@
-//! A child allowlist attaches one host directory at a namespace directory for
-//! the children it lists and no other: a listed name resolves to the entry of
-//! that name in the host directory, under the mode of the allowlist, and every
-//! other name falls through to the defaults of the namespace directory.
-//!
-//! The engine receives the names already validated and never reads where they
-//! came from, so a whole closure of store paths costs one graft and one set.
-
 use alloc::collections::BTreeSet;
 
 use super::mode::EffectiveMode;
@@ -34,7 +26,6 @@ impl ChildAllowlist {
         self.mode
     }
 
-    /// The host directory the listed children live in, opened once as a graft.
     #[must_use]
     pub fn graft(&self) -> &HostTarget {
         self.root.graft()
@@ -45,12 +36,10 @@ impl ChildAllowlist {
         self.names.contains(name)
     }
 
-    /// In the order of the set, which is the order a listing appends them in.
     pub fn names(&self) -> impl Iterator<Item = &Name> {
         self.names.iter()
     }
 
-    /// `None` for a name the allowlist does not list, which falls through.
     #[must_use]
     pub(crate) fn resolve(&self, name: &Name) -> Option<Resolution> {
         self.covers(name).then(|| Resolution::HostBacked {
@@ -59,8 +48,6 @@ impl ChildAllowlist {
         })
     }
 
-    /// The backing of a path whose first component is a listed child, for a
-    /// deeper rule that takes its backing from the allowlist.
     #[must_use]
     pub(crate) fn backing_below(&self, components: &[Name]) -> HostBacking {
         self.root.extend(components)
@@ -230,8 +217,6 @@ mod tests {
         );
     }
 
-    /// The host directory of the base has `shared` too, which the allowlist
-    /// lists from its own graft, once, among the allowlisted names.
     #[test]
     fn a_listing_keeps_the_host_order_of_unlisted_names_then_lists_every_allowlisted_one() {
         let table = store_table();

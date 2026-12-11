@@ -1,8 +1,3 @@
-//! A reply goes back through the descriptor that read the request, because
-//! the kernel matches a reply only against the requests read through the
-//! descriptor that receives it (`fuse_dev_do_write` in `fs/fuse/dev.c`,
-//! Linux 7.3).
-
 use std::ffi::OsStr;
 use std::io::IoSlice;
 use std::marker::PhantomData;
@@ -48,8 +43,6 @@ impl Reply {
         self.sent_unless_too_long(written);
     }
 
-    /// A reply too long for one message is not written, so the request is
-    /// answered with `EIO` in its place.
     fn sent_unless_too_long(&mut self, written: Result<(), Errno>) {
         let sent = match written {
             Err(Errno::TOOBIG) => {
@@ -69,8 +62,6 @@ impl Reply {
         self.sent(sent);
     }
 
-    /// A request of a connection that ended is ended with it, so dropping its
-    /// reply, as a runtime does that cancels the task holding it, loses nothing.
     fn owed(&self) -> bool {
         !self.answered && !self.device.connection_ended()
     }
@@ -79,10 +70,6 @@ impl Reply {
         self.answered = true;
         match sent {
             Ok(()) => {}
-            // The descriptor has no such request: it ended before its reply
-            // arrived, because the connection was aborted, the request was sent
-            // again or it was answered already, or, for an interrupt, another
-            // descriptor read the request.
             Err(Errno::NOENT) => {
                 tracing::debug!(unique = self.unique, "the request ended before its reply");
             }
@@ -136,7 +123,6 @@ reply_types! {
     ReplyCreate;
     ReplyLock;
     ReplyPoll;
-    /// The answer to an ioctl, which can only be an error.
     ReplyIoctl;
 }
 
@@ -159,17 +145,12 @@ impl ReplyAttr {
 }
 
 impl ReplyData {
-    /// The most slices [`Self::data_vectored`] takes.
     pub const MAX_SLICES: usize = PAYLOAD_SLICES;
 
-    /// For a read, fewer bytes than were asked for mean the end of the file.
     pub fn data(self, data: &[u8]) {
         self.0.ok([data, &[]]);
     }
 
-    /// As [`Self::data`], for the bytes of `slices` in order, which go to the
-    /// kernel in one write without being copied together first. More than
-    /// [`Self::MAX_SLICES`] slices are answered with `EIO`.
     pub fn data_vectored(self, slices: &[IoSlice<'_>]) {
         if slices.len() > Self::MAX_SLICES {
             tracing::error!(
@@ -215,10 +196,8 @@ impl ReplyWrite {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FilesystemStats {
-    /// The size in blocks of `fragment_size`.
     pub blocks: u64,
     pub free_blocks: u64,
-    /// The free blocks an unprivileged user may use.
     pub available_blocks: u64,
     pub files: u64,
     pub free_files: u64,
@@ -246,7 +225,6 @@ impl ReplyStatfs {
 }
 
 impl ReplyXattr {
-    /// Answers a request of size 0 with the size the value or the list has.
     pub fn size(self, size: u32) {
         let reply = abi::GetxattrOut {
             size: U32::new(size),
@@ -271,8 +249,6 @@ impl ReplyCreate {
 }
 
 impl ReplyLock {
-    /// Answers with the lock that conflicts, or with the lock asked about and
-    /// the unlock type when none does.
     pub fn lock(self, lock: &FileLock) {
         let reply = abi::LkOut { lk: lock.encode() };
         self.0.ok([reply.as_bytes(), &[]]);
@@ -292,14 +268,9 @@ impl ReplyPoll {
 #[derive(Debug)]
 pub enum Plain {}
 
-/// The kernel counts a lookup of every entry it receives, as it does for the
-/// answer to a lookup (`fuse_direntplus_link` in `fs/fuse/readdir.c`,
-/// Linux 7.3).
 #[derive(Debug)]
 pub enum Plus {}
 
-/// Entries are added up to the size the kernel asked for, into a buffer made
-/// with room for that size when the request arrived.
 #[derive(Debug)]
 pub struct ReplyListing<Kind> {
     reply: Reply,
@@ -313,7 +284,6 @@ pub type ReplyDirectory = ReplyListing<Plain>;
 pub type ReplyDirectoryPlus = ReplyListing<Plus>;
 
 impl<Kind> ReplyListing<Kind> {
-    /// A refusal of the room parks the calling thread.
     pub(crate) fn new(reply: Reply, size: u32, memory: &Arc<Memory>) -> Self {
         let limit = size as usize;
         Self {
@@ -324,29 +294,22 @@ impl<Kind> ReplyListing<Kind> {
         }
     }
 
-    /// The bytes of the size the kernel asked for that the entries added so
-    /// far left. The size came as a `u32`, so what it leaves fits one.
     #[must_use]
     pub fn remaining(&self) -> u32 {
         u32::try_from(self.limit - self.buffer.len()).unwrap_or(u32::MAX)
     }
 
-    /// Returns `true` when the record does not fit, in which case nothing was
-    /// added. Records are padded to 8 bytes as the kernel reads them.
     fn push(&mut self, head: &[u8], name: &[u8]) -> bool {
         let end = self.buffer.len() + (head.len() + name.len()).next_multiple_of(8);
         if end > self.limit {
             return true;
         }
-        // Within the room made for the limit, so none of this allocates.
         self.buffer.extend_from_slice(head);
         self.buffer.extend_from_slice(name);
         self.buffer.resize(end, 0);
         false
     }
 
-    /// Answers with the entries added, where none means the end of the
-    /// directory.
     pub fn ok(self) {
         self.reply.ok([&self.buffer, &[]]);
     }
@@ -359,8 +322,6 @@ impl<Kind> ErrorReply for ReplyListing<Kind> {
 }
 
 impl ReplyListing<Plain> {
-    /// Returns `true` when the entry does not fit into the size the kernel
-    /// asked for. Nothing was added then, and the reply is ready to be sent.
     #[must_use]
     pub fn add(&mut self, ino: u64, offset: u64, kind: FileType, name: &OsStr) -> bool {
         let name = name.as_bytes();
@@ -372,8 +333,6 @@ impl ReplyListing<Plain> {
 }
 
 impl ReplyListing<Plus> {
-    /// Returns `true` when the entry does not fit into the size the kernel
-    /// asked for. Nothing was added then, and the reply is ready to be sent.
     #[must_use]
     pub fn add(&mut self, name: &OsStr, offset: u64, entry: &Entry) -> bool {
         let name = name.as_bytes();
@@ -389,8 +348,6 @@ impl ReplyListing<Plus> {
     }
 }
 
-/// The head of the record of `name`, or `None` for a name too long for any
-/// reply.
 fn dirent(ino: u64, offset: u64, kind: FileType, name: &[u8]) -> Option<abi::Dirent> {
     Some(abi::Dirent {
         ino: U64::new(ino),
@@ -400,12 +357,6 @@ fn dirent(ino: u64, offset: u64, kind: FileType, name: &[u8]) -> Option<abi::Dir
     })
 }
 
-/// Dropping it sends nothing, which tells the kernel that the interrupt was
-/// taken. The request it names still needs a separate answer.
-///
-/// The kernel takes an answer only through the descriptor that read the
-/// request the interrupt names (`fuse_dev_do_write` in `fs/fuse/dev.c`,
-/// Linux 7.3), which is the one descriptor the session reads.
 #[derive(Debug)]
 pub struct ReplyInterrupt {
     device: Arc<Device>,
@@ -417,14 +368,10 @@ impl ReplyInterrupt {
         Self { device, unique }
     }
 
-    /// Asks the kernel to send the interrupt again, which it does while the
-    /// request it names has no answer yet.
     pub fn retry(self) {
         self.answer(Errno::AGAIN);
     }
 
-    /// Tells the kernel that this filesystem takes no interrupts, which stops
-    /// them for the rest of the connection.
     pub fn unsupported(self) {
         self.answer(Errno::NOSYS);
     }
@@ -492,8 +439,6 @@ mod tests {
         assert_eq!(payload, [] as [u8; 0]);
     }
 
-    /// The slices repeat one part, so the payload passes the length one
-    /// message takes without the test holding that much memory.
     #[test]
     fn vectored_data_longer_than_one_message_takes_answers_eio() {
         let (reply, kernel) = reply();
@@ -509,8 +454,6 @@ mod tests {
         assert_eq!(payload, [] as [u8; 0]);
     }
 
-    /// A stream socket whose peer closed with data unread reports an error
-    /// condition, as `/dev/fuse` does for a connection that ended.
     #[test]
     fn a_reply_is_not_owed_once_the_connection_has_ended() {
         let (ours, theirs) = UnixStream::pair().expect("a socket pair");

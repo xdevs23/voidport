@@ -1,8 +1,3 @@
-//! Runs the directory path of the client directly, with a sink of the test:
-//! once `FUSE_DO_READDIRPLUS` is negotiated the kernel never issues a plain
-//! `readdir`, so the compensating forgets of that path cannot be reached
-//! through a mount.
-
 use voidport_test_client as support;
 
 use std::sync::{Arc, Mutex};
@@ -17,15 +12,11 @@ use voidport::mount::Privileged;
 use voidport::url::MountUrl;
 use voidport_proto::opcode::Opcode;
 
-/// The bytes a kernel asks for to read a directory: one page.
 const KERNEL_LISTING_SIZE: u32 = 4096;
 
 struct Collector {
     names: Vec<Vec<u8>>,
-    /// The offset of each entry accepted, in order.
     offsets: Vec<u64>,
-    /// The node ids accepted, which a real kernel accounts for itself and this
-    /// test therefore has to give back by hand.
     accepted: Vec<u64>,
     capacity: usize,
     counts: bool,
@@ -42,8 +33,6 @@ impl Collector {
         }
     }
 
-    /// A sink standing in for the plain readdir buffer, whose entries the
-    /// kernel does not account for.
     fn plain() -> Self {
         Self {
             names: Vec::new(),
@@ -74,7 +63,6 @@ impl DirectorySink for Collector {
         self.counts
     }
 
-    /// A page while the sink takes entries, and nothing once it is full.
     fn remaining(&self) -> u32 {
         if self.names.len() >= self.capacity {
             0
@@ -120,9 +108,6 @@ async fn read(
 }
 
 fn nodes(fixture: &Fixture, runtime: &tokio::runtime::Runtime, client: &Client) -> usize {
-    // The server applies a forget before it reads the next request of its
-    // connection, so this reply means every forget written before it was
-    // applied, when the pool has no other connection.
     assert_eq!(client.connections().expect("a session").pooled, 1);
     runtime
         .block_on(client.getattr(Origin::default(), ROOT_NODE_ID, None))
@@ -146,8 +131,6 @@ fn repeated_lookups_and_forgets_leave_nothing_behind() {
 
     assert_eq!(nodes(&fixture, &runtime, &client), 1);
 
-    // The cycles run on one session, so a leak that depends on what earlier
-    // cycles left behind can appear.
     runtime.block_on(async {
         for round in 0..320 {
             let entry = client
@@ -180,8 +163,6 @@ fn a_plain_directory_read_gives_every_counted_lookup_back() {
     let listed = runtime.block_on(async {
         let root = ROOT_NODE_ID;
         let mut listed = 0;
-        // The kernel does no accounting for this path, so every entry the
-        // server counted must come straight back.
         for round in 0..64 {
             let handle = client
                 .open(origin, root, 0)
@@ -227,8 +208,6 @@ fn entries_a_full_buffer_refuses_are_given_back() {
     let delivered = runtime.block_on(async {
         let root = ROOT_NODE_ID;
         let handle = client.open(origin, root, 0).await.expect("opendir");
-        // A buffer with room for exactly one entry: the client asks the wire for
-        // a page of entries and the "kernel" refuses all but one of them.
         let cursors = cursor_table();
         let sink = read(
             &client,
@@ -261,8 +240,6 @@ fn two_reads_of_one_handle_at_once_leave_nothing_behind() {
         .enable_all()
         .build()
         .expect("a runtime");
-    // The relay withholds the reply to the first read until the second read has
-    // arrived at the server, so both reads are in flight at once.
     let relay = Arc::new(Relay::start(fixture.server.data_unix()));
     let client = runtime
         .block_on(Client::mount(
@@ -291,9 +268,6 @@ fn two_reads_of_one_handle_at_once_leave_nothing_behind() {
             let root = ROOT_NODE_ID;
             let handle = client.open(origin, root, 0).await.expect("opendir");
             let cursors = cursor_table();
-            // Two reads of one handle at the same offset, in flight together.
-            // The kernel serializes readdir per open file description, so a
-            // mount never does this; the accounting may not depend on that.
             let (one, two) = tokio::join!(
                 read(
                     &client,
@@ -323,8 +297,6 @@ fn two_reads_of_one_handle_at_once_leave_nothing_behind() {
             .expect("both reads arrived before the hold was released");
     });
 
-    // The two reads took a connection each, so the forgets are spread over
-    // both: the fence makes the server read everything written on either.
     relay.fence(&runtime, &client);
     assert_eq!(
         fixture.sessions()[0].nodes,

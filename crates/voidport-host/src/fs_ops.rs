@@ -34,14 +34,10 @@ pub enum AtomicWriteError {
     },
 }
 
-/// # Errors
-/// Returns the host errno from `mkdirat`.
 pub fn mkdirat(dir: BorrowedFd<'_>, name: impl Arg + Copy, mode: Mode) -> Result<(), Errno> {
     retry_eintr(|| rustix::fs::mkdirat(dir, name, mode))
 }
 
-/// # Errors
-/// Returns the host errno from `mknodat`.
 pub fn mknodat(
     dir: BorrowedFd<'_>,
     name: impl Arg + Copy,
@@ -52,8 +48,6 @@ pub fn mknodat(
     retry_eintr(|| rustix::fs::mknodat(dir, name, file_type, mode, dev))
 }
 
-/// # Errors
-/// Returns the host errno from `symlinkat`.
 pub fn symlinkat(
     target: impl Arg + Copy,
     dir: BorrowedFd<'_>,
@@ -62,14 +56,10 @@ pub fn symlinkat(
     retry_eintr(|| rustix::fs::symlinkat(target, dir, name))
 }
 
-/// # Errors
-/// Returns the host errno from `unlinkat`.
 pub fn unlinkat(dir: BorrowedFd<'_>, name: impl Arg + Copy, flags: AtFlags) -> Result<(), Errno> {
     retry_eintr(|| rustix::fs::unlinkat(dir, name, flags))
 }
 
-/// # Errors
-/// Returns the host errno from `renameat2`.
 pub fn renameat_with(
     old_dir: BorrowedFd<'_>,
     old_name: impl Arg + Copy,
@@ -80,8 +70,6 @@ pub fn renameat_with(
     retry_eintr(|| rustix::fs::renameat_with(old_dir, old_name, new_dir, new_name, flags))
 }
 
-/// # Errors
-/// Returns the host errno from `linkat` via `/proc/self/fd`.
 pub fn linkat_fd(
     target: BorrowedFd<'_>,
     new_dir: BorrowedFd<'_>,
@@ -91,30 +79,22 @@ pub fn linkat_fd(
     retry_eintr(|| rfs::linkat(CWD, p.as_str(), new_dir, new_name, AtFlags::SYMLINK_FOLLOW))
 }
 
-/// # Errors
-/// Returns the host errno from `fchownat` via `/proc/self/fd`.
 pub fn chown_fd(fd: BorrowedFd<'_>, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
     let p = proc_path(fd);
     let (uid, gid) = (uid.map(Uid::from_raw), gid.map(Gid::from_raw));
     retry_eintr(|| rfs::chownat(CWD, p.as_str(), uid, gid, AtFlags::empty()))
 }
 
-/// # Errors
-/// Returns the host errno from `fchmodat` via `/proc/self/fd`.
 pub fn chmod_fd(fd: BorrowedFd<'_>, mode: Mode) -> Result<(), Errno> {
     let p = proc_path(fd);
     retry_eintr(|| rfs::chmodat(CWD, p.as_str(), mode, AtFlags::empty()))
 }
 
-/// # Errors
-/// Returns the host errno from `utimensat` via `/proc/self/fd`.
 pub fn utimens_fd(fd: BorrowedFd<'_>, times: &Timestamps) -> Result<(), Errno> {
     let p = proc_path(fd);
     retry_eintr(|| rfs::utimensat(CWD, p.as_str(), times, AtFlags::empty()))
 }
 
-/// # Errors
-/// Returns `ENOMEM` on allocation failure or the host errno from `readlinkat`.
 pub fn readlink_fd(fd: BorrowedFd<'_>) -> Result<Vec<u8>, Errno> {
     let cap = voidport_linux_limits::LIMITS.path_max as usize;
     let mut buf = try_vec_with_capacity::<u8>(cap).map_err(|_| Errno::NOMEM)?;
@@ -124,20 +104,14 @@ pub fn readlink_fd(fd: BorrowedFd<'_>) -> Result<Vec<u8>, Errno> {
     Ok(buf)
 }
 
-/// # Errors
-/// Returns the host errno from `fstatfs`.
 pub fn fstatfs(fd: BorrowedFd<'_>) -> Result<StatFs, Errno> {
     retry_eintr(|| rfs::fstatfs(fd))
 }
 
-/// # Errors
-/// Returns the host errno from `fstatvfs`.
 pub fn fstatvfs(fd: BorrowedFd<'_>) -> Result<StatVfs, Errno> {
     retry_eintr(|| rfs::fstatvfs(fd))
 }
 
-/// # Errors
-/// Returns the host errno from `getrandom`.
 pub fn getrandom_bytes(buf: &mut [u8]) -> Result<(), Errno> {
     let mut filled = 0usize;
     while filled < buf.len() {
@@ -147,9 +121,6 @@ pub fn getrandom_bytes(buf: &mut [u8]) -> Result<(), Errno> {
     Ok(())
 }
 
-/// # Errors
-/// Returns [`AtomicWriteError::NotCommitted`] if creating, writing, syncing, or renaming
-/// `temporary` fails, or [`AtomicWriteError::Committed`] if directory `fsync` fails after rename.
 pub fn write_and_rename(
     temporary: &Path,
     target: &Path,

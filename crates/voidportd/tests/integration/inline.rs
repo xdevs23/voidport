@@ -266,7 +266,6 @@ fn every_writer_of_a_connection_writes_whole_messages() {
         },
         &[],
     );
-    // A reply to a later request shows the server has read the lock request.
     client.fence();
 
     let mut asked = Vec::new();

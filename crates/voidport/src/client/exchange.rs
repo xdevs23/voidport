@@ -1,6 +1,3 @@
-//! Sending a request and receiving its answer, across the losses of the
-//! connections of its session and an interrupt of its caller.
-
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -26,31 +23,20 @@ use super::pool::{Checkout, Counted, Placed, Pool};
 use super::streams::StreamEvents;
 use super::{Caller, Client, Interrupt, Origin, Outgoing, unencodable};
 
-/// The caller of a request left on an interrupt, before the answer came.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interrupted;
 
 pub(super) enum Reply {
     Answered(Arc<Connection>, Answer),
-    /// Only an operation that the session core classifies as moot is answered
-    /// so.
     Moot,
 }
 
 pub(super) enum Exchanged<D> {
-    /// The destination comes back with every outcome, an error before any
-    /// attempt included.
     Finished(D, Result<Reply, Errno>),
     Interrupted(Late<D>),
 }
 
 impl<D: Send + 'static> Exchanged<D> {
-    /// A late answer is received by a task of the session, which gives back
-    /// what `counted` reads off it.
-    ///
-    /// # Errors
-    ///
-    /// [`Interrupted`] for a request whose caller left.
     pub(super) fn or_hand_over(
         self,
         counted: impl FnMut(&D, &Answer, &voidport_memory::Attempt<'_>) -> Result<Counted, Unread>
@@ -68,7 +54,6 @@ impl<D: Send + 'static> Exchanged<D> {
     }
 }
 
-/// A request whose caller left on an interrupt, with the cancel sent after it.
 pub(super) struct Late<D> {
     pool: Arc<Pool>,
     caller: Caller,
@@ -112,14 +97,11 @@ impl<D> Late<D> {
                     "what an interrupted request counted on the server is unknown"
                 );
             }
-            // The request was not applied, or it counts nothing, or its session
-            // ended. It is not sent again for a caller that left.
             AttemptOutcome::Finished(Ok(Reply::Moot) | Err(_)) | AttemptOutcome::SendAgain => {}
         }
     }
 }
 
-/// The interrupt of a request that an interrupt can cut short.
 pub(super) struct Cutoff(Option<(Interrupt, Ending)>);
 
 impl Cutoff {
@@ -147,9 +129,6 @@ impl Cutoff {
         }
     }
 
-    /// Polls `attempt` first, so a request is on its way, or queued for the
-    /// writer of its connection, before an interrupt raised already ends the
-    /// wait. `Err` returns the attempt once the interrupt came first.
     pub(super) async fn race<F: Future + Unpin>(&mut self, mut attempt: F) -> Result<F::Output, F> {
         tokio::select! {
             biased;
@@ -159,31 +138,23 @@ impl Cutoff {
     }
 }
 
-/// A cancel of a request, sent on the connection that carries the request.
 struct Cancel {
     carrier: Placed,
     request_id: u64,
 }
 
 impl Cancel {
-    /// The lock on the writer of a connection is fair, and the attempt was
-    /// polled first, so the cancel is written after the request, on the
-    /// connection the request uses. Joined, so that the answer is still
-    /// received.
     async fn joined<F: Future>(self, attempt: F) -> F::Output {
         let ((), outcome) = tokio::join!(self.carrier.cancel(self.request_id), attempt);
         outcome
     }
 }
 
-/// What became of one attempt of a request, in the session it was sent in.
 enum AttemptOutcome {
     Finished(Result<Reply, Errno>),
     SendAgain,
 }
 
-/// One attempt of a request on one connection. It owns all it waits on, so a
-/// task can receive its answer after its caller left.
 struct Attempt {
     pool: Arc<Pool>,
     connection: Checkout,
@@ -215,8 +186,6 @@ impl Attempt {
             .await;
         let decision = match outcome {
             Ok(answer) => {
-                // The connection of a stream goes back once the reply of the
-                // stream ended.
                 let connection = match &answer.tail {
                     Tail::Parked(stream) => {
                         let shared = Arc::clone(connection.connection());
@@ -241,8 +210,6 @@ impl Attempt {
                 settle(&pool, question, opcode, kept).await
             }
         };
-        // Given back after it is settled, because the lost connection is retired
-        // only once its request is.
         let connection = connection.give_back();
         let outcome = match conclude(settled, decision, destination.restartable()) {
             Concluded::Answer(reply) => {
@@ -259,28 +226,6 @@ impl Attempt {
 }
 
 impl Client {
-    /// When the connection is lost while the session lives, the request is
-    /// settled on another connection of the same session as the session core
-    /// decides ([`voidport_session::pool`]). When the session ends first, the
-    /// replay decision of the session core for the attempt stands.
-    ///
-    /// A destination that cannot be restarted while its session lives, one that
-    /// already received entries, fails the request instead of being sent again
-    /// in that session. A refusal of the server, and the end of a session over a
-    /// frame the protocol does not allow, fail a request pending then with
-    /// `EIO`.
-    ///
-    /// `kept` is the most bytes the kept reply of the server to this request can
-    /// take.
-    ///
-    /// The interrupt of `origin` ends the request with `EINTR` wherever it would
-    /// otherwise be sent, or sent again. While the request is in flight, a
-    /// cancel of it follows it on the connection it uses, and
-    /// [`voidport_session::interrupt::of`] sets whether the caller waits for the
-    /// answer.
-    ///
-    /// The streams read ahead see the request before it is sent and once it is
-    /// done ([`Streams::sending`](super::streams::Streams::sending)).
     pub(super) async fn exchange<Q: RequestBody + StreamEvents, D: Destination + 'static>(
         &self,
         origin: Origin<'_>,
@@ -337,9 +282,6 @@ impl Client {
                 taken = pool.take() => taken,
             };
             let Ok(connection) = taken else {
-                // The session ended while this request waited for a connection, so
-                // the request takes the reconnect path once the mount has moved on
-                // from the session, unless it is interrupted first.
                 tokio::select! {
                     biased;
                     () = cutoff.wait() => {}

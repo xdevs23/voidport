@@ -1,6 +1,3 @@
-//! The two reads of [`Client::read`] that use a stream: the one that starts it
-//! and the one that reads from it.
-
 use rustix::io::Errno;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::ReadInto;
@@ -39,9 +36,6 @@ impl Client {
         Ok((data, outcome))
     }
 
-    /// An interrupt raised before the read reads from the stream leaves the
-    /// stream unchanged, and one raised while the read reads from it ends the
-    /// stream.
     pub(super) async fn take(
         &self,
         origin: Origin<'_>,

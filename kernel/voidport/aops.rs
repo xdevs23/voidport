@@ -29,14 +29,8 @@ pub(crate) static DATA_AOPS: Table<bindings::address_space_operations> =
     });
 
 enum Unfilled {
-    /// The read failed; the folios are still locked and their reads are the
-    /// caller's to end.
     Failed(Error),
-    /// A recall or a lapse of the window delays the fills of the file of this
-    /// node, and the folios are still locked.
     Delayed(&'static Mount, u64),
-    /// The caller left while the reply was streaming into the folios; the
-    /// reader ends their reads.
     Handed,
 }
 
@@ -57,13 +51,10 @@ unsafe extern "C" fn read_folio(file: *mut bindings::file, folio: *mut bindings:
             folios.end_reads(filled);
             0
         }
-        // A handed folio is ended by the reader, as an asynchronous read is.
         Err(Unfilled::Handed) => {
             folios.hand_over();
             0
         }
-        // The caller looks the folio up again and reads it once the fill may
-        // go ahead.
         Err(Unfilled::Delayed(mount, node_id)) => {
             folios.unlock();
             match mount.grants.gate().wait_to_fill(&mount.session, node_id) {
@@ -78,8 +69,6 @@ unsafe extern "C" fn read_folio(file: *mut bindings::file, folio: *mut bindings:
     }
 }
 
-/// Reads every folio of the request with the reads of one range, so the
-/// request costs the reads its bytes need, not one read for each folio.
 unsafe extern "C" fn readahead(rac: *mut bindings::readahead_control) {
     // SAFETY: the readahead path passes a live control block; its file
     // authorizes the reads, and each folio it yields is locked for us.
@@ -89,20 +78,13 @@ unsafe extern "C" fn readahead(rac: *mut bindings::readahead_control) {
         return;
     };
     let mut filled = 0;
-    // No fill error promises that another wire attempt can succeed, so a
-    // failed fill ends the reads of the folios it did not fill, and a later
-    // synchronous read retries each of them independently.
     // SAFETY: `file` authorizes the read.
     match unsafe { fill(file, &folios, &mut filled) } {
         Ok(()) | Err(Unfilled::Failed(_) | Unfilled::Delayed(..)) => folios.end_reads(filled),
-        // The reader ends the reads of handed folios.
         Err(Unfilled::Handed) => folios.hand_over(),
     }
 }
 
-/// Fills the folios of `folios` from the start, and counts in `filled` the
-/// bytes of them that show the file, all of them once this returns `Ok`.
-///
 /// # Safety
 ///
 /// The folios are folios of a voidport inode's mapping; `file`, if non-null,
@@ -165,7 +147,6 @@ pub(crate) struct Read {
     pub(crate) exhausted: bool,
 }
 
-/// The folios of a run that a read fills.
 #[derive(Clone, Copy)]
 pub(crate) struct FolioPages(FolioRun);
 
@@ -189,7 +170,6 @@ impl FolioPages {
         self.0.len()
     }
 
-    /// The bytes lie within the run, and `behind` follows them in `source`.
     pub(crate) fn receive(
         &mut self,
         source: &impl Source,
@@ -210,7 +190,6 @@ impl FolioPages {
         }
     }
 
-    /// The bytes lie within the run.
     pub(crate) fn parts<B>(
         &self,
         at: usize,
@@ -222,12 +201,6 @@ impl FolioPages {
         unsafe { self.0.parts(at, len, visit) }
     }
 
-    /// Ends the reads of the folios, of which the first `start` bytes
-    /// arrived with earlier replies and the bytes up to `at` with this one. A
-    /// folio is uptodate when every byte of it arrived, or when the file
-    /// ended before its end and the rest is zero-filled. The bytes of a reply
-    /// lost before its closing piece count for nothing, as they do for a read
-    /// that waits for that reply.
     pub(crate) fn complete(self, start: usize, at: usize, end: ReadEnd) {
         let filled = match end {
             ReadEnd::EndOfFile => {
@@ -237,7 +210,6 @@ impl FolioPages {
                 self.0.len()
             }
             ReadEnd::Full | ReadEnd::Stopped => at,
-            // A refused read got no byte, so `at` is `start` there too.
             ReadEnd::Refused(_) | ReadEnd::Lost => start,
         };
         // SAFETY: the folios are locked and this reader is the one that ends

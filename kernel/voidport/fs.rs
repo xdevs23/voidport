@@ -18,7 +18,6 @@ use crate::virtio::Tag;
 use voidport_mount_abi::{MountOption, ValueKind};
 use voidport_proto::ops::handshake::Mutability;
 
-/// The parser returns a negative errno in place of a number when it fails.
 fn parsed_option(parsed: c_int) -> Result<MountOption> {
     MountOption::ALL
         .into_iter()
@@ -26,8 +25,6 @@ fn parsed_option(parsed: c_int) -> Result<MountOption> {
         .ok_or_else(|| Error::from_errno(parsed))
 }
 
-/// The source is read as bytes as well, by the module itself, because the
-/// VFS reads only a string as one.
 const fn parameter(option: MountOption) -> Parameter {
     let (name, number) = (option.name(), option as u8);
     match option.value_kind() {
@@ -53,9 +50,7 @@ static PARAMETERS: Parameters<{ MountOption::ALL.len() }> = Parameters::new([
 
 #[derive(Clone, Copy)]
 enum ServerOption {
-    /// The address of a TCP server, whose port is not given yet.
     Address(Address),
-    /// The port of a TCP server, whose address is not given yet.
     Port(NonZeroU16),
     Tcp(Address, NonZeroU16),
     Unix(UnixPath),
@@ -63,9 +58,6 @@ enum ServerOption {
 }
 
 impl ServerOption {
-    /// This value with `given`, which an option after it gives, or the
-    /// diagnostic of an option that gives a part twice or gives the server
-    /// in a second way.
     fn merge(self, given: Self) -> core::result::Result<Self, &'static CStr> {
         match (self, given) {
             (Self::Address(address), Self::Port(port)) | (Self::Port(port), Self::Address(address)) => {
@@ -89,8 +81,6 @@ impl ServerOption {
         }
     }
 
-    /// Whether this value gives a server other than `current`. A part of a
-    /// TCP server is compared with that part of `current`.
     fn differs_from(self, current: Server) -> bool {
         match (self, current) {
             (Self::Address(given), Server::Socket(Endpoint::Tcp { address, .. })) => {
@@ -107,7 +97,6 @@ impl ServerOption {
     }
 }
 
-/// An option left out is `None`, and the mount uses its default.
 pub(crate) struct Context {
     server: Option<ServerOption>,
     path: Option<KVec<u8>>,
@@ -116,8 +105,6 @@ pub(crate) struct Context {
     direct_io: bool,
     immutable: bool,
     tree_attempted: bool,
-    /// The mount whose session `get_tree` opened, moved into the superblock
-    /// by `fill_super`.
     pub(crate) mount: Option<KBox<Mount>>,
 }
 
@@ -141,9 +128,6 @@ fn diag(fc: *mut bindings::fs_context, message: &CStr) {
     unsafe { fc_error(fc, message) };
 }
 
-/// Sets `slot` to the value of an option that may be given once. `parsed` is
-/// the value, or `None` when it is invalid, which is logged as `invalid`. A
-/// second value is logged as `twice`.
 fn set_once<T>(
     fc: *mut bindings::fs_context,
     slot: &mut Option<T>,
@@ -162,10 +146,6 @@ fn set_once<T>(
     0
 }
 
-/// Adds `given`, what an option gives of the server, to `slot`. `given` is
-/// `None` when the value of the option is invalid, which is logged as
-/// `invalid`. A part given twice and a second way to give the server fail
-/// here, when their option arrives.
 fn set_server(
     fc: *mut bindings::fs_context,
     slot: &mut Option<ServerOption>,
@@ -339,7 +319,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_get_tree(fc: *mut bindings::fs_conte
         return EBUSY.to_errno();
     }
 
-    // The namespace option, or else the mount source, taken verbatim.
     let namespace = match context.namespace.as_deref() {
         Some(namespace) => namespace,
         None => {
@@ -377,8 +356,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_get_tree(fc: *mut bindings::fs_conte
         direct_io: context.direct_io,
         immutable: context.immutable,
     };
-    // Copies, because a failed connection attempt leaves the context
-    // retryable.
     let (namespace, path) = match (
         clone_bytes(namespace),
         clone_bytes(context.path.as_deref().unwrap_or_default()),
@@ -386,8 +363,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_get_tree(fc: *mut bindings::fs_conte
         (Ok(namespace), Ok(path)) => (namespace, path),
         _ => return ENOMEM.to_errno(),
     };
-    // The mount dials from the network namespace it was made in, which the
-    // context carries, as the kernel's own network filesystems do.
     // SAFETY: `fc` is live and has a reference to its namespace.
     let network = unsafe { Network::get(fc_net(fc)) };
     let mutability = if options.immutable {
@@ -412,8 +387,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_get_tree(fc: *mut bindings::fs_conte
         }
     };
     context.mount = Some(mount);
-    // A dial failure leaves the context retryable. Once the VFS starts tree
-    // construction, fill_super may consume the session even on an error.
     context.tree_attempted = true;
     if options.immutable {
         // SAFETY: `fc` is live, and `get_tree_nodev` creates its superblock.
@@ -425,8 +398,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_get_tree(fc: *mut bindings::fs_conte
     unsafe { get_tree_nodev(fc, crate::superblock::fill_super) }
 }
 
-/// Remount cannot change a live session's endpoint or filesystem options. A
-/// remount to read-only writes back what the mount still holds first.
 pub(crate) unsafe extern "C" fn voidport_rs_reconfigure(fc: *mut bindings::fs_context) -> c_int {
     // SAFETY: reconfiguration holds the mounted root and its live superblock;
     // this context's private allocation was installed at initialization.
@@ -474,10 +445,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_reconfigure(fc: *mut bindings::fs_co
     0
 }
 
-/// The path inside the namespace that `given` sets, as the handshake sends
-/// it: without a trailing slash, and empty for the namespace root, so a mount
-/// and a remount that spell one path differently agree. `None` for a path that
-/// is not absolute.
 fn path_inside_namespace(given: &[u8]) -> Option<&[u8]> {
     if given.first() != Some(&b'/') {
         return None;
@@ -503,8 +470,6 @@ unsafe impl Sync for FilesystemType {}
 static FS_TYPE: FilesystemType =
     FilesystemType(kernel::types::Opaque::new(bindings::file_system_type {
         name: c"voidport".as_ptr().cast(),
-        // No user-namespace mounting: the mount lives in the initial
-        // namespace, which is where credentials are read.
         fs_flags: 0,
         kill_sb: Some(crate::superblock::kill_sb),
         init_fs_context: Some(voidport_rs_init_fs_context),

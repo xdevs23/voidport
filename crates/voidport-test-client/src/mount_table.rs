@@ -3,7 +3,6 @@ use std::path::Path;
 
 use procfs::process::MountInfo;
 
-/// The id of a mount in a mount table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct MountId(i32);
 
@@ -13,11 +12,6 @@ impl MountId {
     }
 }
 
-/// The mounts of a table that a path resolves to. A path lookup crosses a
-/// mount at the first directory on the path that has one, so a later mount on
-/// a directory hides every mount below that directory, and a mount on the
-/// mountpoint of another mount hides that mount. No path resolves to a hidden
-/// mount, so `umount` fails on it with ENOENT.
 pub(crate) struct ReachableMounts(HashSet<MountId>);
 
 impl ReachableMounts {
@@ -31,7 +25,6 @@ impl ReachableMounts {
                 entered.push(hiding);
             } else {
                 reachable.push(MountId::of(mounted));
-                // `ancestors` starts at the mountpoint of the child itself.
                 entered.extend(children.values().copied().filter(|child| {
                     !child
                         .mount_point
@@ -49,10 +42,6 @@ impl ReachableMounts {
     }
 }
 
-/// A mount table with the children of each mount by mountpoint. The parent of
-/// a mount is the mount with the id that `MountInfo` gives as `pid`. The root
-/// of a namespace is its own parent, and the parent of the root of a process
-/// that sees only part of its namespace is missing from the table.
 struct MountTree<'table> {
     root: &'table MountInfo,
     children: HashMap<MountId, HashMap<&'table Path, &'table MountInfo>>,
@@ -120,8 +109,6 @@ pub(crate) mod tests {
             pub(crate) mount_point: &'path Path,
         }
 
-        /// A mount table in which each mount names its parent by the id
-        /// returned when the parent was added.
         #[derive(Default)]
         pub(crate) struct Table(Vec<MountInfo>);
 

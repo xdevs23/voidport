@@ -4,9 +4,6 @@ use rustix::io::{Errno, retry_on_intr};
 use rustix::net::netlink::SocketAddrNetlink;
 use rustix::net::{AddressFamily, RecvFlags, SocketFlags, SocketType};
 
-/// A route to a TCP server comes with a change of a link, an address or a
-/// route, and Linux announces each in one of these `NETLINK_ROUTE` groups
-/// (rtnetlink(7)).
 const NETLINK_GROUPS: libc::c_int = libc::RTMGRP_LINK
     | libc::RTMGRP_IPV4_IFADDR
     | libc::RTMGRP_IPV4_ROUTE
@@ -23,8 +20,6 @@ pub(super) enum NetworkWatchError {
     Read(#[source] Errno),
 }
 
-/// Made before a dial, in the network namespace the client runs in, so a
-/// change after the dial started is seen and one before it is not.
 #[derive(Debug)]
 pub(super) struct NetworkWatch(OwnedFd);
 
@@ -45,8 +40,6 @@ impl NetworkWatch {
         Ok(Self(socket))
     }
 
-    /// `true` once any announcement arrived, and when some were lost to a
-    /// full queue. The watch does not read what changed.
     pub(super) fn may_have_changed(&self) -> Result<bool, NetworkWatchError> {
         match retry_on_intr(|| rustix::net::recv(&self.0, &mut [0u8; 0], RecvFlags::TRUNC)) {
             Ok(_) | Err(Errno::NOBUFS) => Ok(true),

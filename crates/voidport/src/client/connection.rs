@@ -1,17 +1,3 @@
-//! A protocol fault is connection loss. An invalid frame, a response id nobody
-//! is waiting for, the wrong opcode for an outstanding id, a mid-frame EOF or a
-//! status that is not an errno means the byte stream can no longer be trusted,
-//! so the connection is marked dead atomically, every caller waiting on it is
-//! woken, the socket is shut down, and nothing further is written to it.
-//!
-//! The reader takes exactly one message at a time: the frame header has no
-//! length, so a message is sized by its opcode, its status and the length
-//! fields inside its body. The pieces of a streamed reply are not part of the
-//! message. The reply to a request whose caller went away is still read to its
-//! end, so the connection stays in frame. A reply that goes on past its
-//! destination parks, and is read only as other reads take from it
-//! ([`parked`]).
-
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::os::fd::OwnedFd;
@@ -47,33 +33,19 @@ pub(crate) mod parked;
 
 use parked::{ParkedReply, Tap};
 
-/// A request whose connection was lost while its session lives on may be
-/// answered from the reply the server kept for it ([`Self::resume`]), streamed
-/// into the same destination.
 pub(crate) trait Destination: Send {
     fn stream(&self) -> Option<Stream>;
 
-    /// The length is checked against the room left before anything is read, so
-    /// no piece is ever copied past the destination.
     fn slot(&mut self, len: u32) -> Result<&mut [u8], FramingError>;
 
-    /// Called again after a refusal, which leaves the destination as it was.
     fn took(&mut self, attempt: &Attempt<'_>, len: usize) -> Result<(), Unread>;
 
-    /// Entries already received are lookups that session counted, so they are
-    /// not dropped while it lives.
     fn restartable(&self) -> bool;
 
-    /// Drops what the destination took. Called on a destination that is
-    /// [`Destination::restartable`], or after the session of the request ended,
-    /// which is owed nothing for what the destination took.
     fn restart(&mut self);
 
-    /// The kept reply begins with the very pieces already received, so dropping
-    /// them and taking the whole kept reply is taking only what follows them.
     fn resume(&mut self);
 
-    /// How many bytes the destination takes before it is full.
     fn room(&self) -> u32;
 
     fn owed(lent: Lent<Self>) -> Owed
@@ -81,8 +53,6 @@ pub(crate) trait Destination: Send {
         Self: Sized;
 }
 
-/// A reply, or a piece of one, that breaks the protocol, or whose copy failed
-/// on the memory.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Unread {
     Framing(FramingError),
@@ -176,8 +146,6 @@ impl Data {
         self.start = self.filled;
     }
 
-    /// Gives the room past the bytes received back to the memory, so a read
-    /// answered short holds only what it received, and takes no more.
     pub(crate) fn shrink_to_filled(&mut self) {
         self.buffer.truncate(self.filled);
         self.buffer.shrink_to_fit();
@@ -222,18 +190,12 @@ impl Destination for Data {
 }
 
 pub trait EntrySink: std::any::Any + Send {
-    /// Returns `true` when the sink is full and refuses the entry.
     fn offer(&mut self, entry: &DirEntry) -> bool;
 }
 
-/// Every entry counts a lookup on the server, so the destination collects every
-/// entry of the reply, and the caller gives back the lookups of the entries the
-/// kernel does not take.
 pub(crate) struct Entries {
     listed: Vec<DirEntry>,
-    /// Entries of a kept reply already received before the connection was lost.
     skip: usize,
-    /// Last, so the release of this buffer comes after `listed` is freed.
     piece: Buffer,
 }
 
@@ -246,7 +208,6 @@ impl fmt::Debug for Entries {
 }
 
 impl Entries {
-    /// Each entry is read into the one piece buffer of this length.
     fn piece_bound() -> u32 {
         Stream::DirEntries
             .piece_bound(&LIMITS)
@@ -269,7 +230,6 @@ impl Entries {
         &self.listed
     }
 
-    /// The nodes of every entry received, one lookup each.
     pub(crate) fn lookups(&self, attempt: &Attempt<'_>) -> Result<Reserved<u64>, Refused> {
         let mut lookups = attempt.reserved(self.listed.len())?;
         lookups.extend(self.listed.iter().map(|listed| listed.entry.node_id));
@@ -330,13 +290,10 @@ pub struct Answer {
     pub tail: Tail,
 }
 
-/// What follows the message of an answer.
 #[derive(Debug)]
 pub enum Tail {
     Nothing,
     Closed(Closing),
-    /// The destination is full, and the rest of the reply waits on the
-    /// connection.
     Parked(ParkedReply),
 }
 
@@ -350,12 +307,9 @@ impl Answer {
     }
 }
 
-/// What a reply does once it has more bytes than its destination takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Overflow {
-    /// It is a protocol fault.
     Fault,
-    /// The rest of the reply waits on the connection as a stream.
     Park,
 }
 
@@ -365,10 +319,6 @@ enum Delivery {
     Buried,
 }
 
-/// Whichever of the burial, the answer and the drop comes first wakes the
-/// request with its destination. A waiter dropped without a burial, as a reader
-/// dropped by a runtime shutting down drops the one it holds, wakes the request
-/// exactly as its burial does.
 #[derive(Debug)]
 struct Waiter {
     owed: Option<Owed>,
@@ -383,8 +333,6 @@ pub(crate) struct Lent<D> {
 
 impl<D> Lent<D> {
     fn give_back(self, delivery: Delivery) {
-        // A caller that gave up has no receiver, and the destination is dropped
-        // with the delivery.
         let _caller_gave_up = self.wake.send((self.destination, delivery));
     }
 }
@@ -438,8 +386,6 @@ impl Waiter {
         self.deliver(Delivery::Answered(Answer { frame, tail }));
     }
 
-    /// Answers with the rest of the reply parked, whose reader is the returned
-    /// tap.
     fn park(self, frame: Buffer) -> Arc<Tap> {
         let parked = ParkedReply::new();
         let tap = parked.tap();
@@ -475,9 +421,6 @@ impl<D> Pending<D> {
             .expect("every waiter wakes its request before it goes");
         let outcome = match (self.sent, delivery) {
             (Sent::Written, Delivery::Answered(answer)) => Ok(answer),
-            // The write failed and `Connection::bury` woke the waiter, or the
-            // waiter was never armed and its drop woke it, or the connection died
-            // under a request written whole.
             (_, Delivery::Answered(_) | Delivery::Buried) => Err(self.ticket.decide(self.sent)),
         };
         (destination, outcome)
@@ -492,24 +435,15 @@ pub(crate) enum Notice {
 
 #[derive(Debug)]
 pub struct Connection {
-    /// Monotonic. It tells a death observation whether it describes the session
-    /// the mount currently holds or one already replaced.
     generation: u64,
     id: u64,
     pings: Pings,
-    /// The single serialization point: every request is written while it is
-    /// held, a write's data included.
     send: tokio::sync::Mutex<WriteHalf>,
     socket: OwnedFd,
     state: Mutex<State>,
-    /// Unset by default: a connection that does not carry the subscription of
-    /// the mount reads and drops what it never asked for.
     notifications: Mutex<Option<mpsc::Sender<Notice>>>,
-    /// The forgets written on this connection since the last reply it delivered,
-    /// whose fate only the server knows if the connection is lost.
     forgets: Mutex<Vec<Forgotten>>,
     carried: std::sync::atomic::AtomicBool,
-    /// Raised when the connection is discarded.
     buried: Notify,
     memory: Arc<Memory>,
 }
@@ -529,7 +463,6 @@ pub struct Forgotten {
 
 #[derive(Debug)]
 struct State {
-    /// A `forget` never appears in it: it expects no reply and holds no slot.
     requests: Table,
     death: Option<Death>,
 }
@@ -554,7 +487,6 @@ impl Storage {
     }
 }
 
-/// The slots a request table starts with.
 fn vacant_slots(attempt: &Attempt<'_>) -> Result<Reserved<Slot<Waiter>>, Refused> {
     let mut slots = attempt.reserved(INITIAL_SLOTS)?;
     slots.resize_with(INITIAL_SLOTS, Slot::vacant);
@@ -571,7 +503,6 @@ pub struct Established {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Unsent {
-    /// The request table is damaged, and the connection is buried.
     Claim(InvariantError),
     Encode(FramingError),
 }
@@ -591,11 +522,6 @@ impl Pooled for Connection {
 }
 
 impl Connection {
-    /// The handshake is done inline, before the reader task exists, with the same
-    /// reader the task uses, so nothing the server sends behind its reply is
-    /// taken off the socket here. A completed handshake is the probe of the
-    /// reconnect machine, so the caller may install this connection the moment
-    /// it is returned.
     pub async fn open(
         target: &Target,
         generation: u64,
@@ -618,7 +544,6 @@ impl Connection {
         .await
     }
 
-    /// Any refusal of the join means the session has ended.
     pub async fn join(
         target: &Target,
         token: &[u8],
@@ -633,8 +558,6 @@ impl Connection {
             .map(|(established, ())| established)
     }
 
-    /// `keep` is given the session token that the reply contains. The session
-    /// that opens copies it, and a connection that joins saves nothing.
     async fn handshake<T>(
         target: &Target,
         hello: &[u8],
@@ -673,9 +596,6 @@ impl Connection {
                     "the server closed the connection during the handshake",
                 ))
             })?;
-        // The session core judges the reply, including the version and the flag
-        // bits. Only the kernel module mounts a session beneath which nothing
-        // changes.
         let accepted = handshake::session(&bytes, &LIMITS, Mutability::Mutable)?;
         let token = keep(accepted.token).await;
         let slots = memory.obtain(vacant_slots).await;
@@ -729,8 +649,6 @@ impl Connection {
         self.id
     }
 
-    /// The record parks while the host refuses its room, with the lock let
-    /// go.
     pub async fn wrote_forget(&self, forgotten: Forgotten) {
         self.memory
             .obtain(|attempt| {
@@ -746,8 +664,6 @@ impl Connection {
         std::mem::take(&mut *self.forgets.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// The server read every forget written before the request of this reply,
-    /// and applied each before it read the next frame.
     fn delivered(&self) {
         self.forgets
             .lock()
@@ -772,8 +688,6 @@ impl Connection {
         self.lock().death.clone()
     }
 
-    /// A full table reserves its growth under its lock without waiting. A
-    /// failed reservation parks with the lock released and then claims again.
     async fn claim(&self, opcode: Opcode, open: OpenFlags) -> Result<Ticket, InvariantError> {
         let claimed = retry_with_room(&self.memory, |attempt| {
             let mut state = self.lock();
@@ -793,8 +707,6 @@ impl Connection {
         })
     }
 
-    /// A claim whose frame cannot be encoded is released. The frame is made
-    /// before the claim, so a refusal parks without claiming a request id.
     pub(crate) async fn compose<Q: RequestBody>(
         &self,
         opcode: Opcode,
@@ -854,8 +766,6 @@ impl Connection {
             .await
     }
 
-    /// Once this returns, the connection has the request, with `frame` and
-    /// `data`, so its answer can be awaited by a task that outlives both.
     pub(crate) async fn send_request<D: Destination>(
         &self,
         mut ticket: Ticket,
@@ -880,10 +790,6 @@ impl Connection {
         self.transmit(frame, &[], None).await
     }
 
-    /// A cancel whose write fails is not sent again: the failed write ended the
-    /// connection, and the end of a connection ends the waits of the requests on
-    /// it in the server. The frame is made in place, so ending a stream to give
-    /// memory back needs none.
     pub async fn cancel(&self, request_id: u64) {
         let Ok(id) = self.take_request_id() else {
             return;
@@ -900,16 +806,6 @@ impl Connection {
         }
     }
 
-    /// Registration happens under the writer lock, so a reply can never arrive
-    /// before the waiter that is owed it is in the table.
-    ///
-    /// A request is [`Sent::Written`] exactly when `write_all` reported the
-    /// whole of it and its data onto the socket. Anything else, a connection
-    /// already dead or a write that failed part-way, is [`Sent::Queued`],
-    /// because the death path shuts the socket down and the server never
-    /// dispatches a frame it did not receive whole. A write whose data stopped
-    /// part-way may have placed the pieces that arrived, so a write is classed
-    /// once-only and is not sent again when its answer is lost.
     async fn transmit(
         &self,
         frame: &[u8],
@@ -937,9 +833,6 @@ impl Connection {
         }
         self.carried
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        // A death recorded while this write is in flight shuts the socket down
-        // underneath it, so the write fails here instead of putting a frame on a
-        // dead connection.
         let written = match stream.write_all(frame).await {
             Ok(()) => stream.write_all(data).await,
             Err(error) => Err(error),
@@ -955,14 +848,7 @@ impl Connection {
         self.bury(Death::Protocol(Fault::Framing(fault).to_string()));
     }
 
-    /// The shutdown goes through the duplicate descriptor, not the writer half,
-    /// so it never waits for whoever holds the writer and aborts that write if
-    /// one is in flight. It happens first, so by the time any other thread can
-    /// observe the death the socket is already gone: a caller that passed its
-    /// liveness check a moment earlier gets an error instead of putting a frame
-    /// on a connection the client has given up on.
     pub fn bury(&self, death: Death) {
-        // ENOTCONN is the normal answer for a peer that has already gone.
         let _peer_already_gone = rustix::net::shutdown(&self.socket, rustix::net::Shutdown::Both);
         let mut state = self.lock();
         if state.death.is_none() {
@@ -974,17 +860,9 @@ impl Connection {
         self.buried.notify_waiters();
     }
 
-    /// Every check here is a framing check, and the caller does the typed one.
-    /// Anything wrong at this level means the stream can no longer be trusted,
-    /// so it is reported as a fault, not as the error of this request.
     fn waiter_for(&self, frame: &Frame<'_>) -> Result<Waiter, Fault> {
         let request_id = frame.request_id();
         let raw_opcode = frame.raw_opcode();
-        // The core matches the reply to its request and checks the opcode it
-        // echoes, because the table knows which opcode that id was sent under.
-        // The opcode is raw, so one this client cannot name still mismatches.
-        // Ids are handed out in order, so the id retired here is not claimed
-        // again while the pieces of this reply are still arriving.
         let answer = self.lock().requests.answer(request_id, raw_opcode);
         answer.route(request_id, raw_opcode).map_err(|failure| {
             if let Some(waiter) = failure.wake {
@@ -994,8 +872,6 @@ impl Connection {
         })
     }
 
-    /// Installed by the mount before the reader task starts, so that no
-    /// notification of this connection is missed.
     pub fn route_notifications(&self, sink: mpsc::Sender<Notice>) {
         *self
             .notifications
@@ -1016,7 +892,6 @@ impl Connection {
     }
 }
 
-/// `first_reply` runs when the connection delivers its first reply.
 pub async fn read_replies<R: ReadVectored>(
     connection: std::sync::Arc<Connection>,
     mut reader: R,
@@ -1052,9 +927,6 @@ pub async fn read_replies<R: ReadVectored>(
     death
 }
 
-/// Made once, with the reader, so reading an entry into it allocates nothing.
-/// Handing the entry on makes one owned copy per notice, because the
-/// notification channel takes owned values.
 async fn held_entry(memory: &Arc<Memory>) -> Buffer {
     memory.buffer(share_entry_bound() as usize, 1).await
 }
@@ -1065,8 +937,6 @@ fn share_entry_bound() -> u32 {
         .expect("only the data stream has no piece bound")
 }
 
-/// `discarded` receives the bytes of a stream that ended before they were
-/// read. `replied` runs when the frame read is the reply to a request.
 async fn read_one<R: ReadVectored>(
     connection: &Connection,
     reader: &mut R,
@@ -1081,11 +951,6 @@ async fn read_one<R: ReadVectored>(
     let frame = Frame::parse(&bytes, &LIMITS).map_err(Fault::Framing)?;
     match frame.kind() {
         FrameKind::Response => {}
-        // A notification answers nothing, so it wakes no waiter and retires no
-        // id. Without a subscription listening it is read to its end and
-        // dropped, since there is nothing to skip it by without a length in the
-        // header. The reader reads nothing more until the subscription has room
-        // for it.
         FrameKind::Notification => {
             let follows = frame.follows();
             let sink = hand_on(connection.notification_sink(), Notice::Message(bytes)).await;
@@ -1103,8 +968,6 @@ async fn read_one<R: ReadVectored>(
     let request_id = frame.request_id();
     let follows = frame.follows();
     let mut waiter = connection.waiter_for(&frame)?;
-    // The waiter wakes its request before the caller gives the connection back
-    // for the next request and its forgets.
     connection.delivered();
     replied();
     let tail = match follows {
@@ -1184,14 +1047,9 @@ pub(crate) async fn kept_answer(
 
 enum Received {
     Closed(Closing),
-    /// The destination is full. `rest` is what is left of the piece read last.
-    Parked {
-        rest: u32,
-    },
+    Parked { rest: u32 },
 }
 
-/// A reply that may park stops where the room of `destination` ends, also
-/// inside a piece.
 async fn stream_into<R: ReadVectored>(
     memory: &Arc<Memory>,
     reader: &mut R,
@@ -1231,11 +1089,6 @@ async fn stream_into<R: ReadVectored>(
     }
 }
 
-/// Reads `piece` whole. A piece that does not fill its buffer is read together
-/// with as much of the next length as the last call returns. That length is
-/// always part of the same reply. A piece that fills its buffer is read alone.
-/// A full buffer returns without waiting. The server may not have sent the next
-/// length yet.
 async fn read_piece<R: ReadVectored>(
     reader: &mut R,
     piece: &mut [u8],
@@ -1278,7 +1131,6 @@ impl Length {
     }
 }
 
-/// An entry is copied only while a subscription takes the entries.
 async fn read_entries<R: AsyncRead + Unpin>(
     memory: &Arc<Memory>,
     reader: &mut R,
@@ -1301,8 +1153,6 @@ async fn read_entries<R: AsyncRead + Unpin>(
     }
 }
 
-/// Waits until the subscription has room for `notice`. Returns the sink while
-/// its subscription takes notices, and `None` once it has gone.
 async fn hand_on(
     sink: Option<mpsc::Sender<Notice>>,
     notice: Notice,
@@ -1353,7 +1203,6 @@ impl From<Fault> for ReadError {
 enum Fault {
     Framing(FramingError),
     Routing(RoutingFault),
-    /// Only responses and notifications may travel in that direction.
     RequestFromServer,
     Unrequested,
 }
@@ -1370,8 +1219,6 @@ impl fmt::Display for Fault {
     }
 }
 
-/// A stream that ends inside a message is a connection that ended, as it ends
-/// when the server stops, and no frame that the protocol forbids.
 fn ended_inside_a_message() -> ReadError {
     ReadError::Transport(io::Error::new(
         io::ErrorKind::UnexpectedEof,
@@ -1379,8 +1226,6 @@ fn ended_inside_a_message() -> ReadError {
     ))
 }
 
-/// Nothing is allocated before the length of the message is known from its
-/// header.
 async fn read_message<R: AsyncRead + Unpin>(
     memory: &Arc<Memory>,
     reader: &mut R,
@@ -1404,8 +1249,6 @@ async fn read_message<R: AsyncRead + Unpin>(
     Ok(Some(bytes))
 }
 
-/// The length of the message that begins with `prefix`, as far as `prefix`
-/// determines it.
 fn message_len(prefix: &[u8]) -> Result<usize, ReadError> {
     match Frame::parse_prefix(prefix, &LIMITS).map_err(Fault::Framing)? {
         Parsed::Frame(_) => Ok(prefix.len()),
@@ -1455,7 +1298,6 @@ async fn fill<R: AsyncRead + Unpin>(
     Ok(Filled::Complete)
 }
 
-/// `frame` is as long as [`FrameWriter::request_len`] returns for `payload`.
 fn write_request<Q: RequestBody>(
     frame: &mut Buffer,
     request_id: u64,
@@ -1494,7 +1336,6 @@ pub(crate) mod tests {
     impl ReadVectored for tokio::io::DuplexStream {}
 
     impl Data {
-        /// The bytes of the memory the buffer holds.
         pub(crate) fn held(&self) -> usize {
             self.buffer.held()
         }
@@ -1527,7 +1368,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The reads `read_one` makes for a whole reply of `pieces`.
     async fn reads_of<D: Destination + 'static, M: voidport_proto::message::ResponseBody>(
         transport: SocketTransport,
         opcode: Opcode,
@@ -1658,7 +1498,6 @@ pub(crate) mod tests {
         over_pair_where(id, Pings::Unanswered)
     }
 
-    /// As [`over_pair`], with `pings` as the negotiated ping answer.
     pub(crate) fn over_pair_where(id: u64, pings: Pings) -> (Established, tokio::net::UnixStream) {
         let (client, server) = tokio::net::UnixStream::pair().expect("a socket pair");
         (
@@ -1681,7 +1520,6 @@ pub(crate) mod tests {
         Established { connection, reader }
     }
 
-    /// Returns the client end and the server end.
     pub(super) fn socket_pair(transport: SocketTransport) -> (Transport, Transport) {
         match transport {
             SocketTransport::Tcp => {
@@ -1719,11 +1557,6 @@ pub(crate) mod tests {
         (Arc::new(connection), reader, server)
     }
 
-    /// The memory of a test, and a refusal of one kind of allocation on the
-    /// thread of the test that refuses nothing until [`Self::refuse`]. Its
-    /// layouts are small ones that the runtime and the test harness ask for
-    /// too, so a test that refuses through it runs alone in a child process
-    /// of the test binary.
     pub(crate) struct RefusingMemory {
         pub(crate) memory: Arc<Memory>,
         refusal: Refusal,
@@ -1739,8 +1572,6 @@ pub(crate) mod tests {
             Self::with(ALLOC.refusal(), refused)
         }
 
-        /// Refuses the allocation an empty `Vec<T>` makes for its first
-        /// element.
         pub(crate) fn first_growth_of_vec<T>() -> Self {
             let refusal = ALLOC.refusal();
             let refused = refusal
@@ -1749,8 +1580,6 @@ pub(crate) mod tests {
             Self::with(refusal, refused)
         }
 
-        /// Refuses the allocation `allocate` makes first on the thread of the
-        /// test.
         pub(crate) fn first_of<R>(allocate: impl FnOnce() -> R) -> Self {
             let refusal = ALLOC.refusal();
             let refused = refusal.layout_of(allocate).expect("an allocation");
@@ -1765,14 +1594,10 @@ pub(crate) mod tests {
             }
         }
 
-        /// The threads the refusal refuses on, for a thread the test starts.
         pub(crate) fn scope(&self) -> Scope {
             self.refusal.scope()
         }
 
-        /// Waits until the refused allocation parked, and returns how many
-        /// allocations of the memory are parked then. The refusal stays in
-        /// place, so a test checks the count after [`Self::lift`].
         pub(crate) async fn until_parked(&self) -> usize {
             voidport_test_support::until_parked(&self.memory).await
         }
@@ -1882,9 +1707,6 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_failed_write_hands_the_destination_back() {
         let (connection, _reader, server) = pair();
-        // A shutdown ends the socket itself, where a close ends only this
-        // descriptor: a process forked meanwhile by another test can keep a
-        // copy of it open until it execs, and the write would then succeed.
         server
             .into_std()
             .expect("a std socket")
@@ -1912,8 +1734,6 @@ pub(crate) mod tests {
     async fn a_waiter_dropped_without_a_burial_hands_the_destination_back() {
         let (connection, _replies, mut server) = pair();
         let (id, call) = request(&connection, &mut server, Opcode::Read, data(8).await).await;
-        // The replies arrive on a stream that stays open, so the reader holds
-        // the waiter while it waits for the rest of the reply.
         let (mut far, near) = tokio::io::duplex(64);
         let mut reply = head(id, &ReadResponse);
         reply.extend(piece(b"abc"));

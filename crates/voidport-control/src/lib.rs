@@ -1,21 +1,3 @@
-//! The typed shape of the newline-delimited JSON control channel between
-//! `voidportd` and `voidport-ctl`, shared by both ends. The `client` feature
-//! adds the blocking connection used by the operator surfaces.
-//!
-//! ```
-//! use voidport_control::{Request, Response, Reply};
-//!
-//! let request = Request::NamespaceList {};
-//! assert_eq!(serde_json::to_string(&request)?, r#"{"op":"namespace-list"}"#);
-//!
-//! let line = r#"{"status":"ok","result":{"reply":"done"}}"#;
-//! assert_eq!(
-//!     serde_json::from_str::<Response>(line)?,
-//!     Response::Ok { result: Reply::Done {} }
-//! );
-//! # Ok::<(), serde_json::Error>(())
-//! ```
-
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "client")]

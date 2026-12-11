@@ -103,8 +103,6 @@ impl Fixture {
         drop(self.voidportd.take());
     }
 
-    /// Stops voidportd as a service manager stops it, and returns once it has
-    /// exited.
     fn stop_voidportd(&mut self) {
         let mut voidportd = self.voidportd.take().expect("voidportd runs");
         kill_process(Pid::from_child(&voidportd.child), Signal::TERM)
@@ -117,9 +115,6 @@ impl Fixture {
         );
     }
 
-    /// Kills voidportd and listens in its place without replying, as a
-    /// listener of voidportd does while no process runs behind it. Returns the
-    /// keeper's connection once the keeper waits for its first reply.
     fn hold_the_next_dial(&mut self) -> UnixStream {
         self.kill_voidportd();
         let socket = self.directory.join("vhost-user.sock");
@@ -154,8 +149,6 @@ impl Wait for Fixture {
     }
 }
 
-/// Until the keeper has handed voidportd the device, it puts every chain back
-/// with nothing written, so the hello is sent again.
 fn hello_once_served(device: &mut Device<'_>, fixture: &Fixture, channel: u64) {
     let buffers = device.next_buffer;
     loop {
@@ -244,10 +237,6 @@ fn a_restart_of_voidportd_ends_the_sessions_of_the_device_and_new_ones_open_afte
     fixture.end_keeper();
 }
 
-/// QEMU hands the keeper the regions another device maps, which the keeper
-/// leaves unmapped and never hands on to voidportd, also not to the
-/// voidportd that runs after a restart, and removes them again, while the
-/// device goes on serving.
 #[test]
 fn regions_of_another_device_that_cannot_be_mapped_leave_the_keeper_serving() {
     let (mut fixture, qemu) = Fixture::start("keeper-foreign-regions");
@@ -369,9 +358,6 @@ fn a_kill_puts_back_the_chains_in_flight_on_every_queue_in_order() {
     fs::write(fixture.host_file("data.bin"), b"held").expect("a host file");
     let (memory, file) = guest_memory();
     let mut device = Device::set_up(qemu, &memory, &file, 2, FEATURES | EVENT_INDEX);
-    // A device writes the used ring before it signals, so the used ring can
-    // show a finished chain before the signal for that chain arrives. With
-    // signals suppressed, no signal is due before the kill.
     for queue in 0..device.queues.len() {
         device.suppress_signals(queue);
     }
@@ -392,7 +378,6 @@ fn a_kill_puts_back_the_chains_in_flight_on_every_queue_in_order() {
             .is_ok()
     });
     for (queue, request_id) in [(0, 6), (0, 7), (1, 8)] {
-        // `exchange` checks that the chain finished is the one just sent.
         let reply = device.exchange(&fixture, queue, 2, &getattr(request_id), &[], &[REPLY_LEN]);
         assert!(reply.is_empty(), "a request while voidportd is away");
     }
@@ -417,13 +402,10 @@ fn a_graceful_stop_of_voidportd_puts_back_each_chain_in_flight_once() {
     let heads = wait_for_lock(&mut device, &fixture, "data.bin", &[(0, 3), (1, 4), (0, 5)]);
 
     fixture.stop_voidportd();
-    // voidportd puts back the chains of a queue in no fixed order, and may
-    // answer a lock wait as it ends the session.
     let first: BTreeSet<u16> = (0..2).map(|_| device.finished(&fixture, 0).0).collect();
     assert_eq!(first, BTreeSet::from([heads[0], heads[2]]));
     assert_eq!(device.finished(&fixture, 1).0, heads[1]);
     for (queue, request_id) in [(0, 6), (1, 7)] {
-        // `exchange` checks that the chain finished is the one just sent.
         let reply = device.exchange(&fixture, queue, 2, &getattr(request_id), &[], &[REPLY_LEN]);
         assert!(reply.is_empty(), "a request while voidportd is away");
     }
@@ -487,14 +469,11 @@ fn qemu_going_away_ends_the_keeper_while_it_waits_for_the_first_reply_of_voidpor
     fixture.end_keeper();
 }
 
-/// The contents of a file of one page, `text` repeated: voidportd maps no
-/// range past the end of a file.
 fn one_page_of(text: &[u8]) -> Vec<u8> {
     let page_len = usize::try_from(page()).expect("a page fits");
     text.iter().copied().cycle().take(page_len).collect()
 }
 
-/// A keeper with a window of sixteen pages.
 fn windowed() -> Config {
     Config {
         fs_config: None,
@@ -515,8 +494,6 @@ fn the_keeper_gives_qemu_the_tag_the_queues_and_the_window_it_was_started_with()
         .union(VhostUserProtocolFeatures::MQ);
     let mut device = Device::set_up_taking(qemu, &memory, &file, 1, FEATURES, protocol);
 
-    // `struct virtio_fs_config` of include/uapi/linux/virtio_fs.h: a tag of
-    // 36 bytes padded with zero bytes, then the request queues, little-endian.
     let (_, space) = device
         .frontend
         .get_config(0, 40, VhostUserConfigFlags::empty(), &[0; 40])
@@ -587,8 +564,6 @@ fn a_map_of_voidportd_reaches_qemu_and_is_taken_back_when_voidportd_dies() {
     fixture.end_keeper();
 }
 
-/// QEMU 11.1.2 dereferences the device it dropped when a map reaches it after
-/// it began to stop the device, so the keeper refuses the map itself.
 #[test]
 fn a_map_of_voidportd_is_refused_once_qemu_begins_to_stop_the_device() {
     let config = windowed();
@@ -616,10 +591,6 @@ fn a_map_of_voidportd_is_refused_once_qemu_begins_to_stop_the_device() {
     fixture.end_keeper();
 }
 
-/// QEMU 11.1.2 keeps its window across a stop of the device and fails each
-/// request while the device is stopped, so the ranges of a voidportd lost
-/// while the device was stopped are unmapped once QEMU starts it again,
-/// without a reset in between.
 #[test]
 fn ranges_voidportd_left_while_the_device_was_stopped_are_unmapped_once_it_starts() {
     let config = windowed();
@@ -670,10 +641,6 @@ fn ranges_voidportd_left_while_the_device_was_stopped_are_unmapped_once_it_start
     fixture.end_keeper();
 }
 
-/// The keeper may wait for the first reply of the voidportd it dials for as
-/// long as no process runs behind its listener. The ranges a lost voidportd
-/// left while the device was stopped are unmapped as QEMU starts the device
-/// all the same.
 #[test]
 fn ranges_left_while_stopped_are_unmapped_as_the_device_starts_while_a_dial_waits() {
     let config = windowed();
@@ -725,28 +692,19 @@ fn ranges_left_while_stopped_are_unmapped_as_the_device_starts_while_a_dial_wait
     drop(dialed);
 }
 
-/// The queue of a windowed device on which its sessions listen.
 const LISTENING: usize = 1;
 
-/// The queue QEMU stops while voidportd runs the device, with the requests on
-/// the queue before it and the notifications on the one after it.
 const STOPPED: usize = 1;
 
-/// A keeper whose frontend leaves the map of voidportd unserved until the
-/// test lets it go.
 struct MapWaitingForQemu<'m> {
     fixture: Fixture,
     device: Device<'m>,
     window: Window,
     held: HeldMaps,
-    /// The chain of the map, sent through queue 0.
     sent: Sent,
-    /// The range QEMU maps once the map is let go.
     mapped: WindowRequest,
 }
 
-/// Sets up the device on `queues` queues, with the notifications of the
-/// session on queue `listening`, and sends a map of a leased file.
 fn map_waiting_for_qemu<'m>(
     label: &str,
     memory: &'m GuestMemoryMmap,
@@ -783,9 +741,6 @@ fn map_waiting_for_qemu<'m>(
     }
 }
 
-/// QEMU 11.1.2 serves no request on the backend channel while it waits for
-/// the reply to a message of its own, so the keeper answers the stop of a
-/// queue without waiting for the map QEMU leaves unserved.
 #[test]
 fn qemu_stops_a_queue_while_a_map_of_voidportd_waits_for_qemu() {
     let (memory, file) = guest_memory();
@@ -815,10 +770,6 @@ fn qemu_stops_a_queue_while_a_map_of_voidportd_waits_for_qemu() {
     fixture.end_keeper();
 }
 
-/// QEMU 11.1.2 serves no request on the backend channel while it waits for
-/// the reply to a message of its own, so the keeper answers QEMU once
-/// voidportd has gone without waiting for the map QEMU leaves unserved, and
-/// takes the range back once QEMU has mapped it.
 #[test]
 fn qemu_is_answered_while_voidportd_goes_away_with_a_map_waiting_for_qemu() {
     let (memory, file) = guest_memory();

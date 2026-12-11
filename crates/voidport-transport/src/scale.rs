@@ -70,8 +70,6 @@ impl AcceptGate {
         self.released.notify_waiters();
     }
 
-    /// # Errors
-    /// Returns fatal non-transient listener errors (for example `EBADF`/`EINVAL`).
     pub async fn accept_with_recovery<T, F, Fut>(
         &self,
         mut stopped: watch::Receiver<bool>,

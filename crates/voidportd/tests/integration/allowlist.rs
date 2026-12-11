@@ -54,8 +54,6 @@ gid_map = [{{ host = "gid", guest = 0 }}]
     )
 }
 
-/// A host store, the base directory and, beside the state file, a names file
-/// in the form a Nix closure writes, with full paths and bare names mixed.
 struct Closure {
     directory: TempDir,
     store: PathBuf,
@@ -92,7 +90,6 @@ impl Closure {
         self.store.display().to_string()
     }
 
-    /// The allowlist as a person writes it into the state file.
     fn written_allowlist(&self) -> String {
         format!(
             r#"
@@ -154,8 +151,6 @@ fn store_mode(closure: &Closure) -> u32 {
         .mode()
 }
 
-/// What a session mounted on a `/nix/store` that only the allowlist makes
-/// reachable sees: the listed names the host has, read-only, and nothing else.
 fn assert_serves_only_the_listed_names(server: &RunningServer) {
     let mut client = server.mount("vm", "/nix/store");
     let bash = client.lookup(ROOT, "8m1q-bash").expect("a listed name");
@@ -298,8 +293,6 @@ fn listed_names_are_served_read_only_from_the_host_and_the_rest_from_the_base() 
     );
 }
 
-/// Each page holds one entry, so the listing resumes at every cursor it hands
-/// out, across the end of the base entries into the listed names.
 #[test]
 fn an_allowlist_over_a_base_read_one_entry_per_page_lists_each_name_once() {
     let closure = Closure::new("allowlist-paged");

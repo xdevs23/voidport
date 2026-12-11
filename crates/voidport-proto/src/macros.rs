@@ -1,5 +1,3 @@
-/// Reserved-field enforcement lives here so adding a `reserved` or
-/// `reserved2` field cannot silently omit the parse- and encode-side check.
 macro_rules! validate_wire_field {
     ($value:ident, reserved) => {
         if $value.reserved.get() != 0 {
@@ -14,14 +12,6 @@ macro_rules! validate_wire_field {
     ($value:ident, $field:ident) => {};
 }
 
-/// `Unaligned` proves at compile time that the struct has alignment 1, so it
-/// can be viewed at any offset of a byte buffer.
-///
-/// A struct with fields may end in `check = <path>;`, a function from `&Self`
-/// to `Result<(), FramingError>` that [`WireValidate`] runs after the reserved
-/// fields, for the values its fields cannot hold.
-///
-/// [`WireValidate`]: crate::message::WireValidate
 macro_rules! wire_struct {
     (
         $(#[$meta:meta])*
@@ -78,17 +68,6 @@ macro_rules! wire_struct {
     };
 }
 
-/// Implements [`WirePayload`](crate::message::WirePayload), the opcode binding
-/// and the direction marker for a message body.
-///
-/// The optional clauses must come in this order:
-///
-/// * `encode_validate = <closure>`, a check run only on the sending side;
-/// * `regions = [field: Part, ...]`, the length fields of the variable parts in
-///   wire order, each with the [`Part`](crate::limits::Part) that bounds it;
-/// * `pieces = Stream`, for a body followed by streamed pieces;
-/// * `data = field`, for a body followed by raw data of the length in that
-///   field, outside the framed message.
 macro_rules! wire_body {
     (@payload $ty:ty
         $(, encode_validate = $validate:expr)?

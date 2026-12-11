@@ -10,17 +10,10 @@ use rustix::io::Errno;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirectoryEvent {
     MovedIn(String),
-    /// The last descriptor of the file was closed.
     Closed(String),
     Removed,
 }
 
-/// The kernel queues the events of both watches in one queue as they happen.
-/// The order in which they are read is the order in which they happened.
-///
-/// The removal is watched on the parent: the directory reports its own
-/// deletion only once no open file in it is left, which can be long after the
-/// removal.
 #[derive(Debug)]
 pub struct DirectoryWatch {
     changes: OwnedFd,
@@ -29,14 +22,10 @@ pub struct DirectoryWatch {
 }
 
 impl DirectoryWatch {
-    /// # Panics
-    ///
-    /// Panics where the directory or its parent cannot be watched.
     #[must_use]
     pub fn new(directory: &Path) -> Self {
         let changes = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
             .expect("an inotify instance");
-        // The watches end with the instance.
         let _directory = inotify::add_watch(
             &changes,
             directory,
@@ -59,12 +48,6 @@ impl DirectoryWatch {
         }
     }
 
-    /// Every event queued so far.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the events cannot be read or the queue overflowed, which
-    /// loses events.
     #[must_use]
     pub fn events(&self) -> Vec<DirectoryEvent> {
         let mut buffer = [MaybeUninit::<u8>::uninit(); 4096];
@@ -80,8 +63,6 @@ impl DirectoryWatch {
         }
     }
 
-    /// `None` for the deletion of another entry of the parent, a close of the
-    /// directory itself, which names no file, and the end of a watch.
     fn directory_event(&self, event: &Event<'_>) -> Option<DirectoryEvent> {
         let flags = event.events();
         assert!(

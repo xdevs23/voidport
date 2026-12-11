@@ -1,7 +1,3 @@
-//! A place leads to its cell, and each list to its next cell, so no step
-//! searches the storage. A list that leads to a cell of another kind is
-//! reported as [`InvariantError`].
-
 use core::marker::PhantomData;
 
 use crate::table::{AllocationRefused, InvariantError};
@@ -26,32 +22,25 @@ impl<C> Default for Cell<C> {
     }
 }
 
-/// Both accessors expose the same cells. Their number changes only through a
-/// successful [`GrowCells::grow`], and the cells a pool starts with are vacant.
 pub trait Cells<C> {
     fn cells(&self) -> &[Cell<C>];
     fn cells_mut(&mut self) -> &mut [Cell<C>];
 }
 
-/// Storage whose cells can grow without a reservation capability from the caller.
 pub trait GrowCells<C>: Cells<C> {
-    /// # Errors
-    ///
-    /// [`AllocationRefused`] when the storage cannot be enlarged to `len`.
     fn grow(&mut self, len: usize) -> Result<(), AllocationRefused>;
 }
 
 #[derive(Debug)]
 pub(super) enum Content<C> {
-    /// Nothing. `next` is the cell vacated before this one, while this one is
-    /// among the vacated cells.
-    Vacant { next: Option<usize> },
+    Vacant {
+        next: Option<usize>,
+    },
     Open {
         id: u64,
         stamp: Stamp,
         connection: C,
         role: Role,
-        /// A ping written on this connection is not answered yet.
         pinging: bool,
     },
     Settling {
@@ -61,8 +50,6 @@ pub(super) enum Content<C> {
     },
 }
 
-/// A place whose connection has left, or whose cell another connection took
-/// since, refers to no connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Place {
     pub(super) index: usize,
@@ -80,9 +67,6 @@ pub struct Open<'a, C> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role {
-    /// Idle, between the idle connection given back after it (`above`) and
-    /// the one given back before it (`below`), since the pool had counted
-    /// `since`.
     Idle {
         above: Option<usize>,
         below: Option<usize>,
@@ -94,9 +78,6 @@ pub(super) enum Role {
     Leaving,
 }
 
-/// What a pool counted at one moment: the renewals of the window of the
-/// leases that the adapter reported, and the requests that took an idle
-/// connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Counted {
     pub(super) renewals: u64,
@@ -134,10 +115,7 @@ impl Outstanding {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Unplaced {
-    /// The cells could not grow to `wanted`.
-    Refused {
-        wanted: usize,
-    },
+    Refused { wanted: usize },
     Broken,
 }
 
@@ -145,8 +123,6 @@ pub(super) enum Unplaced {
 pub(super) struct Storage<C, S> {
     cells: S,
     vacated: Option<usize>,
-    /// The first cell no connection was put in yet. Every cell from it on is
-    /// vacant and in no list.
     fresh: usize,
     stamp: u64,
     connection: PhantomData<C>,
@@ -175,8 +151,6 @@ impl<C, S: Cells<C>> Storage<C, S> {
         } else {
             let len = self.cells.cells().len();
             if self.fresh == len {
-                // Doubled, so that growing to n connections moves each cell
-                // a constant number of times on average.
                 let grown = len.checked_mul(2).ok_or(Unplaced::Broken)?.max(1);
                 grow(&mut self.cells, grown)
                     .map_err(|AllocationRefused| Unplaced::Refused { wanted: grown })?;
@@ -219,8 +193,6 @@ impl<C, S: Cells<C>> Storage<C, S> {
         Some(&mut self.cells.cells_mut().get_mut(index)?.content)
     }
 
-    /// The position `place` refers to, while the connection put there when
-    /// the place was handed out is still there, open or being settled.
     pub(super) fn index(&self, place: Place) -> Option<usize> {
         let stamp = match self.content(place.index)? {
             Content::Open { stamp, .. } | Content::Settling { stamp, .. } => *stamp,
@@ -263,8 +235,6 @@ impl<C, S: Cells<C>> Storage<C, S> {
     }
 }
 
-/// The idle connections, from the one given back last (`top`) to the one
-/// given back first (`bottom`).
 #[derive(Debug, Default)]
 pub(super) struct Idle {
     pub(super) top: Option<usize>,
@@ -279,8 +249,6 @@ impl Idle {
         }
     }
 
-    /// Puts the connection at `index` on top, idle since the pool had counted
-    /// `since`.
     pub(super) fn push<C, S: Cells<C>>(
         &mut self,
         storage: &mut Storage<C, S>,

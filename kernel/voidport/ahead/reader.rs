@@ -40,10 +40,6 @@ impl Reader<'static> {
 }
 
 impl Reader<'_> {
-    /// Reads into `range` from `offset`, from the stream of the handle when
-    /// the stream is at that position. A read that the stream closes on
-    /// before any byte arrives, and one whose stream was lost first, go out
-    /// as requests of their own.
     pub(crate) fn read(&self, offset: u64, range: ReadRange) -> Result<Read> {
         match self
             .streams
@@ -62,7 +58,6 @@ impl Reader<'_> {
         self.session.read_into(self.through, offset, range)
     }
 
-    /// A stream that cannot be allocated leaves the read plain.
     fn start(&self, offset: u64, range: ReadRange) -> Result<Read> {
         let mut returning = self.returning();
         let next = offset.checked_add(range.remaining());
@@ -80,10 +75,6 @@ impl Reader<'_> {
         Ok(read)
     }
 
-    /// A signal before the thread of the connection fills the range leaves
-    /// the stream as it was, and one while it fills the range ends the
-    /// stream. A stream whose connection the pool reclaimed before the read
-    /// leaves the read plain.
     fn take(&self, offset: u64, range: ReadRange, stream: AheadStream) -> Result<Read> {
         let mut returning = self.returning();
         let next = offset.checked_add(range.remaining());
@@ -105,8 +96,6 @@ impl Reader<'_> {
                     filled: range.filled(),
                     exhausted: true,
                 }),
-                // The bytes of a stream lost before its closing piece count
-                // for nothing, as for a read lost on its own.
                 ReadEnd::Lost => self.read_plain(offset, range.taken_back()),
                 _ if range.filled() == 0 => self.read_plain(offset, range),
                 _ => Ok(Read {
@@ -137,8 +126,6 @@ impl Reader<'_> {
     }
 }
 
-/// Returns the stream to the record of its handle once the read that started
-/// it or read from it is done, also when that read fails.
 struct Returning<'a> {
     streams: &'a Streams,
     handle: u64,

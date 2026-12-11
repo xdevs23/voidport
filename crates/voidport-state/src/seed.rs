@@ -26,9 +26,6 @@ pub struct SharedPath {
 }
 
 impl SharedPath {
-    /// # Errors
-    /// Returns [`SharedPathError::Unreadable`] if canonicalization or `symlink_metadata` fails,
-    /// or [`SharedPathError::NotShareable`] if the path is neither a directory nor a symlink.
     pub fn from_typed(typed: &Path, working_directory: &Path) -> Result<Self, SharedPathError> {
         let unreadable = |source| SharedPathError::Unreadable {
             typed: typed.to_path_buf(),
@@ -109,9 +106,6 @@ pub struct Seed {
 }
 
 impl Seed {
-    /// # Errors
-    /// Returns [`SeedError`] if `directory` is relative, non-UTF-8, not a literal rule path,
-    /// or `listeners` is empty.
     pub fn new(
         directory: impl Into<PathBuf>,
         namespace: NamespaceName,
@@ -167,9 +161,6 @@ impl Seed {
         spec
     }
 
-    /// # Errors
-    /// Returns [`SeedError::NamespaceConflict`] or [`SeedError::RuleConflict`] without
-    /// modifying `document` if an existing entry conflicts.
     pub fn apply(
         &self,
         document: &mut StateDocument,

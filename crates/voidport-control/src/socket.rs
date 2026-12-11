@@ -1,17 +1,10 @@
-//! Where the control socket lives, and how an operator surface with no
-//! `--socket` finds one.
-
 use std::path::PathBuf;
 
 #[cfg(feature = "client")]
 use crate::client::Client;
 
-/// Compiled into both ends: the server falls back to it when nothing names a
-/// socket, and the operator surfaces try it when `--socket` is absent.
 pub const DEFAULT_CONTROL_SOCKET: &str = "/run/voidport/control.sock";
 
-/// `$XDG_STATE_HOME/voidport`, or `$HOME/.local/state/voidport` when the variable
-/// is unset. `None` when neither variable is set.
 #[must_use]
 pub fn user_state_directory() -> Option<PathBuf> {
     let base = match environment_path("XDG_STATE_HOME") {
@@ -21,14 +14,11 @@ pub fn user_state_directory() -> Option<PathBuf> {
     Some(base.join("voidport"))
 }
 
-/// The per-user control socket: `control.sock` in [`user_state_directory`].
 #[must_use]
 pub fn user_control_socket() -> Option<PathBuf> {
     Some(user_state_directory()?.join(CONTROL_SOCKET_NAME))
 }
 
-/// Every control socket an operator surface tries when nothing names one, in
-/// the order it tries them: the per-user one first, then the system one.
 #[must_use]
 pub fn default_control_sockets() -> Vec<PathBuf> {
     user_control_socket()
@@ -37,15 +27,6 @@ pub fn default_control_sockets() -> Vec<PathBuf> {
         .collect()
 }
 
-/// The control socket of a running server.
-///
-/// A candidate counts when a connect succeeds, not when the path exists: a
-/// socket file left behind by a server that died would hide the running
-/// server on the next path.
-///
-/// # Errors
-///
-/// [`NoControlSocket`], naming every path tried, when nothing answered.
 #[cfg(feature = "client")]
 pub fn find_control_socket() -> Result<PathBuf, NoControlSocket> {
     let tried = default_control_sockets();
@@ -55,7 +36,6 @@ pub fn find_control_socket() -> Result<PathBuf, NoControlSocket> {
     }
 }
 
-/// The first of `candidates` that a server listens on.
 #[cfg(feature = "client")]
 fn first_connectable(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates
@@ -80,7 +60,6 @@ fn listed(tried: &[PathBuf]) -> String {
         .join(" or ")
 }
 
-/// Restated from the server, which depends on this crate.
 const CONTROL_SOCKET_NAME: &str = "control.sock";
 
 fn environment_path(variable: &str) -> Option<PathBuf> {

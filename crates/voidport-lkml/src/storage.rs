@@ -69,10 +69,6 @@ enum Access {
 }
 
 fn lock(path: &Path, access: Access) -> Result<(Directory, File), StorageError> {
-    // Starting the launcher copies the descriptors of the process. A lock
-    // released by another thread meanwhile is busy until the copy is closed,
-    // and closing a copied file of a FUSE mount waits for the FUSE server, so
-    // the launcher starts before the corpus is created, opened or locked.
     voidport_spawn::start_launcher().map_err(StorageError::Launcher)?;
     let writable = access == Access::Write;
     if writable {
@@ -96,8 +92,6 @@ fn lock(path: &Path, access: Access) -> Result<(Directory, File), StorageError> 
             return Err(StorageError::ForeignEntries);
         }
     }
-    // All contenders open the same permanent inode. EXCL only sets which of
-    // them creates it.
     let lock = if writable && !has_manifest && !root.exists(".lock")? {
         match root.file(".lock", OFlags::RDWR | OFlags::CREATE | OFlags::EXCL) {
             Ok(file) => file,
@@ -133,12 +127,6 @@ pub struct Corpus {
     segments: BTreeSet<String>,
 }
 impl Corpus {
-    /// A corpus of format version 3 is rejected, as only a writer converts it.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the corpus is missing, owned by another user, locked by a
-    /// writer, unreadable or invalid, and when it has format version 3.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let (root, lock) = lock(path, Access::Read)?;
         match read(&root)? {
@@ -158,12 +146,6 @@ impl Corpus {
     pub fn state(&self) -> &CorpusState {
         &self.state
     }
-    /// Returns the partial files and the attempt directories of the corpus.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the corpus has an entry that does not belong to it or an
-    /// entry that cannot be read.
     pub fn inventory(&self) -> Result<(Vec<String>, Vec<String>), StorageError> {
         let mut partial = Vec::new();
         let mut attempts = Vec::new();
@@ -226,12 +208,6 @@ impl Corpus {
         }
         Ok(paths)
     }
-    /// # Errors
-    ///
-    /// Fails when the records are invalid, when the corpus has an entry that
-    /// does not belong to it, when a raw file differs from its digest or
-    /// length, and when the records derived from the raw files differ from
-    /// the stored ones.
     pub fn verify(&self) -> Result<(), StorageError> {
         self.state.validate()?;
         let _entries_checked = self.inventory()?;
@@ -261,13 +237,6 @@ pub struct Writer {
     staging: Staging,
 }
 impl Writer {
-    /// A corpus of format version 3 is opened as it is stored, and `carry_over`
-    /// converts it.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the corpus cannot be created, locked or read, and when it
-    /// is a directory that is neither empty nor a corpus.
     pub fn open(path: &Path, configuration: Configuration) -> Result<Self, StorageError> {
         let (root, lock) = lock(path, Access::Write)?;
         let stored = read(&root)?;
@@ -304,15 +273,9 @@ impl Writer {
     pub fn state(&self) -> &CorpusState {
         self.corpus.state()
     }
-    /// # Errors
-    ///
-    /// As [`Corpus::inventory`].
     pub fn inventory(&self) -> Result<(Vec<String>, Vec<String>), StorageError> {
         self.corpus.inventory()
     }
-    /// # Errors
-    ///
-    /// As [`Corpus::verify`].
     pub fn verify(&self) -> Result<(), StorageError> {
         self.corpus.verify()
     }
@@ -322,10 +285,6 @@ impl Writer {
         }
         self.publish()
     }
-    /// # Errors
-    ///
-    /// Fails when the directory exists and cannot be opened, or does not exist
-    /// and cannot be created.
     pub fn data_dir(&self, directory: DataDirectory) -> Result<Directory, StorageError> {
         let root = &self.corpus.root;
         let name = directory.name();
@@ -335,13 +294,8 @@ impl Writer {
             Ok(root.mkdir(name)?)
         }
     }
-    /// # Errors
-    ///
-    /// Fails when the bytes cannot be written durably, and when a file of the
-    /// same digest holds other bytes.
     pub fn store(&self, bytes: &[u8]) -> Result<Artifact, StorageError> {
         let key = self.retain(DataDirectory::Raw, bytes, |_| StorageError::RawDiffers)?;
-        // Interpretation runs only after the bytes are durably stored.
         Ok(Artifact {
             digest: key.clone(),
             length: u64::try_from(bytes.len()).map_err(StorageError::ArtifactLength)?,
@@ -387,15 +341,9 @@ impl Writer {
         files.sync()?;
         Ok(key)
     }
-    /// # Errors
-    ///
-    /// Fails when the ID of `attempt` does not follow that of the last one.
     pub fn add_attempt(&mut self, attempt: Attempt) -> Result<AttemptHandle, StorageError> {
         self.staging.add_attempt(&self.corpus.state, attempt)
     }
-    /// # Errors
-    ///
-    /// Fails when the corpus has no attempt for `attempt`.
     pub fn attempt(&self, attempt: AttemptHandle) -> Result<&Attempt, StorageError> {
         self.staging.attempt(&self.corpus.state, attempt)
     }
@@ -403,10 +351,6 @@ impl Writer {
     pub fn running_attempts(&self) -> Vec<AttemptHandle> {
         self.staging.running(&self.corpus.state)
     }
-    /// # Errors
-    ///
-    /// Fails when the corpus has no attempt for `attempt`, and when the
-    /// attempt is not running.
     pub fn record_outcome(
         &mut self,
         attempt: AttemptHandle,
@@ -422,9 +366,6 @@ impl Writer {
     ) -> Result<(), StorageError> {
         self.staging.fail(&self.corpus.state, attempt, error)
     }
-    /// # Errors
-    ///
-    /// Fails when the corpus has no attempt for `attempt`.
     pub fn deliver(
         &mut self,
         attempt: AttemptHandle,
@@ -435,16 +376,10 @@ impl Writer {
         self.staging
             .deliver(&self.corpus.state, attempt, folder, filename, artifact)
     }
-    /// # Errors
-    ///
-    /// Fails when the segment or the root cannot be written durably, when the
-    /// generation is exhausted, and when the commit of the root is uncertain.
     pub fn publish(&mut self) -> Result<(), StorageError> {
         let records = self.staging.records(&self.corpus.state);
         self.commit(records)
     }
-    /// The segment and its directory are synced before the root that contains
-    /// its name replaces `manifest.json`.
     fn commit(&mut self, records: Records) -> Result<(), StorageError> {
         let state = &self.corpus.state;
         let generation = state
@@ -458,8 +393,6 @@ impl Writer {
                 records,
             }
         } else {
-            // The first segment contains every record of the corpus, such as
-            // those of a corpus of format version 3.
             let mut whole = state.records.clone();
             whole.fold(records);
             Segment {

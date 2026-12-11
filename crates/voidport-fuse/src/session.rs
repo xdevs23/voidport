@@ -17,10 +17,6 @@ use crate::request::{self, Message, Operation, Refusal, Request};
 use crate::stop::Stop;
 
 pub trait Filesystem {
-    /// The dispatch thread reads the next request once this returns, so an
-    /// operation that takes time moves its reply to another thread and
-    /// answers there. Names and data in the operation borrow from the buffer
-    /// of the dispatch thread and are gone once this returns.
     fn handle(&self, request: Request, operation: Operation<'_>);
 }
 
@@ -28,12 +24,8 @@ pub trait Filesystem {
 pub enum StartError {
     #[error(transparent)]
     Mount(#[from] MountError),
-    /// The `FUSE_INIT` exchange failed, and the mount was unmounted again.
     #[error(transparent)]
     Init(InitError),
-    /// The `FUSE_INIT` exchange failed, and the mount could not be unmounted
-    /// again: the one start error that leaves a mount. Every request to it
-    /// fails.
     #[error("FUSE_INIT failed ({init}), and the mount could not be unmounted again")]
     Unmount {
         init: InitError,
@@ -50,31 +42,15 @@ pub enum ReadError {
     Malformed,
 }
 
-/// The session never unmounts. A mount made with
-/// [`auto_unmount`](MountOptions::auto_unmount) is unmounted by its helper
-/// once the session and every [`Notifier`] of it are dropped, which waits
-/// for the helper, or once this process is gone, and in either case only
-/// once every copy made with [`Session::clone_connection`] is closed.
 #[derive(Debug)]
 pub struct Session<F> {
     device: Arc<Device>,
     negotiated: Negotiated,
     filesystem: F,
-    /// Where the buffer of the dispatch thread comes from.
     memory: Arc<Memory>,
 }
 
 impl<F> Session<F> {
-    /// `negotiate` sees the capabilities the kernel offers, asks for those
-    /// the filesystem needs, and returns the filesystem. It runs before this
-    /// returns, on the calling thread.
-    ///
-    /// # Errors
-    ///
-    /// [`StartError::Mount`] when the mount failed, and
-    /// [`StartError::Init`] when the exchange failed or `negotiate` rejected
-    /// what the kernel offers. The mount made for the exchange is unmounted
-    /// again then, and [`StartError::Unmount`] says that it could not be.
     pub fn mount(
         mountpoint: &Path,
         options: &MountOptions,
@@ -97,7 +73,6 @@ impl<F> Session<F> {
         }
     }
 
-    /// A [`Connection`] made from a clone of this session needs it.
     #[must_use]
     pub fn negotiated(&self) -> Negotiated {
         self.negotiated
@@ -111,10 +86,6 @@ impl<F> Session<F> {
         }
     }
 
-    /// # Errors
-    ///
-    /// The error of opening `/dev/fuse`, of attaching the new descriptor, or
-    /// of duplicating the socket of the helper of the auto-unmount.
     pub fn clone_connection(&self) -> io::Result<ClonedConnection> {
         Ok(ClonedConnection {
             connection: self.device.clone_connection()?.into(),
@@ -125,27 +96,11 @@ impl<F> Session<F> {
 
 #[derive(Debug)]
 pub struct ClonedConnection {
-    /// The new descriptor. While it is open, the connection lives on.
     pub connection: OwnedFd,
-    /// For a mount made with [`auto_unmount`](MountOptions::auto_unmount),
-    /// a copy of the auto-unmount. The helper checks whether to unmount only
-    /// once every copy of the end of its socket is closed, so the process
-    /// that reads the connection closes the copy only after `connection`.
     pub auto_unmount: Option<AutoUnmountCopy>,
 }
 
 impl<F: Filesystem> Session<F> {
-    /// Reads the requests of the session and dispatches them on the calling
-    /// thread, which is the one dispatch thread of the session.
-    ///
-    /// The connection ends when the last mount of it is gone, when it is
-    /// aborted, or when its last descriptor is closed. A stop ends the
-    /// dispatch before its next read, and the requests the kernel has queued
-    /// are still queued on the connection.
-    ///
-    /// # Errors
-    ///
-    /// The error of the read that ended the dispatch.
     pub fn serve(self, stop: &Stop) -> Result<(), ReadError> {
         Dispatcher {
             filesystem: &self.filesystem,
@@ -167,8 +122,6 @@ struct Dispatcher<'a, F> {
 }
 
 impl<F: Filesystem> Dispatcher<'_, F> {
-    /// Dispatches until the connection ends, the kernel sends `FUSE_DESTROY`,
-    /// or the session stops.
     fn run(&self) -> Result<(), ReadError> {
         let mut buffer = self
             .memory
@@ -275,9 +228,6 @@ fn read_request<'b>(
     message_in(read, buffer)
 }
 
-/// A read of a connection that ended fails with `ENODEV`, or with
-/// `ECONNABORTED` where the connection was aborted with an error
-/// (`fuse_dev_do_read` in `fs/fuse/dev.c`, Linux 7.3).
 fn message_in(read: Result<usize, Errno>, buffer: &[u8]) -> Result<Option<Message<'_>>, ReadError> {
     let length = match read {
         Ok(length) => length,
@@ -296,18 +246,6 @@ pub struct Notifier {
 }
 
 impl Notifier {
-    /// Drops the cached attributes of `node`, and its cached pages from
-    /// `offset` on, for `length` bytes or to the end of the file for none.
-    ///
-    /// This returns once the kernel has dropped them. The kernel waits for
-    /// every page under a read in progress, so the thread that calls this
-    /// must not be one that the reply to such a read depends on.
-    ///
-    /// # Errors
-    ///
-    /// `EINVAL` for an `offset` or a `length` past the largest file offset,
-    /// and otherwise the error of the kernel. A node the kernel no longer
-    /// knows has nothing cached and counts as success.
     pub fn invalidate_pages(
         &self,
         node: u64,
@@ -316,7 +254,6 @@ impl Notifier {
     ) -> Result<(), Errno> {
         let offset = i64::try_from(offset).map_err(|_| Errno::INVAL)?;
         let length = match length {
-            // The wire reads a length of 0 as the end of the file.
             None => 0,
             Some(0) => return self.invalidate_attributes(node),
             Some(length) => i64::try_from(length).map_err(|_| Errno::INVAL)?,
@@ -324,12 +261,7 @@ impl Notifier {
         self.invalidate_inode(node, offset, length)
     }
 
-    /// # Errors
-    ///
-    /// The error of the kernel. A node the kernel no longer knows has
-    /// nothing cached and counts as success.
     pub fn invalidate_attributes(&self, node: u64) -> Result<(), Errno> {
-        // A negative offset leaves the pages in place.
         self.invalidate_inode(node, -1, 0)
     }
 
@@ -348,28 +280,12 @@ impl Notifier {
         }
     }
 
-    /// Drops `name` in the directory `parent` from the names the kernel
-    /// caches, and with it the attributes and the listing of `parent`. A name
-    /// in use stays until nothing uses it, and the kernel then drops an inode
-    /// that no other name refers to (`fuse_reverse_inval_entry` in
-    /// `fs/fuse/dir.c`).
-    ///
-    /// This is `FUSE_NOTIFY_INVAL_ENTRY` and not `FUSE_NOTIFY_DELETE`: the
-    /// latter clears the link count of the inode, which is wrong for a name of
-    /// a file that has another name, and it fails for a directory in use.
-    ///
-    /// # Errors
-    ///
-    /// `ENAMETOOLONG` for a name longer than the kernel takes, and otherwise
-    /// the error of the kernel. A name the kernel does not cache counts as
-    /// success.
     pub fn invalidate_entry(&self, parent: u64, name: &[u8]) -> Result<(), Errno> {
         let notification = abi::NotifyInvalEntryOut {
             parent: U64::new(parent),
             namelen: U32::new(u32::try_from(name.len()).map_err(|_| Errno::NAMETOOLONG)?),
             flags: U32::ZERO,
         };
-        // The kernel reads the name up to a zero byte it requires.
         let terminated = [name, &[0]].concat();
         match self.device.notify(
             NotifyCode::InvalEntry,
@@ -380,29 +296,14 @@ impl Notifier {
         }
     }
 
-    /// # Errors
-    ///
-    /// The error of the kernel: `EINVAL` from a kernel without
-    /// `FUSE_NOTIFY_RESEND`, and before `FUSE_INIT` is answered.
     pub fn resend(&self) -> Result<(), Errno> {
         self.device.notify(NotifyCode::Resend, [&[], &[]])
     }
 
-    /// Makes every name the kernel caches of the mount stale, so that the next
-    /// walk through each looks it up again. A lookup in progress caches its
-    /// name as stale too (`fuse_lookup` and `fuse_dentry_revalidate` in
-    /// `fs/fuse/dir.c`). The notification takes no lock, so it cannot block
-    /// on a request the kernel is waiting for.
-    ///
-    /// # Errors
-    ///
-    /// The kernel returns `EINVAL` when it lacks `FUSE_NOTIFY_INC_EPOCH`
-    /// ([`Notifier::expires_names`]).
     pub fn expire_names(&self) -> Result<(), Errno> {
         self.device.notify(NotifyCode::IncEpoch, [&[], &[]])
     }
 
-    /// Whether the kernel takes [`Notifier::expire_names`].
     #[must_use]
     pub fn expires_names(&self) -> bool {
         self.expires_names
@@ -416,32 +317,17 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Takes a descriptor attached to a connection whose `FUSE_INIT` exchange
-    /// settled `negotiated`, as [`Session::negotiated`] returns it.
-    ///
-    /// # Errors
-    ///
-    /// The error of moving a descriptor numbered like a standard stream to a
-    /// higher number, or of making its reads return at once.
     pub fn new(descriptor: OwnedFd, negotiated: Negotiated) -> io::Result<Self> {
         Ok(Self::over(Device::new(descriptor)?, negotiated))
     }
 
     fn over(device: Device, negotiated: Negotiated) -> Self {
         Self {
-            // `Arc::new` cannot return an error, so a refusal of the device
-            // aborts the process.
             device: Arc::new(device),
             negotiated,
         }
     }
 
-    /// Room for the buffer [`Self::refuse_requests`] reads into, which is not
-    /// filled until then.
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] when the host fails to allocate the room.
     pub fn read_room(&self, attempt: &Attempt<'_>) -> Result<Reserved<u8>, Refused> {
         attempt.reserved(init::read_size(self.negotiated.max_write))
     }
@@ -454,24 +340,12 @@ impl Connection {
         }
     }
 
-    /// Answers every request read through this descriptor with `error`,
-    /// except `FUSE_FORGET`, `FUSE_BATCH_FORGET` and `FUSE_INTERRUPT`, which
-    /// the kernel does not expect a reply to. It returns once the connection
-    /// ends, or once `stop` is requested.
-    ///
-    /// The requests are read into `room`, which [`Self::read_room`] made.
-    ///
-    /// # Errors
-    ///
-    /// A read error other than the end of the connection, or a request
-    /// whose header does not describe the bytes read.
     pub fn refuse_requests(
         &self,
         error: Errno,
         stop: &Stop,
         mut room: Reserved<u8>,
     ) -> Result<(), ReadError> {
-        // Within the capacity reserved, so this cannot allocate.
         let len = room.capacity();
         room.resize(len, 0);
         while let Some(message) = read_request(&self.device, &mut room, stop)? {
@@ -543,8 +417,6 @@ mod tests {
         dispatch_with(requests, &Memory::host(), init::read_size(4096))
     }
 
-    /// Dispatches on one thread that makes its request buffer of
-    /// `read_size` bytes through `memory`.
     fn dispatch_with(
         requests: &[Vec<u8>],
         memory: &Arc<Memory>,
@@ -587,9 +459,6 @@ mod tests {
         );
     }
 
-    /// The refusal is in place only on the parked dispatch thread, so the
-    /// dispatch of the test thread allocates as before. The parked thread is
-    /// joined before any assertion, so a failed one cannot leave it parked.
     #[test]
     fn a_refused_request_buffer_parks_its_dispatch_thread_alone_until_a_wake() {
         voidport_test_host::alone_on_a_runtime(async || {
@@ -770,7 +639,6 @@ mod tests {
             .optional(|attempt| connection.read_room(attempt))
             .expect("room for the reads");
         let (stop, _running) = crate::stop().expect("a stop");
-        // The end of the input reads as a request of no bytes.
         assert!(matches!(
             connection.refuse_requests(Errno::IO, &stop, room),
             Err(ReadError::Malformed)

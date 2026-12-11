@@ -1,23 +1,3 @@
-//! Two arenas of private anonymous mappings, whose pages go back to the kernel
-//! with `MADV_FREE`: the kernel takes such a page only once it needs the
-//! memory, and a mapping used again before that costs no fault.
-//!
-//! Arena 1, a [`Discardable`], holds bytes that can be read again. The kernel
-//! may drop its pages at any moment, and taking the bytes back finds out
-//! whether it did.
-//!
-//! Arena 2 holds bytes a client sent, which cannot go before they are written:
-//! a [`Buffer`] from [`Attempt::drained`]. A pressure closes it while bytes of
-//! it are on their way out, which a [`Draining`] marks, and the arena opens
-//! again once the last of them has drained. Only work that drains without a
-//! reader marks itself so: a reader parked at the closed arena reads nothing
-//! that such work could wait for.
-//!
-//! A mapping given back is kept, lazily freed, for the next buffer of either
-//! arena. The next pressure unmaps every kept mapping, and a trim unmaps the
-//! mappings kept since before the previous trim
-//! ([`Memory::release_unused_mappings`]).
-
 mod discardable;
 
 use std::alloc::Layout;
@@ -34,9 +14,7 @@ use crate::{Attempt, Buffer, Memory, Refused, Release, Storage};
 
 pub use discardable::Discardable;
 
-/// One private anonymous mapping of whole pages, the only owner of it.
 struct Region {
-    /// The address the kernel mapped at, which starts a page.
     start: NonNull<c_void>,
     len: usize,
 }
@@ -50,12 +28,6 @@ unsafe impl Send for Region {}
 // pages back take `&mut self`.
 unsafe impl Sync for Region {}
 
-/// The length of the mapping that holds `len` bytes: whole pages, at least
-/// one.
-///
-/// # Errors
-///
-/// [`Refused`] when `len` rounded up to whole pages passes the address space.
 fn mapped_len(len: usize) -> Result<usize, Refused> {
     len.max(1)
         .checked_next_multiple_of(page_size())
@@ -63,11 +35,6 @@ fn mapped_len(len: usize) -> Result<usize, Refused> {
 }
 
 impl Region {
-    /// `len` is a [`mapped_len`].
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] when the kernel refuses the mapping.
     fn map(len: usize) -> Result<Self, Refused> {
         // SAFETY: without a fixed address the kernel places the new mapping
         // where no other mapping of the process is, so no memory the process
@@ -89,8 +56,6 @@ impl Region {
         self.start.as_ptr().addr()
     }
 
-    /// The address of the byte at `offset`, once the range of `len` bytes
-    /// there lies within the mapping.
     fn at(&self, offset: usize, len: usize) -> *mut c_void {
         assert!(
             offset.checked_add(len).is_some_and(|end| end <= self.len),
@@ -99,8 +64,6 @@ impl Region {
         self.start.as_ptr().wrapping_byte_add(offset)
     }
 
-    /// Bytes the caller wrote since the pages were last given back, which
-    /// the kernel therefore keeps.
     fn bytes(&self, offset: usize, len: usize) -> &[u8] {
         let start = self.at(offset, len).cast::<u8>();
         // SAFETY: the range lies within the mapping, which lives as long as
@@ -109,7 +72,6 @@ impl Region {
         unsafe { std::slice::from_raw_parts(start, len) }
     }
 
-    /// [`Self::bytes`], to change.
     fn bytes_mut(&mut self, offset: usize, len: usize) -> &mut [u8] {
         let start = self.at(offset, len).cast::<u8>();
         // SAFETY: as in `bytes`, and `&mut self` makes the slice the only
@@ -117,8 +79,6 @@ impl Region {
         unsafe { std::slice::from_raw_parts_mut(start, len) }
     }
 
-    /// Takes the pages of the range back from the kernel: a page it dropped
-    /// meanwhile comes back as zeros, as a kept one does after the write.
     fn zero(&mut self, offset: usize, len: usize) {
         let start = self.at(offset, len).cast::<u8>();
         // SAFETY: the range lies within the mapping, and `&mut self` makes
@@ -126,7 +86,6 @@ impl Region {
         unsafe { start.write_bytes(0, len) };
     }
 
-    /// Takes the pages of the range back from the kernel with `bytes`.
     fn write(&mut self, offset: usize, bytes: &[u8]) {
         let start = self.at(offset, bytes.len()).cast::<u8>();
         // SAFETY: the range lies within the mapping, which `bytes`, a slice
@@ -135,9 +94,6 @@ impl Region {
         unsafe { start.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
     }
 
-    /// Swaps the word at `offset`, which starts a page, in one step the kernel
-    /// cannot split: a page it dropped reads as zero first, and a page it kept
-    /// is taken back by the write.
     fn swap_word(&mut self, offset: usize, word: u64) -> u64 {
         let start = self.at(offset, size_of::<u64>()).cast::<u64>();
         assert!(start.is_aligned(), "a word that starts a page");
@@ -149,7 +105,6 @@ impl Region {
         word_at.swap(word, Ordering::SeqCst)
     }
 
-    /// Lets the kernel take every page of the mapping once it needs memory.
     fn give_back(&mut self) {
         // SAFETY: the whole mapping, of which `&mut self` leaves no slice
         // alive, so no reader sees a page the kernel drops.
@@ -170,8 +125,6 @@ impl Drop for Region {
     }
 }
 
-/// A region lent to a buffer of either arena, which goes back to the arena
-/// once the buffer drops.
 pub(crate) struct Lent {
     region: ManuallyDrop<Region>,
     memory: Arc<Memory>,
@@ -207,7 +160,6 @@ impl Drop for Lent {
     }
 }
 
-/// The mappings kept for the next buffer, and the gate of Arena 2.
 #[derive(Default)]
 pub(crate) struct Arena {
     state: Mutex<ArenaState>,
@@ -215,30 +167,22 @@ pub(crate) struct Arena {
 
 #[derive(Default)]
 struct ArenaState {
-    /// Given back, by their length, shortest first.
     kept: Vec<Kept>,
-    /// How many trims ran.
     trims: u64,
-    /// The [`Draining`] marks alive.
     draining: usize,
-    /// Arena 2 takes no bytes while set, which only a pressure sets while a
-    /// mark is alive, and the drop of the last mark clears.
     closed: bool,
 }
 
-/// A mapping given back, with the number of trims that had run by then.
 struct Kept {
     region: Region,
     trims: u64,
 }
 
 impl Arena {
-    /// Ignores poisoning: no change of the state can be left half done.
     fn state(&self) -> MutexGuard<'_, ArenaState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Closes Arena 2 while bytes drain, and unmaps every kept mapping.
     pub(crate) fn press(&self) {
         let unmapped = {
             let mut state = self.state();
@@ -248,9 +192,6 @@ impl Arena {
         drop(unmapped);
     }
 
-    /// A kept mapping of the length that holds `len` bytes, or else a new one.
-    /// A longer kept mapping is left for a buffer of its own length, so a
-    /// small buffer never holds a large mapping.
     fn region(&self, len: usize) -> Result<Region, Refused> {
         let len = mapped_len(len)?;
         let reused = {
@@ -263,7 +204,6 @@ impl Arena {
         reused.map_or_else(|| Region::map(len), Ok)
     }
 
-    /// A mapping the list has no room for is unmapped at once.
     fn keep(&self, mut region: Region) {
         region.give_back();
         let mut state = self.state();
@@ -276,12 +216,6 @@ impl Arena {
         }
     }
 
-    /// Unmaps every mapping kept since before the previous trim: a whole trim
-    /// cycle passed without a buffer of that length. The mappings are unmapped
-    /// after the lock is released, as in [`Self::press`]. Where the host
-    /// refuses the memory for the list they are moved to, they are unmapped
-    /// under the lock instead. An empty list of kept mappings is replaced by
-    /// one without an allocation, before the server trims the allocator.
     fn trim(&self) {
         let outdated = {
             let mut state = self.state();
@@ -302,9 +236,6 @@ impl Arena {
     }
 }
 
-/// Marks bytes of Arena 2 on their way to the host, which no reader has to
-/// come first for. While a mark is alive a pressure closes Arena 2, and the
-/// drop of the last mark opens it.
 #[derive(Debug)]
 #[must_use]
 pub struct Draining(Arc<Memory>);
@@ -328,25 +259,19 @@ impl Drop for Draining {
 }
 
 impl Memory {
-    /// Unmaps the mappings kept since before the previous call. A server calls
-    /// this each time it trims the allocator.
     pub fn release_unused_mappings(&self) {
         self.arena.trim();
     }
 
-    /// Arena 2 bytes the caller has collected now drain without a reader.
     pub fn draining(self: &Arc<Self>) -> Draining {
         self.arena.state().draining += 1;
         Draining(Arc::clone(self))
     }
 
-    /// [`Attempt::drained`], parked while Arena 2 is closed or the host
-    /// refuses the memory.
     pub async fn drained(self: &Arc<Self>, len: usize, alignment: usize) -> Buffer {
         self.obtain(|attempt| attempt.drained(len, alignment)).await
     }
 
-    /// [`Attempt::discardable`], skipped when the host refuses the memory.
     #[must_use]
     pub fn discardable(self: &Arc<Self>, bytes: &[u8]) -> Option<Discardable> {
         self.optional(|attempt| attempt.discardable(bytes))
@@ -354,13 +279,6 @@ impl Memory {
 }
 
 impl Attempt<'_> {
-    /// `len` zeroed bytes in Arena 2, for bytes a client sends that cannot go
-    /// before they are written, aligned to `alignment`.
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] while Arena 2 is closed, when the host refuses the memory,
-    /// or when `len` and the room for the alignment pass the address space.
     pub fn drained(&self, len: usize, alignment: usize) -> Result<Buffer, Refused> {
         let arena = &self.memory.arena;
         if arena.state().closed {

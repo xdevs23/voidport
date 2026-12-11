@@ -14,8 +14,6 @@ pub const LIMITATIONS: &[&str] = &[
     "Client diagnostics are retained verbatim; an unexposed server retry interval cannot be enforced.",
     "Hard termination may leave client processes and private runtime state; stale process IDs are never signaled.",
 ];
-/// A public-inbox archive queried through lei, such as one list on lore. The
-/// path of a source ends in one `/`, so two spellings of one archive are equal.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Source(url::Url);
@@ -74,10 +72,6 @@ impl Source {
         url.into()
     }
 }
-/// # Errors
-///
-/// Fails when `values` is empty, when a value is not a hierarchical URL, and
-/// when a source is listed twice.
 pub fn sources(values: &[String]) -> Result<Vec<Source>, SourceListError> {
     let sources: Vec<Source> = values
         .iter()
@@ -215,8 +209,6 @@ impl Configuration {
         }
     }
 }
-/// The root of a generation, `manifest.json`: the configuration of the corpus
-/// and the segment published by the generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Root {
     pub format_version: u32,
@@ -225,33 +217,20 @@ pub struct Root {
     pub head: String,
 }
 impl Root {
-    /// # Errors
-    ///
-    /// Fails when the root cannot be serialized to JSON.
     pub fn encode(&self) -> serde_json::Result<Vec<u8>> {
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
         Ok(bytes)
     }
 }
-/// The records added by one publication, stored in an immutable file named by
-/// the digest of its bytes. The first segment of a corpus contains every
-/// record of the corpus at its generation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Segment {
-    /// The generation that published the segment, one more than the
-    /// generation of the previous segment.
     pub generation: u64,
-    /// The segment published by the generation before, absent in the first
-    /// segment.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous: Option<String>,
     pub records: Records,
 }
 impl Segment {
-    /// # Errors
-    ///
-    /// Fails when the segment cannot be serialized to JSON.
     pub fn encode(&self) -> serde_json::Result<Vec<u8>> {
         serde_json::to_vec(self)
     }
@@ -264,9 +243,6 @@ pub struct Records {
     pub links: Links,
 }
 impl Records {
-    /// Adds `later`, the records published after these. An attempt record
-    /// replaces the earlier record with its ID, and the attempts remain
-    /// ordered by ID. Link entries replace the earlier entries changed by them.
     pub(crate) fn fold(&mut self, later: Records) {
         for attempt in later.attempts {
             match self
@@ -286,8 +262,6 @@ impl Records {
 pub struct CorpusState {
     pub generation: u64,
     pub configuration: Configuration,
-    /// None before the first publication, and in a corpus of format version
-    /// 3, whose records are in no segment until they are converted.
     pub head: Option<String>,
     pub records: Records,
 }
@@ -300,9 +274,6 @@ impl CorpusState {
             records: Records::default(),
         }
     }
-    /// Moves to the generation of `segment`, published as `name` by the next
-    /// generation. A segment without a previous one contains every record, so
-    /// it replaces the records instead of adding to them.
     pub(crate) fn advance(&mut self, name: String, segment: Segment) {
         self.generation = segment.generation;
         self.head = Some(name);
@@ -358,9 +329,6 @@ impl CorpusState {
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub struct ClockError(time::error::Format);
-/// # Errors
-///
-/// Fails when the clock is set to a year that RFC 3339 cannot write.
 pub fn now() -> Result<String, ClockError> {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
@@ -369,9 +337,6 @@ pub fn now() -> Result<String, ClockError> {
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub struct TimestampError(time::error::Parse);
-/// # Errors
-///
-/// Fails when `value` is not an RFC 3339 timestamp.
 pub fn timestamp(value: &str) -> Result<time::OffsetDateTime, TimestampError> {
     time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
         .map_err(TimestampError)

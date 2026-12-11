@@ -1,10 +1,3 @@
-//! A POSIX record lock is owned by the process (`fl_owner` is the
-//! `files_struct` of the caller), so the guest kernel gives every thread of
-//! one process the same lock owner and their locks coalesce instead of
-//! conflicting. One process cannot stack two waiters through a mount, so the
-//! lock storm uses the wire protocol directly, where one connection can use
-//! any number of lock owners.
-
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
@@ -98,15 +91,10 @@ impl Transport {
     }
 }
 
-/// Ends a session from another thread: a read that waits for a reply on it
-/// returns.
 #[derive(Debug)]
 pub struct Closer(Transport);
 
 impl Closer {
-    /// # Errors
-    ///
-    /// Returns why the connection cannot be shut down.
     pub fn close(&self) -> io::Result<()> {
         self.0.shutdown()
     }
@@ -120,13 +108,6 @@ pub struct Session {
 }
 
 impl Session {
-    /// Every read waits until its reply arrives or the connection ends. A
-    /// server that dies ends the connection, and `connections` lists it, so the
-    /// end of a run that stalled ends it too.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the connection or the handshake fails.
     pub fn mount(url: &MountUrl, connections: &Arc<Connections>) -> anyhow::Result<Self> {
         let stream = Transport::dial(&url.endpoint)?;
         let listed = connections.register(Connection::Wire(Closer(stream.try_clone()?)));
@@ -139,13 +120,6 @@ impl Session {
         Ok(session)
     }
 
-    /// Completes one hello on `url` and hangs up, which is how a caller asks
-    /// whether a server answers. The hello waits as a session does, so
-    /// `connections` ends it too.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the connection or the handshake fails.
     pub fn handshake(url: &MountUrl, connections: &Arc<Connections>) -> anyhow::Result<()> {
         Self::mount(url, connections).map(drop)
     }
@@ -165,16 +139,10 @@ impl Session {
         Ok(())
     }
 
-    /// # Errors
-    ///
-    /// Returns why the lookup fails.
     pub fn lookup(&mut self, name: &str) -> anyhow::Result<u64> {
         self.lookup_in(ROOT, name)
     }
 
-    /// # Errors
-    ///
-    /// Returns why the lookup fails.
     pub fn lookup_in(&mut self, parent: u64, name: &str) -> anyhow::Result<u64> {
         let body = LookupRequest {
             name_len: wire_len(name.len())?,
@@ -186,9 +154,6 @@ impl Session {
         }
     }
 
-    /// # Errors
-    ///
-    /// Returns why the open fails.
     pub fn open(&mut self, node_id: u64) -> anyhow::Result<u64> {
         let body = OpenRequest {
             flags: U32::new(O_RDWR),
@@ -198,12 +163,6 @@ impl Session {
         Ok(reply.handle.get())
     }
 
-    /// A hundred of these on one connection are a hundred waiters that the
-    /// server has at once.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the request cannot be sent.
     pub fn send_lock(&mut self, handle: u64, owner: u64, wait: bool) -> anyhow::Result<u64> {
         self.send(
             0,
@@ -217,9 +176,6 @@ impl Session {
         )
     }
 
-    /// # Errors
-    ///
-    /// Returns why the request cannot be sent.
     pub fn send_unlock(&mut self, handle: u64, owner: u64) -> anyhow::Result<u64> {
         self.send(
             0,
@@ -233,10 +189,6 @@ impl Session {
         )
     }
 
-    /// # Errors
-    ///
-    /// Returns why no reply to a lock request is received, or the reply is not
-    /// one.
     pub fn receive_lock(&mut self) -> anyhow::Result<(u64, i32)> {
         let bytes = self.receive()?;
         let frame = Frame::parse(&bytes, &LIMITS)?;
@@ -287,8 +239,6 @@ impl Session {
         Ok(request_id)
     }
 
-    /// None of the four operations is answered with a streamed reply, so a
-    /// message with pieces after it is a protocol error here.
     fn receive(&mut self) -> anyhow::Result<Vec<u8>> {
         let mut bytes = vec![0u8; FRAME_HEADER_LEN];
         self.stream.read_exact(&mut bytes)?;

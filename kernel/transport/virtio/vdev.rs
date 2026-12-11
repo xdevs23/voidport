@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0
-//! The record of a virtio device and the operations its transport provides,
-//! as the inline functions of `linux/virtio_config.h` use them.
 
 use core::ptr::null_mut;
 
@@ -11,21 +9,14 @@ use kernel::task::might_sleep;
 use kernel::types::Opaque;
 use voidport_bindings as generated;
 
-/// `value`, an offset into the configuration of a device or a length of a
-/// field of it, in the type of the parameters of the virtio core. The build
-/// fails where a constant does not fit.
 pub(super) const fn config_u32(value: usize) -> c_uint {
     assert!(value <= c_uint::MAX as usize);
     value as c_uint
 }
 
-/// The sizes of the fields that the driver reads from the configuration of a
-/// device.
 const BYTE: c_uint = config_u32(size_of::<u8>());
 const LE32: c_uint = config_u32(size_of::<u32>());
 
-/// The operations of the transport that the driver calls, each of which
-/// every transport sets.
 #[derive(Clone, Copy)]
 struct Operations {
     get: unsafe extern "C" fn(*mut generated::virtio_device, c_uint, *mut c_void, c_uint),
@@ -42,8 +33,6 @@ struct Operations {
 }
 
 impl Operations {
-    /// The operations of `config`, or `None` when the transport left one of
-    /// them unset.
     fn of(config: &generated::virtio_config_ops) -> Option<Self> {
         Some(Self {
             get: config.get?,
@@ -55,19 +44,10 @@ impl Operations {
     }
 }
 
-/// A virtio device that the bus offers this driver or has bound to it.
-///
-/// # Invariants
-///
-/// The record is live, and its transport has set every one of the
-/// `Operations`.
 #[repr(transparent)]
 pub(super) struct VirtioDevice(Opaque<generated::virtio_device>);
 
 impl VirtioDevice {
-    /// The device `vdev`, or ENODEV when its transport lacks an operation
-    /// that the driver calls.
-    ///
     /// # Safety
     ///
     /// `vdev` is a device that the bus offers this driver or has bound to
@@ -117,8 +97,6 @@ impl VirtioDevice {
         })
     }
 
-    /// Fills `bytes` from the configuration of the device, from `offset` on,
-    /// one byte at a time, and reads again while the configuration changes.
     pub(super) fn read_config(&self, offset: u32, bytes: &mut [u8]) -> Result {
         let len = u32::try_from(bytes.len()).map_err(|_| EINVAL)?;
         let _end = offset.checked_add(len).ok_or(EINVAL)?;
@@ -139,8 +117,6 @@ impl VirtioDevice {
         }
     }
 
-    /// The little-endian 32-bit field at `offset` of the configuration of the
-    /// device, read in one access.
     pub(super) fn read_config_le32(&self, offset: u32) -> Result<u32> {
         let get = self.ops().get;
         let mut bytes = [0u8; size_of::<u32>()];
@@ -151,7 +127,6 @@ impl VirtioDevice {
         Ok(u32::from_le_bytes(bytes))
     }
 
-    /// Whether the device and the driver negotiated the feature `BIT`.
     pub(super) fn has_feature<const BIT: u32>(&self) -> bool {
         const { assert!(BIT < generated::VIRTIO_FEATURES_BITS) };
         if BIT < generated::VIRTIO_TRANSPORT_F_START {
@@ -164,9 +139,6 @@ impl VirtioDevice {
         features[(BIT / u64::BITS) as usize] & (1 << (BIT % u64::BITS)) != 0
     }
 
-    /// The shared memory region `id` of the device, or `None` when its
-    /// transport has no shared memory regions or the device has no region
-    /// `id`.
     pub(super) fn shm_region(&self, id: u8) -> Option<generated::virtio_shm_region> {
         let get_shm_region = self.config().get_shm_region?;
         let mut region = generated::virtio_shm_region { addr: 0, len: 0 };
@@ -175,9 +147,6 @@ impl VirtioDevice {
         unsafe { get_shm_region(self.as_raw(), &mut region, id) }.then_some(region)
     }
 
-    /// Finds a queue for each entry of `info`, and stores it in the same
-    /// entry of `vqs`.
-    ///
     /// # Safety
     ///
     /// The bus is probing the device, which has no queues yet.
@@ -204,9 +173,6 @@ impl VirtioDevice {
         })
     }
 
-    /// Tells the device that the driver is ready, after which the queue
-    /// callbacks run.
-    ///
     /// # Safety
     ///
     /// The queue callbacks find everything they use.
@@ -222,9 +188,6 @@ impl VirtioDevice {
         unsafe { (ops.set_status)(self.as_raw(), status | DRIVER_OK) };
     }
 
-    /// Resets the device, which ends its use of every queue and every queue
-    /// callback.
-    ///
     /// # Safety
     ///
     /// The bus has bound the device to this driver.
@@ -234,8 +197,6 @@ impl VirtioDevice {
         unsafe { generated::virtio_reset_device(self.as_raw()) };
     }
 
-    /// Points the record of the device at the data of the driver for it.
-    ///
     /// # Safety
     ///
     /// No queue callback of the device runs.
@@ -245,15 +206,12 @@ impl VirtioDevice {
         unsafe { (*self.as_raw()).priv_ = data };
     }
 
-    /// The data of the driver for the device.
     pub(super) fn driver_data(&self) -> *mut c_void {
         // SAFETY: the device is live, by the type invariant, and the pointer
         // changes only while no queue callback runs.
         unsafe { (*self.as_raw()).priv_ }
     }
 
-    /// Deletes the queues of the device.
-    ///
     /// # Safety
     ///
     /// The device uses no queue any more, and no task does either.

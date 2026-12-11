@@ -1,9 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0
-//! Notification of changes of the network devices and the IPv4 addresses of
-//! one network namespace.
-//!
-//! `kernel::` has no safe wrapper for either notifier chain, so the watch
-//! registers its blocks through the C functions itself.
 
 use core::mem::offset_of;
 
@@ -16,14 +11,10 @@ use voidport_bindings as generated;
 
 use crate::socket::Network;
 
-/// Why a network watch could not be made.
 #[derive(Debug)]
 pub enum WatchError {
-    /// No memory for the watch.
     Allocation,
-    /// The notifier chain of the network devices did not take the watch.
     Devices(Error),
-    /// The notifier chain of the IPv4 addresses did not take the watch.
     Addresses(Error),
 }
 
@@ -33,11 +24,6 @@ impl From<AllocError> for WatchError {
     }
 }
 
-/// Calls `changed` on every change of a network device or an IPv4 address in
-/// the namespace `network`, until it is dropped. `changed` may sleep, and
-/// runs with the locks of the networking core held. Registering replays the
-/// devices of the namespace, and dropping replays their removal, so `changed`
-/// also runs within both.
 pub struct NetworkWatch<'a, F: Fn() + Sync + 'static> {
     network: &'a Network,
     devices: Opaque<bindings::notifier_block>,
@@ -46,7 +32,6 @@ pub struct NetworkWatch<'a, F: Fn() + Sync + 'static> {
 }
 
 impl<'a, F: Fn() + Sync + 'static> NetworkWatch<'a, F> {
-    /// Registers the watch at a fixed address.
     pub(crate) fn new(network: &'a Network, changed: F) -> impl PinInit<Self, WatchError> {
         let watch = Self {
             network,
@@ -122,8 +107,6 @@ fn block(callback: Callback) -> Opaque<bindings::notifier_block> {
     })
 }
 
-/// The watch whose block is at `offset` within it.
-///
 /// # Safety
 ///
 /// `block` is a registered block of a [`NetworkWatch<F>`] at `offset`.
@@ -151,9 +134,6 @@ unsafe extern "C" fn devices_changed<F: Fn() + Sync + 'static>(
     bindings::NOTIFY_DONE as c_int
 }
 
-/// The inetaddr chain reports the addresses of every namespace, so the
-/// callback passes on only those of the namespace of the watch.
-///
 /// # Safety
 ///
 /// The inetaddr chain calls it with the `addresses` block of a watch and the
@@ -172,13 +152,6 @@ unsafe extern "C" fn addresses_changed<F: Fn() + Sync + 'static>(
     bindings::NOTIFY_DONE as c_int
 }
 
-/// Whether the device that has `address` is in `network`.
-///
-/// The label of an address is the name of its device, followed by `:` and an
-/// alias where it has one. A name is unique within a namespace and contains no
-/// `:`, so the device of that name in `network` is the device of the address
-/// only when the device is in `network`.
-///
 /// # Safety
 ///
 /// `address` points to the `struct in_ifaddr` that the inetaddr chain

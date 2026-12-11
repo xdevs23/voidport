@@ -19,19 +19,11 @@ pub enum Part {
     XattrName,
     XattrValue,
     XattrList,
-    /// A part that the server checks itself before it reads it. The parser puts
-    /// no bound on it.
     Handshake,
-    /// A session token that a server hands out, bounded by its format.
     Token,
 }
 
 impl Limits {
-    /// A path is bounded by `PATH_MAX` less one, because that number counts the
-    /// terminator that a region of this wire does not contain. Every name of an
-    /// attribute name list costs at least one byte of the list of the kernel,
-    /// its terminator, and at most a whole [`XattrNameHeader`] more on this
-    /// wire.
     #[must_use]
     pub fn bound(&self, part: Part) -> Option<u32> {
         match part {

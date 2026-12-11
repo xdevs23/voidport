@@ -35,25 +35,18 @@ pub(crate) fn flaps() -> Result {
     let mut files = Vec::new();
     for serial in 1..=last {
         let node = flap_node(serial);
-        // Each lookup runs in a child the case reaps, so a failure of the
-        // peer ends the case while a lookup waits for the reconnect.
         for name in [format!("n{node}"), format!("n0{node}")] {
             let path = CString::new(format!("/vfs-options/{name}"))?;
             let status = supervision.reap(fork_child(|| look_up(&path)))?;
             assert_eq!(status, 0, "the lookup of {name} failed");
             assert_eq!(state.lookups(serial, &name), 1, "{name}");
         }
-        // The open looks the name up a third time and gives that lookup back
-        // in a forget sent after the open. The cut waits for the forget, so
-        // a cut session ends the two lookups of the node and the handle.
         files.push(File::open(format!("/vfs-options/n{node}"))?);
         if serial < last {
             state.wait_forgotten(serial, &[(node, 1)])?;
             connections.recv()?.cut()?;
         }
     }
-    // A connection that joins the last session counts on the peer before it
-    // counts in the module.
     assert!(
         counter("connections_live")? <= state.connections(last),
         "a connection the peer cut outlived the reconnect"
@@ -74,10 +67,6 @@ pub(crate) fn flaps() -> Result {
     assert_eq!(counter("nodes_admitted")?, 3 * last);
     assert_eq!(counter("handles_opened")?, last);
     assert_eq!(counter("nodes_forgotten")?, counter("nodes_admitted")?);
-    // Every reference of a cut session ended with that session. The handle of
-    // the last session counts as sent or as ended with its connection,
-    // depending on whether its reply was read before the unmount closed the
-    // connection, and the balance above counts each reference once.
     assert!(counter("cleanup_teardown")? >= 3 * FLAPS);
     assert!(counter("cleanup_sent")? >= 2);
     unload_module()?;
@@ -227,8 +216,6 @@ pub(crate) fn cleanup_send_failure(cleanup: Cleanup) -> Result {
         1,
         "the second connection looked up b"
     );
-    // The lookup over the second connection has waited until the first
-    // connection was lost, which the module counts once.
     assert_eq!(counter("connections_lost")?, lost + 1);
     drop(first);
     unmount_balanced(peer)?;

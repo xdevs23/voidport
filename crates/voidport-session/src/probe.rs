@@ -14,33 +14,25 @@ pub enum Action {
     Dial {
         generation: u64,
     },
-    /// The server refused the session, and the requests that wait for one
-    /// fail. `repeated` when the attempt before was refused as well.
     Refused {
         repeated: bool,
     },
     Prepare,
     Install,
-    /// After `attempt` failed attempts of this probe.
     Pause {
         pause: Pause,
         attempt: u32,
         report: Report,
     },
-    /// The session installed last ended before it replied to a request, so
-    /// the probe waits the next pause of the outage before its first dial.
     RepliedToNothing {
         pause: Pause,
     },
     Stop,
 }
 
-/// What the adapter reports of a failed attempt before its pause.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Report {
-    /// Nothing listens at the endpoint, and the pause grew.
     NothingListens,
-    /// Nothing listens at the endpoint, and the pause is at its widest.
     StillNothingListens,
     Failed,
 }
@@ -89,9 +81,6 @@ impl Driver {
         }
     }
 
-    /// Connection construction can fail after a successful handshake. That is
-    /// still an attempt failure and must reach its pause without abandoning the
-    /// probe token. Installation itself still requires the current probe token.
     pub fn advance<C>(
         &mut self,
         event: Event,
@@ -108,9 +97,6 @@ impl Driver {
         };
         loop {
             match self.step {
-                // A session that served the mount ended the outage before it. One
-                // that replied to nothing did not, and a request that ends the
-                // server each time is then sent at most once per growing pause.
                 Step::Start => {
                     self.step = Step::Attempt;
                     if !machine.last_session_replied() {
@@ -169,7 +155,6 @@ mod tests {
 
     const UNSERVABLE: Failure = Failure::Refused(Refusal::Other);
 
-    /// A probe after the loss of a session that replied.
     fn setup() -> (Machine<()>, Pauses, Driver) {
         let mut machine = Machine::connected(());
         machine.record_reply(FIRST_GENERATION);
@@ -333,8 +318,6 @@ mod tests {
         assert_eq!(pause.duration(), Duration::from_millis(1));
     }
 
-    /// Fails `failed` attempts, installs the session of the next one and
-    /// returns its generation.
     fn install_after(
         failed: u32,
         driver: &mut Driver,

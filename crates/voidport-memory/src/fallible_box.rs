@@ -2,20 +2,10 @@ use std::ops::{Deref, DerefMut};
 
 use crate::Refused;
 
-/// A box of one value whose allocation returns [`Refused`] when the host
-/// refuses the memory, where `Box::new` aborts the process. The value is
-/// stored as an array of one: a vector reserved fallibly converts into that
-/// array without a second allocation, so the box is one pointer wide.
 #[derive(Debug)]
 pub struct FallibleBox<T>(Box<[T; 1]>);
 
 impl<T> FallibleBox<T> {
-    /// `value` is dropped when the host refuses the memory, so a `Drop` of
-    /// `value` undoes what the caller recorded for it.
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] when the host refuses the memory for the box.
     pub fn try_new(value: T) -> Result<Self, Refused> {
         let mut one = Vec::new();
         one.try_reserve_exact(1).map_err(|_| Refused)?;
@@ -55,7 +45,6 @@ mod tests {
         assert_eq!(*boxed, [1, 2, 3]);
     }
 
-    /// Counts each time the boxed value is dropped.
     struct Counted<'a>(&'a Cell<u32>);
 
     impl Drop for Counted<'_> {

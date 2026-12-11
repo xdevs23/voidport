@@ -16,23 +16,15 @@ use crate::memory::Memory;
 use crate::record::Record;
 use crate::server::eventfd_of;
 
-/// What a device with a configuration space offers QEMU: the space, and the
-/// number of its queues.
 const FS_CONFIG_OFFER: VhostUserProtocolFeatures =
     VhostUserProtocolFeatures::CONFIG.union(VhostUserProtocolFeatures::MQ);
 
-/// What a device with a window offers QEMU: the region of the window, the
-/// backend channel the maps of voidportd arrive on, and a reset that keeps
-/// the owner, after which QEMU sends no map until the device runs again.
 const WINDOW_OFFER: VhostUserProtocolFeatures = VhostUserProtocolFeatures::SHMEM
     .union(VhostUserProtocolFeatures::BACKEND_REQ)
     .union(VhostUserProtocolFeatures::BACKEND_SEND_FD)
     .union(VhostUserProtocolFeatures::RESET_DEVICE);
 
 impl Device {
-    /// The keeper forgets the ranges of the window, since QEMU emptied it,
-    /// and voidportd stops its queues and drops its backend channel, which is
-    /// handed to it again.
     fn reset(&mut self) {
         if let Some(window) = &self.window {
             window.reset();
@@ -97,7 +89,6 @@ impl Backend for Device {
             .map_or_else(not_offered, |config| config.read(offset, size))
     }
 
-    /// The queue of urgent requests and the request queues.
     fn get_queue_num(&mut self) -> Result<u64> {
         self.fs_config.as_ref().map_or_else(not_offered, |config| {
             Ok(1 + u64::from(config.request_queues().get()))
@@ -134,8 +125,6 @@ impl Backend for Device {
             let _forwarded = self.forward(|frontend| frontend.set_mem_table(&handed));
             return Ok(());
         }
-        // The vhost-user library refuses to send a table without regions, so
-        // voidportd drops the regions it was handed one at a time.
         for region in previous.iter().flat_map(Memory::regions) {
             if !matches!(
                 self.forward(|frontend| frontend.remove_mem_region(&region)),
@@ -204,8 +193,6 @@ impl Backend for Device {
         }
         let stopped = self.forward(|frontend| frontend.get_vring_base(usize::from(index)));
         if let Forwarded::Replied(position) = stopped {
-            // voidportd stopped the queue at that position, after it put back
-            // every chain it had in flight, and accesses the queue no more.
             let ring = self.ring(index);
             ring.release(index);
             ring.set_base(u16::try_from(position).map_err(|_| Error::InvalidParam)?);
@@ -244,8 +231,6 @@ impl Backend for Device {
 
     fn set_vring_call(&mut self, index: u8, call: Option<File>) -> Result<()> {
         if self.connected() {
-            // Without a descriptor nobody is to be signalled, which voidportd
-            // learns from an eventfd nobody reads.
             let handed = match &call {
                 Some(call) => eventfd_of(call),
                 None => EventFd::new(EFD_CLOEXEC),

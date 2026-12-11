@@ -1,19 +1,3 @@
-//! voidport-keeper: the voidport device of a virtual machine, kept connected
-//! across restarts of voidportd.
-//!
-//! QEMU does not reconnect a device whose backend went away, so the keeper
-//! accepts the connection of QEMU in place of voidportd and connects to
-//! voidportd itself. While voidportd runs, the keeper hands on every setup
-//! message QEMU sends, and the requests of the guest go straight to voidportd.
-//! When voidportd goes away, the keeper puts back every chain voidportd had in
-//! flight and every chain the driver makes available after that, with nothing
-//! written into it, so the sessions end as over a lost connection. Meanwhile the
-//! keeper tries to connect again, and hands voidportd the guest memory, each
-//! queue at the position the keeper reached, and the eventfds.
-//!
-//! voidportd tells the keeper which chains it had in flight through the record
-//! both of them map ([`voidport_vhost::inflight`]).
-
 pub mod channel;
 mod device;
 mod dial_schedule;
@@ -63,25 +47,12 @@ pub enum Error {
     Qemu(#[source] ConnectionEnd),
 }
 
-/// What the device gives the guest beyond the queues.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
-    /// The configuration space of a virtio-fs device, which QEMU reads when
-    /// it asks the device for it.
     pub fs_config: Option<FsConfig>,
-    /// The length in bytes of the shared memory window QEMU maps file ranges
-    /// into for voidportd, a multiple of the page size ([`check_window_len`]).
     pub dax_window: Option<u64>,
 }
 
-/// Runs the device for QEMU on `qemu`, handed to the voidportd listening on
-/// `server` whenever it runs. After a failed dial the keeper pauses, unless
-/// the socket file of voidportd appears first.
-///
-/// # Errors
-///
-/// [`Error`] when the keeper cannot start, or QEMU breaks its connection.
-/// QEMU closing its connection ends the keeper without an error.
 pub fn serve(qemu: UnixStream, server: &Path, config: Config) -> Result<(), Error> {
     let window = config
         .dax_window
@@ -114,7 +85,6 @@ pub fn serve(qemu: UnixStream, server: &Path, config: Config) -> Result<(), Erro
     let mut handler = BackendReqHandler::from_stream(qemu, Arc::clone(&device));
     let ended_by = loop {
         match handler.handle_request() {
-            // A message can change what the connection to voidportd watches.
             Ok(()) => signal(&wake),
             Err(VhostUserError::Disconnected) => break Ok(()),
             Err(error) => break Err(Error::Qemu(error.into())),
@@ -131,15 +101,10 @@ pub fn serve(qemu: UnixStream, server: &Path, config: Config) -> Result<(), Erro
     ended_by
 }
 
-/// Runs with the lock of the device released, since a relay may wait for
-/// QEMU, which waits meanwhile for the answer to a message that needs the
-/// lock.
 fn clean_up(cleanup: Option<WindowCleanup>) {
     cleanup.into_iter().for_each(WindowCleanup::run);
 }
 
-/// Runs until QEMU has gone. `wake` is signalled whenever QEMU changed the
-/// device, so a turn follows each message of QEMU.
 fn stay_connected(
     device: &Mutex<Handler<Device>>,
     server: &Path,
@@ -203,19 +168,13 @@ fn stay_connected(
     }
 }
 
-/// The descriptors the link thread waits on, with the role of each.
 struct PollSet<'fd> {
     descriptors: Vec<PollFd<'fd>>,
-    /// The descriptors of the device: the kicks of the queues the keeper
-    /// serves, or the socket of voidportd.
     watched: Range<usize>,
-    /// The watch of the socket file, while a pause runs.
     appearing: Option<usize>,
 }
 
 impl<'fd> PollSet<'fd> {
-    /// The eventfd that wakes the link thread comes first, and needs no
-    /// role: each turn reads it.
     fn new(
         wake: &'fd OwnedFd,
         watched: &'fd [OwnedFd],
@@ -252,8 +211,6 @@ fn ready(descriptor: &PollFd<'_>) -> bool {
     !descriptor.revents().is_empty()
 }
 
-/// Logs the first watch of an outage that cannot be made or read. The ones
-/// after it fail for the same cause.
 #[derive(Default)]
 struct WatchFailures {
     reported: bool,
@@ -284,9 +241,6 @@ fn connect(
             return false;
         }
     };
-    // A listener of voidportd accepts connections while no process runs
-    // behind it, so the first reply can come late. QEMU waits for the device lock, so
-    // the lock is taken only once voidportd has replied.
     let handed = ending.unless_ended(stream, |stream| {
         let server = Server::negotiate(stream, has_window)?;
         lock(device).backend().hand_over(server)
@@ -305,8 +259,6 @@ fn connect(
     }
 }
 
-/// QEMU going away, which ends the link thread and the connection on which
-/// it waits for voidportd.
 #[derive(Default)]
 struct Ending(Mutex<Link>);
 
@@ -314,8 +266,6 @@ struct Ending(Mutex<Link>);
 enum Link {
     #[default]
     Running,
-    /// A duplicate of the connection to voidportd that is not handed the
-    /// device yet.
     Dialing(UnixStream),
     Ended,
 }
@@ -324,8 +274,6 @@ impl Ending {
     fn end(&self) {
         let link = std::mem::replace(&mut *self.link(), Link::Ended);
         if let Link::Dialing(stream) = link {
-            // For a unix stream, a shutdown fails only under a security
-            // policy, and the dial then has to wait for its reply.
             let _refused_by_policy = stream.shutdown(Shutdown::Both);
         }
     }
@@ -334,8 +282,6 @@ impl Ending {
         matches!(*self.link(), Link::Ended)
     }
 
-    /// Hands `stream` to `dial` so that QEMU going away ends it, or returns
-    /// `None` when QEMU has gone already.
     fn unless_ended(
         &self,
         stream: UnixStream,
@@ -364,9 +310,6 @@ impl Ending {
     }
 }
 
-/// Locks the device, which the QEMU messages and the connection to voidportd
-/// share. A thread that panicked while it had the lock left the device as
-/// consistent as any message does.
 fn lock(device: &Mutex<Handler<Device>>) -> MutexGuard<'_, Handler<Device>> {
     device.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -394,8 +337,6 @@ mod tests {
         tv_nsec: 0,
     };
 
-    /// The watch of the socket file is among the descriptors the link thread
-    /// waits on during a pause, so the file appearing ends the pause.
     #[test]
     fn the_socket_file_of_voidportd_appearing_readies_the_wait_of_the_link_thread() {
         let directory = TempDir::new("keeper-appearing");

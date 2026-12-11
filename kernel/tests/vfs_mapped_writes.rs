@@ -26,8 +26,6 @@ impl NoPeriodicWriteback {
 impl Drop for NoPeriodicWriteback {
     fn drop(&mut self) {
         let restored = std::fs::write(WRITEBACK_PERIOD, &self.0);
-        // A panic while the case unwinds from a failed assertion would abort
-        // the run before that assertion is reported.
         if !std::thread::panicking() {
             restored.expect("the writeback period is restored");
         }
@@ -60,8 +58,6 @@ pub(crate) fn run() -> Result {
     let open = || OpenOptions::new().read(true).write(true).open(path("file"));
 
     let file = open()?;
-    // The file is read into the page cache first, so the stores below fault
-    // in pages that are already there, and reach the peer only as writes.
     let mut content = vec![0; usize::try_from(size)?];
     file.read_exact_at(&mut content, 0)?;
     let mapping = Mapping::shared(&file, usize::try_from(size)?)?;
@@ -97,9 +93,6 @@ pub(crate) fn run() -> Result {
         ]
     );
 
-    // The close sends nothing, since the file has no record lock on the
-    // server. A store after it goes to the peer when the mapping releases
-    // the file, before the handle goes back.
     if unsafe { libc::close(file.into_raw_fd()) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -123,8 +116,6 @@ pub(crate) fn run() -> Result {
         .write(true)
         .truncate(true)
         .open(path("file"))?;
-    // The path walk of the open looks the name up again and gives that lookup
-    // back in a forget, which the balanced unmount counts.
     let received: Vec<_> = peer
         .take()
         .into_iter()
@@ -152,9 +143,6 @@ pub(crate) fn run() -> Result {
     unload_module()
 }
 
-/// A store that is dirty when the server goes away stays dirty through the
-/// release of its file in the exit of a task, which no signal can end a wait
-/// of, and the unmount ends its writeback.
 fn unmount_while_gone(page: u64) -> Result {
     let peer = Peer::new(vec![Held::new(
         "file",
@@ -168,10 +156,8 @@ fn unmount_while_gone(page: u64) -> Result {
         .write(true)
         .open(path("file"))?;
     let mapping = Mapping::shared(&file, usize::try_from(page)?)?;
-    // The close writes back what is dirty, so the store comes after it.
     drop(file);
     mapping.store(1, 0..page);
-    // The mapping of the child has the last reference to the file.
     let supervision = Supervision::new();
     let holder = fork_child(|| {
         loop {

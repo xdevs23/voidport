@@ -1,7 +1,3 @@
-//! The test is the frontend and the driver: it maps guest memory from a memfd,
-//! sets up queues in it, lays descriptor chains out, kicks, and reads the used
-//! ring. No virtual machine is involved.
-
 #![forbid(unsafe_code)]
 
 use std::fs::File;
@@ -38,9 +34,6 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 use voidport_test_server::wire::{ROOT, open_request};
 
 const MEMORY: usize = 4 << 20;
-/// Where the test tells the backend the memory lies for the frontend,
-/// which is not where the guest sees it: the device translates one into the
-/// other by the region the frontend gave.
 const FRONTEND_BASE: u64 = 0x7000_0000_0000;
 pub const QUEUE_SIZE: u16 = 16;
 const BUFFERS: u64 = 0x10_0000;
@@ -51,8 +44,6 @@ pub const FEATURES: u64 =
 pub const EVENT_INDEX: u64 = 1 << VIRTIO_RING_F_EVENT_IDX;
 pub const INDIRECT: u64 = 1 << VIRTIO_RING_F_INDIRECT_DESC;
 
-/// What the device runs on. A wait for the device ends the test once it has
-/// stopped.
 pub trait Wait {
     fn until(&self, condition: &mut dyn FnMut() -> bool);
 }
@@ -68,8 +59,6 @@ pub fn state_with_vhost_user(socket: &Path, tree: &Path) -> String {
     toml::to_string(&document).expect("a state document")
 }
 
-/// The guest memory, mapped from a memfd the frontend hands over, sealed
-/// against shrinking as QEMU seals the memory of a guest.
 pub fn guest_memory() -> (GuestMemoryMmap, File) {
     let file = File::from(
         memfd_create(
@@ -92,15 +81,9 @@ pub fn guest_memory() -> (GuestMemoryMmap, File) {
     (memory, file)
 }
 
-/// The protocol features of a frontend that adds and removes the regions of
-/// guest memory one at a time, as QEMU does.
 pub const MEMORY_SLOTS_PROTOCOL: VhostUserProtocolFeatures =
     VhostUserProtocolFeatures::REPLY_ACK.union(VhostUserProtocolFeatures::CONFIGURE_MEM_SLOTS);
 
-/// The regions another device of the frontend maps into its BAR, which the
-/// frontend hands every device: one from a render node, a character device
-/// that reports a length of zero, and one from a memory file that can still
-/// shrink.
 pub struct ForeignRegions {
     render_node: File,
     shrinkable: File,
@@ -126,7 +109,6 @@ impl ForeignRegions {
         }
     }
 
-    /// The regions, with descriptors that stay open as long as `self`.
     pub fn regions(&self) -> [VhostUserMemoryRegionInfo; 2] {
         [
             (0x1_0000_0000, 0x7f80_0000_0000, &self.render_node),
@@ -148,16 +130,10 @@ fn descriptor_flag(flag: u32) -> u16 {
     u16::try_from(flag).expect("a descriptor flag fits the field")
 }
 
-/// Where the position at which the driver wants to be signalled lies in the
-/// available ring of `ring`: after the flags, the index and the entries.
 fn used_event_address(ring: &MockSplitQueue<'_, GuestMemoryMmap>) -> GuestAddress {
     GuestAddress(ring.avail_addr().0 + 2 + 2 + 2 * u64::from(QUEUE_SIZE))
 }
 
-/// Where the used ring of the queue laid out by `ring` starts: past its
-/// available ring, aligned as virtio aligns a used ring. The mock places its
-/// own used ring as many bytes past the first available entry as the queue
-/// has entries, which is over the second half of the available entries.
 fn used_address(ring: &MockSplitQueue<'_, GuestMemoryMmap>) -> GuestAddress {
     GuestAddress((used_event_address(ring).0 + 2).next_multiple_of(4))
 }
@@ -200,8 +176,6 @@ pub struct Device<'m> {
     pub frontend: Frontend,
     memory: &'m GuestMemoryMmap,
     pub queues: Vec<Queue<'m>>,
-    /// Where the next buffer starts. Nothing frees a buffer, so a test that
-    /// sends the same chain until it is answered sets this back.
     pub next_buffer: u64,
 }
 
@@ -217,8 +191,6 @@ impl<'m> Device<'m> {
         Self::set_up_taking(stream, memory, file, queues, features, protocol)
     }
 
-    /// `protocol` gives the protocol features the frontend takes where the
-    /// device offers them.
     pub fn set_up_taking(
         stream: UnixStream,
         memory: &'m GuestMemoryMmap,
@@ -302,9 +274,6 @@ impl<'m> Device<'m> {
         start
     }
 
-    /// Makes a chain available on `queue` and kicks: `readable` cut into
-    /// descriptors at `cuts`, then one write-only descriptor per length of
-    /// `writable`.
     pub fn send(
         &mut self,
         queue: usize,
@@ -386,9 +355,6 @@ impl<'m> Device<'m> {
         Sent { head, writable }
     }
 
-    /// The stretches of a chain, each with its start, its length and its
-    /// flags: `readable` written to buffers cut at `cuts`, then one buffer
-    /// per length of `writable`.
     fn parts(
         &mut self,
         readable: &[u8],
@@ -422,9 +388,6 @@ impl<'m> Device<'m> {
         (parts, writable)
     }
 
-    /// Asks the device of `queue` to signal the driver once the index of the
-    /// used ring has passed `position`, which only a device that negotiated
-    /// event indices reads.
     pub fn signal_after(&self, queue: usize, position: u16) {
         let ring = &self.queues[queue].ring;
         self.memory
@@ -432,23 +395,14 @@ impl<'m> Device<'m> {
             .expect("the ring is guest memory");
     }
 
-    /// Sets the position at which the driver of `queue` wants to be
-    /// signalled to the one before the first chain not seen yet, so no signal
-    /// is due until the used index has gone all the way round.
     pub fn suppress_signals(&self, queue: usize) {
         self.signal_after(queue, self.queues[queue].seen.wrapping_sub(1));
     }
 
-    /// Sets the position at which the driver of `queue` wants to be
-    /// signalled to the first chain not seen yet, so the device signals once
-    /// that chain is put back.
     pub fn signal_at_next_finish(&self, queue: usize) {
         self.signal_after(queue, self.queues[queue].seen);
     }
 
-    /// Stops queue `index` as QEMU stops a queue whose virtual machine
-    /// pauses, and starts it again where it stopped, as QEMU does when the
-    /// machine resumes. Returns the position the device gave.
     pub fn restart_queue(&mut self, index: usize) -> u16 {
         let position = self
             .frontend
@@ -485,10 +439,6 @@ impl<'m> Device<'m> {
         )
     }
 
-    /// Returns once the device has pulled every chain made available on
-    /// `queue` so far. The device pulls the chains of a queue in order, so
-    /// the close of a channel that is never opened, made available after
-    /// them, finishes only once they have been pulled.
     pub fn fence(&mut self, wait: &impl Wait, queue: usize) {
         let readable = ChainHead::new(ChannelNumber(u64::MAX), ChainKind::Close, 0)
             .as_bytes()
@@ -602,8 +552,6 @@ pub fn open(device: &mut Device<'_>, wait: &impl Wait, channel: u64, name: &str)
     open_with(device, wait, channel, name, OFlags::RDWR)
 }
 
-/// Opens a session on `channel` and in it the file `name` with `flags`, and
-/// returns the handle and the node.
 pub fn open_with(
     device: &mut Device<'_>,
     wait: &impl Wait,
@@ -620,15 +568,12 @@ pub fn open_with(
     (opened.handle, opened.node)
 }
 
-/// A file opened in a session.
 pub struct Opened {
     pub handle: u64,
     pub node: u64,
-    /// The flags of the reply to the open, of `open_flags`.
     pub flags: u32,
 }
 
-/// Looks up `name` under `tree` in the session open on `channel`.
 pub fn lookup_in_session(
     device: &mut Device<'_>,
     wait: &impl Wait,
@@ -648,7 +593,6 @@ pub fn lookup_in_session(
     body::<LookupResponse>(&reply).entry.node_id.get()
 }
 
-/// Opens `node` with `flags` in the session open on `channel`.
 pub fn open_node(
     device: &mut Device<'_>,
     wait: &impl Wait,
@@ -673,7 +617,6 @@ pub fn open_node(
     }
 }
 
-/// Opens the file `name` with `flags` in the session open on `channel`.
 pub fn open_in_session(
     device: &mut Device<'_>,
     wait: &impl Wait,

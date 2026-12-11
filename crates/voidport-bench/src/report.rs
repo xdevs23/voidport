@@ -11,13 +11,10 @@ use serde_json::{Value, json};
 use crate::cli::Common;
 use crate::fsutil;
 
-/// `duration` is the window the scenario timed. Setup and teardown inside its
-/// repetition are outside it.
 #[derive(Debug)]
 pub struct Rep {
     pub duration: Duration,
     pub ops: u64,
-    /// Bytes moved in that window; 0 for metadata-only scenarios.
     pub bytes: u64,
     pub latencies: Vec<Duration>,
     pub extra: Value,
@@ -47,7 +44,6 @@ impl Rep {
     }
 }
 
-/// A distribution of samples where larger is worse.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Percentiles {
     pub mean: f64,
@@ -78,7 +74,6 @@ impl Percentiles {
     }
 }
 
-/// A distribution of samples where larger is better.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Spread {
     pub mean: f64,
@@ -101,7 +96,6 @@ impl Spread {
     }
 }
 
-/// Samples in ascending order, at least one.
 struct Sorted(Vec<f64>);
 
 impl Sorted {
@@ -132,7 +126,6 @@ impl Sorted {
     }
 }
 
-/// A count past 2^53, from where on not every integer has an `f64`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct InexactFloat(pub u64);
 
@@ -144,11 +137,6 @@ impl fmt::Display for InexactFloat {
 
 impl std::error::Error for InexactFloat {}
 
-/// Each half converts exactly, and up to 2^53 their sum has no rounding.
-///
-/// # Errors
-///
-/// [`InexactFloat`] for a value past 2^53.
 pub fn to_float(value: u64) -> Result<f64, InexactFloat> {
     if value > 1 << f64::MANTISSA_DIGITS {
         return Err(InexactFloat(value));
@@ -227,7 +215,6 @@ impl Run {
     }
 }
 
-/// The summary a person reads on stderr.
 impl fmt::Display for Run {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let caches = if self.drop_caches {
@@ -281,10 +268,6 @@ fn per_second(quantity: f64, seconds: f64) -> f64 {
     }
 }
 
-/// The page cache is dropped before every repetition including the warmups,
-/// so a read scenario prepares its files before calling this. `repetition`
-/// receives the zero-based index of a measured repetition, or `None` for a
-/// warmup.
 pub fn drive(
     scenario: &'static str,
     common: &Common,

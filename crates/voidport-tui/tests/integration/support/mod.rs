@@ -6,8 +6,6 @@ use voidport_test_support::{DaemonConfig, RunningServer, daemon_config};
 
 pub use voidport_test_support::TempDir;
 
-/// The path of the unix listener is filled in per fixture, because two
-/// suites running side by side must not use the same socket.
 pub const STATE: &str = r#"
 [[server.listeners]]
 transport = "tcp"

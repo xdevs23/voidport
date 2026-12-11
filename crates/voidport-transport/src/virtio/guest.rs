@@ -135,18 +135,12 @@ impl Chain {
         self.kept.store(true, Ordering::Release);
     }
 
-    /// # Errors
-    /// Returns [`Unreached::Stopped`] if the queue stopped, or
-    /// [`Unreached::Outside`] if the range falls outside mapped guest memory.
     pub fn copy_out(&self, areas: &Areas, into: &mut [u8]) -> Result<(), Unreached> {
         self.each_stretch(areas, into.len(), |memory, area, range| {
             memory.read_slice(&mut into[range], area.start)
         })
     }
 
-    /// # Errors
-    /// Returns [`Unreached::Stopped`] if the queue stopped, or
-    /// [`Unreached::Outside`] if the range falls outside mapped guest memory.
     pub fn copy_in(&self, areas: &Areas, bytes: &[u8]) -> Result<(), Unreached> {
         self.each_stretch(areas, bytes.len(), |memory, area, range| {
             let len = range.len();
@@ -202,9 +196,6 @@ impl Chain {
         })
     }
 
-    /// # Errors
-    /// Returns [`Failed::Guest`] if the queue stopped or guest ranges are
-    /// invalid, or [`Failed::Host`] on host `preadv` failure.
     pub fn read_file(
         &self,
         fd: BorrowedFd<'_>,
@@ -252,9 +243,6 @@ impl Chain {
         Ok((read, asked))
     }
 
-    /// # Errors
-    /// Returns [`Failed::Guest`] if the queue stopped or guest ranges are
-    /// invalid, or [`Failed::Host`] on host `pwritev2` failure.
     pub fn write_file(
         &self,
         fd: BorrowedFd<'_>,

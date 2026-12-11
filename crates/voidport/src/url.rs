@@ -1,31 +1,11 @@
-//! ```text
-//! voidport://host:port/@namespace[/subpath…]
-//! voidport+unix://<socket>/@namespace[/subpath…]
-//! voidport+vsock://cid:port/@namespace[/subpath…]
-//! voidport+virtio://<tag>/@namespace[/subpath…]
-//! ```
-//!
-//! The `url` crate answers whether a string is a URL, and this module answers
-//! whether it is a mount. A socket path is the authority, so it is written
-//! percent-encoded: a path contains `/`, which is not a legal host character.
-//! A vsock mount has no default cid, because the cid is a fact about the
-//! machine and not about the client. A virtio mount names the tag of a virtio
-//! filesystem device of this machine, which only the kernel module drives.
-//! One trailing empty path segment is the same as none and names the namespace
-//! root, and an empty segment anywhere else is rejected. Userinfo, query and
-//! fragment are rejected, because accepting them would silently ignore what
-//! was written.
-
 use std::ffi::OsString;
 use std::fmt;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::PathBuf;
 
+use ::url::{Host, Url};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode, percent_encode};
 use voidport_control::{ANY_PORT, NamespaceName, NamespaceNameError};
-// The crate root has a module of this name, so the extern crate is named
-// explicitly.
-use ::url::{Host, Url};
 
 pub(crate) const TCP_SCHEME: &str = "voidport";
 
@@ -35,8 +15,6 @@ pub(crate) const VSOCK_SCHEME: &str = "voidport+vsock";
 
 pub const VIRTIO_SCHEME: &str = "voidport+virtio";
 
-/// The tag of every virtio filesystem device that voidport drives starts with
-/// it, which is how the guest tells such a device from one of virtiofs.
 pub(crate) const VIRTIO_TAG_PREFIX: &str = "voidport-";
 
 /// The size of `tag` in `struct virtio_fs_config`, from
@@ -44,9 +22,6 @@ pub(crate) const VIRTIO_TAG_PREFIX: &str = "voidport-";
 /// checked on 2026-12-03.
 const VIRTIO_TAG_MAX: usize = 36;
 
-/// What an authority component must not carry literally: the forbidden host
-/// code points of the URL standard, plus `%`, so that an encoded byte is never
-/// read again as the start of another escape.
 const AUTHORITY: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
@@ -79,25 +54,12 @@ const SEGMENT: &AsciiSet = &CONTROLS
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Endpoint {
-    /// A tcp server. The host is unbracketed, as a resolver wants it.
     Tcp { host: String, port: u16 },
-    /// A unix socket on this machine.
     Unix { path: PathBuf },
-    Vsock {
-        cid: u32,
-        /// Always explicit, and never 0 or the kernel's wildcard [`ANY_PORT`].
-        port: u32,
-    },
-    /// A virtio filesystem device of this machine. No socket reaches it, so
-    /// only the kernel module mounts it.
-    Virtio {
-        /// The tag the configuration of the device carries.
-        tag: String,
-    },
+    Vsock { cid: u32, port: u32 },
+    Virtio { tag: String },
 }
 
-/// An IPv6 literal is re-bracketed and a socket path is percent-encoded, so
-/// appending `/@namespace` yields a URL that parses to what it came from.
 impl fmt::Display for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -124,15 +86,10 @@ impl fmt::Display for Endpoint {
 pub struct MountUrl {
     pub endpoint: Endpoint,
     pub namespace: NamespaceName,
-    /// The subpath within the namespace, as the handshake carries it: absolute
-    /// bytes, or empty for the namespace root.
     pub subpath: Vec<u8>,
 }
 
 impl MountUrl {
-    /// # Errors
-    ///
-    /// A [`UrlError`] that names what of `raw` is not a mount URL.
     pub fn parse(raw: &str) -> Result<Self, UrlError> {
         let (url, vsock_port) = match split_vsock_port(raw)? {
             Some((without_port, port)) => (parse_url(&without_port)?, Some(port)),
@@ -165,8 +122,6 @@ impl MountUrl {
             .path_segments()
             .ok_or(UrlError::MissingNamespace)?
             .collect::<Vec<_>>();
-        // A trailing slash is a spelling of "the thing itself", not an empty
-        // final component.
         let mut segments = segments
             .strip_suffix(&[""])
             .unwrap_or(&segments)
@@ -175,8 +130,6 @@ impl MountUrl {
 
         let first = segments.next().ok_or(UrlError::MissingNamespace)?;
         let name = first.strip_prefix('@').ok_or(UrlError::MissingNamespace)?;
-        // The server's namespace names are UTF-8, so anything else cannot be
-        // one whatever the rest of the rules say.
         let name = String::from_utf8(decode(name)?).map_err(|_| UrlError::NamespaceNotUtf8)?;
         let namespace =
             NamespaceName::new(name).map_err(|source| UrlError::NamespaceName { source })?;
@@ -198,8 +151,6 @@ impl MountUrl {
     }
 }
 
-/// Every component is percent-encoded again, so a logged URL can be pasted
-/// back, and a byte that is not text is never printed raw.
 impl fmt::Display for MountUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -251,14 +202,6 @@ fn parse_url(raw: &str) -> Result<Url, UrlError> {
     })
 }
 
-/// The URL standard bounds a port to 16 bits and a vsock port is 32-bit, so
-/// the port of a vsock URL is taken off its authority, and the rest is parsed
-/// as a URL. Returns the URL without the port and the port, or `None` for a
-/// URL of another scheme or with no port. The authority runs from `//` to the
-/// first `/`, `?` or `#`, and leading C0 controls and spaces are skipped as
-/// the URL standard skips them. The port starts after the first `:`, so a
-/// second `:` is part of the port and refused with it, instead of the URL
-/// crate taking it as a port separator and the text before it as the port.
 fn split_vsock_port(raw: &str) -> Result<Option<(String, &str)>, UrlError> {
     let unpadded = raw.trim_start_matches(|character: char| character <= ' ');
     let Some(after) = unpadded
@@ -278,9 +221,6 @@ fn split_vsock_port(raw: &str) -> Result<Option<(String, &str)>, UrlError> {
         .map(|(cid, port)| (format!("{VSOCK_SCHEME}://{cid}{rest}"), port)))
 }
 
-/// The scheme is not a special one, so the URL crate treats the host as an
-/// opaque string. The cid is a plain 32-bit number, and so is the port, which
-/// [`split_vsock_port`] took off before the URL crate saw it.
 fn vsock_endpoint(url: &Url, port: Option<&str>) -> Result<Endpoint, UrlError> {
     let host = url.host_str().unwrap_or_default();
     if host.is_empty() {
@@ -302,8 +242,6 @@ fn vsock_endpoint(url: &Url, port: Option<&str>) -> Result<Endpoint, UrlError> {
     Ok(Endpoint::Vsock { cid, port: number })
 }
 
-/// A tag is what the kernel module accepts as one: text of the size of the
-/// tag of a device, starting with [`VIRTIO_TAG_PREFIX`].
 fn virtio_endpoint(url: &Url) -> Result<Endpoint, UrlError> {
     if url.port().is_some() {
         return Err(UrlError::DevicePort);
@@ -433,7 +371,6 @@ mod tests {
                 port: 1,
             }
         );
-        // The brackets are grammar, not part of the host.
         assert_eq!(
             parse("voidport://[::1]:1234/@ns").endpoint,
             Endpoint::Tcp {
@@ -467,8 +404,6 @@ mod tests {
         assert_eq!(url.endpoint, Endpoint::Vsock { cid: 2, port: 9000 });
         assert_eq!(url.namespace.as_str(), "ns");
         assert_eq!(url.subpath, b"/sub/deeper");
-        // The whole 32-bit cid range is nameable, and the 32-bit port range
-        // with it but for the two ports that ask the kernel for any port.
         assert_eq!(
             parse("voidport+vsock://4294967295:4294967294/@ns").endpoint,
             Endpoint::Vsock {
@@ -514,7 +449,6 @@ mod tests {
                 cid: "-1".to_owned(),
             }
         );
-        // A cid past 32 bits is a cid, syntactically, and refused as one.
         assert_eq!(
             error("voidport+vsock://4294967296:1/@ns"),
             UrlError::Cid {
@@ -570,7 +504,6 @@ mod tests {
         assert_eq!(url.namespace.as_str(), "project");
         assert_eq!(url.subpath, b"/src");
         assert_eq!(parse("voidport+virtio://voidport-0/@ns/").subpath, b"");
-        // The tag fills the whole configuration field of the device.
         let longest = format!(
             "{VIRTIO_TAG_PREFIX}{}",
             "t".repeat(VIRTIO_TAG_MAX - VIRTIO_TAG_PREFIX.len())
@@ -624,8 +557,6 @@ mod tests {
 
     #[test]
     fn components_are_percent_decoded_exactly_once() {
-        // The subpath decodes to a space and a literal percent sign, not to a
-        // second round of escapes.
         let url = parse("voidport://h:1/@ns/a%20b/100%2525");
         assert_eq!(url.subpath, b"/a b/100%25");
         assert_eq!(parse("voidport://h:1/@a%20b").namespace.as_str(), "a b");
@@ -637,8 +568,6 @@ mod tests {
         assert!(matches!(error("http://h:1/@ns"), UrlError::Scheme { .. }));
         assert_eq!(error("voidport://h/@ns"), UrlError::MissingPort);
         assert_eq!(error("voidport:///@ns"), UrlError::MissingHost);
-        // A port with nothing in front of it does not even parse as a URL,
-        // which is a distinct, and equally clear, refusal.
         assert!(matches!(
             error("voidport://:1/@ns"),
             UrlError::Syntax { .. }
@@ -669,12 +598,10 @@ mod tests {
             error("voidport://h:1/@"),
             UrlError::NamespaceName { .. }
         ));
-        // A separator inside the name: it would name two path components.
         assert!(matches!(
             error("voidport://h:1/@a%2Fb"),
             UrlError::NamespaceName { .. }
         ));
-        // A control character: it could truncate a C string.
         assert!(matches!(
             error("voidport://h:1/@a%01b"),
             UrlError::NamespaceName { .. }

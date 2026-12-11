@@ -1,8 +1,3 @@
-//! Golden values follow one rule: the k-th distinct value in a struct is the
-//! integer whose little-endian bytes are `k*0x10+1, k*0x10+2, ...`. Every
-//! field of a struct therefore has its own byte signature, so a swapped pair
-//! of fields shows up immediately.
-
 use core::fmt::Debug;
 use voidport_proto::length::wire_len;
 use voidport_proto::ops::dir::EntryType;
@@ -218,7 +213,6 @@ fn golden_entry_bytes() -> Vec<u8> {
     bytes![VB[6], VB[7], golden_attr_bytes()]
 }
 
-/// A cursor is opaque, so its golden value is its sixteen bytes in order.
 fn golden_cursor(first: [u8; 8], second: [u8; 8]) -> DirCursor {
     let mut bytes = [0; 16];
     bytes[..8].copy_from_slice(&first);
@@ -1011,11 +1005,9 @@ fn encode_pieces(pieces: &[Vec<u8>], closing: Closing) -> Vec<u8> {
 #[test]
 fn share_snapshot_part_is_pinned() {
     let expected = bytes![
-        // header: opcode, flags (RESPONSE clear), request_id 0; no body
         notifications::SHARE_SNAPSHOT_PART.to_le_bytes(),
         0u16.to_le_bytes(),
         0u64.to_le_bytes(),
-        // one entry per piece
         13u32.to_le_bytes(),
         SHARE_MODE_RW.to_le_bytes(),
         SHARE_KIND_DIRECTORY.to_le_bytes(),
@@ -1026,7 +1018,6 @@ fn share_snapshot_part_is_pinned() {
         SHARE_KIND_FILE.to_le_bytes(),
         9u32.to_le_bytes(),
         *b"/read.txt",
-        // closing piece: status 0, flags 0
         [0u8; 12],
     ];
 
@@ -1115,20 +1106,16 @@ fn hello_frame_is_pinned() {
     let namespace = b"ns";
     let subpath = b"/proj";
     let expected: Vec<u8> = bytes![
-        // header: opcode = HELLO, flags = 0, request_id = 1
         [0x01, 0x00],
         [0x00, 0x00],
         [1, 0, 0, 0, 0, 0, 0, 0],
-        // request head: all zero, the handshake targets no node
         [0u8; 24],
-        // body: the version, the ping flag, lengths 2 / 5 / 0 / 0
         PROTOCOL_VERSION.to_le_bytes(),
         [4, 0, 0, 0],
         [2, 0, 0, 0],
         [5, 0, 0, 0],
         [0, 0, 0, 0],
         [0, 0, 0, 0],
-        // payload
         *namespace,
         *subpath,
     ];
@@ -1253,20 +1240,16 @@ fn an_absent_lookup_reply_is_a_zeroed_entry_with_the_first_flag() {
 fn a_joining_hello_frame_is_exact() {
     let token = b"a.b.c";
     let expected: Vec<u8> = bytes![
-        // header: opcode = HELLO, flags = 0, request_id = 1
         [0x01, 0x00],
         [0x00, 0x00],
         [1, 0, 0, 0, 0, 0, 0, 0],
-        // request head: all zero
         [0u8; 24],
-        // body: the version, the join and ping flags, lengths 0 / 0 / 0 / 5
         PROTOCOL_VERSION.to_le_bytes(),
         [5, 0, 0, 0],
         [0, 0, 0, 0],
         [0, 0, 0, 0],
         [0, 0, 0, 0],
         [5, 0, 0, 0],
-        // payload: the token alone
         *token,
     ];
     assert_eq!(hello_flags::JOIN, 1);
@@ -1297,21 +1280,16 @@ fn a_joining_hello_frame_is_exact() {
 fn hello_reply_frame_is_pinned() {
     let token = b"a.b.c";
     let expected: Vec<u8> = bytes![
-        // header: opcode = HELLO, flags = RESPONSE, request_id = 1
         [0x01, 0x00],
         [0x01, 0x00],
         [1, 0, 0, 0, 0, 0, 0, 0],
-        // status 0
         [0, 0, 0, 0],
-        // root node id 1, the version, flags 0, connection id 2, token length
-        // 5, reserved 0
         [1, 0, 0, 0, 0, 0, 0, 0],
         PROTOCOL_VERSION.to_le_bytes(),
         [0, 0, 0, 0],
         [2, 0, 0, 0, 0, 0, 0, 0],
         [5, 0, 0, 0],
         [0, 0, 0, 0],
-        // payload: the session token
         *token,
     ];
 
@@ -1353,13 +1331,10 @@ fn a_joined_hello_reply_names_its_own_connection() {
 #[test]
 fn outcome_frames_are_exact() {
     let expected: Vec<u8> = bytes![
-        // header: opcode = OUTCOME, flags = 0, request_id = 4
         values::OUTCOME.to_le_bytes(),
         [0x00, 0x00],
         [4, 0, 0, 0, 0, 0, 0, 0],
-        // request head: all zero
         [0u8; 24],
-        // body: connection id 2, request id 9
         [2, 0, 0, 0, 0, 0, 0, 0],
         [9, 0, 0, 0, 0, 0, 0, 0],
     ];
@@ -1376,7 +1351,6 @@ fn outcome_frames_are_exact() {
         .unwrap();
     assert_eq!(encoded, expected.as_slice());
 
-    // The kept reply: a write answered with 3 bytes written, to request 9.
     let mut kept = [0u8; 64];
     let kept = FrameWriter::response(
         &mut kept,
@@ -1391,11 +1365,9 @@ fn outcome_frames_are_exact() {
     .unwrap()
     .to_vec();
     let answer: Vec<u8> = bytes![
-        // header: opcode = OUTCOME, flags = RESPONSE, request_id = 4
         values::OUTCOME.to_le_bytes(),
         [0x01, 0x00],
         [4, 0, 0, 0, 0, 0, 0, 0],
-        // status 0; state REPLIED, reserved 0
         [0, 0, 0, 0],
         [2, 0, 0, 0],
         [0, 0, 0, 0],
@@ -1438,17 +1410,14 @@ fn outcome_frames_are_exact() {
 fn lookup_frames_are_pinned() {
     let name = b"project";
     let expected: Vec<u8> = bytes![
-        // header: opcode = LOOKUP, flags = 0, request_id = 7
         [0x02, 0x00],
         [0x00, 0x00],
         [7, 0, 0, 0, 0, 0, 0, 0],
-        // request head: node 1, uid 1000, gid 1000, pid 42, reserved 0
         [1, 0, 0, 0, 0, 0, 0, 0],
         [0xE8, 0x03, 0, 0],
         [0xE8, 0x03, 0, 0],
         [42, 0, 0, 0],
         [0, 0, 0, 0],
-        // name_len 7 and the name
         [7, 0, 0, 0],
         *name,
     ];
@@ -1474,11 +1443,9 @@ fn lookup_frames_are_pinned() {
 #[test]
 fn error_response_frame_is_pinned() {
     let expected: Vec<u8> = bytes![
-        // header: opcode = LOOKUP, flags = RESPONSE, request_id = 7
         [0x02, 0x00],
         [0x01, 0x00],
         [7, 0, 0, 0, 0, 0, 0, 0],
-        // status = -ENOENT, and nothing else
         [0xFE, 0xFF, 0xFF, 0xFF],
     ];
 
@@ -1506,18 +1473,14 @@ fn error_response_frame_is_pinned() {
 #[test]
 fn read_reply_envelope_is_pinned() {
     let expected: Vec<u8> = bytes![
-        // header: opcode = READ, flags = RESPONSE, request_id = 11
         [0x0E, 0x00],
         [0x01, 0x00],
         [11, 0, 0, 0, 0, 0, 0, 0],
-        // status 0; the fixed body is empty
         [0, 0, 0, 0],
-        // two pieces
         [4, 0, 0, 0],
         *b"abcd",
         [2, 0, 0, 0],
         *b"ef",
-        // closing piece: status -EIO, flags 0
         [0, 0, 0, 0],
         [0xFB, 0xFF, 0xFF, 0xFF],
         [0, 0, 0, 0],
@@ -1572,14 +1535,10 @@ fn read_reply_envelope_is_pinned() {
 fn readdirplus_reply_streams_one_entry_per_piece() {
     let entry = golden_entry();
     let expected: Vec<u8> = bytes![
-        // header: opcode = READDIRPLUS, flags = RESPONSE, request_id = 9
         [0x18, 0x00],
         [0x01, 0x00],
         [9, 0, 0, 0, 0, 0, 0, 0],
-        // status 0; the fixed body is empty
         [0, 0, 0, 0],
-        // one entry per piece: 124 bytes of header and the name; the cursors
-        // are opaque and need not grow from one entry to the next
         (124u32 + 3).to_le_bytes(),
         golden_entry_bytes(),
         VB[3],
@@ -1594,7 +1553,6 @@ fn readdirplus_reply_streams_one_entry_per_piece() {
         [8, 0, 0, 0],
         [7, 0, 0, 0],
         *b"bar.txt",
-        // closing piece: status 0, the directory is exhausted
         [0, 0, 0, 0],
         [0, 0, 0, 0],
         [1, 0, 0, 0],
@@ -1663,14 +1621,11 @@ fn readdirplus_reply_streams_one_entry_per_piece() {
 #[test]
 fn write_data_follows_the_message() {
     let message: Vec<u8> = bytes![
-        // header: opcode = WRITE, flags = 0, request_id = 5
         [0x0F, 0x00],
         [0x00, 0x00],
         [5, 0, 0, 0, 0, 0, 0, 0],
-        // request head: node 2, uid 0, gid 0, pid 0, reserved 0
         [2, 0, 0, 0, 0, 0, 0, 0],
         [0u8; 16],
-        // handle 3, offset 4, data_len 6, flags 0, write_flags 0, reserved 0
         [3, 0, 0, 0, 0, 0, 0, 0],
         [4, 0, 0, 0, 0, 0, 0, 0],
         [6, 0, 0, 0],
@@ -1721,9 +1676,6 @@ fn listxattr_frame_round_trips() {
     let expected_list: Vec<u8> = bytes![[8, 0, 0, 0], *b"user.foo", [10, 0, 0, 0], *b"user.other",];
     assert_eq!(list, expected_list.as_slice());
 
-    // `size` is the guest-visible NUL-separated list (8+1 + 10+1 = 20 bytes),
-    // `list_len` the wire stream (4+8 + 4+10 = 26). They differ whenever the
-    // list is nonempty, and a guest buffer of 20 bytes is sufficient.
     assert_eq!(list.len(), 26);
 
     let body = ListxattrResponse {

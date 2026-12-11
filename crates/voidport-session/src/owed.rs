@@ -4,9 +4,7 @@ use voidport_proto::ops::file::lock_type;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lookups {
     None,
-    /// One, of the node the reply describes.
     One,
-    /// One for each entry the reply lists.
     EveryEntry,
 }
 
@@ -27,7 +25,6 @@ impl Owed {
         release: false,
     };
 
-    /// `==` for a constant, where `PartialEq` cannot be called.
     #[must_use]
     pub const fn same(self, other: Self) -> bool {
         self.forget as u8 == other.forget as u8 && self.release == other.release

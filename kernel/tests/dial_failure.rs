@@ -6,8 +6,6 @@ mod dial_failure;
 use dial_failure::DialErrnos;
 use voidport_session::handshake::{Failure, Refusal, RefusalErrnos};
 
-/// The errno numbers of Linux, from `include/uapi/asm-generic/errno-base.h`
-/// and `include/uapi/asm-generic/errno.h` (checked 2026-12-05).
 const LINUX: DialErrnos<i32> = DialErrnos {
     refusals: RefusalErrnos {
         intr: 4,
@@ -21,11 +19,8 @@ const LINUX: DialErrnos<i32> = DialErrnos {
     enoent: 2,
 };
 
-/// The errno numbers a kernel reports, 1 to `MAX_ERRNO` of
-/// `include/linux/err.h` (checked 2026-12-05).
 const ERRNOS: core::ops::RangeInclusive<i32> = 1..=4095;
 
-/// Numbers outside [`ERRNOS`].
 const NOT_ERRNOS: [i32; 5] = [i32::MIN, -111, 0, 4096, i32::MAX];
 
 #[test]

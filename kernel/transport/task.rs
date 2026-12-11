@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: GPL-2.0
-//! The state of the current task that the streams and the filesystem
-//! change: its signals, its fatal signal wakeups, its filesystem reclaim and
-//! its root directory.
 
 use core::sync::atomic::{compiler_fence, Ordering};
 
@@ -11,15 +8,10 @@ use kernel::sync::atomic::{Atomic, Relaxed};
 use kernel::task::Task;
 use kernel::types::NotThreadSafe;
 
-/// The bit of SIGKILL in the first word of a signal set, `sigmask(SIGKILL)`.
 const SIGKILL_MASK: c_ulong = 1 << (bindings::SIGKILL - 1);
 
-/// `SIG_KTHREAD_KERNEL` of `linux/signal.h` in kernels 7.3 and 7.4: a handler
-/// value that the signal code compares and never calls. The macro is a cast
-/// to a function pointer, which bindgen does not evaluate.
 const SIG_KTHREAD_KERNEL: usize = 3;
 
-/// Enables kernel-originated cancellation signals for the current I/O worker.
 pub(crate) fn allow_worker_cancel() {
     // SAFETY: a function pointer is valid at any address but zero, and the
     // signal code never calls this one.
@@ -29,13 +21,8 @@ pub(crate) fn allow_worker_cancel() {
     unsafe { bindings::kernel_sigaction(bindings::SIGKILL as c_int, handler) };
 }
 
-/// Proof that a fatal signal can end a killable wait of the task it was made
-/// on. It cannot be moved to another task.
 pub struct Killable(NotThreadSafe);
 
-/// The proof that a fatal signal can end a killable wait of the current task.
-/// `None` for a kernel thread, for a task that is already exiting and for the
-/// initial task, since a fatal signal cannot wake them.
 pub fn current_killable() -> Option<Killable> {
     let task = Task::current_raw();
     // SAFETY: the current task is live while it runs. Its flags change on the
@@ -45,8 +32,6 @@ pub fn current_killable() -> Option<Killable> {
     killable.then_some(Killable(NotThreadSafe))
 }
 
-/// Whether the current task is a kernel thread, such as a worker of a
-/// workqueue, which a signal never wakes from a wait.
 pub fn current_is_kernel_thread() -> bool {
     // SAFETY: the current task is live while it runs, and the flags of the
     // task change only on the task itself.
@@ -54,7 +39,6 @@ pub fn current_is_kernel_thread() -> bool {
     flags & bindings::PF_KTHREAD != 0
 }
 
-/// Whether a fatal signal is pending for the current task.
 pub fn fatal_signal_pending() -> bool {
     let task = Task::current_raw();
     // SAFETY: the current task is live while it runs, and its thread flags
@@ -68,13 +52,9 @@ pub fn fatal_signal_pending() -> bool {
     thread_flags & (1 << bindings::TIF_SIGPENDING) != 0 && pending & SIGKILL_MASK != 0
 }
 
-/// Blocks every signal but SIGKILL for the current task until it is dropped,
-/// which restores the signal mask it found. It cannot be moved to another
-/// task.
 pub struct FatalSignalsOnly(bindings::sigset_t, NotThreadSafe);
 
 impl FatalSignalsOnly {
-    /// Blocks every signal but SIGKILL.
     pub fn enter() -> Self {
         let mut blocked = bindings::sigset_t::default();
         blocked.sig.fill(c_ulong::MAX);
@@ -101,8 +81,6 @@ impl Drop for FatalSignalsOnly {
     }
 }
 
-/// Prevents filesystem reclaim while this task owns a filesystem operation.
-/// The saved task flags cannot be transferred to another task.
 pub struct NoFsScope(c_uint, NotThreadSafe);
 
 const _: fn() = || {
@@ -123,7 +101,6 @@ const _: fn() = || {
 };
 
 impl NoFsScope {
-    /// Enter without allowing filesystem reclaim until the scope is dropped.
     pub fn enter() -> Self {
         // SAFETY: the flags of the current task, which change on the task
         // itself.
@@ -145,20 +122,13 @@ impl Drop for NoFsScope {
     }
 }
 
-/// Makes a fault of the current task on a user address fail at once, as
-/// `pagefault_disable` does, until it is dropped, so a copy to user memory
-/// copies only what is mapped. It cannot be moved to another task.
 pub struct PagefaultDisabled(NotThreadSafe);
 
 impl PagefaultDisabled {
-    /// Enter with faults on user addresses failing until the scope is
-    /// dropped.
     pub fn enter() -> Self {
         // SAFETY: the count of the current task, which changes only on the
         // task itself.
         unsafe { (*Task::current_raw()).pagefault_disabled += 1 };
-        // Orders the count before the accesses it covers, as the barrier of
-        // `pagefault_disable` does.
         compiler_fence(Ordering::SeqCst);
         Self(NotThreadSafe)
     }
@@ -173,17 +143,11 @@ impl Drop for PagefaultDisabled {
     }
 }
 
-/// Runs `f` with the root directory of init, PID 1, as the root directory of
-/// the current task. Kernel threads start with an empty root directory, and
-/// the kernel sets the root directory of init on them inside
-/// `scoped_with_init_fs`.
 pub(crate) fn with_init_root<T>(f: impl FnOnce() -> T) -> T {
     let _scope = InitFsScope::enter();
     f()
 }
 
-/// Sets the filesystem context of init on the current task until the value is
-/// dropped. The value cannot move to another task.
 pub(crate) struct InitFsScope {
     saved: *mut bindings::fs_struct,
     _task: NotThreadSafe,
@@ -213,7 +177,6 @@ impl Drop for InitFsScope {
     }
 }
 
-/// The field of the current task that points to its filesystem context.
 fn filesystem_context() -> *mut *mut bindings::fs_struct {
     // SAFETY: the current task is live while it runs.
     unsafe { &raw mut (*Task::current_raw()).fs }

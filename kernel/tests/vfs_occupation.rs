@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! Blocking a task on a processor. A task that a wake-up has made runnable
-//! cannot run while a task of the real-time class occupies the processor it
-//! would run on, so nothing outside the kernel needs a signal or a delay to
-//! block it there. The kernel gives the starved tasks a share of the processor
-//! in two ways, a limit on how long real-time tasks may run and a server for
-//! ordinary tasks, and an occupation turns both off for the processor it
-//! occupies.
-
 use crate::Result;
 use crate::supervision::{Supervision, fork_child};
 use std::fs;
@@ -115,13 +107,10 @@ impl Occupation {
             }
         });
         assert!(occupier > 0, "{}", Error::last_os_error());
-        // The occupation exists from here on, so a failure below kills the
-        // occupying task when the occupation is dropped.
         let occupation = Self {
             occupier: Some(occupier),
             settings,
         };
-        // The child has the only other end, so its exit ends the read.
         unsafe { libc::close(announce) };
         let mut byte = 0u8;
         let read = unsafe { libc::read(started, (&raw mut byte).cast(), 1) };

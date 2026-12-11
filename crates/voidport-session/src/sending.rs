@@ -1,7 +1,3 @@
-//! The sending side of a connection on a stream, which writes one whole frame
-//! at a time. The adapter wraps it in one lock and shuts the stream as its
-//! transitions return.
-
 use crate::forgets::SenderAtLoss;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -9,13 +5,8 @@ enum State {
     #[default]
     Idle,
     Frame,
-    /// A clean close was requested while a frame was being written. The
-    /// sending direction is shut once that frame ends.
     EndsAfterFrame,
-    /// The stream was shut while a frame was being written, which decides
-    /// the fate of that write. Sending has ended once the frame ends.
     CutFrame,
-    /// Sending has ended, and the stream is shut as the ending required.
     Ended,
 }
 
@@ -30,7 +21,6 @@ pub enum Start {
     Ended,
 }
 
-/// What the adapter shuts of the stream after a transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum Shutdown {
@@ -76,8 +66,6 @@ impl Sending {
         )
     }
 
-    /// The frame that a clean close lets end is read to its end only by the
-    /// server, so the loss does not wait for it.
     #[must_use]
     pub fn sender_at_loss(&self) -> SenderAtLoss {
         match self.0 {

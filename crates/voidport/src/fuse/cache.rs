@@ -1,7 +1,3 @@
-//! The pages of leased files and what the server granted are valid only within
-//! the window the server grants the mount at every renewal
-//! ([`voidport_session::window`]), so a lapse of the window drops both.
-
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
@@ -27,8 +23,6 @@ mod removed_names;
 
 use removed_names::{DirectoryTask, Queued, RemovedNameQueue};
 
-/// What the guest kernel caches of the mount under the server: the pages of
-/// leased files, and the attributes and names the server granted.
 #[derive(Debug)]
 pub(crate) struct MountCache {
     notifications: Arc<Notifications>,
@@ -37,9 +31,6 @@ pub(crate) struct MountCache {
     removed_names: Arc<RemovedNameQueue>,
 }
 
-/// Nothing is cached and no request goes ahead until it is dropped, except a
-/// request made during a pass of a drop of the node named by the request: it
-/// goes ahead, and a later pass removes the pages added by it.
 #[derive(Debug)]
 pub(crate) struct Lapse {
     _pages: pages::Lapse,
@@ -47,9 +38,6 @@ pub(crate) struct Lapse {
 }
 
 impl MountCache {
-    /// # Errors
-    ///
-    /// The refusal of the host to start the first thread that sends the drops.
     pub(crate) fn new(feed: Arc<Feed>, file_io: FileIo, memory: Arc<Memory>) -> io::Result<Self> {
         let notifications = Arc::new(Notifications::new()?);
         Ok(Self {
@@ -69,8 +57,6 @@ impl MountCache {
         self.notifications.attach(Arc::new(notifier));
     }
 
-    /// Drops nothing from here on, and returns once every drop in flight has
-    /// returned.
     pub(crate) async fn close(&self) {
         self.notifications.close().await;
     }
@@ -85,8 +71,6 @@ impl MountCache {
         &self.kept
     }
 
-    /// The guardian is told of node `node_id` first, so that it drops the
-    /// attributes if this client dies.
     pub(crate) async fn keep_attributes(&self, node_id: u64, epoch: Epoch, grants: Grants) -> Kept {
         if !grants.contains(Grants::ATTRIBUTES) {
             return Kept::Asked;
@@ -101,9 +85,6 @@ impl MountCache {
         }
     }
 
-    /// Drops what `covers` lists for node `node_id`. The reads and writes of a
-    /// recall of pages are held until the server has received the reply, which
-    /// is when the returned value is dropped.
     pub(crate) async fn recall(&self, node_id: u64, covers: Grants) -> Option<Held> {
         if covers.contains(Grants::ATTRIBUTES) {
             self.kept.drop_attributes(node_id).await;
@@ -117,12 +98,6 @@ impl MountCache {
         Some(self.pages.recall(node_id).await)
     }
 
-    /// Keeps `removed` until it is dropped, in room `attempt` reserves, and
-    /// returns the task that drops it when its directory has none yet.
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] when the host refuses the room, which keeps nothing.
     pub(crate) fn queue_removed_name(
         &self,
         removed: RemovedName<'_>,
@@ -135,9 +110,6 @@ impl MountCache {
         Ok(first.then(|| self.removed_names.task(removed.parent)))
     }
 
-    /// Drops the removed names of the directory of `task`, one at a time,
-    /// until none waits, so a directory the kernel holds locked holds this
-    /// one task.
     pub(crate) async fn drop_removed_names(&self, mut task: DirectoryTask) {
         let parent = task.parent();
         while let Some(name) = task.next_name() {
@@ -145,8 +117,6 @@ impl MountCache {
         }
     }
 
-    /// A name the kernel refuses to drop is cached until its lookup times
-    /// out.
     async fn drop_removed_name(&self, parent: u64, name: Vec<u8>) {
         let name: Arc<[u8]> = name.into();
         let dropped = until_dropped(Some(parent), || {
@@ -162,9 +132,6 @@ impl MountCache {
         }
     }
 
-    /// Holds every read and write until the returned lapse is dropped, and
-    /// drops the pages of every node, the attributes the kernel caches and
-    /// every name in the returned task.
     async fn lapse(self: &Arc<Self>) -> (Lapse, JoinHandle<()>) {
         let kept = self.kept.lapse();
         let (pages, dropping_pages) = self.pages.lapse().await;
@@ -188,8 +155,6 @@ impl MountCache {
         )
     }
 
-    /// Holds every read and write, and caches nothing, until the returned lapse
-    /// is dropped, and returns every node.
     pub(crate) fn hold(&self) -> (Lapse, Vec<u64>) {
         let kept = self.kept.lapse();
         let (pages, nodes) = self.pages.hold_blocking();
@@ -202,10 +167,6 @@ impl MountCache {
         )
     }
 
-    /// Whether the kernel caches nothing of a mount that ended, whose `nodes`
-    /// are blocked: `destroyed` says that the kernel destroyed the connection,
-    /// which removes everything with the superblock, and otherwise every drop
-    /// is tried once.
     pub(crate) async fn shown_gone(&self, nodes: Vec<u64>, destroyed: bool) -> bool {
         let grants_gone = destroyed || self.kept.try_drop_all().await.is_ok();
         let pages_gone = self.pages.shown_gone(nodes, destroyed).await;
@@ -213,11 +174,6 @@ impl MountCache {
     }
 }
 
-/// Applies each notice of the subscription of the mount to its cache in a task
-/// of `tasks`, the tasks of the mount: a recall whose pages wait for a stalled
-/// read, or a removed name whose directory the kernel holds locked, delays no
-/// notice behind it. Each recall has a task of its own, and the removed names
-/// of a directory share one.
 #[derive(Debug)]
 pub(crate) struct CacheNoticeTasks {
     pub(crate) cache: Arc<MountCache>,
@@ -255,14 +211,6 @@ async fn answer_recall(cache: Arc<MountCache>, client: Arc<Client>, recall: Reca
     drop(held);
 }
 
-/// A renewal is sent one period after the last one was sent, or as soon as a
-/// session after the one that granted the window serves the mount. One the mount
-/// could not send is sent again once the mount changes its state, after a
-/// reconnect. A server that does not grant a window leases no file to the mount
-/// any more, so the pages cached under the last window are dropped and the
-/// renewals end. They also end once the client is closed, which fails every
-/// request, and the close starts no lapse ([`until_ended`]). Each lapse calls
-/// `lapse_alongside`, and holds what it returns until the reads go on.
 pub(crate) async fn renew_window<Alongside>(
     cache: Arc<MountCache>,
     client: Arc<Client>,
@@ -279,7 +227,6 @@ pub(crate) async fn renew_window<Alongside>(
         let reply = until_ended(&mut window, &cache, &client, &mut sessions, renewal).await;
         if let Some(renewed) = renewed.take() {
             match renewed.send(()) {
-                // Nothing receives this once the start of the mount is over.
                 Ok(()) | Err(()) => {}
             }
         }
@@ -311,8 +258,6 @@ pub(crate) async fn renew_window<Alongside>(
             Err(_) if client.state() == MountState::Closed => return,
             Err(errno) => {
                 tracing::warn!(%errno, "the window of the pages the mount caches was not renewed");
-                // The changes end only with the client, and so does the
-                // renewal then.
                 let change = changes.changed();
                 let ended = until_ended(&mut window, &cache, &client, &mut sessions, change).await;
                 if ended.is_none_or(|changed| changed.is_err()) {
@@ -323,11 +268,6 @@ pub(crate) async fn renew_window<Alongside>(
     }
 }
 
-/// As [`PageWindow::until_lapsed`], and the grants of a session end once
-/// `client` tells through `changes` that the session no longer serves the
-/// mount. A closed client returns `None` and starts no lapse: the teardown
-/// that closes it has shown the pages gone or leaves them to the guardian, and
-/// then releases the runtime that the drops would run on.
 async fn until_ended<T, Alongside>(
     window: &mut PageWindow<impl Fn() -> Alongside, Alongside>,
     cache: &Arc<MountCache>,
@@ -348,8 +288,6 @@ async fn until_ended<T, Alongside>(
     }
 }
 
-/// Waits until a session other than the one of `generation` serves the mount, or
-/// the client ends.
 async fn served_after(client: &Client, generation: u64) {
     let mut changes = client.changes();
     while client
@@ -362,10 +300,6 @@ async fn served_after(client: &Client, generation: u64) {
     }
 }
 
-/// Gives the leases of the session up for a mount whose guardian is lost, the
-/// way a renewal that grants no window does. The server leases the session no
-/// file after that, so the requests through cached handles fail, and the others
-/// go on.
 pub(crate) async fn relinquish(cache: Arc<MountCache>, client: Arc<Client>) {
     let (lapse, dropping) = cache.lapse().await;
     match dropping.await {
@@ -379,10 +313,6 @@ pub(crate) async fn relinquish(cache: Arc<MountCache>, client: Arc<Client>) {
     drop(lapse);
 }
 
-/// Applies the [`Validity`] of the pages of the mount on the clock of the
-/// runtime, and stops every read and write while a lapse delays the fills.
-/// Each lapse holds what `lapse_alongside` returns as well, which drops before
-/// the reads go on.
 struct PageWindow<LapseAlongside, Alongside> {
     validity: Validity,
     lapse_alongside: LapseAlongside,
@@ -408,8 +338,6 @@ impl<LapseAlongside: Fn() -> Alongside, Alongside> PageWindow<LapseAlongside, Al
         tokio::time::sleep_until(self.origin + at.as_duration())
     }
 
-    /// The renewal goes on during a lapse: a drop can wait for a page locked
-    /// by a read that waits at the server for the renewal.
     async fn until_lapsed<T>(
         &mut self,
         cache: &Arc<MountCache>,
@@ -438,11 +366,6 @@ impl<LapseAlongside: Fn() -> Alongside, Alongside> PageWindow<LapseAlongside, Al
         self.validity.serving(serving);
     }
 
-    /// Drops every page, and what the server granted, once the validity sets
-    /// them due, and lets the reads and writes go ahead once it no longer
-    /// delays them. The drops go on in the background, and each node stays
-    /// held until its pages are gone, so the validity counts the pages as
-    /// dropped once the drops start.
     async fn settle(&mut self, cache: &Arc<MountCache>) {
         if self.validity.drop_due(self.now()) {
             let alongside = (self.lapse_alongside)();

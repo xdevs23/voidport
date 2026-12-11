@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
-//! Allocation tags, under which `/proc/allocinfo` counts the memory that one
-//! call site of the module allocates.
 
 use core::ffi::CStr;
 
 use kernel::bindings;
 use kernel::types::Opaque;
 
-/// Whether `key` is enabled, as `static_key_enabled` tests it. The kernel
-/// crate tests a key with a branch patched in assembly, which an out-of-tree
-/// build lacks, and `static_key_enabled` reads the count of the key.
-///
 /// # Safety
 ///
 /// `key` is a static key of the kernel.
@@ -23,8 +17,6 @@ unsafe fn static_key_enabled(key: *mut bindings::static_key) -> bool {
     unsafe { Atomic::from_ptr(&raw mut (*key).enabled.counter) }.load(Relaxed) > 0
 }
 
-/// The allocation tag of one call site, under which `/proc/allocinfo` counts
-/// the memory allocated there.
 #[repr(transparent)]
 pub(crate) struct AllocTag(Opaque<bindings::alloc_tag>);
 
@@ -33,9 +25,6 @@ pub(crate) struct AllocTag(Opaque<bindings::alloc_tag>);
 unsafe impl Sync for AllocTag {}
 
 impl AllocTag {
-    /// The tag of the call site in `function` at `line` of `file`, as
-    /// `DEFINE_ALLOC_TAG` defines it in a module. The module loader allocates
-    /// the counters. `file` ends with a NUL.
     pub(crate) const fn new(function: &'static CStr, file: &'static str, line: u32) -> Self {
         Self(Opaque::new(bindings::alloc_tag {
             ct: bindings::codetag {
@@ -50,8 +39,6 @@ impl AllocTag {
     }
 }
 
-/// The allocation tag of the call site, in the section of the module that the
-/// module loader registers, as `DEFINE_ALLOC_TAG` defines it.
 macro_rules! alloc_tag {
     ($function:literal) => {{
         #[used]
@@ -63,9 +50,6 @@ macro_rules! alloc_tag {
 }
 pub(crate) use alloc_tag;
 
-/// Runs `allocate` with `tag` as the allocation tag of the current task while
-/// allocation profiling is on, as `alloc_hooks` does, so that the kernel
-/// counts the memory allocated by `allocate` for the call site of `tag`.
 #[cfg(CONFIG_MEM_ALLOC_PROFILING)]
 pub(crate) fn alloc_hooks<T>(tag: &'static AllocTag, allocate: impl FnOnce() -> T) -> T {
     // SAFETY: the key is a static of the kernel.
@@ -88,7 +72,6 @@ pub(crate) fn alloc_hooks<T>(tag: &'static AllocTag, allocate: impl FnOnce() -> 
     allocated
 }
 
-/// Runs `allocate`, on a kernel that does not count allocations by call site.
 #[cfg(not(CONFIG_MEM_ALLOC_PROFILING))]
 pub(crate) fn alloc_hooks<T>(_tag: &'static AllocTag, allocate: impl FnOnce() -> T) -> T {
     allocate()

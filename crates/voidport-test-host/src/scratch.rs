@@ -15,23 +15,12 @@ const SCRATCH_MODE: u32 = 0o755;
 
 const TEMP_DIR_PREFIX: &str = "voidport-test-";
 
-/// Not `std::env::temp_dir()`: a unix socket path must fit `sun_path` (108 bytes),
-/// and nested nix shells make `$TMPDIR` too long for it.
 #[must_use]
 pub fn scratch_root() -> &'static Path {
     Path::new("/tmp")
 }
 
-/// Sets the mode of every directory it creates. The umask is process-global, and
-/// a `bind` on another thread tightens it to `0o177`, which would leave a
-/// directory without an execute bit.
-///
-/// # Panics
-///
-/// Panics where a directory cannot be created or cannot be given its mode.
 pub fn create_directory(path: &Path) {
-    // One component at a time, because every directory created needs the mode,
-    // also the ones above the last. Existing components are left as they are.
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component);
@@ -49,13 +38,6 @@ pub fn create_directory(path: &Path) {
     }
 }
 
-/// Removes a directory tree, and hands what stops the removal to
-/// [`cleanup_failed`], unless the tree is already gone.
-///
-/// # Panics
-///
-/// Panics where the tree cannot be removed, unless the thread is already
-/// panicking.
 pub fn remove_directory(path: &Path) {
     if let Err(error) = fs::remove_dir_all(path)
         && error.kind() != io::ErrorKind::NotFound
@@ -67,7 +49,6 @@ pub fn remove_directory(path: &Path) {
     }
 }
 
-/// Whether `path` is a directory made by [`TempDir::new`] or lies below one.
 #[must_use]
 pub fn is_in_temp_dir(path: &Path) -> bool {
     path.strip_prefix(scratch_root())
@@ -81,8 +62,6 @@ pub fn is_in_temp_dir(path: &Path) -> bool {
         })
 }
 
-/// Clones share the directory, which is removed once the last of them is
-/// dropped.
 #[derive(Clone, Debug)]
 pub struct TempDir(Arc<Directory>);
 
@@ -93,12 +72,6 @@ struct Directory {
 }
 
 impl TempDir {
-    /// The time is part of the name, so a directory that an earlier process
-    /// of the same id left behind is never reused.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the directory cannot be created or given its mode.
     #[must_use]
     pub fn new(label: &str) -> Self {
         let nanos = SystemTime::UNIX_EPOCH
@@ -116,8 +89,6 @@ impl TempDir {
         }))
     }
 
-    /// A handle to a directory that something else created and removes, so
-    /// dropping it removes nothing.
     #[must_use]
     pub fn owned_elsewhere(path: &Path) -> Self {
         Self(Arc::new(Directory {
@@ -141,9 +112,6 @@ impl TempDir {
         self.path().display().to_string()
     }
 
-    /// # Panics
-    ///
-    /// Panics where the directory cannot be created or given its mode.
     #[must_use]
     pub fn directory(&self, name: &str) -> PathBuf {
         let path = self.join(name);
@@ -151,9 +119,6 @@ impl TempDir {
         path
     }
 
-    /// # Panics
-    ///
-    /// Panics where a directory cannot be created or the file cannot be written.
     #[must_use]
     pub fn write(&self, name: &str, contents: &(impl AsRef<[u8]> + ?Sized)) -> PathBuf {
         let path = self.join(name);
@@ -164,9 +129,6 @@ impl TempDir {
         path
     }
 
-    /// # Panics
-    ///
-    /// Panics where the file cannot be written or given its mode.
     #[must_use]
     pub fn executable(&self, name: &str, contents: &str) -> PathBuf {
         let path = self.write(name, contents);
@@ -207,7 +169,6 @@ mod tests {
         let tight = rustix::fs::Mode::from_bits_truncate(0o177);
         let tightened = rustix::process::umask(tight);
         let scratch = TempDir::new("umask-window");
-        // Two levels: the intermediate directory needs the mode too.
         create_directory(&scratch.join("tree").join("sub"));
         assert_eq!(
             rustix::process::umask(tightened),

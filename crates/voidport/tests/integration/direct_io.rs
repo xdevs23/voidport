@@ -1,6 +1,3 @@
-//! The host filesystem grants the leases the server needs, so a mount without
-//! the option would cache the pages of these files.
-
 use voidport_test_client as support;
 
 use std::fs::{self, File, OpenOptions};
@@ -57,9 +54,6 @@ fn every_read_is_sent_to_the_server() {
 
 const CAUGHT_SIGCHLD_READER: &str = "VOIDPORT_TEST_CAUGHT_SIGCHLD_READER";
 
-/// A handler for `SIGCHLD` in this process would interrupt the threads of the
-/// other tests whenever a child ends, so the reads run in this test binary,
-/// run again as [`reads_beside_a_caught_sigchld_in_their_own_process`].
 #[test]
 fn every_read_of_a_thread_that_catches_sigchld_returns_the_file() {
     support::preflight();
@@ -87,8 +81,6 @@ fn every_read_of_a_thread_that_catches_sigchld_returns_the_file() {
     );
 }
 
-/// A single `pread` each, since `read_exact_at` repeats a read that fails with
-/// `EINTR`. Run any other way, it does nothing.
 #[test]
 fn reads_beside_a_caught_sigchld_in_their_own_process() {
     let Some(path) = std::env::var_os(CAUGHT_SIGCHLD_READER) else {
@@ -115,7 +107,6 @@ fn a_shared_mapping_of_a_leased_file_shows_a_host_write_after_the_recall() {
     a_mapped_page_follows_a_host_write("direct-io-mapped", &direct_io());
 }
 
-/// The host writer opens the file before the guest does.
 fn written_on_the_host(fixture: &Fixture, name: &str) -> File {
     let host = fixture.host(&format!("tree/{name}"));
     fs::write(&host, vec![b'a'; PAGE]).expect("the host file is created");
@@ -133,7 +124,6 @@ fn a_mapping_beside_a_host_writer_reads_once_the_writer_has_closed_it() {
     let relay = Relay::start(fixture.server.data_unix());
     let guest = fixture.mount_with("direct-io", &relay.url("plain", "/tree"), &direct_io());
 
-    // The open does not get a lease while the host writer has the file open.
     let writer = written_on_the_host(&fixture, "written.bin");
     let mut mapping = Mapper::start(&guest.path("written.bin"));
     let reaching = relay.arm(Opcode::Read, Cut::HoldRequest(Latch::released()));
@@ -168,9 +158,6 @@ fn a_mount_without_the_option_fails_a_shared_mapping_of_an_unleased_file_with_en
 
 const SPLICED_PAGES: usize = 64;
 
-/// Splices the file at `path` through a fresh open and returns once the
-/// release of that handle reached the server. The client sends the release
-/// after it drops the pages.
 fn splice_and_release(relay: &Relay, path: &Path) {
     let released = relay.arm(Opcode::Release, Cut::HoldRequest(Latch::released()));
     splice::through_a_pipe(&File::open(path).expect("readable")).expect("the splice succeeds");

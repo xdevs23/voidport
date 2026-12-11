@@ -5,7 +5,6 @@ mod compound_head;
 
 use compound_head::{masked_head, tail_head};
 
-/// The size of a page structure in the memory map of the kernel.
 const PAGE_STRUCT: usize = 64;
 
 #[test]

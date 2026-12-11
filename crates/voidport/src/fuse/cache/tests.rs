@@ -252,8 +252,6 @@ async fn a_lapse_lets_the_renewal_go_on_while_a_drop_waits_for_a_locked_page() {
     let mut window = PageWindow::new(|| ());
     window.granted(&cache, granted(), window.now()).await;
 
-    // The drop of node 7 waits for a page locked by a read, and that read
-    // waits at the server for the renewal.
     let renewal = pauses.started.recv();
     window
         .until_lapsed(&cache, renewal)
@@ -295,8 +293,6 @@ async fn the_end_of_the_granting_session_drops_the_pages_and_holds_the_reads() {
     window.granted(&cache, later, window.now()).await;
     read.await;
 
-    // The task of the drops holds the last reference to the dropper once the
-    // cache is gone, so the drops end with that task.
     drop(cache);
     let mut dropped_nodes = Vec::new();
     while let Some(node_id) = endings.recv().await {

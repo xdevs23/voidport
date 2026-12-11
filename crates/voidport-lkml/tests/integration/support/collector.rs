@@ -47,9 +47,6 @@ impl Fixture {
     pub fn new() -> Self {
         let temp = temporary();
         let client = temp.path().join("fake-lei");
-        // The collector clears the environment of the client. The shebang line
-        // therefore sets the id of the test process, whose end also ends every
-        // wait of the fixture.
         fs::write(
             &client,
             format!(
@@ -94,16 +91,10 @@ impl Fixture {
     pub fn state(&self) -> CorpusState {
         self.published().unwrap()
     }
-    /// Returns the published generation, or None before the first
-    /// publication. It reads the corpus without taking its lock, so a test
-    /// can watch a running collector: a read that fails while a publication
-    /// replaces the manifest is read again.
     pub fn published(&self) -> Option<CorpusState> {
         let directory = Directory::open(&self.output).ok()?;
         let path = self.output.join("manifest.json");
         loop {
-            // Holding the manifest open stops its inode from being reused, so
-            // a link count of zero proves a publication replaced it.
             let manifest = fs::File::open(&path).ok();
             match storage::read(&directory) {
                 Ok(Stored::Missing) => return None,
@@ -160,8 +151,6 @@ pub fn wait_until(child: &mut Child, what: &str, watched: &[&Path], ready: impl 
     let exit = pidfd_open(Pid::from_child(child), PidfdFlags::empty()).unwrap();
     let mut exited = false;
     loop {
-        // Every change after the watches exist is reported, so `ready` cannot
-        // miss one between its check and the wait below.
         for directory in watched {
             watch_chain(&changes, directory);
         }
@@ -195,9 +184,6 @@ pub fn pidfd_of_record(path: &Path) -> OwnedFd {
     let record: ProcessRecord = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     pidfd_open(Pid::from_raw(record.pid).unwrap(), PidfdFlags::empty()).unwrap()
 }
-/// Returns whether the fixture process whose id is in the record at `path` no
-/// longer exists. A test calls it only right after the collector waited for
-/// that process, before its id can be reused.
 pub fn is_gone(path: &Path) -> bool {
     let record: ProcessRecord = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     match pidfd_open(Pid::from_raw(record.pid).unwrap(), PidfdFlags::empty()) {

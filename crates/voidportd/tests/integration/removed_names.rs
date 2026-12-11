@@ -12,9 +12,6 @@ use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::ops::dir::rename_flags::EXCHANGE as RENAME_EXCHANGE;
 use voidport_proto::ops::handshake::RemovedNames;
 
-/// The mount of a guest that asked for removed names, and a second connection
-/// of its session that has the subscription, so that no notice comes between a
-/// request and its reply.
 pub struct Asking {
     pub mount: WireClient,
     pub route: WireClient,
@@ -26,8 +23,6 @@ pub fn asking(fixture: &Fixture) -> Asking {
     Asking { mount, route }
 }
 
-/// A server that would not send removed names fails here, before a test waits
-/// for one.
 fn asking_mount(fixture: &Fixture) -> WireClient {
     let mut mount = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
     let reply = mount
@@ -55,7 +50,6 @@ fn plain(fixture: &Fixture) -> WireClient {
     mount
 }
 
-/// Fails once the stream ends.
 fn removed_name(route: &mut WireClient) -> String {
     match route.share_event() {
         ShareNotification::NameRemoved { parent, name } => {
@@ -66,10 +60,6 @@ fn removed_name(route: &mut WireClient) -> String {
     }
 }
 
-/// The names sent to the route of `asking` before the name of a marker file,
-/// which the guest looked up and `remover` removes last. Its notice follows
-/// those of every earlier removal, so a name missing, wrong or sent twice
-/// shows in the list.
 fn sent_before_marker(
     fixture: &Fixture,
     asking: &mut Asking,
@@ -164,8 +154,6 @@ fn a_rename_sends_the_old_name_to_the_other_sessions() {
     );
 }
 
-/// After an exchange each name refers to the other file, so both cached names
-/// are stale.
 #[test]
 fn an_exchange_sends_both_names_to_the_other_sessions() {
     let fixture = Fixture::start("removed-exchanged");
@@ -205,8 +193,6 @@ fn a_rename_over_a_file_sends_its_name_to_the_other_sessions() {
     );
 }
 
-/// The listing finds `second` under the node `first` has already, and `listed`
-/// under a node of its own.
 #[test]
 fn the_names_of_a_listing_are_sent_once_removed() {
     let fixture = Fixture::start("removed-listed");
@@ -243,8 +229,6 @@ fn a_session_that_asked_without_a_route_is_sent_the_name_once_it_subscribes() {
     );
 }
 
-/// The first route may have been sent the name or not, and either way the
-/// guest may not have read it from there.
 #[test]
 fn a_route_that_replaces_the_route_of_a_removal_is_sent_its_name() {
     let fixture = Fixture::start("removed-rerouted");

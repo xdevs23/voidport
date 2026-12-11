@@ -1,23 +1,11 @@
-//! Names are bytes, not text: host directory entries are arbitrary byte strings
-//! and the wire protocol sends them as such, so the engine does not force them
-//! through UTF-8.
-
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::fmt;
 
-/// The rule engine assumes lookup components are single names. [`Name::new`]
-/// rejects anything containing `/`, `.` or `..`, so the type enforces it. A clone
-/// shares the bytes.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Name(Arc<[u8]>);
 
 impl Name {
-    /// # Errors
-    ///
-    /// Returns a [`NameError`] for the empty string, for `.` and `..`, and for
-    /// components containing a `/` separator or a NUL byte, which would change
-    /// the meaning of a path handed to `openat2`.
     pub fn new(bytes: impl AsRef<[u8]>) -> Result<Self, NameError> {
         let bytes = bytes.as_ref();
         match bytes {
@@ -42,7 +30,6 @@ impl Name {
 }
 
 impl fmt::Display for Name {
-    /// Lossily, because a component need not be valid UTF-8.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", String::from_utf8_lossy(&self.0))
     }

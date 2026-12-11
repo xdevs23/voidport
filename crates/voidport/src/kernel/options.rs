@@ -52,12 +52,9 @@ impl KernelMountOptions {
                 ("nodiratime", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NODIRATIME, true),
                 ("diratime", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NODIRATIME, false),
                 (
-                    // Relative atime is what a mount has unless noatime or
-                    // strictatime is given, so neither spelling changes it.
-                    "relatime" | "norelatime"
-                    // What mount(8) and fstab act on, before a helper runs.
-                    | "defaults" | "auto" | "noauto" | "nofail" | "_netdev" | "user" | "nouser"
-                    | "users" | "nousers" | "owner" | "noowner" | "group" | "nogroup",
+                    "relatime" | "norelatime" | "defaults" | "auto" | "noauto" | "nofail"
+                    | "_netdev" | "user" | "nouser" | "users" | "nousers" | "owner" | "noowner"
+                    | "group" | "nogroup",
                     None,
                 )
                 | ("user" | "comment" | "helper" | "uhelper", Some(_)) => {}
@@ -76,7 +73,6 @@ impl KernelMountOptions {
         }
     }
 
-    /// The other fields of `options` shape only the FUSE client.
     #[must_use]
     pub fn for_client(options: &MountOptions) -> Self {
         let mut given = Vec::new();
@@ -126,7 +122,6 @@ impl KernelMountOptions {
     }
 }
 
-/// Module option names are ASCII, so the lossy conversion loses nothing.
 pub(super) fn option_name(option: MountOption) -> Cow<'static, str> {
     option.name().to_string_lossy()
 }
@@ -153,9 +148,6 @@ impl Given {
     }
 }
 
-/// The attributes the generic mount options give. `noatime` and
-/// `strictatime` are kept apart, so [`Self::attributes`] lets `strictatime`
-/// win whatever their order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct GenericFlags(MountAttrFlags);
 
@@ -186,7 +178,6 @@ impl GenericFlags {
             }
     }
 
-    /// A `mount(2)` remount sets every attribute of the mount at once.
     pub(super) fn remount_flags(self) -> MountFlags {
         let attributes = self.attributes();
         [

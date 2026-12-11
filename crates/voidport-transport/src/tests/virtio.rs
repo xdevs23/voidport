@@ -896,7 +896,6 @@ async fn reset_device_and_reset_owner_do_not_deadlock_on_in_flight_shmem_map() -
     device.set_backend_req_fd(vhost::vhost_user::Backend::from_stream(be_sock));
     assert!(dax.is_attached().await);
 
-    // 1. RESET_DEVICE with an already-in-flight SHMEM_MAP blocked waiting for REPLY_ACK.
     let (hello1, mut hello1_fin, mw_h1) =
         build_frame_chain(ChannelNumber(1), &encode_hello_request(1, b"ns")?)?;
     channels.serve(hello1);
@@ -914,15 +913,12 @@ async fn reset_device_and_reset_owner_do_not_deadlock_on_in_flight_shmem_map() -
     let (mut fe_sock, req1, flags1) = fe_wait1.await??;
     assert_ne!(flags1 & VhostUserHeaderFlag::NEED_REPLY.bits(), 0);
 
-    // `fe_sock` has NOT replied yet; RESET_DEVICE must complete without deadlocking.
     device.reset_device()?;
     assert_eq!(map_results_rx.recv().await, Some(Some(Errno::NODEV)));
     assert!(dax.is_attached().await);
 
-    // Simulate QEMU returning to its event loop and failing the stale post-reset request.
     send_shmem_reply(&mut fe_sock, req1, 1)?;
 
-    // Subsequent DAX map on the retained backend channel works cleanly.
     let fe_after_reset = tokio::task::spawn_blocking(move || answer_one_shmem_map(fe_sock));
     let backing = tempfile::tempfile()?;
     backing.set_len(page)?;
@@ -933,7 +929,6 @@ async fn reset_device_and_reset_owner_do_not_deadlock_on_in_flight_shmem_map() -
     assert_eq!(len, page);
     assert!(has_fd);
 
-    // 2. RESET_OWNER with an already-in-flight SHMEM_MAP blocked waiting for REPLY_ACK.
     let (hello2, mut hello2_fin, mw_h2) =
         build_frame_chain(ChannelNumber(2), &encode_hello_request(3, b"ns")?)?;
     channels.serve(hello2);
@@ -951,12 +946,10 @@ async fn reset_device_and_reset_owner_do_not_deadlock_on_in_flight_shmem_map() -
     let (fe_sock, _req2, flags2) = fe_wait2.await??;
     assert_ne!(flags2 & VhostUserHeaderFlag::NEED_REPLY.bits(), 0);
 
-    // `fe_sock` is still open and has NOT replied; RESET_OWNER must complete without deadlocking.
     device.reset_owner()?;
     assert_eq!(map_results_rx.recv().await, Some(Some(Errno::NODEV)));
     assert!(!dax.is_attached().await);
 
-    // Peer closes its end after RESET_OWNER finishes, releasing the blocked io_pool worker.
     drop(fe_sock);
 
     channels_runner.stop().await?;

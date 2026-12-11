@@ -11,8 +11,6 @@ const WRITE_BYTES: usize = 1024 * 1024;
 
 const WRITE_BLOCK: usize = 128 * 1024;
 
-/// Bytes that differ by position and are never zero, so a range the server
-/// never took reads as zeros.
 fn payload(len: usize) -> Vec<u8> {
     (1..=251u8).cycle().take(len).collect()
 }
@@ -29,8 +27,6 @@ fn probe_one_pwrite(root: &Path, len: usize) -> usize {
 fn short_answers_arm(filesystem: ImageFilesystem) {
     preflight();
     let kind = filesystem.name();
-    // Declared before the fixture, so the server that grafts it is gone before
-    // the filesystem is unmounted.
     let Some(image) = LoopMount::create_or_skip(filesystem, "short-write") else {
         return;
     };

@@ -1,12 +1,3 @@
-//! A machine whose kernel carries the vsock loopback module claims support, and
-//! on such a machine a probe failure fails the suite instead of skipping it; a
-//! machine without the module skips loudly. That decision is
-//! [`vsock_preflight`](support::vsock_preflight), and every test here begins
-//! with it.
-//!
-//! There is no VM here: the loopback cid is this machine talking to itself over
-//! the same transport a guest would use.
-
 use voidport_test_client as support;
 
 use std::fs;
@@ -33,7 +24,6 @@ struct Ground {
 }
 
 impl Ground {
-    /// Returns `None` where the suite may skip.
     fn start(label: &str) -> Option<Self> {
         preflight();
         if !vsock_preflight() {
@@ -57,8 +47,6 @@ impl Ground {
         let mountpoint = self.directory.directory(&format!("mnt-{label}"));
         let url = self.server.url("work", "");
         let parsed = MountUrl::parse(&url).unwrap_or_else(|error| panic!("{url}: {error}"));
-        // A suite that silently fell back to another transport would prove
-        // nothing.
         assert!(
             matches!(parsed.endpoint, Endpoint::Vsock { cid, .. } if cid == LOOPBACK_CID),
             "the mount URL must name the loopback cid: {url}"
@@ -153,7 +141,6 @@ fn the_binary_documents_and_refuses_vsock_urls() {
     let help = String::from_utf8(help.stdout).expect("utf-8 help");
     assert!(help.contains("voidport+vsock://cid:port"), "{help}");
 
-    // The same page the manual is rendered from, so `man` cannot disagree.
     let subscribe = Program::new(env!("CARGO_BIN_EXE_voidport"))
         .args(["subscribe", "--help"])
         .output()
@@ -206,8 +193,6 @@ fn a_vsock_mount_heals_paths_and_stales_descriptors_across_a_restart() {
     });
     assert_eq!(client.state(), MountState::Connected);
 
-    // The walk from the mount root is what the kernel's own `ESTALE` retry
-    // rebuilds.
     assert_eq!(
         fs::read(guest.path("tree/data.bin")).expect("a fresh walk works after the restart"),
         CONTENTS
@@ -273,8 +258,6 @@ fn namespace(name: &str) -> NamespaceName {
     NamespaceName::new(name).expect("a valid namespace name")
 }
 
-/// The lines are pumped off the pipe by a thread of its own, so a test waiting
-/// for an event that never comes fails once the command has exited.
 struct Subscription {
     child: Child,
     lines: Lines,
@@ -291,8 +274,6 @@ impl Subscription {
         Self { child, lines }
     }
 
-    /// A command whose server has exited only tries to reconnect and emits
-    /// nothing the test waits for, so the wait fails once `server` has exited.
     fn next_named(&mut self, server: &Restartable, event: &str) -> Value {
         loop {
             let Some(line) = self.lines.next_unless(|| server.has_exited()) else {

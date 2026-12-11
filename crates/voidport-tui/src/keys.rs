@@ -4,16 +4,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::model::Screen;
 
-/// The reducer asks for contexts in priority order: an overlay, then the
-/// focused screen, then the bindings every screen shares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Context {
-    /// The terminal generates no signal in raw mode, so Ctrl-C and Ctrl-Z are
-    /// control chords that dialogs and forms do not override and that are never
-    /// text.
     Anywhere,
-    /// Not available inside a dialog, a filter or an overlay, where plain
-    /// characters are typed.
     Global,
     List,
     Namespaces,
@@ -159,7 +152,6 @@ impl Chord {
         }
     }
 
-    /// Shift is ignored: a terminal reports `G` as `Char('G')` with shift.
     #[must_use]
     pub(crate) fn matches(self, event: KeyEvent) -> bool {
         let significant = KeyModifiers::CONTROL | KeyModifiers::ALT;
@@ -177,8 +169,6 @@ impl fmt::Display for Chord {
         }
         match self.code {
             KeyCode::Char(' ') => f.write_str("Space"),
-            // `Ctrl-C`, not `Ctrl-c`: the conventional spelling, and the one an
-            // operator scanning Help expects to find.
             KeyCode::Char(character) if self.modifiers.contains(KeyModifiers::CONTROL) => {
                 write!(f, "{}", character.to_ascii_uppercase())
             }
@@ -512,8 +502,6 @@ pub const BINDINGS: &[Binding] = &[
         ],
         action: Action::Cancel,
     },
-    // At the supported minimum size the overlay shows about a fifth of itself,
-    // so the list of bindings scrolls.
     Binding {
         context: Context::Help,
         keys: &[
@@ -552,8 +540,6 @@ pub const BINDINGS: &[Binding] = &[
     },
 ];
 
-/// [`Action::TypeText`] is never returned here: the reducer recognizes text
-/// entry from the key itself.
 #[must_use]
 pub(crate) fn action(context: Context, key: KeyEvent) -> Option<Action> {
     BINDINGS
@@ -569,8 +555,6 @@ pub fn bindings(context: Context) -> impl Iterator<Item = &'static Binding> {
         .filter(move |binding| binding.context == context)
 }
 
-/// The overlay lays out exactly this many lines and the model bounds its
-/// scroll by it.
 #[must_use]
 pub fn help_rows() -> usize {
     HELP_ORDER

@@ -1,8 +1,3 @@
-//! The shared memory window of a virtio device: a guest maps a range of an
-//! open file into it at an offset the guest chooses, and reads and writes the
-//! file through its own memory from then on. A mapping belongs to the channel
-//! that made it and ends with that channel.
-
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::error::FramingError;
@@ -10,12 +5,9 @@ use crate::macros::{wire_body, wire_struct};
 use crate::opcode::Opcode;
 
 pub mod map_window_flags {
-    /// The guest may store into the mapped range. Without it, the range is
-    /// mapped for reading only.
     pub(crate) const WRITE: u32 = 1 << 0;
 }
 
-/// What the guest may do with the bytes of a mapped range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowAccess {
     Read,
@@ -85,8 +77,6 @@ wire_struct! {
 wire_body!(response MapWindowResponse => Opcode::MapWindow);
 
 wire_struct! {
-    /// A range that the channel has not mapped is unmapped already, so taking
-    /// it back succeeds.
     pub struct UnmapWindowRequest {
         pub window_offset: U64,
         pub len: U64,
@@ -143,8 +133,6 @@ mod tests {
         RequestHead::new(0, 0, 0, 0)
     }
 
-    /// A frame of `body` encoded whole, and then its body overwritten with
-    /// `written`, which the encoder would refuse.
     fn frame_carrying<M: crate::message::RequestBody>(body: &M, written: &M) -> Vec<u8> {
         let frame = FixedFrame::request(1, &head(), body).expect("a valid body encodes");
         let mut bytes = frame.to_vec();

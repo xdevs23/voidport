@@ -5,12 +5,8 @@ use voidport_session::probe::Report;
 use super::{ConnectError, Death};
 use crate::url::Endpoint;
 
-/// The lines a client logs while its connection to the server ends and comes
-/// back. A mount names voidportd and its mountpoint. A client that mounts
-/// nothing has no mountpoint to name and logs plain lines.
 #[derive(Debug)]
 pub(crate) enum ConnectionLog {
-    /// A mount at this mountpoint.
     Mount(PathBuf),
     Plain,
 }
@@ -40,8 +36,6 @@ impl ConnectionLog {
         }
     }
 
-    /// A plain client reports a server that is not running as any other
-    /// failure.
     pub(super) fn attempt_failed(
         &self,
         endpoint: &Endpoint,

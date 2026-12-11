@@ -149,9 +149,6 @@ impl Actor for DaxBackendActor {
                 len,
                 reply,
             } => {
-                // Per QEMU `vhost_user_reset_device`, resetting the device empties its shared
-                // memory window, so teardown unmaps complete without issuing an RPC back to QEMU
-                // while QEMU is blocked waiting for the reset reply.
                 if self.resetting {
                     reply.send(Ok(()));
                     return std::future::ready(Control::Continue);
@@ -353,8 +350,6 @@ impl DaxShmemBackend {
             .unwrap_or(false)
     }
 
-    /// # Errors
-    /// Returns an `io::Error` if unattached, unsupported, or rejected by the frontend.
     pub async fn map_region(
         &self,
         shm_offset: u64,
@@ -380,8 +375,6 @@ impl DaxShmemBackend {
             .unwrap_or_else(|_| Err(io::Error::from(Errno::NODEV)))
     }
 
-    /// # Errors
-    /// Returns an `io::Error` if unattached or rejected by the frontend.
     pub async fn unmap_region(&self, shm_offset: u64, len: u64) -> io::Result<()> {
         self.handle
             .ask(|reply| DaxMsg::UnmapRegion {

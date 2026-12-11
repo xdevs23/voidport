@@ -71,8 +71,6 @@ pub async fn hold(
     }
 }
 
-/// # Errors
-/// Returns [`PairError`] if `pair` cannot be registered with Tokio.
 pub async fn hold_in_process(
     held: &mut Held,
     pair: OwnedFd,

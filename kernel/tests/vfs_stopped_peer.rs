@@ -66,10 +66,6 @@ impl Behaviour for Stop {
 
 const TCP_WMEM: &str = "/proc/sys/net/ipv4/tcp_wmem";
 
-/// One send buffer size for the TCP sockets of a case. It is several times
-/// the size of the least receive buffer of the peer, so a send that waits for
-/// room goes on waiting until the peer reads, and a small part of what the
-/// forgets of a case need.
 const SEND_BUFFER: &str = "16384 16384 16384";
 
 const FORGETS: u64 = 2048;
@@ -80,18 +76,10 @@ const UNMOUNT_TASK: &str = "unmounting";
 
 const WRITE_TASK: &str = "partial-write";
 
-/// The bytes the signal case writes: many times the size of the send buffer
-/// of the module and the receive buffer of the peer together, so the send of
-/// the write waits for room inside its frame.
 const WRITTEN: u64 = 1 << 20;
 
-/// A loopback TCP listener whose connections receive into the least buffer
-/// the kernel allows, so the requests to a peer that stops reading remain in
-/// the send buffer of the module.
 fn small_listener() -> Result<TcpListener> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    // The kernel raises the size to its least, and the connections the
-    // listener accepts inherit it.
     let size: libc::c_int = 1;
     let set = unsafe {
         libc::setsockopt(
@@ -163,8 +151,6 @@ fn close_frame(stop: &Stop, peer: std::thread::JoinHandle<Result>) -> Result {
     let mut drains = ProbeHits::record(DRAIN_WAIT, "wait_for_completion_killable task=$comm")?;
     let task = CString::new(UNMOUNT_TASK)?;
     let child = fork_child(|| named_unmount(&task));
-    // The close records the end of the connection, and the unmount then waits
-    // for the thread of the connection, which waits for the peer.
     drains.next(UNMOUNT_TASK)?;
     drop(drains);
     let exited = unsafe { libc::waitpid(child, std::ptr::null_mut(), libc::WNOHANG) };
@@ -180,9 +166,6 @@ fn signal_partial() -> Result {
     let lost = counter("connections_lost")?;
     let cancelled = counter("cancelled")?;
     let peer = Peer::new(vec![Held::new("file", libc::S_IFREG | 0o644, vec![])]);
-    // The peer receives into the default buffer. The window of the least one
-    // is smaller than the segments the module builds, and the kernel then
-    // sends the bytes one window at a time, each when its probe timer fires.
     let session = mount(&peer, "")?;
     let task = CString::new(WRITE_TASK)?;
     let file = CString::new(path("file"))?;

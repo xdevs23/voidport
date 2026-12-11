@@ -33,9 +33,6 @@ impl Options {
     }
 }
 
-/// The server crate depends on this one, so supervision of the daemon is
-/// expressed as plain capabilities. The daemon reports its stop through
-/// [`Stopper::server_stopped`].
 pub struct Serving {
     pub notes: Option<LaunchNotes>,
     pub shutdown: Box<dyn FnOnce() + Send>,
@@ -63,8 +60,6 @@ impl Stopper {
         let _interface_ended = self.0.send(Event::Stop);
     }
 
-    /// Reports that the presented server stopped, with the reason where it
-    /// failed.
     pub fn server_stopped(&self, outcome: Result<(), String>) {
         let _interface_ended = self.0.send(Event::ServerStopped {
             reason: outcome.err(),
@@ -75,7 +70,6 @@ impl Stopper {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// Raised before the terminal is touched.
     #[error(transparent)]
     Connect(#[from] ClientError),
     #[error("the terminal could not be used")]
@@ -86,20 +80,11 @@ pub enum Error {
     Panicked(&'static str),
 }
 
-/// `ready` is called with a [`Stopper`] once the event channel exists and
-/// before the terminal is taken over. A presented server reports its stop
-/// through it.
-///
-/// # Errors
-///
-/// Fails when the control socket cannot be connected to, when the terminal
-/// cannot be used or restored, and when a presented server stops.
 pub fn run(
     options: &Options,
     presentation: Presentation,
     ready: impl FnOnce(Stopper),
 ) -> Result<(), Error> {
-    // A socket that is not there is a plain message on an ordinary terminal.
     let session = Session::connect(&options.socket)?;
 
     let (sender, events) = channel();
@@ -131,9 +116,6 @@ pub fn run(
     );
     drop(sender);
 
-    // A quit and a failure end in one order: restore the terminal, shut the
-    // server down unless it already stopped, cancel the client worker, join
-    // the server, and report.
     let restored = terminal.restore().map_err(Error::Terminal);
     drop(terminal);
     let input_stopped = input.stop().map_err(|_| Error::Panicked("input"));

@@ -33,9 +33,6 @@ pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
     );
 }
 
-/// A path that cannot be read is shown, not worked around: for an attach to
-/// another machine the logs are elsewhere, and the only useful thing to do is
-/// to show where.
 fn source_line(model: &Model, path: Option<&str>) -> Line<'static> {
     let Some(path) = path else {
         return Line::from(Span::styled(

@@ -11,7 +11,6 @@ fn is_forget(request: &Received) -> bool {
     matches!(request, Received::Forget { .. })
 }
 
-/// Whether `received` has a forget of every forgotten file.
 fn forgot_all(received: &[Received]) -> bool {
     FORGOTTEN.iter().all(|&node| {
         received.iter().any(
@@ -20,17 +19,6 @@ fn forgot_all(received: &[Received]) -> bool {
     })
 }
 
-/// The cleanup worker sends a Release that arrives while the forgets of a
-/// pass wait for a connection before the forgets left in that pass, so any
-/// number of forgets delays the Release of a handle by at most one forget.
-///
-/// The worker waits in a dial with a Release taken
-/// ([`Peer::hold_cleanup_worker`]) while the eviction of the forgotten files
-/// queues the forgets. Once that dial goes through, the pass of the forgets
-/// waits in the next dial, and the Release of the file closed then arrives
-/// meanwhile. Every connection is busy with a withheld reply, so the worker
-/// writes each record on the connection that the dial brings, one after
-/// another, in the order of the worker, or waits in a third dial.
 pub(crate) fn run() -> Result {
     load_module()?;
     let regular = |name: &str| Held::new(name, libc::S_IFREG | 0o644, vec![]);
@@ -44,8 +32,6 @@ pub(crate) fn run() -> Result {
         std::fs::metadata(path(&format!("forgotten-{index}")))?;
     }
     let released = File::open(path("released"))?;
-    // An open of the spare lasts through the case, so the eviction forgets
-    // the forgotten files alone.
     let cached_spare = File::open(path("spare"))?;
     let open_spares = peer.hold_cleanup_worker("spare")?;
     std::fs::write("/proc/sys/vm/drop_caches", "2\n")?;

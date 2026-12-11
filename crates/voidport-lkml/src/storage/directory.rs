@@ -9,21 +9,11 @@ use std::{
     path::Path,
 };
 
-/// Every directory and file the collector creates is for the account that
-/// runs the collector only.
 const ACCOUNT_ONLY_DIRECTORY: Mode = Mode::RWXU;
 const ACCOUNT_ONLY_FILE: Mode = Mode::RUSR.union(Mode::WUSR);
 
 pub struct Directory(pub File);
 impl Directory {
-    /// Creates the directory at `path` and syncs the directory that contains
-    /// it, following a symlink in the path to that directory.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the directory cannot be created or its parent cannot be
-    /// synced. A directory that already exists fails with
-    /// [`DirectoryError::Create`] of [`Errno::EXIST`].
     pub(crate) fn create_at(path: &Path) -> Result<(), DirectoryError> {
         fs::mkdir(path, ACCOUNT_ONLY_DIRECTORY).map_err(DirectoryError::Create)?;
         let parent = path
@@ -34,10 +24,6 @@ impl Directory {
             .and_then(|parent| parent.sync_all())
             .map_err(DirectoryError::Sync)
     }
-    /// # Errors
-    ///
-    /// Fails when `path` cannot be opened as a directory without following a
-    /// symlink.
     pub fn open(path: &Path) -> Result<Self, DirectoryError> {
         let directory = fs::open(
             path,
@@ -58,10 +44,6 @@ impl Directory {
         .map_err(DirectoryError::Open)?;
         Ok(Self(File::from(directory)))
     }
-    /// # Errors
-    ///
-    /// Fails when `name` is not one path component, and when the directory
-    /// cannot be created or synced.
     pub fn create(&self, name: &str) -> Result<(), DirectoryError> {
         component(OsStr::new(name))?;
         fs::mkdirat(&self.0, name, ACCOUNT_ONLY_DIRECTORY).map_err(DirectoryError::Create)?;
@@ -71,10 +53,6 @@ impl Directory {
         self.create(name)?;
         self.child(name)
     }
-    /// # Errors
-    ///
-    /// Fails when `name` is not one path component, when the file cannot be
-    /// opened, and when it is not a regular file with one link.
     pub fn file(&self, name: impl AsRef<OsStr>, flags: OFlags) -> Result<File, DirectoryError> {
         component(name.as_ref())?;
         let file = File::from(
@@ -94,7 +72,6 @@ impl Directory {
         }
         Ok(file)
     }
-    /// Delivered Maildir files may have aliases; they are copied, never adopted.
     pub(crate) fn maildir_input(&self, name: impl AsRef<OsStr>) -> Result<File, DirectoryError> {
         component(name.as_ref())?;
         let file = File::from(
@@ -136,10 +113,6 @@ impl Directory {
         names.sort();
         Ok(names)
     }
-    /// # Errors
-    ///
-    /// Fails when `name` is not one path component, and when the entry cannot
-    /// be examined.
     pub fn exists(&self, name: &str) -> Result<bool, DirectoryError> {
         component(OsStr::new(name))?;
         match fs::statat(&self.0, name, fs::AtFlags::SYMLINK_NOFOLLOW) {

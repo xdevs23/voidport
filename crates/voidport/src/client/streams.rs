@@ -1,12 +1,3 @@
-//! The streams of the handles of a mount ([`voidport_session::ahead`]). A handle
-//! has a record once the server leases the file that the handle opens, and a
-//! stream ends before anything that could change the bytes in it proceeds.
-//!
-//! Every request of the client passes [`Streams::sending`] with the
-//! [`StreamEvent`] of its body, which is all the streams learn of the rest of
-//! the client: the handles that open and release, and the changes that end
-//! streams.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -34,32 +25,18 @@ use voidport_session::ahead::{Positioned, Read, Reads};
 use super::connection::parked::ParkedReply;
 use super::{Client, Pages, Placement, reply_value};
 
-/// What a request does to the streams of the handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StreamEvent {
     Nothing,
-    Writes {
-        offset: u64,
-        len: u64,
-    },
-    /// Sets the size of the node.
+    Writes { offset: u64, len: u64 },
     Resizes,
-    Opens {
-        truncating: bool,
-    },
-    Creates {
-        truncating: bool,
-    },
-    Releases {
-        handle: u64,
-    },
-    /// Gives the pages of the node back to the server.
+    Opens { truncating: bool },
+    Creates { truncating: bool },
+    Releases { handle: u64 },
     Recalls,
-    /// Gives every lease of the session up.
     Relinquishes,
 }
 
-/// The body of a request, which says what the request does to the streams.
 pub(super) trait StreamEvents {
     fn stream_event(&self) -> StreamEvent;
 }
@@ -119,7 +96,6 @@ impl StreamEvents for RelinquishRequest {
     }
 }
 
-/// The bodies of the requests that change no byte a stream holds.
 macro_rules! change_no_stream {
     ($($body:ty),* $(,)?) => {$(
         impl StreamEvents for $body {
@@ -155,7 +131,6 @@ change_no_stream!(
     RenewRequest,
 );
 
-/// The reads of a handle, and the session that opened the handle.
 #[derive(Debug)]
 struct Record {
     generation: u64,
@@ -164,33 +139,21 @@ struct Record {
 
 type Handles = HashMap<u64, Record>;
 
-/// The records of the handles, by node, spread over one lock per processor, so
-/// that the requests of different nodes rarely take the same lock.
 #[derive(Debug)]
 pub(crate) struct Streams {
     shards: Box<[Mutex<HashMap<u64, Handles>>]>,
-    /// The newest session that opened a handle. Every handle of an older one
-    /// died with it.
     newest: Mutex<u64>,
 }
 
-/// The streams whose bytes a request may change.
 #[derive(Clone, Copy, Debug)]
 enum Reach {
     Nothing,
-    /// The size of the node, or every byte of it.
     Node(u64),
-    Bytes {
-        node_id: u64,
-        offset: u64,
-        len: u64,
-    },
-    /// The node that a create opened, known only from its reply.
+    Bytes { node_id: u64, offset: u64, len: u64 },
     Created,
     Everything,
 }
 
-/// The handle a request opens, which its reply names.
 #[derive(Clone, Copy, Debug)]
 enum Opens {
     Nothing,
@@ -198,7 +161,6 @@ enum Opens {
     Created,
 }
 
-/// A handle that a reply opened.
 #[derive(Clone, Copy, Debug)]
 struct Opened {
     generation: u64,
@@ -218,11 +180,6 @@ impl Default for Streams {
 }
 
 impl Streams {
-    /// Ends the streams that a request to node `node_id` doing `event` may
-    /// change, and removes the record of a handle it releases. The returned
-    /// value ends those streams again once it is dropped, after the request is
-    /// done, because a read that started a stream meanwhile may have read the
-    /// bytes from before the change.
     pub(super) fn sending<'a>(
         &'a self,
         memory: &'a Arc<Memory>,
@@ -242,8 +199,6 @@ impl Streams {
         }
     }
 
-    /// An allocation that fails leaves the handle without a record, and the
-    /// reads of that handle are sent as requests of their own.
     fn opened(&self, memory: &Arc<Memory>, at: Opened) {
         if at.pages == Pages::Uncached {
             return;
@@ -277,9 +232,6 @@ impl Streams {
         }
     }
 
-    /// The release of a handle does not reach the server once its session has
-    /// ended, so the first handle of a later session removes the records of
-    /// the handles of every earlier one.
     fn forget_sessions_before(&self, generation: u64) {
         {
             let mut newest = locked(&self.newest);
@@ -297,7 +249,6 @@ impl Streams {
         }
     }
 
-    /// Removes the record of the handle, which ends its stream.
     fn released(&self, node_id: u64, handle: u64) {
         let mut nodes = self.shard(node_id);
         if let Some(handles) = nodes.get_mut(&node_id) {
@@ -327,7 +278,6 @@ impl Streams {
         }
     }
 
-    /// A stream given back to a handle whose record is gone ends.
     pub(crate) fn give_back(&self, at: Placement, open: Option<Positioned<ParkedReply>>) {
         let mut nodes = self.shard(at.node_id);
         match nodes
@@ -339,8 +289,6 @@ impl Streams {
         }
     }
 
-    /// The node that a create opens is not known before its reply, so nothing
-    /// ends for it until then.
     fn end(&self, reach: Reach) {
         match reach {
             Reach::Nothing | Reach::Created => {}
@@ -379,7 +327,6 @@ impl Streams {
     }
 }
 
-/// What a request reaches, and the handle it opens.
 fn classify(node_id: u64, event: StreamEvent) -> (Reach, Opens) {
     match event {
         StreamEvent::Nothing | StreamEvent::Releases { .. } => (Reach::Nothing, Opens::Nothing),
@@ -411,7 +358,6 @@ fn truncates(flags: u32) -> bool {
     OFlags::from_bits_retain(flags).contains(OFlags::TRUNC)
 }
 
-/// The streams that a request reaches, which end again once it is dropped.
 #[must_use]
 #[derive(Debug)]
 pub(super) struct Changing<'a> {
@@ -422,8 +368,6 @@ pub(super) struct Changing<'a> {
 }
 
 impl Changing<'_> {
-    /// Records the handle that the reply opened, on the session of
-    /// `generation`, and finds the node that a create opened.
     pub(super) fn answered(&mut self, generation: u64, frame: &[u8]) {
         let opened = match self.opens {
             Opens::Nothing => return,
@@ -451,7 +395,6 @@ impl Changing<'_> {
     }
 }
 
-/// A create whose reply named no node may have truncated any of them.
 impl Drop for Changing<'_> {
     fn drop(&mut self) {
         let reach = match self.reach {
@@ -462,15 +405,12 @@ impl Drop for Changing<'_> {
     }
 }
 
-/// What a successful reply opened.
 fn opened_by<R: ResponseBody>(frame: &[u8], opened: impl FnOnce(&R) -> Opened) -> Option<Opened> {
     reply_value::<R, _, FramingError>(frame, |body, _| Ok(opened(body)))
         .ok()?
         .ok()
 }
 
-/// Ends every stream when it is made and again when it is dropped, for a lapse
-/// of the window, after which the server may have changed any leased file.
 #[must_use]
 #[derive(Debug)]
 pub(crate) struct WindowLapse(Arc<Streams>);
@@ -488,13 +428,10 @@ impl Drop for WindowLapse {
     }
 }
 
-/// The bytes of a stream wait in the socket buffers of the two kernels, and
-/// an ended stream gives them back once its reply is drained.
 pub(super) async fn end_on_pressure(client: Weak<Client>, memory: Arc<Memory>) {
     let mut pressure = memory.pressure();
     loop {
         pressure.await;
-        // Made before the streams end, so that a press meanwhile is not lost.
         pressure = memory.pressure();
         let Some(client) = client.upgrade() else {
             return;
@@ -507,8 +444,6 @@ fn locked<T>(shard: &Mutex<T>) -> MutexGuard<'_, T> {
     shard.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Gives the stream to the record of its handle once the read that started it
-/// or read from it is done, also when an interrupt drops that read.
 pub(crate) struct StreamReturn<'a> {
     streams: &'a Streams,
     pub(crate) at: Placement,
@@ -576,9 +511,6 @@ mod tests {
         changing.answered(generation, &reply_frame(&reply));
     }
 
-    /// Reads twice in sequence, which starts a stream, and gives back none, so
-    /// that the next read in sequence starts one again while the reads of the
-    /// handle go on.
     fn read_in_sequence(streams: &Streams, node_id: u64, handle: u64) {
         assert!(matches!(
             streams.read(at(node_id, handle, 0), 8),
@@ -591,8 +523,6 @@ mod tests {
         streams.give_back(at(node_id, handle, 8), None);
     }
 
-    /// Whether the read after [`read_in_sequence`] goes on in sequence, which
-    /// an end of the reads of the handle stops.
     fn goes_on(streams: &Streams, node_id: u64, handle: u64) -> bool {
         let read = streams.read(at(node_id, handle, 16), 8);
         let started = matches!(read, Read::Start);

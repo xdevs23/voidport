@@ -1,9 +1,3 @@
-//! Linux pressure stall information reports a full memory stall of the host,
-//! when all non-idle tasks are simultaneously stalled on memory.
-//! The trigger uses the smallest accepted window at or above the documented
-//! 500 ms minimum. The program finds it by asking the kernel
-//! (Documentation/accounting/psi.rst, "Triggers", checked 2026-10-29).
-
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -22,25 +16,16 @@ use crate::{Memory, report_outside_pressure};
 
 const PRESSURE_MEMORY: &str = "/proc/pressure/memory";
 const STALL_KIND: &str = "full";
-/// The trigger reports one microsecond of stall within its window.
 const ANY_STALL_MICROS: u32 = 1;
-/// The minimum trigger window in Documentation/accounting/psi.rst, "Triggers"
-/// (checked 2026-10-29).
 const MIN_WINDOW_MICROS: u32 = 500_000;
-/// The search probes multiples of this interval after the first window.
 const WINDOW_STEP_MICROS: u32 = 1_000_000;
 const ANY_STALL_DIGITS: usize = ANY_STALL_MICROS.ilog10() as usize + 1;
-/// The kernel reads the window with `%u`.
 const MAX_WINDOW_DIGITS: usize = u32::MAX.ilog10() as usize + 1;
 const TRIGGER_SEPARATORS: usize = 2;
-/// The kernel's trigger format requires a trailing zero byte.
 const TRAILING_ZERO: usize = 1;
 const TRIGGER_ROOM: usize =
     STALL_KIND.len() + ANY_STALL_DIGITS + MAX_WINDOW_DIGITS + TRIGGER_SEPARATORS + TRAILING_ZERO;
 
-/// Registers the smallest trigger at or above the documented minimum and
-/// presses memory on each report. The future needs a runtime with I/O and a
-/// blocking pool, and ends at once where PSI is absent or unusable.
 pub(crate) fn press_on_stalls(memory: Arc<Memory>) -> impl Future<Output = ()> + Send + 'static {
     press_on_stalls_at(memory, PathBuf::from(PRESSURE_MEMORY))
 }
@@ -138,10 +123,6 @@ struct Trigger {
     descriptor: OwnedFd,
 }
 
-/// A refused write registers no trigger, so the next try uses the same
-/// descriptor. While a smaller window is tried, the search uses the accepted
-/// descriptor. Dropping the previous value closes its descriptor when a
-/// smaller one is accepted.
 fn register_smallest_trigger(path: &Path) -> Result<Trigger, SearchError<TriggerError>> {
     let mut spare = None;
     let (window, descriptor) = find_smallest_window(|window| {
@@ -237,12 +218,6 @@ enum SearchError<E> {
     Failed(E),
 }
 
-/// Probes `MIN_WINDOW_MICROS`, then each multiple of `WINDOW_STEP_MICROS`
-/// above it until a window is accepted. It then halves the gap between the
-/// last refused step and the accepted one until the ends are adjacent. The
-/// result is exact when every window above the smallest accepted one within
-/// that last step is accepted too. Otherwise the result is an accepted window
-/// that need not be the smallest.
 fn find_smallest_window<T, E>(
     mut register: impl FnMut(u32) -> Result<Answer<T>, E>,
 ) -> Result<(u32, T), SearchError<E>> {
@@ -337,7 +312,6 @@ mod tests {
     #[test]
     fn the_search_finds_the_window_required_without_privilege() {
         let (window, _) = find_smallest_window(|window| {
-            // Documentation/accounting/psi.rst, "Triggers", checked 2026-10-29.
             if window <= 10_000_000 && window.is_multiple_of(2_000_000) {
                 Ok::<_, Errno>(Answer::Accepted(window))
             } else {

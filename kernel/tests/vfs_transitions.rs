@@ -133,7 +133,6 @@ fn held_handshake(prefix: usize, finish: Hello) -> Result {
     Ok(())
 }
 
-/// How the peer answers the attempts of a mount that cannot reach a server.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Unreachable {
     Dropped,
@@ -145,7 +144,6 @@ enum Attempt {
     Dropped,
     Silent,
     Refused,
-    /// Served as a session of the mount, after which the attempts are dropped.
     Served,
 }
 
@@ -169,17 +167,12 @@ struct Record {
     unanswered: usize,
     closed: usize,
     refused: usize,
-    /// The sessions served after the first one.
     served: u64,
-    /// Whether the next lookup to arrive ends its session unanswered.
     cut_armed: bool,
-    /// The sessions that a lookup ended.
     cut: usize,
     failed: Option<String>,
 }
 
-/// Ends the session that a lookup arrives in when the case armed the cut, and
-/// leaves the lookup to a later session.
 struct CutAtLookup(Arc<Rendezvous<Record>>);
 
 impl Behaviour for CutAtLookup {
@@ -218,7 +211,6 @@ impl Attempts {
         }
     }
 
-    /// Answers every attempt from here on with `answer`.
     fn answer(&self, answer: Attempt) {
         self.record.update(|record| record.answer = answer);
     }
@@ -264,7 +256,6 @@ impl Attempts {
         }
     }
 
-    /// Refuses the session as a server refuses a namespace it does not serve.
     fn refuse(&self, stream: &mut (impl Read + Write)) -> Result {
         let Some(hello) = next_request(stream)? else {
             return Ok(());
@@ -276,9 +267,6 @@ impl Attempts {
         Ok(())
     }
 
-    /// Starts a lookup of `path` in a child, which arrives in a session that it
-    /// ends, and returns the child once the peer dropped an attempt after that
-    /// session: the module lost the session, so the lookup waits for another.
     fn look_up_until_cut(&self, path: &str) -> Result<libc::pid_t> {
         let task = CString::new(WAITING_TASK)?;
         let path = CString::new(path)?;
@@ -290,7 +278,6 @@ impl Attempts {
         });
         let child = fork_child(|| named_look_up(&task, &path));
         self.wait(|record| record.cut > cut)?;
-        // An attempt is dropped only once the served session has ended.
         let dropped = self.record.read(|record| record.dropped);
         self.wait(|record| record.dropped > dropped)?;
         Ok(child)
@@ -314,9 +301,6 @@ impl Reconnecting<TcpListener> {
 }
 
 impl<L: Listener + Endpoint> Reconnecting<L> {
-    /// The peer has the only reference to `listener` until it accepts the
-    /// first connection. A peer that fails before then closes the listener,
-    /// which ends the connection the mount waits on, so the mount fails.
     pub(super) fn start(
         listener: L,
         unreachable: Unreachable,
@@ -344,10 +328,6 @@ impl<L: Listener + Endpoint> Reconnecting<L> {
         mount(&options)?;
         assert_eq!(fs::read("/vfs-options/a")?, b"old");
         let (connection, listener) = accepted.recv()?;
-        // The peer cuts the connection by ending what it sends. The RELEASE
-        // that closing the file sends can arrive after the cut, and a socket
-        // that no longer reads answers it with a reset, which would fail the
-        // session of the peer.
         connection.end_sending()?;
         Ok(Self {
             listener,
@@ -356,8 +336,6 @@ impl<L: Listener + Endpoint> Reconnecting<L> {
         })
     }
 
-    /// Waits until an attempt of the module is waiting for the reply to its
-    /// hello.
     pub(super) fn wait_unanswered(&self) -> Result {
         self.attempts.wait(|record| record.unanswered > 0)
     }
@@ -392,12 +370,8 @@ const WAITING_TASK: &str = "waiting-lookup";
 
 const LOOKUP_WAIT: &str = "vfs_options/lookup_wait";
 
-/// The attempts that fail while a lookup waits for the server.
 const ATTEMPTS: usize = 3;
 
-/// Exits with 0 for a lookup of `path` that succeeds and with its errno for one
-/// that fails, and with 100 more for an `EINTR` without the handled signal or
-/// a handled signal without it.
 fn named_look_up(task: &CStr, path: &CStr) -> libc::c_int {
     if unsafe { libc::prctl(libc::PR_SET_NAME, task.as_ptr()) } != 0 || !count_sigusr1() {
         return 1;
@@ -412,9 +386,6 @@ fn named_look_up(task: &CStr, path: &CStr) -> libc::c_int {
     if handled { error } else { error + 100 }
 }
 
-/// Starts a lookup of `path` in a child, and returns the child once the lookup
-/// waits for a session. Nothing on the way to that wait sleeps in an exclusive
-/// wait.
 fn waiting_look_up(path: &str) -> Result<libc::pid_t> {
     let task = CString::new(WAITING_TASK)?;
     let path = CString::new(path)?;
@@ -440,26 +411,17 @@ fn interrupt_look_up(interrupted: libc::pid_t) -> Result {
     Ok(())
 }
 
-/// The mount at `/mnt` has lost its server for good. No peer of the case sees
-/// the lookup, so a probe on the wait shows that the lookup waits.
 pub(crate) fn interrupted_wait() -> Result {
     interrupt_look_up(waiting_look_up("/mnt/tree/note.txt")?)?;
     println!("vfs acceptance: a signal ended a lookup that waited for a server that is gone");
     Ok(())
 }
 
-/// A lookup made while no server answers waits for one. A signal ends the
-/// wait with `EINTR`, a refusal of the server ends it with `EIO`, and a server
-/// that comes back after any number of attempts answers it.
 pub(crate) fn reconnect_wait() -> Result {
     fs::create_dir_all("/vfs-options")?;
     load_module()?;
     let reconnecting = Reconnecting::on_loopback(Unreachable::Dropped)?;
     let attempts = &reconnecting.attempts;
-    // A request made before the module has read the end of the first
-    // connection goes out on that connection, and the peer's reply to it
-    // fails with EPIPE on the direction the peer ended. The first attempt
-    // shows that the module has read that end.
     attempts.wait(|record| record.dropped > 0)?;
 
     interrupt_look_up(attempts.look_up_until_cut("/vfs-options/b")?)?;
@@ -470,8 +432,6 @@ pub(crate) fn reconnect_wait() -> Result {
     assert!(attempts.record.read(|record| record.refused) > 0);
 
     attempts.answer(Attempt::Dropped);
-    // The probe makes one attempt at a time, so once an attempt is dropped, no
-    // refusal is left to fail the lookup below.
     let dropped_before = attempts.record.read(|record| record.dropped);
     attempts.wait(|record| record.dropped > dropped_before)?;
     let waiting = attempts.look_up_until_cut("/vfs-options/b")?;
@@ -490,10 +450,6 @@ pub(crate) fn reconnect_wait() -> Result {
 
 const PAUSES_ENDED_BY_NETWORK: &str = "pauses_ended_by_network";
 
-/// A mount made from a network namespace of its own reaches its server on the
-/// loopback of that namespace. While the server drops every attempt, the
-/// address of the loopback is removed and added again: each change ends the
-/// pause it falls into, and the attempt after the address is back connects.
 pub(crate) fn network_change() -> Result {
     fs::create_dir_all("/vfs-options")?;
     load_module()?;
@@ -503,9 +459,6 @@ pub(crate) fn network_change() -> Result {
         require_mount_in_network(&network, &CString::new(options)?, &supervision)
     })?;
     let attempts = &reconnecting.attempts;
-    // Once every bit of the pause width is in use, the next pause is at least
-    // 32 seconds. The address changes below cannot land in a dial that an
-    // early millisecond pause has already started.
     attempts.wait(|record| record.dropped >= u16::BITS as usize)?;
     let ended_before = counter(PAUSES_ENDED_BY_NETWORK)?;
     ip_in(&network, &["address", "del", "127.0.0.1/8", "dev", "lo"])?;

@@ -31,38 +31,19 @@ pub(crate) const ROOT_NODE_ID: u64 = voidport_session::handshake::ROOT_NODE_ID;
 pub(crate) struct Node {
     node_id: u64,
     generation: u64,
-    /// Operation tables are selected once, before the inode is published.
     kind: SupportedKind,
-    /// Lookups admitted and not yet forgotten. Decremented in one wire
-    /// `forget` at eviction.
     lookup: Atomic<u64>,
-    /// The write count of the mount after the latest write to the file was
-    /// applied. It only grows.
     written_at: Atomic<u64>,
-    /// The count of the mount at which a recall or a lapse let the host
-    /// change the size of the file. It only grows.
     size_doubted_at: Atomic<u64>,
-    /// The highest count of the mount at which a request was sent whose
-    /// attributes were applied. It only grows.
     size_confirmed_at: Atomic<u64>,
     #[pin]
     shared_maps: Mutex<SharedMaps>,
-    /// Active [`crate::uncached_mapping`] VMAs mapping this inode.
     uncached_maps: Atomic<u64>,
-    /// Incremented under `invalidate_lock` before unmapping uncached PTEs so a
-    /// concurrent uncached fault detects a stale read.
     uncached_gen: Atomic<u64>,
     attributes: KeptAttributes,
-    /// The names epoch at which a lookup reply last granted the name of the
-    /// node.
     named: KeptName,
-    /// The extended attributes an immutable mount keeps of the node.
     #[pin]
     xattrs: KeptXattrs,
-    /// The Flush each lock owner owes the file once it placed a record lock
-    /// on it, by the wire lock owner. The close of a descriptor by that owner
-    /// releases its locks with the Flush, and the cleanup worker sends the
-    /// Flush of an owner that died while it closed.
     #[pin]
     flushes: Mutex<RBTree<u64, KBox<Cleanup>>>,
     #[pin]
@@ -137,8 +118,6 @@ unsafe fn node_of(inode: *mut bindings::inode) -> &'static Node {
     unsafe { &*((*inode).i_private as *const Node) }
 }
 
-/// The full wire identity, never recovered from the displayed inode number.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialized voidport inode.
@@ -172,11 +151,6 @@ pub(crate) unsafe fn streams(inode: *mut bindings::inode) -> &'static Streams {
     unsafe { &node_of(inode).streams }
 }
 
-/// Drops what the mount holds of the bytes of the files of `scope`, which the
-/// host may change behind it from now on: a read through the page cache asks
-/// the server for the size again, and `drop_pages` drops the cached pages.
-/// What the files read ahead is dropped before and again after, since a read
-/// that started reading ahead meanwhile may have read bytes from before.
 pub(crate) fn drop_contents(inodes: &Inodes, scope: Scope, drop_pages: impl FnOnce()) {
     inodes.each(scope, |inode| {
         // SAFETY: `each` passes live inodes of the registry.
@@ -192,12 +166,6 @@ pub(crate) fn drop_contents(inodes: &Inodes, scope: Scope, drop_pages: impl FnOn
     });
 }
 
-/// Drops every page of the file of `inode` from its page cache, with what
-/// the file read ahead before and again after, since a read that started
-/// reading ahead meanwhile may have read bytes from before. Invalidation
-/// unmaps cached folios before removing them, and a busy page returns a
-/// local error.
-///
 /// # Safety
 ///
 /// `inode` is a live, initialised voidport inode, whose invalidate lock the
@@ -207,9 +175,6 @@ pub(crate) unsafe fn invalidate_pages(inode: *mut bindings::inode) -> Result {
     unsafe { invalidate_page_range(inode, 0, c_ulong::MAX) }
 }
 
-/// As [`invalidate_pages`], for the pages from `first` to `last`, both
-/// included.
-///
 /// # Safety
 ///
 /// As [`invalidate_pages`].
@@ -252,9 +217,6 @@ pub(crate) unsafe fn kept_name(inode: *mut bindings::inode) -> &'static KeptName
     unsafe { &node_of(inode).named }
 }
 
-/// The node of `inode`, its name as kept and its extended attributes as an
-/// immutable mount keeps them.
-///
 /// # Safety
 /// `inode` must carry initialized voidport private state.
 pub(crate) unsafe fn kept_xattrs(
@@ -273,7 +235,6 @@ pub(crate) unsafe fn matches_entry(inode: *mut bindings::inode, id: u64, generat
     node.node_id == id && node.generation == generation
 }
 
-/// Storage is allocated before `iget5_locked`, whose callbacks cannot sleep.
 struct Key {
     node_id: u64,
     generation: u64,
@@ -289,7 +250,6 @@ unsafe extern "C" fn test(inode: *mut bindings::inode, data: *mut c_void) -> c_i
     }
 }
 
-/// Publishes identity before hashing, without allocating under the inode lock.
 unsafe extern "C" fn set(inode: *mut bindings::inode, data: *mut c_void) -> c_int {
     // SAFETY: iget supplies its exclusive fresh inode and our live key.
     unsafe {
@@ -297,15 +257,11 @@ unsafe extern "C" fn set(inode: *mut bindings::inode, data: *mut c_void) -> c_in
         let Some(storage) = key.storage.take() else {
             return EIO.to_errno();
         };
-        // The node remains in place until `destroy` drops it.
         (*inode).i_private = KBox::into_raw(Pin::into_inner_unchecked(storage)).cast::<c_void>();
     }
     0
 }
 
-/// The lookup the reply counted on the server is recorded here, to be
-/// forgotten at eviction.
-///
 /// # Safety
 ///
 /// `sb` must be a live voidport superblock.
@@ -379,8 +335,6 @@ pub(crate) unsafe fn iget(
     Ok(inode)
 }
 
-/// The server stores the access and change times and the ACLs, so the inode
-/// never updates those times itself, and the VFS asks for the ACLs each time.
 fn init_new(inode: *mut bindings::inode, attr: &Attr, sent_at: u64, kind: SupportedKind) -> Result {
     // SAFETY: `set` installed private state; the inode remains exclusively
     // ours until unlock. The admission transfers only after setup succeeds.
@@ -448,7 +402,6 @@ impl Mode {
     }
 
     fn presented(self, mask_privileged: bool) -> bindings::umode_t {
-        // The privileged bits are permission bits, which every umode_t has.
         const PRIVILEGED: bindings::umode_t = metadata::PRIVILEGED as bindings::umode_t;
         if mask_privileged {
             self.bits & !PRIVILEGED
@@ -458,8 +411,6 @@ impl Mode {
     }
 }
 
-/// Validate timestamps, mode and identities before inode publication.
-/// Unrepresentable attributes are local errors, not malformed timestamps.
 pub(crate) fn validate_attr(
     attr: &Attr,
 ) -> core::result::Result<(Mode, bindings::kuid_t, bindings::kgid_t), crate::session::ExtractError>
@@ -469,9 +420,6 @@ pub(crate) fn validate_attr(
     Ok((mode, uid, gid))
 }
 
-/// Validates the attributes of a listed entry, whose mode may describe no
-/// kind: such an entry is still listed, and only a lookup of it fails as
-/// unsupported.
 pub(crate) fn validate_listed_attr(
     attr: &Attr,
 ) -> core::result::Result<Option<SupportedKind>, crate::session::ExtractError> {
@@ -496,20 +444,12 @@ fn validate_times_and_ids(
             bindings::make_kgid(&raw mut bindings::init_user_ns, attr.gid.get()),
         )
     };
-    // uid_valid/gid_valid in linux/uidgid.h compare their unsigned values with
-    // the all-ones INVALID_UID/INVALID_GID sentinel.
     if uid.val == u32::MAX || gid.val == u32::MAX {
         return Err(crate::session::ExtractError::Local(EOVERFLOW));
     }
     Ok((uid, gid))
 }
 
-/// Applies wire attributes from a request sent at the write count `sent_at`
-/// to an inode, as the session core's `cache::after_attributes` returns:
-/// ignored when they may show the file before a write of this mount, and
-/// otherwise applied, with the cached data dropped when they show a file
-/// changed on the server.
-///
 /// # Safety
 ///
 /// `inode` must be a live voidport inode whose `i_private` has been set.
@@ -518,9 +458,6 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
     unsafe { show_attr(inode, attr, sent_at) }.map(|_shown| ())
 }
 
-/// As [`apply_attr`]. Returns whether the inode shows `attr`, which it does
-/// not where they were ignored.
-///
 /// # Safety
 ///
 /// As [`apply_attr`].
@@ -534,8 +471,6 @@ unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> R
         crate::session::ExtractError::Protocol(_) => EIO,
         crate::session::ExtractError::Local(error) => error,
     })?;
-    // Every fallible presentation conversion happens before the attributes or
-    // the page cache change.
     let new_size = bindings::loff_t::try_from(attr.size.get()).map_err(|_| EOVERFLOW)?;
     // SAFETY: the caller holds a live voidport inode whose `i_private` is set.
     unsafe {
@@ -549,9 +484,6 @@ unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> R
                 mtime_nsec: (*inode).i_mtime_nsec,
             },
             written_at: node.written_at.load(Relaxed),
-            // A write holds this lock until it has applied its reply. A
-            // writeback does not, and its folios remain under writeback until
-            // then.
             writing: presented_inode.mapping().is_tagged(Tag::Writeback),
         };
         let reply = Contents {
@@ -569,10 +501,6 @@ unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> R
                         .mapping()
                         .unmap_all(presented.contents.size, reply.size);
                 }
-                // Generic reads, readahead and filemap faults hold the
-                // shared invalidate lock while filling pages. The exclusive
-                // side waits for those fills and excludes new ones. A busy
-                // page leaves the attributes intact.
                 invalidate_pages(inode)?;
             }
         }
@@ -594,8 +522,6 @@ unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> R
     }
 }
 
-/// Counts a new or copied [`crate::uncached_mapping`] VMA of `inode`.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
@@ -606,8 +532,6 @@ pub(crate) unsafe fn enter_uncached_mapping(inode: *mut bindings::inode) {
         .fetch_add(1, Release);
 }
 
-/// Stops counting a closed [`crate::uncached_mapping`] VMA of `inode`.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode, and the mapping was
@@ -620,8 +544,6 @@ pub(crate) unsafe fn leave_uncached_mapping(inode: *mut bindings::inode) {
         .fetch_sub(1, Release);
 }
 
-/// Whether any [`crate::uncached_mapping`] VMA currently maps `inode`.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
@@ -630,8 +552,6 @@ pub(crate) unsafe fn has_uncached_mappings(inode: *mut bindings::inode) -> bool 
     unsafe { node_of(inode) }.uncached_maps.load(Acquire) > 0
 }
 
-/// Current uncached invalidation generation of `inode`.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
@@ -640,9 +560,6 @@ pub(crate) unsafe fn uncached_generation(inode: *mut bindings::inode) -> u64 {
     unsafe { node_of(inode) }.uncached_gen.load(Acquire)
 }
 
-/// Advances the uncached invalidation generation of `inode` before unmapping
-/// uncached PTEs so any concurrent fault detects a stale read.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode, and the caller holds
@@ -653,25 +570,17 @@ pub(crate) unsafe fn bump_uncached_generation(inode: *mut bindings::inode) {
     unsafe { node_of(inode) }.uncached_gen.fetch_add(1, Full);
 }
 
-/// Records that the host may have changed the size of the file of `inode`
-/// since the inode applied it, so that a read through the page cache asks the
-/// server for the size until a reply sent after this call is applied.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
 pub(crate) unsafe fn doubt_size(inode: *mut bindings::inode) {
     // SAFETY: the caller promises a live, initialised inode.
     let (node, mount) = unsafe { (node_of(inode), inode_mount(inode)) };
-    // Only the reads of a regular file depend on the size of the inode.
     if node.kind == SupportedKind::Regular {
         raise(&node.size_doubted_at, mount.count_event());
     }
 }
 
-/// Whether a reply applied to `inode` since [`doubt_size`] shows the size of
-/// the file.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
@@ -681,21 +590,12 @@ pub(crate) unsafe fn size_doubted(inode: *mut bindings::inode) -> bool {
     node.size_confirmed_at.load(Relaxed) < node.size_doubted_at.load(Relaxed)
 }
 
-/// How a shared mapping of a file reaches its bytes. Shared mappings of a
-/// file through the page cache and through the DAX window never coexist, and
-/// an uncached read-only shared mapping never starts while one through the
-/// window exists, so a read of the file reads what they store.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SharedMapMode {
-    /// Through the page cache.
     PageCache,
-    /// Through the DAX window, into the pages of the host.
     Dax,
 }
 
-/// How many shared mappings of a file reach its bytes each way. Each mapping
-/// is counted from its creation, or from its copy by a split, a fork or a
-/// move, until it is closed, so at most one of the counts is above zero.
 struct SharedMaps {
     dax: usize,
     pagecache: usize,
@@ -720,9 +620,6 @@ impl SharedMaps {
     }
 }
 
-/// How the shared mappings of the file of `inode` reach its bytes, or `None`
-/// while no shared mapping maps the file.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
@@ -731,49 +628,25 @@ pub(crate) unsafe fn shared_map_mode(inode: *mut bindings::inode) -> Option<Shar
     unsafe { node_of(inode) }.shared_maps.lock().mode()
 }
 
-/// When a new shared mapping of a file may reach its bytes through the DAX
-/// window.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DaxOffer {
-    /// Unless a shared mapping of the file reaches them through the page
-    /// cache.
     Always,
-    /// Only while another shared mapping of the file reaches them through
-    /// the window.
     JoinExisting,
     Never,
 }
 
-/// What a new shared mapping of a file uses where the DAX window does not map
-/// it. `P` allocates the state that a mapping of the page cache needs, and
-/// runs only once the decision picks the page cache.
 pub(crate) enum SharedFallback<P> {
-    /// The page cache of the file.
     PageCache(P),
-    /// A read from the server of each page as the page faults, for a mapping
-    /// that can never write.
     UncachedReadOnly,
-    /// The mapping fails with `ENODEV`.
     Unavailable,
 }
 
-/// How a new shared mapping of a file reaches the bytes of the file.
 pub(crate) enum SharedMapDecision<P> {
-    /// Through the DAX window, counted as [`SharedMapMode::Dax`].
     Dax,
-    /// Through the page cache, counted as [`SharedMapMode::PageCache`].
     PageCache(P),
-    /// As [`SharedFallback::UncachedReadOnly`] describes, without a count.
     UncachedReadOnly,
 }
 
-/// Decides how a new shared mapping of the file of `inode` reaches the bytes
-/// of the file, and counts the mapping, under one lock, so the counted shared
-/// mappings of the file reach the bytes one way at a time. The mapping uses
-/// the DAX window where `offer` allows it, and `fallback` otherwise. A mapping
-/// that does not use the window fails with `ENODEV` while another shared
-/// mapping of the file uses the window.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
@@ -804,10 +677,6 @@ pub(crate) unsafe fn enter_shared_mapping<P>(
     Ok(decision)
 }
 
-/// Counts the copy of a counted shared mapping of the file of `inode`, made
-/// by a split, a fork or a move of it, which reaches its bytes as `mode`
-/// says, as the mapping does.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
@@ -817,12 +686,6 @@ pub(crate) unsafe fn copy_shared(inode: *mut bindings::inode, mode: SharedMapMod
     *maps.count(mode) += 1;
 }
 
-/// Stops counting a shared mapping of the file of `inode` that reached its
-/// bytes as `mode` says, which is closed, and returns whether that mapping
-/// was the last one counted with `mode`. Both happen under one lock, so a
-/// shared mapping that a later `mmap` counts the other way does not change
-/// the result.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode, and the mapping was
@@ -835,8 +698,6 @@ pub(crate) unsafe fn leave_shared(inode: *mut bindings::inode, mode: SharedMapMo
     *count == 0
 }
 
-/// Asks the server for the attributes of `inode`, unless a grant covers them.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialized voidport inode.
@@ -846,8 +707,6 @@ pub(crate) unsafe fn refresh(inode: *mut bindings::inode, caller: Caller) -> Res
     let kept = mount.grants.kept();
     let sent_at = mount.writes();
     if kept.keeps_attributes(&node.attributes) {
-        // The grant covers the size too. A drop of the pages after `sent_at`
-        // was read doubts the size at a later count, which stays doubted.
         raise(&node.size_confirmed_at, sent_at);
         return Ok(());
     }
@@ -861,10 +720,8 @@ pub(crate) unsafe fn refresh(inode: *mut bindings::inode, caller: Caller) -> Res
     Ok(())
 }
 
-/// Which bytes of a file a write of the mount reaches.
 #[derive(Clone, Copy)]
 pub(crate) enum WriteExtent {
-    /// Its size, or every byte of it.
     WholeFile,
     Bytes {
         offset: u64,
@@ -872,10 +729,6 @@ pub(crate) enum WriteExtent {
     },
 }
 
-/// A write of the mount to an inode. What the inode read ahead of the bytes
-/// the write reaches is dropped when it starts and again when it is dropped,
-/// since a read that started reading ahead meanwhile may have read the bytes
-/// from before the write.
 #[must_use]
 pub(crate) struct SessionWrite {
     inode: *mut bindings::inode,
@@ -898,8 +751,6 @@ impl SessionWrite {
         unsafe { node_of(self.inode) }.streams.write(self.extent);
     }
 
-    /// Counts the write and records on the inode that the mount applied it.
-    /// Returns the count of the write.
     pub(crate) fn applied(self) -> u64 {
         // SAFETY: `start` requires a live, initialised inode.
         let count = unsafe { inode_mount(self.inode) }.count_write();
@@ -908,10 +759,6 @@ impl SessionWrite {
         count
     }
 
-    /// Shows the inode at `size`, the size the server gave the file, with the
-    /// page cache cut there, and records the change as [`Self::applied`]
-    /// does.
-    ///
     /// # Safety
     ///
     /// The caller holds the inode lock and the invalidate lock of the inode
@@ -945,11 +792,6 @@ pub(crate) unsafe fn write_back_all(inode: *mut bindings::inode) -> Result {
     })
 }
 
-/// Records that the mount applied a write to an inode at the write count
-/// `count`. A writeback applies its write beside another write to the file,
-/// and direct writes to a file apply their replies at the same time, so the
-/// recorded count is the highest one, whatever order they record in.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
@@ -958,7 +800,6 @@ unsafe fn record_write(inode: *mut bindings::inode, count: u64) {
     raise(unsafe { &node_of(inode).written_at }, count);
 }
 
-/// Raises `counter` to `count`, whatever order the callers raise it in.
 fn raise(counter: &Atomic<u64>, count: u64) {
     let mut latest = counter.load(Relaxed);
     while latest < count {
@@ -969,10 +810,6 @@ fn raise(counter: &Atomic<u64>, count: u64) {
     }
 }
 
-/// Reserves the Flush that the wire lock owner `lock_owner` of `caller` owes
-/// an inode before it places a record lock on the server for it, unless the
-/// owner has one.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
@@ -988,8 +825,6 @@ pub(crate) unsafe fn reserve_flush(
     })
 }
 
-/// Puts the record `reserve` makes into `records` for the wire lock owner
-/// `lock_owner`, unless the owner has one there.
 fn reserve_once(
     records: &Mutex<RBTree<u64, KBox<Cleanup>>>,
     lock_owner: u64,
@@ -1006,10 +841,6 @@ fn reserve_once(
     Ok(())
 }
 
-/// Whether the wire lock owner `lock_owner` placed a record lock on the
-/// server for an inode, which the close of a descriptor releases with a
-/// Flush.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
@@ -1022,9 +853,6 @@ fn owes_flush(node: &Node, lock_owner: u64) -> bool {
     node.flushes.lock().get(&lock_owner).is_some()
 }
 
-/// Takes the Flush of the wire lock owner `lock_owner` out of an inode, for
-/// the cleanup worker to send.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
@@ -1043,10 +871,6 @@ fn timestamp(time: &Timespec) -> Timestamp {
     }
 }
 
-/// Eviction allocates nothing and performs no peer I/O. Each lookup moves its
-/// preallocated record to the cleanup worker, which retains the connection
-/// that admitted the node, also across a reconnect.
-///
 /// # Safety
 ///
 /// `inode` must be a voidport inode being evicted, past any final page
@@ -1064,12 +888,8 @@ pub(crate) unsafe fn evict(inode: *mut bindings::inode) {
         let node = &*private.cast::<Node>();
         let mount = inode_mount(inode);
         mount.inodes.forget(node.node_id, inode);
-        // A handle open for dirty folios goes back with the dropped folios,
-        // before the server forgets the node.
         node.writers.clear();
         let outstanding = node.lookup.load(Relaxed);
-        // Root's local count came from GETATTR, not a server lookup admission.
-        // Final session teardown clears any remaining server node state.
         if outstanding > 0 && node.node_id != ROOT_NODE_ID {
             mount
                 .session
@@ -1078,9 +898,6 @@ pub(crate) unsafe fn evict(inode: *mut bindings::inode) {
     }
 }
 
-/// The generic inode allocation is released separately by `free_inode_nonrcu`.
-/// No module callback is retained for the subsequent RCU grace period.
-///
 /// # Safety
 ///
 /// `inode` must be an unhashed inode being destroyed by the VFS.

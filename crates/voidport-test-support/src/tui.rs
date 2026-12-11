@@ -15,19 +15,13 @@ use voidport_tui::update::update;
 pub struct Harness {
     pub model: Model,
     worker: Worker,
-    /// Only the worker sends here, so the channel closes once it has stopped.
     events: Receiver<Event>,
     tail: Tail,
-    /// Fed before the next event of the worker.
     reads: VecDeque<LogRead>,
-    /// Sent to the worker and not answered yet.
     unanswered: usize,
 }
 
 impl Harness {
-    /// # Errors
-    ///
-    /// Returns why the session does not connect to the socket.
     pub fn attach(socket: &Path) -> Result<Self, ClientError> {
         let session = Session::connect(socket)?;
         let (sender, events) = channel();
@@ -46,9 +40,6 @@ impl Harness {
         })
     }
 
-    /// # Panics
-    ///
-    /// Panics where the worker answers a command this harness did not send.
     pub fn feed(&mut self, event: Event) {
         if matches!(event, Event::Fetched { .. } | Event::Answered { .. }) {
             self.unanswered = self
@@ -82,23 +73,10 @@ impl Harness {
         self.feed(Event::Tick);
     }
 
-    /// Feeds events until `predicate` holds, and returns whether it does. A
-    /// tick asks the server again only once every command is answered, so the
-    /// wait advances one round trip at a time. A wait that starts with the
-    /// connection up ends at its loss, and one that starts after a loss lasts
-    /// through the reconnection. Every wait ends once the worker has stopped.
     pub fn until(&mut self, predicate: impl Fn(&Model) -> bool) -> bool {
         self.until_from(None, predicate)
     }
 
-    /// [`Self::until`] for a wait through a reconnection to a server that
-    /// must stay up: the worker would retry a server that has ended for good,
-    /// so the wait fails once `server_ended` reports that it has.
-    ///
-    /// # Panics
-    ///
-    /// Panics once `server_ended` reports that the server ended before
-    /// `predicate` held.
     pub fn until_served(
         &mut self,
         server_ended: impl Fn() -> bool,
@@ -128,8 +106,6 @@ impl Harness {
         }
     }
 
-    /// `None` once the worker has stopped. A wait given `server_ended` looks
-    /// at it before every tick and while it waits for the worker.
     fn next_event(&mut self, server_ended: Option<&dyn Fn() -> bool>) -> Option<Event> {
         if let Some(read) = self.reads.pop_front() {
             return Some(Event::LogRead(read));
@@ -150,9 +126,6 @@ impl Harness {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics with the panic of the client worker thread.
     pub fn stop(&mut self) {
         if let Err(panic) = self.worker.stop() {
             std::panic::resume_unwind(panic);

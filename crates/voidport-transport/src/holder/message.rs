@@ -66,8 +66,6 @@ pub struct Outgoing {
 }
 
 impl Outgoing {
-    /// # Errors
-    /// Returns [`PairError`] if encoding fails or duplicating any descriptor fails.
     pub fn new<'fd>(
         message: &impl Serialize,
         descriptors: impl IntoIterator<Item = BorrowedFd<'fd>>,
@@ -82,8 +80,6 @@ impl Outgoing {
         })
     }
 
-    /// # Errors
-    /// Returns [`PairError::Encode`] if encoding fails.
     pub fn from_owned(
         message: &impl Serialize,
         descriptors: Vec<OwnedFd>,
@@ -102,8 +98,6 @@ pub struct PairEnd {
 }
 
 impl PairEnd {
-    /// # Errors
-    /// Returns [`PairError::Prepare`] if non-blocking or reactor setup fails.
     pub fn new(socket: OwnedFd) -> Result<Self, PairError> {
         rustix::io::ioctl_fionbio(&socket, true)
             .map_err(|errno| PairError::Prepare(errno.into()))?;
@@ -120,8 +114,6 @@ impl PairEnd {
         self.max_inline_bytes
     }
 
-    /// # Errors
-    /// Returns [`PairError`] if waiting or sending fails.
     pub async fn send(&self, message: &Outgoing) -> Result<(), PairError> {
         if message.bytes.len() <= self.max_inline_bytes {
             let descriptors: Vec<_> = message
@@ -163,15 +155,11 @@ impl PairEnd {
         self.send_raw(&envelope, &descriptors).await
     }
 
-    /// # Errors
-    /// Returns [`PairError::ShutDown`] if `shutdown(2)` fails.
     pub fn shut_down(&self) -> Result<(), PairError> {
         rustix::net::shutdown(&self.socket, Shutdown::Both)
             .map_err(|errno| PairError::ShutDown(errno.into()))
     }
 
-    /// # Errors
-    /// Returns [`PairError`] if receiving or decoding fails.
     pub fn receive_queued<M: DeserializeOwned>(
         &self,
         descriptor_capacity: usize,
@@ -186,8 +174,6 @@ impl PairEnd {
         }
     }
 
-    /// # Errors
-    /// Returns [`PairError`] if waiting, receiving, or decoding fails.
     pub async fn receive<M: DeserializeOwned>(
         &self,
         descriptor_capacity: usize,

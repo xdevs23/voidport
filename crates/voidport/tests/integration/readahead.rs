@@ -1,8 +1,3 @@
-//! A file is read in parts of [`PIECES`] pieces, the unit in which the server
-//! sends the bytes of the file. The second of two sequential reads of a handle
-//! starts a stream, and a read at the position of the stream gets its bytes
-//! from there.
-
 use voidport_test_client as support;
 
 use std::fs::{self, File, OpenOptions};
@@ -41,7 +36,6 @@ struct Host {
 }
 
 impl Host {
-    /// A piece is the block size of the host file.
     fn write(fixture: &Fixture, parts: usize) -> Self {
         let path = fixture.host(&format!("tree/{NAME}"));
         fs::write(&path, b"").expect("the host file is created");
@@ -167,8 +161,6 @@ fn a_host_write_between_two_parts_of_a_sequential_read_shows_in_the_second() {
     assert_eq!(host.read(&file, 2), host.fresh());
 }
 
-/// The guardian is killed as in the tests of the leases, which gives the
-/// leases of the session up through a lapse of the pages of the mount.
 #[test]
 fn a_lapse_ends_the_stream_before_a_host_writer_goes_ahead() {
     support::preflight();
@@ -220,11 +212,6 @@ fn a_lapse_ends_the_stream_before_a_host_writer_goes_ahead() {
     );
 }
 
-/// A client of the server through the relay, subscribed and with a window, so
-/// that the server leases it the file and delegates it what a lookup grants,
-/// and answers the recalls of the server on its runtime as a mount does. The
-/// runtime ends before the client, and both end before the relay and the
-/// server.
 struct Rig {
     runtime: tokio::runtime::Runtime,
     answering: JoinHandle<()>,
@@ -320,8 +307,6 @@ impl Drop for Rig {
     }
 }
 
-/// The client of a rig caches nothing that a recall covers, so it replies at
-/// once, as a mount does once its kernel has dropped what the recall covers.
 async fn answer_recalls(client: Arc<Client>, mut recalls: UnboundedReceiver<Recall>) {
     while let Some(recall) = recalls.recv().await {
         client
@@ -351,8 +336,6 @@ fn a_write_of_the_client_ends_the_stream_before_it_is_sent() {
     assert_eq!(rig.read(handle, 2), fresh);
 }
 
-/// Once the stream has started, the relay rejects new connections, so a
-/// request can go out only on a connection given back.
 #[test]
 fn a_read_elsewhere_and_a_release_give_the_connection_of_the_stream_back() {
     let rig = Rig::start("readahead-given-back");
@@ -399,9 +382,6 @@ fn a_read_elsewhere_and_a_release_give_the_connection_of_the_stream_back() {
     );
 }
 
-/// Once the stream has started, the relay rejects new connections, so the read
-/// after the pressure can go out only on the connection that the stream gave
-/// back.
 #[test]
 fn pressure_ends_the_stream_and_gives_its_connection_back() {
     let rig = Rig::start("readahead-pressed");
@@ -442,7 +422,6 @@ fn pressure_ends_the_stream_and_gives_its_connection_back() {
     );
 }
 
-/// Parking raises pressure, so the test can see that the allocation parked.
 #[test]
 fn a_sequential_read_does_not_start_a_stream_while_an_allocation_is_parked() {
     let rig = Rig::start("readahead-parked");
@@ -470,9 +449,6 @@ fn asks_ahead(read: &Carried<ReadRequest>) -> bool {
     read.body.flags.get() & read_flags::AHEAD != 0
 }
 
-/// The relay delays the reply of the request that starts the stream after one
-/// piece more than that request asked for, so the read after it waits for
-/// pieces when the interrupt is raised.
 #[test]
 fn a_read_interrupted_while_it_reads_from_the_stream_is_followed_by_the_right_bytes() {
     let rig = Rig::start("readahead-interrupted");
@@ -519,9 +495,6 @@ fn a_read_interrupted_while_it_reads_from_the_stream_is_followed_by_the_right_by
     assert_eq!(rig.read(handle, 2), rig.host.part(2));
 }
 
-/// The relay closes the reply of the request that starts the stream where the
-/// buffer of that request ends, without the exhausted bit, as a server that
-/// stops reading ahead closes it.
 #[test]
 fn a_stream_that_closes_before_any_byte_arrives_is_read_with_a_request_of_its_own() {
     let rig = Rig::start("readahead-closed");
@@ -545,9 +518,6 @@ fn a_stream_that_closes_before_any_byte_arrives_is_read_with_a_request_of_its_ow
     );
 }
 
-/// The relay passes one piece more than the request that starts the stream
-/// asked for and then ends the connection, so the read after it gets that
-/// piece and then loses the connection.
 #[test]
 fn a_read_that_loses_the_stream_partway_is_sent_again_from_its_start() {
     let rig = Rig::start("readahead-lost");

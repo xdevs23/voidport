@@ -49,9 +49,6 @@ pub struct DirChunk<'a> {
 }
 
 impl<'a> DirChunk<'a> {
-    /// # Errors
-    /// Returns [`DirReadError::MalformedRecord`] if any `linux_dirent64` record has invalid
-    /// `d_reclen`, extends past `bytes`, or lacks a NUL-terminated name.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, DirReadError> {
         let mut pos = 0usize;
         while pos < bytes.len() {
@@ -127,9 +124,6 @@ impl<'a> Iterator for DirChunk<'a> {
     }
 }
 
-/// # Errors
-/// Returns [`DirReadError::Oom`] if the buffer cannot be reserved, [`DirReadError::Errno`] from
-/// `getdents64`, or [`DirReadError::MalformedRecord`] if returned bytes are corrupt.
 pub fn read_dir_chunk<'a>(
     fd: BorrowedFd<'_>,
     buf: &'a mut Vec<u8>,
@@ -162,8 +156,6 @@ pub fn read_dir_chunk<'a>(
     DirChunk::parse(&buf[..read])
 }
 
-/// # Errors
-/// Returns the host errno from `lseek`.
 pub fn seek_dir(fd: BorrowedFd<'_>, offset: i64) -> Result<i64, Errno> {
     retry_eintr(|| {
         // SAFETY: `fd` is a valid borrowed descriptor and `lseek` receives only integer arguments.

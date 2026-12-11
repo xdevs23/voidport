@@ -43,35 +43,22 @@ use crate::wire::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Death {
-    /// The mount closed it.
     Closed,
-    /// The transport failed or the server went away.
     Transport(Error),
     Protocol(Fault),
-    /// The client failed to maintain its request lifecycle.
     Local(&'static str),
 }
 
-/// A response-side protocol fault. Every one of them ends its connection, and
-/// a session that ends over one fails the requests pending then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
-    /// The frame itself is malformed, or is not the response it claims to be.
     Framing(FramingError),
     Routing(RoutingFault),
-    /// A request frame arrived from the server. Only responses and
-    /// notifications may travel in that direction.
     RequestFromServer,
-    /// Pieces followed a reply whose request made no room for them.
     Unrequested,
-    /// No conforming server produces it: every reply is bounded by its
-    /// request.
     ReplyTooLong {
         declared: usize,
         allowed: usize,
     },
-    /// The link returned a reply in a form that the protocol of the link
-    /// does not allow, as the text describes.
     Link(&'static str),
 }
 
@@ -85,9 +72,6 @@ use stream::StreamLink;
 
 pub(crate) use voidport_session::table::INITIAL_SLOTS;
 
-/// What the request table contains for a request waiting for a reply.
-/// The request is counted in flight from the moment it is armed until it leaves
-/// the table, whichever way it leaves.
 struct Armed {
     reply: Arc<Reply>,
     opcode: Opcode,
@@ -105,8 +89,6 @@ impl Armed {
         }
     }
 
-    /// The reply, once the request has left the table. The request no longer
-    /// counts as in flight when this returns.
     fn into_reply(self) -> Arc<Reply> {
         self.reply
     }
@@ -146,23 +128,12 @@ impl GrowSlots<Armed> for Storage {
 }
 
 struct State {
-    /// A `forget` never appears in it, since it expects no reply and uses no
-    /// slot.
     requests: Requests<Armed, Storage>,
-    /// Set once, by whatever ended the connection.
     death: Option<Death>,
-    /// Whether a request was ever written to it, in whole or in part.
     carried: bool,
-    /// The forgets written since its last reply, recorded before each write.
     forgets: KVVec<Forgotten>,
-    /// The request no caller waits for, when the connection died before its
-    /// reply arrived.
     owed: Option<Owed>,
-    /// The request whose caller left while it settled the loss of the
-    /// connection. The caller gives the connection back, unlike for `owed`.
     left: Option<Owed>,
-    /// The stream that the thread of the connection feeds, which hands the
-    /// connection back once the reply of the stream ended.
     stream: Option<Arc<StreamHandoff>>,
 }
 
@@ -174,8 +145,6 @@ impl State {
         }
     }
 
-    /// Puts `reply` into the slot of the claimed request `ticket`. Returns
-    /// whether the table had that claim.
     fn arm(&mut self, ticket: &mut Ticket, reply: Arc<Reply>) -> bool {
         let opcode = ticket.opcode();
         self.requests
@@ -184,15 +153,11 @@ impl State {
     }
 }
 
-/// Where the data of a read reply streams, straight into the pages it fills:
-/// from where this reply starts filling them to their end.
 #[derive(Clone)]
 pub(crate) struct ReadRange {
     pages: ReadPages,
     start: usize,
     at: usize,
-    /// Where the rest of the reply to a read that asks for read-ahead waits
-    /// once the range is full.
     handoff: Option<Arc<StreamHandoff>>,
 }
 
@@ -238,8 +203,6 @@ impl ReadRange {
         self.at - self.start
     }
 
-    /// The range without the bytes this reply put into it, to be filled
-    /// again from where it started.
     pub(crate) fn taken_back(self) -> Self {
         Self {
             at: self.start,
@@ -251,8 +214,6 @@ impl ReadRange {
         (self.len() - self.at) as u64
     }
 
-    /// The caller has checked `len` against [`Self::remaining`], and
-    /// `behind` follows the bytes in `source`.
     fn receive(&mut self, source: &impl Source, len: usize, behind: Behind) -> Result {
         match &mut self.pages {
             ReadPages::Folio(folio) => folio.receive(source, self.at, len, behind),
@@ -262,15 +223,10 @@ impl ReadRange {
         Ok(())
     }
 
-    /// The device put the piece in place. The caller has checked `len` against
-    /// [`Self::remaining`].
     fn advance(&mut self, len: usize) {
         self.at += len;
     }
 
-    /// Calls `visit` with each part of the rest of the range that lies in one
-    /// page, in order, until it stops, and returns the result it stopped
-    /// with.
     pub(crate) fn parts(&self, visit: &mut dyn FnMut(Part) -> Step) -> Result {
         let rest = self.len() - self.at;
         ended(match &self.pages {
@@ -279,8 +235,6 @@ impl ReadRange {
         })
     }
 
-    /// Ends the read of a folio that the caller of the read handed over,
-    /// when the range is in one, as [`FolioPages::complete`] describes.
     fn end_folio_read(self, filled: Filled) {
         if let ReadPages::Folio(folio) = self.pages {
             folio.complete(self.start, self.at, filled.of_read(self.filled()));
@@ -289,9 +243,6 @@ impl ReadRange {
 }
 
 impl ReadPages {
-    /// Which signals end a wait for the bytes of the read. The reply to a
-    /// direct read is written into its buffer until it ends, and a program
-    /// must not see the buffer change after the read returned.
     pub(crate) fn interrupt(&self) -> Interrupt {
         match self {
             Self::Folio(_) => Interrupt::Any,
@@ -299,8 +250,6 @@ impl ReadPages {
         }
     }
 
-    /// The error of a read that a signal ended while its bytes arrived: the
-    /// reader ends the read of a folio.
     pub(crate) fn left(&self) -> Error {
         match self {
             Self::Folio(_) => crate::session::handed(),
@@ -309,39 +258,28 @@ impl ReadPages {
     }
 }
 
-/// How the reply to a read ended.
 #[derive(Clone, Copy)]
 pub(crate) enum End {
     Closed(Closing),
-    /// The reply ended without its closing piece.
     Lost,
 }
 
-/// How far the reply to a read filled its range.
 #[derive(Clone, Copy)]
 pub(crate) enum Filled {
-    /// The range is full, and the reply goes on past it.
     Full,
     Ended(End),
 }
 
-/// What the bytes that arrived for a read are.
 #[derive(Clone, Copy)]
 pub(crate) enum ReadEnd {
-    /// They fill the range, and the reply goes on past it.
     Full,
-    /// The file ends after them.
     EndOfFile,
-    /// The file may go on after them: the reply stopped at the end of the
-    /// range, short of it, or with an errno after some bytes.
     Stopped,
-    /// The server refused the read with the errno before any byte.
     Refused(i32),
     Lost,
 }
 
 impl Filled {
-    /// What the `filled` bytes that arrived for a read are.
     pub(crate) fn of_read(self, filled: usize) -> ReadEnd {
         match self {
             Self::Full => ReadEnd::Full,
@@ -355,13 +293,6 @@ impl Filled {
     }
 }
 
-/// `Entries` has each entry of a listing as one piece, back to back in one
-/// buffer of the size the request asked for. `Drained` drops the pieces of a
-/// read whose caller left before its reply arrived, as they are read, and
-/// `room` is what remains of the request, which every piece is still checked
-/// against; the reply to a read that asked for read-ahead waits at `handoff`
-/// instead, for the stream to end it. `Bytes` is the reply that the server
-/// stored for a request an outcome request asks about.
 pub(crate) enum Pieces {
     None,
     Read(ReadRange),
@@ -379,11 +310,6 @@ pub(crate) enum Pieces {
     },
 }
 
-/// How many bytes a link sets aside for the reply to a request whose reply
-/// message is at most `capacity` bytes and whose pieces go to `pieces`. The
-/// data of a read or of an outcome arrives in one piece. The bytes of a read
-/// go to the pages of the read, so only the length in front of them needs
-/// room here.
 pub(crate) fn reply_area(capacity: usize, pieces: &Pieces) -> usize {
     match pieces {
         Pieces::None => capacity,
@@ -396,8 +322,6 @@ pub(crate) fn reply_area(capacity: usize, pieces: &Pieces) -> usize {
 }
 
 impl Pieces {
-    /// The pieces that drop what remains of a read's request, for a
-    /// departed caller's reply; `None` for any other destination.
     fn drained(&self) -> Option<Self> {
         match self {
             Self::Read(range) => Some(Self::Drained {
@@ -435,14 +359,9 @@ pub(crate) struct Landing {
     tail: Tail,
 }
 
-/// What followed the pieces of a reply.
 enum Tail {
-    /// The closing piece has not arrived, or the reply does not have pieces.
     Unclosed,
     Closed(Closing),
-    /// The range of a read that asked for read-ahead filled before the
-    /// closing piece, and the rest of the reply is `stream`. `rest` is what
-    /// is left of the piece read last.
     Streaming {
         stream: AheadStream,
         rest: u32,
@@ -478,8 +397,6 @@ impl Landing {
         matches!(self.tail, Tail::Streaming { .. })
     }
 
-    /// Where the stream of the rest of the reply is fed, and what is left of
-    /// the piece read last.
     fn stream_rest(&self) -> Option<(Arc<StreamHandoff>, u32)> {
         match &self.tail {
             Tail::Streaming { stream, rest } => Some((stream.handoff().clone(), *rest)),
@@ -505,9 +422,6 @@ impl Landing {
         reply_area(self.frame.len(), &self.pieces)
     }
 
-    /// The most bytes the reply the server stored for the request of this
-    /// landing can take: the message, and for a listing every entry with its
-    /// length word and the closing piece.
     pub(crate) fn kept_bound(&self) -> usize {
         match &self.pieces {
             Pieces::Entries { buffer, .. } => {
@@ -517,14 +431,11 @@ impl Landing {
         }
     }
 
-    /// Reads the reply the server stored for request `request_id` from `kept`
-    /// into this landing, over whatever an attempt cut short left in it.
     pub(crate) fn read_kept(&mut self, kept: &[u8], request_id: u64) -> Result {
         self.len = 0;
         self.tail = Tail::Unclosed;
         match &mut self.pieces {
             Pieces::Entries { len, .. } | Pieces::Bytes { len, .. } => *len = 0,
-            // The stored reply is the read alone.
             Pieces::Read(range) => range.handoff = None,
             Pieces::None | Pieces::Drained { .. } => {}
         }
@@ -552,8 +463,6 @@ impl Landing {
     }
 }
 
-/// A forget written on a connection since its last reply, which a loss of the
-/// connection settles.
 pub(crate) type Forgotten = Recorded<Forget>;
 
 #[derive(Clone, Copy)]
@@ -563,7 +472,6 @@ pub(crate) struct Forget {
     pub(crate) nlookup: u64,
 }
 
-/// Counts `nlookup` lookups as given back `by`, when `count` still owes them.
 pub(crate) fn record_owed(count: Count, nlookup: u64, by: Discharge) {
     if let Some(by) = count.discharge(by) {
         stats::record(Event::Discharged {
@@ -577,8 +485,6 @@ pub(crate) fn record_owed(count: Count, nlookup: u64, by: Discharge) {
 const FORGET_LEN: usize = request_len::<ForgetRequest>(0);
 const CANCEL_LEN: usize = request_len::<CancelRequest>(0);
 
-/// The room for the frame of a request no caller waits for: the release of a
-/// handle, a Flush, or the unlock of a record lock, which is the longest.
 const CALLERLESS_LEN: usize = request_len::<SetlkRequest>(0);
 
 impl Forget {
@@ -590,8 +496,6 @@ impl Forget {
     }
 }
 
-/// A request no caller waits for, in flight on a connection that died before
-/// its reply arrived. The thread of the connection settles it.
 pub(crate) struct Owed {
     pub(crate) request_id: u64,
     pub(crate) opcode: Opcode,
@@ -599,8 +503,6 @@ pub(crate) struct Owed {
 }
 
 impl Owed {
-    /// Ends the request once its session ended, which ended the references
-    /// its reply would have carried.
     pub(crate) fn end(self) {
         if let Some(Pending::Callerless { completion, .. }) = self.reply.take_unsettled() {
             completion.finish(false);
@@ -608,91 +510,59 @@ impl Owed {
     }
 }
 
-/// What the thread of a lost connection settles of a request no caller
-/// waits for.
 pub(crate) enum Pending {
-    /// A request that admits references on the server, and the cleanup that
-    /// the reply the server stored for it needs.
     Admitting {
         landing: Landing,
         orphan: KBox<Cleanup>,
     },
-    /// A request of the cleanup worker.
     Callerless {
         landing: Landing,
         completion: Callerless,
     },
-    /// Any other request: nothing the server stores for it matters to
-    /// anyone.
     Other,
 }
 
-/// Who settles a request whose connection died before its reply arrived.
 pub(crate) enum Failed {
-    /// Its caller, which the death woke, or nobody, since the reply had
-    /// arrived already.
     Caller,
-    /// The thread of the connection, since no caller waits: the caller left,
-    /// or the request is one of the cleanup worker.
     Thread,
 }
 
-/// Where a reply is, from the moment a caller allocates it to the moment its
-/// last holder lets it go.
 enum ReplyState {
-    /// Armed or about to be: the caller is waiting, or will.
     Waiting {
         landing: Landing,
         orphan: Option<KBox<Cleanup>>,
     },
     Filling {
         abandoned: bool,
-        /// The error of a caller that leaves now: [`ReadPages::left`] for a
-        /// read.
         left: Error,
         orphan: Option<KBox<Cleanup>>,
     },
-    /// The reply arrived; the caller has not taken it yet.
     Delivered {
         landing: Landing,
         orphan: Option<KBox<Cleanup>>,
     },
-    /// The connection died before the reply arrived, and the caller settles
-    /// the request.
     Failed {
         landing: Landing,
         orphan: Option<KBox<Cleanup>>,
     },
-    /// The caller left before the reply arrived; the reader still owes the
-    /// reply a read, and the server the cleanup the orphan cleanup performs.
     Abandoned {
         landing: Landing,
         orphan: Option<KBox<Cleanup>>,
     },
-    /// The connection died before the reply arrived, and no caller waits:
-    /// the thread of the connection settles the request.
     Unsettled {
         landing: Landing,
         orphan: Option<KBox<Cleanup>>,
     },
-    /// Consumed: nothing is owed to anyone any more.
     Done,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Interrupt {
-    /// Any signal ends the wait at once.
     Any,
-    /// A non-fatal signal sends an advisory cancel and keeps waiting until a
-    /// reply arrives, the connection is lost, or a fatal signal arrives; a
-    /// fatal signal ends the wait after sending an advisory cancel.
     CancelAndWait,
-    /// Only a fatal signal ends the wait.
     Fatal,
 }
 
-/// Wakes the caller that waits for a reply. A wakeup is counted, so one that
-/// comes between the check of the reply and the sleep is not lost.
 #[pin_data]
 struct Wakeup {
     #[pin]
@@ -714,8 +584,6 @@ impl Wakeup {
         unsafe { bindings::complete(self.completion.get()) };
     }
 
-    /// Sleeps until a wakeup, or until a signal that `interrupt` selects, and
-    /// returns whether such a signal ended the sleep.
     fn sleep(&self, interrupt: Interrupt) -> bool {
         let completion = self.completion.get();
         // SAFETY: the completion was initialized by `new`.
@@ -739,17 +607,12 @@ unsafe impl Sync for Wakeup {}
 
 #[pin_data]
 pub(crate) struct Reply {
-    /// Response, interruption and connection failure meet under this lock, so
-    /// exactly one of them wins. The share of the reply held by the reader
-    /// prevents the `Landing` from being freed until the reply has arrived,
-    /// pieces and closing piece included.
     #[pin]
     state: Mutex<ReplyState>,
     #[pin]
     ready: Wakeup,
     #[pin]
     cleanup: Mutex<Option<Callerless>>,
-    // Field destruction releases buffers and cleanup before notifying observers.
     live: Counted,
 }
 
@@ -758,24 +621,14 @@ pub(crate) enum Wait {
         landing: Landing,
         orphan: Option<KBox<Cleanup>>,
     },
-    /// The connection died first; the caller's ticket decides what follows.
-    /// A reply the server stored for the request lands in `landing`, and
-    /// `orphan` is the cleanup its answer needs.
     Lost {
         landing: Landing,
         orphan: Option<KBox<Cleanup>>,
     },
-    /// A signal ended the wait, and the caller returns the error. The reply,
-    /// if it comes, is the reader's to consume and the cleanup worker's to
-    /// clean up after. Once the reply streams into the folio of the caller,
-    /// the error is [`crate::session::handed`]: the reader ends the read of
-    /// the folio when the reply closes.
     Interrupted(Error),
 }
 
 impl Reply {
-    /// The buffer is allocated here, before anything is sent, so an allocation
-    /// failure unwinds with nothing on the wire.
     pub(crate) fn new(
         capacity: usize,
         pieces: Pieces,
@@ -798,22 +651,11 @@ impl Reply {
         *self.cleanup.lock() = Some(completion);
     }
 
-    /// Waits for the reply, or for whatever ends the wait first: the loss of
-    /// the connection, or a signal that `interrupt` selects. Under
-    /// [`Interrupt::CancelAndWait`], a non-fatal signal invokes `on_cancel`
-    /// once and keeps waiting with [`Interrupt::Fatal`] so the caller still
-    /// learns whether the server cancelled or completed the request.
-    ///
-    /// A signal that arrives in the same instant as the reply loses: the state
-    /// is read again under the lock after every wakeup, and a reply that has
-    /// arrived is the answer whatever else the task has pending.
     pub(crate) fn wait(&self, mut interrupt: Interrupt, mut on_cancel: impl FnMut()) -> Wait {
         let mut state = self.state.lock();
         loop {
             match &*state {
                 ReplyState::Delivered { .. } => {
-                    // Matching a borrowed enum does not refine the type
-                    // returned by replace, even under this lock.
                     if let ReplyState::Delivered { landing, orphan } =
                         core::mem::replace(&mut *state, ReplyState::Done)
                     {
@@ -849,16 +691,11 @@ impl Reply {
                     state = self.state.lock();
                     continue;
                 }
-                // The signal is real only if the reply has not arrived since:
-                // the loop's next pass decides, and abandoning happens only
-                // from a state that is still waiting.
                 match core::mem::replace(&mut *state, ReplyState::Done) {
                     ReplyState::Waiting {
                         mut landing,
                         orphan,
                     } => {
-                        // A folio the reader never touched stays the caller's
-                        // to end; the pieces that come for it are dropped.
                         if let Some(drained) = landing.pieces.drained() {
                             landing.pieces = drained;
                         }
@@ -887,9 +724,6 @@ impl Reply {
         }
     }
 
-    /// Ends the reply from the death path. A waiting caller is woken with its
-    /// loss and settles the request. A request no caller waits for is left
-    /// to the thread of the connection.
     pub(crate) fn fail(&self) -> Failed {
         let mut state = self.state.lock();
         let unsettled = match core::mem::replace(&mut *state, ReplyState::Done) {
@@ -912,14 +746,10 @@ impl Reply {
         Failed::Thread
     }
 
-    /// Leaves the request of a caller that left while it settled the loss of
-    /// the connection to the thread of the connection, with the landing and
-    /// the orphan cleanup its wait returned.
     pub(crate) fn leave_unsettled(&self, landing: Landing, orphan: Option<KBox<Cleanup>>) {
         *self.state.lock() = ReplyState::Unsettled { landing, orphan };
     }
 
-    /// What the thread of the connection settles of the request, once.
     pub(crate) fn take_unsettled(&self) -> Option<Pending> {
         let mut state = self.state.lock();
         let (landing, orphan) = match core::mem::replace(&mut *state, ReplyState::Done) {
@@ -939,8 +769,6 @@ impl Reply {
         })
     }
 
-    /// Makes the reply wait for the request of `completion` again, with the
-    /// landing an earlier attempt used, before the request is sent again.
     pub(crate) fn rearm(&self, landing: Landing, completion: Callerless) {
         *self.cleanup.lock() = Some(completion);
         *self.state.lock() = ReplyState::Waiting {
@@ -949,14 +777,10 @@ impl Reply {
         };
     }
 
-    /// Returns the request of the cleanup worker this reply was to complete,
-    /// which no connection took.
     pub(crate) fn withdraw_callerless(&self) -> Option<Callerless> {
         self.cleanup.lock().take()
     }
 
-    /// How many bytes a link sets aside for the reply, while it waits to be
-    /// sent.
     fn reply_area(&self) -> Result<usize> {
         match &*self.state.lock() {
             ReplyState::Waiting { landing, .. } => Ok(landing.reply_area()),
@@ -993,7 +817,6 @@ impl Reply {
         }
     }
 
-    /// Complete response validation delegated by a callerless reply's cleanup.
     fn validate(&self, bytes: &[u8]) -> core::result::Result<(), FramingError> {
         if let Some(completion) = self.cleanup.lock().as_ref() {
             completion.validate(bytes)?;
@@ -1001,17 +824,8 @@ impl Reply {
         Ok(())
     }
 
-    /// Hands the filled landing back.
-    ///
-    /// A waiting caller is woken with it. A caller that left gets nothing: a
-    /// folio it handed over has its read ended here, and the reply goes into
-    /// the orphan cleanup instead, which is answered to the reader for the
-    /// cleanup worker: the server-side references the reply carries are
-    /// released there.
     fn end_fill(&self, landing: Landing) -> Received {
         let mut state = self.state.lock();
-        // A request of the cleanup worker ends once this reply lets go of its
-        // locks: the end of a Flush gives back the handle it went through.
         let mut finished = None;
         let received = match core::mem::replace(&mut *state, ReplyState::Done) {
             ReplyState::Filling {
@@ -1057,10 +871,6 @@ impl Reply {
         received
     }
 
-    /// Puts back the landing of a fill cut short by the death of the
-    /// connection, so that the death path ends the reply as it ends one that
-    /// was waiting. A folio a departed caller handed over has its read ended
-    /// here, as failed.
     fn abort_fill(&self, landing: Option<Landing>) {
         let mut state = self.state.lock();
         *state = match (landing, core::mem::replace(&mut *state, ReplyState::Done)) {
@@ -1091,19 +901,12 @@ impl Reply {
 }
 
 pub(crate) enum Received {
-    /// A caller receives the reply.
     Taken,
-    /// It dropped a notification.
     Dropped,
     Notification(KBox<Notification>),
-    /// It read a reply no caller waits for, with the cleanup that reply owes,
-    /// and nothing more is owed on the connection.
     Callerless(Option<KBox<Cleanup>>),
 }
 
-/// The room for a notification the mount reads: the fixed part of every
-/// notification, so one the mount drops is read to its end, and the whole of
-/// a recall, the one the mount handles, which has no variable part.
 pub(crate) const NOTIFICATION_LEN: usize = {
     let recall = FrameWriter::notification_len::<Recall>(0);
     if recall > NOTIFICATION_FIXED_LEN_MAX {
@@ -1113,8 +916,6 @@ pub(crate) const NOTIFICATION_LEN: usize = {
     }
 };
 
-/// A notification read whole, with the session of the connection that
-/// received it.
 pub(crate) struct Notification {
     message: [u8; NOTIFICATION_LEN],
     len: usize,
@@ -1123,7 +924,6 @@ pub(crate) struct Notification {
 }
 
 impl Notification {
-    /// `None` for a message of a notification the mount does not know.
     pub(crate) fn of(
         message: &[u8],
         generation: u64,
@@ -1149,7 +949,6 @@ impl Notification {
         self.opcode
     }
 
-    /// The generation of the session that sent the notification.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -1160,7 +959,6 @@ impl Notification {
     }
 }
 
-/// A connection, as two records of it compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ConnectionIdentity {
     generation: u64,
@@ -1176,25 +974,15 @@ struct Removed {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Transmit {
-    /// The whole request reached the link; the caller may wait for its reply.
     Written,
-    /// The connection is dead and nothing was written; the caller's ticket
-    /// decides what follows, with the attempt at [`Sent::Queued`].
     Dead,
-    /// A signal cancelled this request. If any prefix was transmitted, the
-    /// source was closed before returning; no departed caller initiates replay.
     Cancelled,
-    /// The link could not put the request in its form, and nothing was
-    /// written. The request fails with this error, and the connection lives
-    /// on.
     Failed(Error),
 }
 
 pub(crate) trait Data {
     fn len(&self) -> usize;
 
-    /// Calls `visit` with each part of those bytes that lies in one page, in
-    /// order, until it stops, and returns the result it stopped with.
     fn parts(&self, visit: &mut dyn FnMut(Part) -> Step) -> Result;
 }
 
@@ -1225,18 +1013,12 @@ impl PageData<'_> {
 
 pub(crate) struct Outbound<'a> {
     pub(crate) frame: &'a [u8],
-    /// How many bytes the reply message and its pieces need, without the
-    /// bytes a read puts in pages.
     pub(crate) reply_len: usize,
     pub(crate) data: PageData<'a>,
-    /// How many bytes of `data` go with the request: the bytes of whole
-    /// parts, from the first part on.
     pub(crate) data_len: usize,
 }
 
 impl Outbound<'_> {
-    /// Calls `each` with each part of the data that goes with the request,
-    /// in order, and stops at the first error.
     fn parts(&self, each: impl FnMut(&Part) -> Result) -> Result {
         for_first_bytes(self.data_len, |visit| self.data.parts(visit), each)
     }
@@ -1244,25 +1026,13 @@ impl Outbound<'_> {
 
 #[derive(Clone, Copy)]
 enum Ending {
-    /// Both directions are shut at once, which cuts a request in progress.
     Abrupt,
-    /// A request in progress ends first, then only the sending direction is
-    /// shut, and the server still sends what it owes.
     Clean,
 }
 
-/// The request table, the death and the record of forgets belong to the
-/// connection, which each method of a link gets as an argument.
 trait Link: Send + Sync {
-    /// How many parts of page data fit in a request besides a frame of
-    /// `frame_len` bytes and a reply of `reply_len` bytes. `None` when all of
-    /// the data of a request fits. `EIO` when not even the frame and the
-    /// reply fit.
     fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<Option<usize>>;
 
-    /// Sends `request` with the claim `ticket`, arming `reply` first, as
-    /// [`Connection::transmit`] describes. The ticket is armed or retired
-    /// when this returns.
     fn transmit(
         &self,
         connection: &Connection,
@@ -1271,8 +1041,6 @@ trait Link: Send + Sync {
         reply: Arc<Reply>,
     ) -> Transmit;
 
-    /// Sends the request `frame` of `ticket` as a request no caller waits
-    /// for, armed with `reply`, as [`Connection::send_callerless`] describes.
     fn send_callerless(
         &self,
         connection: &Connection,
@@ -1281,9 +1049,6 @@ trait Link: Send + Sync {
         reply: Arc<Reply>,
     ) -> Result;
 
-    /// Records a forget of `nlookup` lookups of `node_id` for `caller` with
-    /// [`Connection::record_forget`] and sends it, as [`Connection::forget`]
-    /// describes.
     fn forget(
         &self,
         connection: &Connection,
@@ -1293,34 +1058,18 @@ trait Link: Send + Sync {
         count: Count,
     ) -> Result<Forgot>;
 
-    /// Sends a best-effort advisory Cancel of the request `request_id` on
-    /// `connection`, so the server may end its wait. A failed advisory cancel
-    /// never buries a live connection.
     fn cancel(&self, connection: &Connection, request_id: u64);
 
-    /// Reads the next reply and routes it, as [`Connection::receive`]
-    /// describes.
     fn receive(&self, connection: &Connection) -> core::result::Result<Received, Death>;
 
-    /// Reads and drops what arrives after a clean close, up to the end of the
-    /// connection, a transport error or a signal.
     fn drain(&self, connection: &Connection) -> Result;
 
-    /// Ends the link in the way set by `ending` and records `death` on
-    /// `connection` with [`Connection::record`], the first time only, and
-    /// returns whether this call ended it. A task that sees the death and
-    /// ends the connection again finds the link ended already.
     fn end(&self, connection: &Connection, ending: Ending, death: Death) -> bool;
 
-    /// Waits as [`Connection::wait_for_senders`] describes.
     fn wait_for_senders(&self);
 
-    /// Shuts both directions of a link that ended cleanly, which ends a
-    /// drain and cuts a request still in progress.
     fn abort(&self);
 
-    /// The DAX window of the device the link travels on, as the link uses
-    /// it. `None` for a link on a device without one, and for a stream.
     fn window(&self) -> Option<ChannelWindow> {
         None
     }
@@ -1329,13 +1078,9 @@ trait Link: Send + Sync {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Claim {
     Dead,
-    /// The host allocator refused request storage.
     Allocation,
 }
 
-/// A connection that a clean close has ended. The server still sends what it
-/// owes until it closes its side, and only this handle reads that or cuts it
-/// off.
 #[derive(Clone)]
 pub(crate) struct ClosedConnection(Arc<Connection>);
 
@@ -1344,8 +1089,6 @@ impl ClosedConnection {
         self.0.drain();
     }
 
-    /// Shuts both directions at once, which ends the drain and cuts a request
-    /// still in progress.
     pub(crate) fn abort(&self) {
         self.0.link.abort();
     }
@@ -1353,14 +1096,9 @@ impl ClosedConnection {
 
 #[pin_data]
 pub(crate) struct Connection {
-    /// The id the server gave this connection in its session, with which an
-    /// outcome or a retire request identifies it.
     id: u64,
     generation: u64,
     pings: Pings,
-    /// What the connection travels on, the only reference to it. The locks of
-    /// a link need a place that never moves, and of the kernel pointers to
-    /// such places only an `Arc` converts to a trait object.
     link: Arc<dyn Link>,
     #[pin]
     state: Mutex<State>,
@@ -1421,10 +1159,6 @@ impl Connection {
         }
     }
 
-    /// How many parts of page data fit in a request on this connection
-    /// besides a frame of `frame_len` bytes and a reply of `reply_len` bytes,
-    /// or `None` when all of the data of a request fits. `EIO` when not even
-    /// the frame and the reply fit.
     pub(crate) fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<Option<usize>> {
         self.link.data_room(frame_len, reply_len)
     }
@@ -1433,8 +1167,6 @@ impl Connection {
         self.state.lock().death
     }
 
-    /// The DAX window of the device of the connection, as its channel uses
-    /// it, or `None` on a link without one.
     pub(crate) fn window(&self) -> Option<ChannelWindow> {
         self.link.window()
     }
@@ -1443,45 +1175,30 @@ impl Connection {
         self.state.lock().carried
     }
 
-    /// Whether the server of the connection returns a reply to a ping, as the
-    /// handshake negotiated.
     pub(crate) fn pings(&self) -> Pings {
         self.pings
     }
 
-    /// Waits until each sender whose frame has a decided fate recorded that
-    /// fate, so that sender counts its forget. Called after the connection
-    /// has ended, before [`Connection::take_forgets`].
     pub(crate) fn wait_for_senders(&self) {
         self.link.wait_for_senders();
     }
 
-    /// The forgets written since its last reply, which a loss of the
-    /// connection leaves to settle.
     pub(crate) fn take_forgets(&self) -> KVVec<Forgotten> {
         core::mem::take(&mut self.state.lock().forgets)
     }
 
-    /// The request in flight no caller waits for, which a loss of the
-    /// connection leaves to settle.
     pub(crate) fn take_owed(&self) -> Option<Owed> {
         self.state.lock().owed.take()
     }
 
-    /// Leaves `left`, the request of a caller that left while it settled
-    /// the loss of this connection, to the thread of the connection.
     pub(crate) fn leave(&self, left: Owed) {
         self.state.lock().left = Some(left);
     }
 
-    /// The request of a caller that left while it settled the loss of this
-    /// connection.
     pub(crate) fn take_left(&self) -> Option<Owed> {
         self.state.lock().left.take()
     }
 
-    /// A request id for a request that does not get a reply and does not use
-    /// a slot.
     fn take_request_id(&self) -> core::result::Result<u64, Death> {
         let mut state = self.state.lock();
         if let Some(death) = state.death {
@@ -1496,8 +1213,6 @@ impl Connection {
         Ok(request_id)
     }
 
-    /// Claims storage without waiting for another request to finish.
-    /// Allocation refusal belongs only to this request.
     pub(crate) fn claim(
         &self,
         opcode: Opcode,
@@ -1529,15 +1244,6 @@ impl Connection {
         }
     }
 
-    /// Sends one request on the link, arming its reply first, so a reply can
-    /// never arrive before the waiter that is owed it is in the table.
-    ///
-    /// A request is [`Transmit::Written`] exactly when the whole of it reached
-    /// the link. A connection already dead, or a send that failed part-way and
-    /// ended the connection, is [`Transmit::Dead`], and the server never
-    /// dispatches a request it did not receive whole. A signal pending before
-    /// anything of the request is sent cancels it outright, since nothing is
-    /// owed.
     pub(crate) fn transmit(
         &self,
         ticket: &mut Ticket,
@@ -1547,15 +1253,6 @@ impl Connection {
         self.link.transmit(self, ticket, request, reply)
     }
 
-    /// Sends a forget of `nlookup` lookups of `node_id` for `caller`.
-    ///
-    /// The forget expects no reply. It is recorded before it is sent, until
-    /// the next reply on the connection shows that the server read it, so a
-    /// loss of the connection settles it. `count` tells whether the
-    /// statistics still owe the count of its lookups. An error when the
-    /// connection did not accept it, which is then to be sent again: `EIO`
-    /// when it died first, or the send failed and the forget was withdrawn
-    /// before a loss took it, and `ENOMEM` when the record could not grow.
     pub(crate) fn forget(
         &self,
         caller: Caller,
@@ -1566,9 +1263,6 @@ impl Connection {
         self.link.forget(self, caller, node_id, nlookup, count)
     }
 
-    /// Sends a best-effort advisory Cancel of the request `request_id`, so the
-    /// server may end its wait. A failed advisory cancel never buries a live
-    /// connection.
     pub(crate) fn cancel(&self, request_id: u64) {
         self.link.cancel(self, request_id);
     }
@@ -1586,10 +1280,6 @@ impl Connection {
             .map_err(|_| Death::Local("a cancel did not fit its frame"))
     }
 
-    /// Records a forget of `nlookup` lookups of `node_id` for `caller`, before
-    /// a link sends it, and encodes its frame into `frame`. Returns the
-    /// request id of the forget and the frame. `EIO` when the connection
-    /// ended, and `ENOMEM` when the record could not grow.
     fn record_forget<'f>(
         &self,
         caller: Caller,
@@ -1615,17 +1305,11 @@ impl Connection {
         };
         let frame = forget.frame(request_id, frame)?;
         let forgotten = Forgotten::new(forget, request_id, count);
-        // The room was reserved above, so the push does not allocate.
         state.forgets.push(forgotten, GFP_KERNEL)?;
         state.carried = true;
         Ok((request_id, frame))
     }
 
-    /// Removes the forget `request_id`, which did not get to the server,
-    /// from the record, as the session core sets for a forget that was not
-    /// sent. Returns `error` when the record still had it, so the forget is
-    /// sent again, and [`Forgot::Settling`] when a loss of the connection
-    /// removed it to settle it.
     fn withdraw_unsent_forget(&self, request_id: u64, error: Error) -> Result<Forgot> {
         match forget_sent(Sent::Queued) {
             ForgetSent::Lost if self.withdraw_forget(request_id) => Err(error),
@@ -1633,17 +1317,12 @@ impl Connection {
         }
     }
 
-    /// Withdraws the unsent forget before it ends the connection, so the loss
-    /// that this end causes cannot settle the forget.
     fn withdraw_forget_and_bury(&self, request_id: u64, death: Death) -> Result<Forgot> {
         let withdrawn = self.withdraw_unsent_forget(request_id, EIO);
         self.bury(death);
         withdrawn
     }
 
-    /// Marks the forget `request_id` written, and takes the count of its
-    /// lookups from the record to its sender, unless a loss of the connection
-    /// took the forget first.
     fn confirm_forget(&self, request_id: u64) -> Forgot {
         forgets::confirm(&mut self.state.lock().forgets, request_id)
     }
@@ -1657,14 +1336,6 @@ impl Connection {
         state.forgets.len() != recorded
     }
 
-    /// Sends the request `body` about `node_id` for `caller` on this exact
-    /// connection, as a request no caller waits for: claims it, encodes it,
-    /// arms `reply` with it and sends it. The table owns completion so the
-    /// producer need not wait for the reply.
-    ///
-    /// `Ok` once the request is armed: its reply completes it, or the thread
-    /// of the connection settles it after a loss. An error when the
-    /// connection could not accept it, with `reply` left for another try.
     pub(crate) fn send_callerless<Q: RequestBody>(
         &self,
         caller: Caller,
@@ -1686,44 +1357,22 @@ impl Connection {
         self.link.send_callerless(self, ticket, frame, reply)
     }
 
-    /// The link is shut *first*, so by the time any other task can observe
-    /// the death the link is already gone: a sender that passed its liveness
-    /// check a moment earlier gets an error, and a reader waiting for a reply
-    /// is woken. A waiter whose request a channel still has is failed once
-    /// the device returned it.
-    ///
-    /// Only the first end of the connection shuts the link and records the
-    /// death. After a [`Connection::close`], a loss leaves the link to the
-    /// [`ClosedConnection`] that close returned.
     pub(crate) fn bury(&self, death: Death) {
         self.link.end(self, Ending::Abrupt, death);
     }
 
-    /// Ends the connection as the mount closes it. After this, a request does
-    /// not start, every waiter fails, and only the sending direction is shut,
-    /// once a request in progress has ended: the server reads every request
-    /// whole, then the end of the connection, and [`ClosedConnection::drain`]
-    /// reads what the server still sends. `None` when the connection had
-    /// already ended.
     pub(crate) fn close(self: &Arc<Self>) -> Option<ClosedConnection> {
         self.link
             .end(self, Ending::Clean, Death::Closed)
             .then(|| ClosedConnection(self.clone()))
     }
 
-    /// Reads and drops what the server sends after a clean close, up to the
-    /// end of the connection, and shuts both directions once a transport
-    /// error or a signal ends the read before that.
     pub(crate) fn drain(&self) {
         if self.link.drain(self).is_err() {
             self.link.abort();
         }
     }
 
-    /// Records the death and fails every waiter. The request no caller waits
-    /// for is left to the thread of the connection to settle. Only the
-    /// [`Link::end`] of the link calls it, once. Returns whether the thread
-    /// of the connection feeds a stream.
     fn record(&self, death: Death) -> bool {
         let mut state = self.state.lock();
         if let Some(recorded) = state.death {
@@ -1740,7 +1389,6 @@ impl Connection {
             };
             let reply = armed.into_reply();
             if let Failed::Thread = reply.fail() {
-                // The pool lends a connection to one request at a time.
                 if let Some(earlier) = &owed {
                     let earlier = earlier.request_id;
                     pr_err!("voidport: requests {earlier} and {request_id} both lack a caller\n");
@@ -1756,23 +1404,10 @@ impl Connection {
         state.stream.is_some()
     }
 
-    /// Every `Err` ends the connection: the reader buries it with the death
-    /// it returns.
     pub(crate) fn receive(&self) -> core::result::Result<Received, Death> {
         self.link.receive(self)
     }
 
-    /// Removes the request `request_id`, to which a reply of `raw_opcode`
-    /// arrived, from the table.
-    ///
-    /// The core matches the reply to its request and checks the opcode it
-    /// echoes, because the table is what knows which opcode that id was sent
-    /// under. Ids are handed out in order, so the id retired here is not
-    /// claimed again while the pieces of this reply arrive.
-    ///
-    /// A failure gives the death it is, and the request when the table took
-    /// it out: that reply is outside the table traversal, and the reader ends
-    /// it.
     fn route(
         &self,
         request_id: u64,
@@ -1780,14 +1415,9 @@ impl Connection {
     ) -> core::result::Result<Armed, (Death, Option<Armed>)> {
         let answer = {
             let mut state = self.state.lock();
-            // The death already failed every waiter. After a clean close the
-            // drain reads the rest of this reply, and after any other death
-            // the link is shut in both directions.
             if let Some(death) = state.death {
                 return Err((death, None));
             }
-            // The server reads the frames of a connection in order, so a
-            // reply shows that it read every forget written before it.
             state.forgets.retain(|forgotten| !forgotten.written());
             state.requests.answer(request_id, raw_opcode)
         };
@@ -1796,27 +1426,16 @@ impl Connection {
             .map_err(|failure| (Death::Protocol(Fault::Routing(failure.fault)), failure.wake))
     }
 
-    /// Ends the connection with `death`, then ends `removed`, a reply the
-    /// reader took out of the table, as the death path ends the replies in
-    /// the table, and returns `death`.
-    ///
-    /// The reply is ended after the source is terminated, which released the
-    /// references to the reply that the peer had. The thread of the
-    /// connection settles the request when no caller waits for it.
     fn lose(&self, death: Death, removed: Removed) -> Death {
         self.bury(death);
         self.settle_removed(removed);
         death
     }
 
-    /// Ends `removed`, a reply the reader took out of the table, of a
-    /// connection that ended, and leaves the request to the thread of the
-    /// connection when no caller waits for it.
     fn settle_removed(&self, removed: Removed) {
         removed.reply.abort_fill(removed.landing);
         if let Failed::Thread = removed.reply.fail() {
             let mut state = self.state.lock();
-            // The pool lends a connection to one request at a time.
             if let Some(earlier) = &state.owed {
                 let (earlier, request_id) = (earlier.request_id, removed.request_id);
                 pr_err!("voidport: requests {earlier} and {request_id} both lack a caller\n");
@@ -1829,15 +1448,11 @@ impl Connection {
         }
     }
 
-    /// Ends this connection over a protocol fault a caller found while
-    /// interpreting its own reply.
     pub(crate) fn poison(&self, fault: FramingError) {
         self.bury(Death::Protocol(Fault::Framing(fault)));
     }
 }
 
-/// `InPlace` has the device put the pieces in the pages of the read, with room
-/// for `room` bytes of them, and `placed` counts the bytes that arrived.
 enum Arrival {
     Inline,
     InPlace { room: usize, placed: usize },
@@ -1852,10 +1467,6 @@ impl Arrival {
     }
 }
 
-/// Reads the rest of a reply whose header is read into its landing, from
-/// `source`: the message into its buffer, then its pieces, if any, where the
-/// request set them to go, or, for the data pieces of a read, where they
-/// arrived as `arrival` sets.
 fn fill(
     source: &impl Source,
     header: &[u8; FRAME_HEADER_LEN],
@@ -1899,17 +1510,12 @@ fn fill(
     Ok(())
 }
 
-/// Whether a piece of a read reply may go on past the range of the read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PastRange {
     Refused,
-    /// The rest of the reply waits on the connection once the range is full.
     Waits,
 }
 
-/// Reads the pieces of the reply to a read into `range` until the closing
-/// piece, which it returns, or with [`PastRange::Waits`] until the range is
-/// full. `rest` is what is left of the piece read last, which is read first.
 fn fill_range(
     source: &impl Source,
     range: &mut ReadRange,
@@ -1933,12 +1539,10 @@ fn fill_range(
             continue;
         }
         if range.remaining() == 0 {
-            // Only a piece that may go on past the range is longer than it.
             return Ok(None);
         }
         let step = u32::try_from(range.remaining()).map_or(*rest, |left| left.min(*rest));
         *rest -= step;
-        // A length word follows the last byte of every piece.
         let behind = Behind::LengthWord.after_part(*rest as usize);
         range
             .receive(source, step as usize, behind)
@@ -1946,10 +1550,6 @@ fn fill_range(
     }
 }
 
-/// Reads the pieces of a streamed reply from `source` into `pieces`, up to and
-/// including its closing piece. Each length is checked against the room left
-/// before a byte of the piece is read, so nothing is copied past the
-/// destination.
 fn stream_pieces(
     source: &impl Source,
     kind: PieceKind,
@@ -1964,7 +1564,6 @@ fn stream_pieces(
         };
         let framing = |fault| Death::Protocol(Fault::Framing(fault));
         match (&mut *pieces, kind, &mut *arrival) {
-            // The pieces of a read that arrive inline are read by `fill_range`.
             (Pieces::Read(range), PieceKind::Data, Arrival::InPlace { room, placed }) => {
                 let left = range.remaining().min((*room - *placed) as u64);
                 piece::check(len, left).map_err(framing)?;
@@ -1978,7 +1577,6 @@ fn stream_pieces(
                 source
                     .receive_exact_before(&mut buffer[*have..end], Behind::LengthWord)
                     .map_err(Death::Transport)?;
-                // One piece is exactly one entry.
                 piece::entry::<DirEntryHeader>(&buffer[*have..end], LIMITS.name_max)
                     .map_err(framing)?;
                 *have = end;

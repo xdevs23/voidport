@@ -61,8 +61,6 @@ pub const NAME_REMOVED_LONGEST: usize =
     FrameWriter::notification_len::<NameRemoved>(LIMITS.name_max as usize);
 
 impl ShareChange<'_> {
-    /// # Errors
-    /// Returns [`FramingError`] if the frame does not fit or exceeds limits.
     pub fn encode(&self, into: &mut [u8]) -> Result<usize, FramingError> {
         match *self {
             Self::Removed(path) => encode_payload(
@@ -92,8 +90,6 @@ impl ShareChange<'_> {
     }
 }
 
-/// # Errors
-/// Returns [`FramingError`] if the path exceeds wire limits or `into` is too small.
 pub fn encode_entry(
     path: &str,
     entry: &ShareEntry,
@@ -114,8 +110,6 @@ pub fn encode_entry(
     Ok(len)
 }
 
-/// # Errors
-/// Returns [`FramingError`] if the name exceeds protocol limits or `into` is too small.
 pub fn name_removed_frame(
     parent: u64,
     name: &[u8],
@@ -131,8 +125,6 @@ pub fn name_removed_frame(
     )
 }
 
-/// # Errors
-/// Returns [`FramingError`] if encoding fails.
 pub fn recall_frame(notice: &RecallNotice) -> Result<FixedFrame, FramingError> {
     let (node_id, recall) = (U64::new(notice.node_id), U64::new(notice.recall));
     match notice.covers {
@@ -150,16 +142,12 @@ pub fn recall_frame(notice: &RecallNotice) -> Result<FixedFrame, FramingError> {
     }
 }
 
-/// # Errors
-/// Returns [`FramingError`] if encoding fails.
 pub fn ended_frame(reason: u32) -> Result<FixedFrame, FramingError> {
     FixedFrame::notification(&ShareEnded {
         reason: U32::new(reason),
     })
 }
 
-/// # Errors
-/// Returns [`FramingError`] if encoding fails.
 pub fn namespace_removed_frame() -> Result<FixedFrame, FramingError> {
     ended_frame(SHARE_END_NAMESPACE_REMOVED)
 }

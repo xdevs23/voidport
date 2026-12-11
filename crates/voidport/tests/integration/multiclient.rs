@@ -1,5 +1,3 @@
-//! Runs as root, which is what a guest's `root` is in this model.
-
 use voidport_test_client as support;
 
 use std::fs::{self, File};
@@ -13,8 +11,6 @@ use support::{Fixture, errno, splice};
 use crate::direct_io::direct_io;
 use crate::page_cache::{Mapper, PAGE, require_leases};
 
-/// Fixed, so the host file can be cut back into records with no framing: a
-/// chunk that is not one of the records anybody wrote is a torn write.
 const RECORD: usize = 64;
 
 const RECORDS: usize = 300;
@@ -28,17 +24,12 @@ fn record(client: u8, index: usize) -> Vec<u8> {
     bytes
 }
 
-/// `create` decides which server operation opens the handle: a plain `open`, or
-/// the `create` that opens and creates in one round trip. Both have to carry
-/// the append flag to the host, on separate code paths.
 fn append_records(path: &Path, client: u8, start: &Barrier, create: bool) {
     let mut file = fs::OpenOptions::new()
         .append(true)
         .create(create)
         .open(path)
         .expect("appendable");
-    // Both clients hold their handle before either writes, so the whole run is
-    // contended.
     let _leader = start.wait();
     for index in 0..RECORDS {
         file.write_all(&record(client, index)).expect("writable");
@@ -56,12 +47,6 @@ fn records_of(contents: &[u8]) -> Vec<&[u8]> {
     contents.chunks(RECORD).collect()
 }
 
-/// The guest kernel picks the offset of every append from its cached size, and
-/// with two mounts that size is stale by construction. If the server honoured
-/// that offset, records would overwrite each other. The handle is opened
-/// `O_APPEND` on the host, so the host kernel puts every write at the true end
-/// of the file. The check is made against the host file, because the question
-/// is what was stored.
 #[test]
 fn two_mounts_appending_to_one_file_lose_nothing_and_tear_nothing() {
     support::preflight();
@@ -102,8 +87,6 @@ fn two_mounts_appending_to_one_file_lose_nothing_and_tear_nothing() {
         "the stored records are not exactly the records written"
     );
 
-    // The host places appends under the inode lock, so one appender's writes
-    // cannot be reordered among themselves.
     for client in *b"ab" {
         let mine: Vec<&[u8]> = records_of(&stored)
             .into_iter()
@@ -126,8 +109,6 @@ fn two_mounts_appending_to_one_file_lose_nothing_and_tear_nothing() {
     );
 }
 
-/// `open` and `create` are two operations on the wire and two host opens in the
-/// server, and only `open` is exercised above.
 #[test]
 fn an_appending_create_appends_at_the_host_too() {
     support::preflight();
@@ -222,10 +203,6 @@ fn a_plain_handle_writes_exactly_where_it_is_directed() {
     assert_eq!(stored, b"*1AB456789\0\0\0\0\0Z", "an offset write moved");
 }
 
-/// Linux departs from POSIX here: `pwrite(2)` on an `O_APPEND` descriptor
-/// ignores the offset and appends. The host kernel executes the write on a
-/// descriptor with the flag, so the mount and a plain local file are held to
-/// the same observation.
 #[test]
 fn a_positional_write_on_an_appending_handle_appends_as_it_does_locally() {
     support::preflight();
@@ -445,16 +422,10 @@ fn an_unlink_from_one_mount_leaves_the_other_mounts_open_handle_working() {
     );
     let gone = fs::metadata(holder.path("doomed")).expect_err("fresh lookup after unlink");
     assert_eq!(errno(&gone), rustix::io::Errno::NOENT.raw_os_error());
-    // Closing the last handle frees the inode, as it does locally.
     drop(open);
     assert!(!fixture.host("tree/doomed").exists());
 }
 
-/// The first mount opens the file for writing and gets the write lease, which
-/// the open of the second mount recalls, so the first mount reads only once it
-/// gains the lease again. Every description of one mount on the server blocks
-/// the lease the reads of the other mount need, and both keep the file open
-/// throughout, as two `git` processes do with `packed-refs`.
 #[test]
 fn two_mounts_holding_one_file_open_both_read_it_through_their_page_cache() {
     support::preflight();

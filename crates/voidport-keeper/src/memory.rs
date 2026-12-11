@@ -8,9 +8,6 @@ use vm_memory::GuestMemoryMmap;
 use voidport_vhost::memory::{self, MemoryChange, RegionTable, Translations};
 use voidport_vhost::window_files::WindowFiles;
 
-/// The guest memory QEMU gave. Only the regions it maps are held and handed
-/// on to voidportd: a region left unmapped is one voidportd would leave
-/// unmapped as well.
 #[derive(Default)]
 pub(crate) struct Memory {
     held: Vec<HeldRegion>,
@@ -18,16 +15,12 @@ pub(crate) struct Memory {
     table: RegionTable,
 }
 
-/// A mapped region of the guest memory, with the file it is mapped from, kept
-/// to hand the region on to voidportd.
 pub(crate) struct HeldRegion {
     region: VhostUserMemoryRegion,
     file: File,
 }
 
 impl HeldRegion {
-    /// The region as it is handed on, with the descriptor of its file, which
-    /// stays open while the region is held.
     pub(crate) fn info(&self) -> VhostUserMemoryRegionInfo {
         VhostUserMemoryRegionInfo {
             guest_phys_addr: self.region.guest_phys_addr,
@@ -81,9 +74,6 @@ impl Memory {
         })
     }
 
-    /// Adds `region`, mapped from `file`, and returns it as it is handed on,
-    /// or nothing for a region left unmapped, such as one of a file of
-    /// `windows`.
     pub(crate) fn add(
         &mut self,
         region: &VhostUserMemoryRegion,
@@ -104,9 +94,6 @@ impl Memory {
         }
     }
 
-    /// Removes the region at the guest address and of the size of `region`,
-    /// and returns it, to be handed on before it is dropped, or nothing for a
-    /// region left unmapped.
     pub(crate) fn remove(
         &mut self,
         region: &VhostUserMemoryRegion,
@@ -175,7 +162,6 @@ mod tests {
         VhostUserMemoryRegion::new(guest, PAGE, frontend, 0)
     }
 
-    /// The guest address and size of each region handed on.
     fn handed(memory: &Memory) -> Vec<(u64, u64)> {
         memory
             .regions()

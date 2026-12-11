@@ -1,11 +1,3 @@
-//! Memory given back outside this process wakes a parked request through
-//! [`PressuredMemory::host_wide`]. Other memory freed outside does not wake a
-//! parked request. That request waits until [`Memory::wake`] is called.
-//!
-//! The crate maps the pages of its two arenas itself, Arena 1 for bytes that
-//! can be read again ([`Discardable`]) and Arena 2 for bytes a client sent
-//! ([`Attempt::drained`]), which is what its unsafe code is for.
-
 mod arena;
 mod cgroup;
 mod fallible_box;
@@ -48,14 +40,9 @@ impl fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// The error of an attempt that can fail for another cause than a refusal.
 pub trait Failure {
-    /// Every cause but a refusal.
     type Cause;
 
-    /// # Errors
-    ///
-    /// [`Refused`] when the failure is a refusal.
     fn cause(self) -> Result<Self::Cause, Refused>;
 }
 
@@ -67,15 +54,9 @@ impl Failure for Refused {
     }
 }
 
-/// Room is memory a collection has reserved for elements it does not contain
-/// yet: its capacity beyond its length, which a push or an insert fills without
-/// allocating.
 pub trait Room {
     fn spare(&self) -> usize;
 
-    /// # Errors
-    ///
-    /// [`Refused`] when the collection cannot grow.
     fn try_grow(&mut self, additional: usize) -> Result<(), Refused>;
 }
 
@@ -119,32 +100,21 @@ impl<T: Eq + Hash, S: BuildHasher> Room for HashSet<T, S> {
     }
 }
 
-/// Every allocation of an attempt goes to the allocator of the process, which
-/// may refuse the allocation. Only [`Memory::obtain`], [`Memory::optional`]
-/// and [`Memory::spare_without_pressure`] make an attempt. The first two raise
-/// the pressure signal on each refusal, and
-/// [`Memory::spare_without_pressure`] does not.
 #[derive(Debug)]
 pub struct Attempt<'a> {
     memory: &'a Arc<Memory>,
 }
 
 impl Attempt<'_> {
-    /// The memory the allocations of this attempt are made through.
     #[must_use]
     pub fn memory(&self) -> &Arc<Memory> {
         self.memory
     }
 
-    /// # Errors
-    ///
-    /// [`Refused`] when the host fails to allocate the memory, or `len` and
-    /// the room for the alignment pass the address space.
     pub fn buffer(&self, len: usize, alignment: usize) -> Result<Buffer, Refused> {
         let alignment = alignment.max(1);
         let total = len.checked_add(alignment - 1).ok_or(Refused)?;
         let mut bytes = vec_with_room::<u8>(total)?;
-        // Within the reservation just made, so this cannot allocate again.
         bytes.resize(total, 0);
         let start = bytes.as_ptr() as usize;
         let offset = start.next_multiple_of(alignment) - start;
@@ -156,12 +126,6 @@ impl Attempt<'_> {
         })
     }
 
-    /// An empty vector with room for `len` elements.
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] when the host fails to allocate the room, or its bytes
-    /// pass the address space.
     pub fn reserved<T>(&self, len: usize) -> Result<Reserved<T>, Refused> {
         Ok(Reserved {
             vec: vec_with_room(len)?,
@@ -169,12 +133,6 @@ impl Attempt<'_> {
         })
     }
 
-    /// `parts` one after the other, in one allocation.
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] when the host fails to allocate the memory, or the parts
-    /// together pass the address space.
     pub fn concatenated(&self, parts: &[&[u8]]) -> Result<Buffer, Refused> {
         let len = parts
             .iter()
@@ -182,7 +140,6 @@ impl Attempt<'_> {
             .ok_or(Refused)?;
         let mut bytes = vec_with_room::<u8>(len)?;
         for part in parts {
-            // Within the reservation just made, so this cannot allocate again.
             bytes.extend_from_slice(part);
         }
         Ok(Buffer {
@@ -196,19 +153,10 @@ impl Attempt<'_> {
         })
     }
 
-    /// # Errors
-    ///
-    /// [`Refused`] when the host fails to allocate the memory.
     pub fn copied(&self, bytes: &[u8]) -> Result<Buffer, Refused> {
         self.concatenated(&[bytes])
     }
 
-    /// The host is asked only when `room` has fewer than `additional` spare.
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] when the host fails to allocate the growth, or its bytes
-    /// pass the address space.
     pub fn reserve<R: Room>(&self, room: &mut R, additional: usize) -> Result<(), Refused> {
         if room.spare() >= additional {
             return Ok(());
@@ -217,7 +165,6 @@ impl Attempt<'_> {
     }
 }
 
-/// An empty vector with room for `len` elements.
 fn vec_with_room<T>(len: usize) -> Result<Vec<T>, Refused> {
     let mut vec = Vec::new();
     vec.try_reserve_exact(len).map_err(|_| Refused)?;
@@ -267,11 +214,6 @@ impl Memory {
         self.obtain(|attempt| attempt.concatenated(parts)).await
     }
 
-    /// `len` bytes that start with `prefix`.
-    ///
-    /// # Panics
-    ///
-    /// When `prefix` is longer than `len`.
     pub async fn buffer_from(
         self: &Arc<Self>,
         prefix: &[u8],
@@ -283,8 +225,6 @@ impl Memory {
         buffer
     }
 
-    /// `attempt` is called again on every wake, so a refused attempt must hold
-    /// no lock while the call is parked.
     pub async fn obtain<T>(
         self: &Arc<Self>,
         attempt: impl FnMut(&Attempt<'_>) -> Result<T, Refused>,
@@ -293,18 +233,11 @@ impl Memory {
         obtained.unwrap_or_else(|never| match never {})
     }
 
-    /// [`Self::obtain`] for an attempt that can also fail for another cause,
-    /// which ends the call.
-    ///
-    /// # Errors
-    ///
-    /// The cause of the first failure that is not a refusal.
     pub async fn try_obtain<T, F: Failure>(
         self: &Arc<Self>,
         mut attempt: impl FnMut(&Attempt<'_>) -> Result<T, F>,
     ) -> Result<T, F::Cause> {
         let host = Attempt { memory: self };
-        // `Err` is a refusal, after which the call tries again.
         let mut ended = || match attempt(&host) {
             Ok(obtained) => Ok(Ok(obtained)),
             Err(failure) => failure.cause().map(Err),
@@ -315,8 +248,6 @@ impl Memory {
         let _parked = Parked::new(&self.parked);
         self.press();
         loop {
-            // Registered before the retry: a wake raised between a refusal
-            // and the wait below is kept by this future and ends the wait.
             let released = self.released.notified();
             if let Ok(ended) = ended() {
                 return ended;
@@ -325,8 +256,6 @@ impl Memory {
         }
     }
 
-    /// [`Self::obtain`] for a thread that no runtime drives: a refusal parks
-    /// the calling thread, and only that one.
     pub fn obtain_blocking<T>(
         self: &Arc<Self>,
         attempt: impl FnMut(&Attempt<'_>) -> Result<T, Refused>,
@@ -338,8 +267,6 @@ impl Memory {
             if let Poll::Ready(obtained) = obtaining.as_mut().poll(&mut context) {
                 return obtained;
             }
-            // A wake before this park makes it return at once, and a spurious
-            // return polls again.
             thread::park();
         }
     }
@@ -349,9 +276,6 @@ impl Memory {
         self.optional(|attempt| attempt.buffer(len, alignment))
     }
 
-    /// [`Self::spare`] for work that also runs without the buffer. A refusal
-    /// does not raise the pressure signal, so it neither starts a reclaim nor
-    /// closes Arena 2.
     #[must_use]
     pub fn spare_without_pressure(
         self: &Arc<Self>,
@@ -370,24 +294,17 @@ impl Memory {
             .ok()
     }
 
-    /// Only while an allocation is parked. A parked allocation is counted
-    /// before it tries again, so a release that counts none came before that
-    /// try, which then finds the memory.
     pub fn wake(&self) {
         if self.parked() > 0 {
             self.released.notify_waiters();
         }
     }
 
-    /// Closes Arena 2 while bytes of it drain, and unmaps the mappings the
-    /// arenas keep, before the listeners of [`Self::pressure`] hear of it.
     pub fn press(&self) {
         self.arena.press();
         self.pressed.notify_waiters();
     }
 
-    /// Completes at the first [`Self::press`] after this call, also when that
-    /// comes before the first poll.
     pub fn pressure(&self) -> impl Future<Output = ()> + '_ {
         self.pressed.notified()
     }
@@ -421,8 +338,6 @@ impl Drop for Parked<'_> {
     }
 }
 
-/// Wakes the parked allocations of its memory when dropped. Declared last in
-/// its owner, so it drops after the memory of the owner is freed.
 struct Release(Arc<Memory>);
 
 impl Drop for Release {
@@ -435,13 +350,9 @@ pub struct Buffer {
     storage: Storage,
     offset: usize,
     len: usize,
-    /// `None` in a buffer made from the empty reservation, which holds no
-    /// memory.
     release: Option<Release>,
 }
 
-/// Where the bytes of a buffer are: on the heap of the process, starting at
-/// a multiple of `alignment`, or in a mapping of an arena.
 enum Storage {
     Heap { bytes: Vec<u8>, alignment: usize },
     Mapped(Lent),
@@ -452,10 +363,6 @@ impl Buffer {
         self.len = self.len.min(len);
     }
 
-    /// Gives the room past the length back to the host, which wakes the
-    /// allocations parked on the memory. The bytes may move, and start at a
-    /// multiple of the alignment asked for still. A buffer in a mapping of an
-    /// arena keeps its room, which goes back to the arena with the buffer.
     pub fn shrink_to_fit(&mut self) {
         let Storage::Heap { bytes, alignment } = &mut self.storage else {
             return;
@@ -470,7 +377,6 @@ impl Buffer {
         let start = bytes.as_ptr() as usize;
         let offset = start.next_multiple_of(*alignment) - start;
         if offset != self.offset {
-            // Within the room just kept, which has the slack for any start.
             bytes.resize(self.len + slack, 0);
             bytes.copy_within(self.offset..self.offset + self.len, offset);
             self.offset = offset;
@@ -480,8 +386,6 @@ impl Buffer {
         }
     }
 
-    /// The bytes of the host the buffer holds: its length, and the room past
-    /// it.
     #[must_use]
     pub fn held(&self) -> usize {
         match &self.storage {
@@ -522,7 +426,6 @@ impl DerefMut for Buffer {
 
 pub struct Reserved<T> {
     vec: Vec<T>,
-    /// `None` in the empty reservation, which holds no memory.
     _release: Option<Release>,
 }
 
@@ -536,11 +439,6 @@ impl<T> Default for Reserved<T> {
 }
 
 impl<T> Reserved<T> {
-    /// Pushes `value` into the room reserved, without growing it.
-    ///
-    /// # Errors
-    ///
-    /// `value` when the room is full.
     pub fn push_within(&mut self, value: T) -> Result<(), T> {
         if self.vec.len() == self.vec.capacity() {
             return Err(value);
@@ -550,8 +448,6 @@ impl<T> Reserved<T> {
     }
 }
 
-/// The bytes of the reservation, as long as its vector and without its spare
-/// room; the memory stays counted until the buffer drops.
 impl From<Reserved<u8>> for Buffer {
     fn from(reserved: Reserved<u8>) -> Self {
         let Reserved {
@@ -607,7 +503,6 @@ mod tests {
         Allocations::bytes(len).expect("a length within the address space")
     }
 
-    /// Refuses every buffer of `len` bytes on the thread of the test.
     fn refusing_buffers_of(len: usize) -> Refusal {
         let refusal = ALLOC.refusal();
         refusal.refuse(&[bytes(len)]);
@@ -736,8 +631,6 @@ mod tests {
         });
     }
 
-    /// The asker releases a held buffer right after its refused retry, before
-    /// its wait.
     #[test]
     fn a_release_between_a_refused_retry_and_the_wait_serves_the_asker() {
         alone_on_a_runtime(async || {

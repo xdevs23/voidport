@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! The state of a stream is locked after the state of the connection.
-
 use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 
@@ -12,16 +10,11 @@ use super::{
 use crate::task::FatalSignalsOnly;
 use crate::wire::{drain_pieces, read_piece, Piece, Source};
 
-/// The rest of a reply on its connection. Dropped, it ends the stream: the
-/// thread of the connection cancels the request, reads the reply to its
-/// closing piece and drops it.
 pub(crate) struct AheadStream {
     handoff: Arc<StreamHandoff>,
 }
 
 pub(crate) enum Taken {
-    /// The range is full. The stream goes on, unless the pool reclaimed its
-    /// connection, which ends it.
     Full {
         range: ReadRange,
         stream: Option<AheadStream>,
@@ -30,50 +23,33 @@ pub(crate) enum Taken {
         range: ReadRange,
         end: End,
     },
-    /// The pool reclaimed the connection of the stream before the read, so
-    /// the range is left to a read request of its own.
     Reclaimed(ReadRange),
-    /// A signal came before the thread of the connection started to fill the
-    /// range, and the stream is as it was.
     Withdrawn(AheadStream),
-    /// A signal came while the thread of the connection filled the range,
-    /// which ends the stream. The thread ends the read of the folio of the
-    /// range, and the read returns the error.
     Left(Error),
 }
 
-/// Where a read lends its range to the thread of the connection of its
-/// stream, and gets it back filled.
 #[pin_data]
 pub(crate) struct StreamHandoff {
     #[pin]
     state: Mutex<HandoffState>,
-    /// Raised when a range is lent or given back, when the stream ends or
-    /// ends to be, and when the connection ends.
     #[pin]
     changed: CondVar,
 }
 
 struct HandoffState {
     phase: Phase,
-    /// The death of the connection.
     buried: Option<Death>,
-    /// Whether the pool reclaimed the connection of the stream for a request
-    /// that waits for one: the stream ends once no read takes from it.
     reclaimed: bool,
 }
 
 enum Phase {
     Live(Lent),
-    /// The stream was dropped, and the thread of the connection ends it.
     Ending,
     Ended(End),
 }
 
 enum Lent {
     Nothing,
-    /// A read lent its range, which the thread of the connection has not
-    /// started to fill yet.
     Waiting(ReadRange),
     Filling,
     Back(ReadRange, Filled),
@@ -86,8 +62,6 @@ enum Next {
 }
 
 impl StreamHandoff {
-    /// Allocated before the read that may start a stream is sent, so that a
-    /// failed allocation leaves that read plain.
     pub(crate) fn new() -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
@@ -102,7 +76,6 @@ impl StreamHandoff {
         )
     }
 
-    /// Ends the waits of the thread of the connection, which `death` ended.
     pub(super) fn bury(&self, death: Death) {
         self.state.lock().buried = Some(death);
         self.changed.notify_all();
@@ -112,9 +85,6 @@ impl StreamHandoff {
         matches!(self.state.lock().phase, Phase::Ending)
     }
 
-    /// Ends the stream for the pool, which takes its connection back: at
-    /// once while no read takes from it, and once the read that takes from
-    /// it is done otherwise. A stream that ends already is left as it is.
     fn reclaim(&self) {
         let mut state = self.state.lock();
         let Phase::Live(lent) = &state.phase else {
@@ -130,7 +100,6 @@ impl StreamHandoff {
         self.changed.notify_all();
     }
 
-    /// Waits for a range, the end of the stream or the end of the connection.
     fn next(&self) -> Next {
         let mut state = self.state.lock();
         loop {
@@ -144,13 +113,10 @@ impl StreamHandoff {
             if let Phase::Ending = state.phase {
                 return Next::End;
             }
-            // A thread of the session does not receive signals.
             let _signalled = self.changed.wait_interruptible(&mut state);
         }
     }
 
-    /// Gives `range` back to its read. The read of a folio whose read left
-    /// is ended here.
     fn give_back(&self, range: ReadRange, filled: Filled) {
         let mut state = self.state.lock();
         if let Phase::Live(lent @ Lent::Filling) = &mut state.phase {
@@ -163,8 +129,6 @@ impl StreamHandoff {
         range.end_folio_read(filled);
     }
 
-    /// A range that a read lent, or that waits to be collected, goes back to
-    /// the read with the end.
     fn end(&self, end: End) {
         let mut state = self.state.lock();
         state.phase = match core::mem::replace(&mut state.phase, Phase::Ended(end)) {
@@ -183,8 +147,6 @@ impl AheadStream {
         &self.handoff
     }
 
-    /// Fills `range` from the stream. A signal ends the wait as
-    /// [`super::ReadPages::interrupt`] sets.
     pub(crate) fn take(self, range: ReadRange) -> Taken {
         let left = range.pages().left();
         let _signals =
@@ -221,7 +183,6 @@ impl AheadStream {
                 continue;
             }
             match core::mem::replace(&mut state.phase, Phase::Live(Lent::Nothing)) {
-                // The caller of the read still owns the folio of the range.
                 Phase::Live(Lent::Waiting(_)) => {
                     if state.reclaimed {
                         state.phase = Phase::Ending;
@@ -254,9 +215,6 @@ impl Drop for AheadStream {
 }
 
 impl Connection {
-    /// Leaves the connection to the stream of `handoff`. A connection that
-    /// ended already is cut, so that its drain does not read the rest of the
-    /// file.
     pub(super) fn park(&self, handoff: &Arc<StreamHandoff>) {
         let mut state = self.state.lock();
         state.stream = Some(handoff.clone());
@@ -272,16 +230,10 @@ impl Connection {
         self.state.lock().stream = None;
     }
 
-    /// Whether the thread of the connection was feeding a stream when the
-    /// connection was lost, which leaves the thread to give the connection
-    /// back.
     pub(crate) fn take_stream(&self) -> bool {
         self.state.lock().stream.take().is_some()
     }
 
-    /// Ends the stream that the thread of the connection feeds, as
-    /// [`StreamHandoff::reclaim`] does, so that the thread gives the
-    /// connection back to the pool.
     pub(crate) fn reclaim_stream(&self) {
         if let Some(handoff) = &self.state.lock().stream {
             handoff.reclaim();
@@ -289,10 +241,6 @@ impl Connection {
     }
 }
 
-/// Reads the reply to a read that asked for read-ahead into the range of the
-/// read, until the range is full or the reply closes. A read whose caller
-/// left before the reply arrived reads none of it, and the stream of the
-/// reply ends.
 pub(super) fn read_up_to_stream(
     source: &impl Source,
     pieces: &mut Pieces,
@@ -310,8 +258,6 @@ pub(super) fn read_up_to_stream(
     })
 }
 
-/// Ends the stream with what the thread recorded last, on every way out of
-/// [`feed`].
 struct Feeding<'a> {
     handoff: &'a StreamHandoff,
     end: End,
@@ -323,11 +269,6 @@ impl Drop for Feeding<'_> {
     }
 }
 
-/// Feeds each read that lends its range to the stream from `source`, in turn,
-/// until the reply closes or the stream ends, which `cancel` asks the server
-/// to do. `rest` is what is left of the piece read last. Between two ranges
-/// the length of the next piece is read, so a reply that closes there ends
-/// without a read.
 pub(super) fn feed(
     source: &impl Source,
     cancel: impl FnOnce() -> core::result::Result<(), Death>,

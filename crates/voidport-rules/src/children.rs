@@ -1,20 +1,8 @@
-//! The names the rules give a directory, each with the id a listing resumes
-//! after. A table numbered after the table it replaces
-//! ([`RuleTable::number_children_after`](crate::RuleTable::number_children_after))
-//! keeps the id of every child the two have in common, and gives a child new
-//! to a directory an id no child had before. A listing that resumes after an
-//! id therefore lists each child it has not listed yet once, however many
-//! rules were added or removed meanwhile, which resuming after a count of
-//! children could not: a child added or removed before that count moves every
-//! child after it.
-
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::name::Name;
 
-/// The position of a rule child among the children of its directory, which a
-/// listing orders them by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RuleChildId(u64);
 
@@ -30,9 +18,6 @@ impl RuleChildId {
     }
 }
 
-/// The ids not handed out yet: each table numbered from it takes its new ids
-/// here, so an id never names two children, also across tables that replace
-/// each other.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleChildIds {
     next: u64,
@@ -46,7 +31,6 @@ impl RuleChildIds {
     }
 }
 
-/// A child the rules give a directory, as a listing lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleChild {
     id: RuleChildId,
@@ -65,24 +49,14 @@ impl RuleChild {
     }
 }
 
-/// The children of one directory, each list in the order of its ids, so a
-/// listing resumes after any id with a binary search.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RuleChildren {
-    /// The id of every child.
     ids: BTreeMap<Name, RuleChildId>,
-    /// Every literal, intermediate and allowlisted child: what a synthesized
-    /// directory lists.
     structural: Vec<RuleChild>,
-    /// The literal children and the allowlisted names no literal rule claims:
-    /// what a host-backed directory lists after its host entries.
     after_host_entries: Vec<RuleChild>,
 }
 
 impl RuleChildren {
-    /// `structural` names every child, and `lists_after_host_entries` picks
-    /// the ones a host-backed directory lists after its host entries. Each
-    /// child takes the next id of `ids`, in name order.
     pub(crate) fn new<'a>(
         structural: impl IntoIterator<Item = &'a Name>,
         lists_after_host_entries: impl Fn(&Name) -> bool,
@@ -91,9 +65,6 @@ impl RuleChildren {
         Self::numbered(structural, lists_after_host_entries, |_| ids.take())
     }
 
-    /// These children, with the ids `previous`, the children of the same
-    /// directory in the table this one replaces, gave them. A child
-    /// `previous` does not have takes the next id of `ids`.
     pub(crate) fn number_after(&mut self, previous: Option<&Self>, ids: &mut RuleChildIds) {
         let numbered = Self::numbered(
             self.ids.keys(),
@@ -143,8 +114,6 @@ impl RuleChildren {
         &self.after_host_entries
     }
 
-    /// Whether a host-backed directory lists `name` after its host entries,
-    /// from the rules.
     pub(crate) fn lists_after_host_entries(&self, name: &Name) -> bool {
         self.ids.get(name).is_some_and(|id| {
             self.after_host_entries
@@ -154,8 +123,6 @@ impl RuleChildren {
     }
 }
 
-/// The children of `children` after the one with the id `after`, all of
-/// them where `after` is `None`. `children` is in the order of its ids.
 pub(crate) fn resumed_after(children: &[RuleChild], after: Option<RuleChildId>) -> &[RuleChild] {
     let listed = after.map_or(0, |after| {
         children.partition_point(|child| child.id() <= after)
@@ -174,7 +141,6 @@ mod tests {
     use crate::table::{RuleSpec, RuleTable};
     use crate::test_support::{name, path, table};
 
-    /// A namespace whose root has a literal child under each of `names`.
     fn literals(names: &[&str]) -> RuleTable {
         table(
             names
@@ -183,8 +149,6 @@ mod tests {
         )
     }
 
-    /// The table of `names`, numbered after `previous` as the namespace it
-    /// replaces.
     fn rebuilt(names: &[&str], previous: &RuleTable, ids: &mut RuleChildIds) -> RuleTable {
         let mut rebuilt = literals(names);
         rebuilt.number_children_after(Some(previous), ids);
@@ -215,8 +179,6 @@ mod tests {
             .map(RuleChild::id)
     }
 
-    /// What a listing of `after` lists once it resumes after `listed`, the
-    /// last child it took from `before`.
     fn rest(before: &RuleTable, listed: &str, after: &RuleTable) -> Vec<String> {
         names(resumed_after(root(after), id_of(before, listed)))
     }

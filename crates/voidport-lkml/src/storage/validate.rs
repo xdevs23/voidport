@@ -27,8 +27,6 @@ impl CorpusState {
         let mut previous_id = 0;
         let mut delivered = BTreeSet::new();
         for attempt in &records.attempts {
-            // Attempts ascend by ID, which is how a later record of an
-            // attempt finds the earlier one.
             if attempt.id <= previous_id
                 || attempt.unit.source >= configuration.sources.len()
                 || attempt.unit.query >= configuration.queries.len()
@@ -42,9 +40,6 @@ impl CorpusState {
             if attempt.timeout_seconds == 0 || attempt.delay_seconds == 0 {
                 return Err(ValidationError::AttemptDurations);
             }
-            // Arguments record the execution as it ran, so the option spelling
-            // and ordering are not checked. The command and final opaque query
-            // remain structural.
             let receipt = attempt.arguments.len() >= 3
                 && attempt.arguments.first().map(String::as_str) == Some("q")
                 && attempt.arguments[attempt.arguments.len() - 2] == "--"

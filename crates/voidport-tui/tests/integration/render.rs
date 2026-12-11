@@ -400,8 +400,6 @@ fn a_filter_is_shown_while_it_is_in_force() {
 fn the_help_overlay_lists_every_binding() {
     let mut model = model();
     model.help = true;
-    // Tall enough for the whole table, derived from the table. The overlay takes
-    // 90% of the frame less its borders.
     let height =
         u16::try_from(voidport_tui::keys::help_rows() * 2 + 10).expect("a drawable height");
     let rendered = frame(&model, 110, height);
@@ -416,9 +414,6 @@ fn the_help_overlay_lists_every_binding() {
     assert!(rendered.contains("any character"), "{rendered}");
 }
 
-/// Drawn at 110x60 the overlay happens to fit, which proves nothing. At the
-/// minimum size it shows about a fifth of itself, so every row has to be
-/// reachable by scrolling.
 #[test]
 fn the_help_overlay_scrolls_so_every_binding_is_reachable_at_the_minimum_size() {
     let mut model = model();
@@ -540,7 +535,6 @@ fn a_terminal_below_the_minimum_gets_the_placeholder_and_nothing_else() {
         "a degraded layout was drawn:\n{rendered}"
     );
 
-    // One row taller and one column wider is enough for the real interface.
     model.size = (MIN_WIDTH, MIN_HEIGHT);
     let rendered = frame(&model, MIN_WIDTH, MIN_HEIGHT);
     assert!(rendered.contains("Overview"), "{rendered}");

@@ -1,8 +1,3 @@
-//! Rename semantics are the policy of the host filesystem. Each case renames
-//! once directly in a directory of an ext4 or btrfs image and once through the
-//! mount in a sibling directory of the same image, so whatever the filesystem
-//! answers and leaves, the mount answers and leaves the same.
-
 use voidport_test_client as support;
 
 use std::collections::BTreeMap;
@@ -15,13 +10,10 @@ use rustix::io::Errno;
 use support::{Fixture, Guest};
 use voidport_test_support::{create_directory, for_each_filesystem};
 
-/// An entry a case makes before its rename, at a path inside the directory of
-/// the case. A file holds its own path, so its bytes tell where it came from.
 #[derive(Clone, Copy, Debug)]
 enum Arranged {
     File(&'static str),
     Directory(&'static str),
-    /// A second name of the file at `target`.
     HardLink {
         name: &'static str,
         target: &'static str,
@@ -142,8 +134,6 @@ const CASES: [RenameCase; 12] = [
     },
 ];
 
-/// An entry of the directory of a case after the rename, with every path its
-/// inode had before it.
 #[derive(Debug, PartialEq, Eq)]
 struct EntryState {
     path: String,
@@ -173,8 +163,6 @@ fn a_rename_through_the_mount_answers_and_leaves_what_ext4_and_btrfs_do() {
     });
 }
 
-/// The direct rename runs in `host`, the one through the mount in `through`,
-/// both inside `root`, which `guest` mounts.
 fn assert_a_rename_through_the_mount_matches_the_host(
     kind: &str,
     root: &Path,
@@ -237,7 +225,6 @@ fn rename_in(directory: &Path, case: &RenameCase) -> Result<(), Errno> {
     )
 }
 
-/// Every entry below `directory`, by its path inside it, sorted.
 fn entries(directory: &Path) -> Vec<(String, fs::Metadata)> {
     let mut found = Vec::new();
     let mut unlisted = vec![String::new()];

@@ -1,19 +1,9 @@
-//! The host kernel delays a writer for the holder of a lease only for the
-//! lease break time of the system, so the pages that a guest caches are valid
-//! only within a window that it renews. The window and one renewal period
-//! after it must fit into the break time. Half the break time for the window
-//! and a quarter for the period leave a quarter between the server letting the
-//! writer go and the kernel doing so.
-
 use core::ops::Add;
 use core::time::Duration;
 
 use crate::pool::Renewal;
 use crate::time::{DeadlineVerdict, Instant, deadline_verdict};
 
-/// A validity window, and how often it is renewed. The period is never zero
-/// and always shorter than the window, so a renewal is sent before the window
-/// it renews ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
     length: Duration,
@@ -26,9 +16,6 @@ impl Window {
         (!period.is_zero() && period < length).then_some(Self { length, period })
     }
 
-    /// The window for a host whose lease break time is `break_time`. `None`
-    /// when that leaves no window, as a break time of zero does, which the
-    /// kernel reads as delaying a writer for as long as the lease is held.
     #[must_use]
     pub fn of(break_time: Duration) -> Option<Self> {
         Self::new(break_time / 2, break_time / 4)
@@ -60,22 +47,17 @@ impl Window {
         self.length + self.period
     }
 
-    /// The instant by which this window has surely passed, for a server that
-    /// replied to the renewal that granted it at `replied`, on any clock.
     #[must_use]
     pub fn surely_passed_from<I: Add<Duration, Output = I>>(self, replied: I) -> I {
         replied + self.surely_passed()
     }
 
-    /// When to send the renewal after the one sent at `sent`.
     #[must_use]
     pub fn next_renewal(self, sent: Instant) -> Instant {
         sent.saturating_add(self.period)
     }
 }
 
-/// The reply to a renewal: the window it grants, `None` when the server does
-/// not grant one, and the generation of the session that sent the reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Granted {
     pub window: Option<Window>,
@@ -83,7 +65,6 @@ pub struct Granted {
 }
 
 impl Granted {
-    /// The renewal as the pool of the session counts it ([`Renewal`]).
     #[must_use]
     pub fn renewal(&self) -> Renewal {
         if self.window.is_some() {
@@ -94,61 +75,36 @@ impl Granted {
     }
 }
 
-/// Records the replies to the renewals of the window of a guest, and returns
-/// whether the guest may fill its page cache. Four events start a lapse:
-///
-/// * the window ends;
-/// * the session that granted the window ends, since its leases end with it;
-/// * a session other than the one before replies to a renewal;
-/// * the server does not grant a window.
-///
-/// During a lapse, a fill waits until every page cached before is dropped,
-/// and then until a session that has not ended grants a window that has not
-/// ended, or the server does not grant one. The generations of the sessions
-/// grow, so a session ends after every session before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Validity {
     state: State,
-    /// The session that replied to the last renewal.
     generation: Option<u64>,
-    /// The latest session known to have ended.
     ended: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum State {
-    /// No renewal has been replied to.
     #[default]
     Ungranted,
-    /// The window ends at this instant.
     Valid(Instant),
-    /// Every page cached before is to be dropped, and then `Next` applies.
     Due(Next),
-    /// Every page cached before is dropped, and `Next` applies once it holds.
     Dropped(Next),
-    /// The server does not grant a window, and every page cached before is
-    /// dropped.
     Withdrawn,
 }
 
-/// The last reply to a renewal during a lapse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Next {
     Until(Instant),
     Withdrawn,
-    /// The session that sent the last reply ended.
     Ended,
 }
 
 impl Validity {
-    /// Whether a fill waits at `now`.
     #[must_use]
     pub fn delays_fills(&self, now: Instant) -> bool {
         self.fills_until().is_some_and(|until| ended(until, now))
     }
 
-    /// The instant from which a fill waits, or `None` while fills do not wait
-    /// for a window. During a lapse it is [`Instant::ORIGIN`], which has passed.
     #[must_use]
     pub fn fills_until(&self) -> Option<Instant> {
         match self.state {
@@ -158,15 +114,12 @@ impl Validity {
         }
     }
 
-    /// Whether every cached page is to be dropped at `now`. A window that
-    /// ended by `now` starts the lapse here.
     #[must_use]
     pub fn drop_due(&mut self, now: Instant) -> bool {
         self.end_if_due(now);
         matches!(self.state, State::Due(_))
     }
 
-    /// When the window ends, while it is valid.
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {
         match self.state {
@@ -175,8 +128,6 @@ impl Validity {
         }
     }
 
-    /// Records `granted`, the reply to the renewal sent at `sent`, at `now`. A
-    /// window granted by a session that ended is not recorded.
     pub fn granted(&mut self, granted: Granted, sent: Instant, now: Instant) {
         if granted.window.is_some() && self.ended_by(granted.generation) {
             return;
@@ -198,8 +149,6 @@ impl Validity {
         self.resume(now);
     }
 
-    /// Records that the session of `generation` ended, which ends every grant
-    /// of that session and of the sessions before it.
     pub fn session_ended(&mut self, generation: u64) {
         self.ended = self.ended.max(Some(generation));
         if !self
@@ -215,16 +164,12 @@ impl Validity {
         };
     }
 
-    /// Records that the session of `serving` serves the guest now, or none
-    /// when it is `None`, so the session that replied to the last renewal
-    /// ended unless it is that one.
     pub fn serving(&mut self, serving: Option<u64>) {
         if let Some(granted_by) = self.generation.filter(|&last| serving != Some(last)) {
             self.session_ended(granted_by);
         }
     }
 
-    /// Records that every page cached before the lapse is dropped.
     pub fn dropped(&mut self, now: Instant) {
         if let State::Due(next) = self.state {
             self.state = State::Dropped(next);
@@ -287,11 +232,7 @@ mod tests {
         let replied = sent + Duration::from_millis(3);
 
         let passed = window.surely_passed_from(replied);
-        // The guest counts the window from the moment it sent the renewal, and
-        // drops every page within one period after it ends.
         assert!(passed >= sent + window.length() + window.period());
-        // A writer that breaks the lease after the reply waits in the host
-        // kernel for the break time.
         assert!(passed < replied + break_time);
     }
 

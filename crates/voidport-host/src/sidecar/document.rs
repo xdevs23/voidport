@@ -74,9 +74,6 @@ impl SidecarRow {
         }
     }
 
-    /// # Errors
-    /// Returns [`MetadataError::InvalidLocator`] if neither or both locator fields are populated,
-    /// hex decoding fails, or the decoded path is empty.
     pub fn decode_locator(&self) -> Result<HostLocator, MetadataError> {
         let path = match (&self.locator, &self.locator_hex) {
             (Some(utf8), None) => PathBuf::from(utf8),
@@ -112,8 +109,6 @@ pub struct SidecarDocument {
 }
 
 impl SidecarDocument {
-    /// # Errors
-    /// Returns [`MetadataError::Oom`] if allocating the row list fails.
     pub fn of(records: &BTreeMap<NodeIdentity, PrivilegedRecord>) -> Result<Self, MetadataError> {
         let count: usize = records.values().map(|record| record.locators.len()).sum();
         let mut rows = try_vec_with_capacity(count)?;
@@ -138,11 +133,6 @@ impl SidecarDocument {
         Ok(Self { records: rows })
     }
 
-    /// # Errors
-    /// Returns [`MetadataError::InvalidLocator`] for empty/malformed locators,
-    /// [`MetadataError::Errno`] for stat failures other than `ENOENT`/`ENOTDIR`,
-    /// [`MetadataError::ConflictingRecord`] when two rows disagree on bits for the same inode, or
-    /// [`MetadataError::Oom`].
     pub fn revalidate(&self) -> Result<BTreeMap<NodeIdentity, PrivilegedRecord>, MetadataError> {
         let mut table: BTreeMap<NodeIdentity, PrivilegedRecord> = BTreeMap::new();
         for row in &self.records {

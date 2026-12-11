@@ -1,10 +1,5 @@
-//! The seed of the jitter only needs to be uncorrelated between two mounts that
-//! lost the same server, so they do not retry in lockstep. A seed chosen by the
-//! caller makes the schedule reproducible under test.
-
 use core::time::Duration;
 
-/// Milliseconds before the next attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pause(u16);
 
@@ -15,10 +10,6 @@ impl Pause {
     }
 }
 
-/// The pause after the n-th failed attempt of an outage is random in
-/// `2^(n-1) ..= 2^n - 1` ms until n reaches the width of `u16`, and random in
-/// `2^15 ..= 2^16 - 1` ms after that. The type sets the first pause, the growth
-/// of one random bit per attempt and the cap.
 #[derive(Clone, Debug)]
 pub struct Pauses {
     width: u32,
@@ -28,7 +19,6 @@ pub struct Pauses {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrawnPause {
     pub pause: Pause,
-    /// Whether the pause is wider than the one before it.
     pub grew: bool,
 }
 
@@ -60,8 +50,6 @@ impl Pauses {
     }
 }
 
-/// `SplitMix64`, because it is four arithmetic operations of state and needs no
-/// dependency, and a jitter spread is not a cryptographic question.
 #[derive(Clone, Debug)]
 struct Jitter(u64);
 

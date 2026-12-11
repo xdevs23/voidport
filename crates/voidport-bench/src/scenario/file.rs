@@ -11,8 +11,6 @@ use crate::fsutil;
 use crate::report::{self, Rep, Run};
 use crate::size;
 
-/// The fsync is inside the window on purpose: without it the measurement
-/// covers the page cache of the guest on every backend that has one.
 pub fn seq_write(common: &Common, size_mib: u64, chunk_kib: usize) -> Result<Run> {
     let size = size::mib(size_mib)?;
     let chunk = size::kib(chunk_kib)?;

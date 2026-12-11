@@ -33,8 +33,6 @@ acknowledged_operations!(
     RenameRequest => RenameResponse,
 );
 
-/// The entry that the reply to a create returns, and the handle that the
-/// create opened.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CreateReply {
     entry: Entry,
@@ -124,8 +122,6 @@ impl Session {
         self.call(Request::new(caller, parent, body).payload(name))
     }
 
-    /// Creates the FIFO or the socket `name` in `parent`, the kind and the
-    /// permission bits given by `mode`. Neither has a device number.
     pub(crate) fn mknod(
         &self,
         caller: Caller,

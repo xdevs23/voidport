@@ -21,8 +21,6 @@ fn ready(daemon: &KilledOnDrop, readiness: &ReadinessSocket) -> bool {
         == Startup::Ready
 }
 
-/// Graft targets are opened when a namespace is built, so the target is created
-/// inside the temporary directory of the test before the daemon starts.
 fn state(directory: &TempDir) -> String {
     format!(
         r#"
@@ -159,8 +157,6 @@ fn a_control_socket_from_the_state_file_uses_its_configured_spelling() {
     let readiness =
         ReadinessSocket::bind(directory.join("notify.sock")).expect("a bindable readiness socket");
 
-    // The control socket is not a host target, so the process interprets its
-    // relative spelling where the daemon was started.
     let child = Program::new(env!("CARGO_BIN_EXE_voidportd"))
         .arg("--state")
         .arg(&state_file)
@@ -200,8 +196,6 @@ fn a_second_daemon_process_on_the_same_state_file_is_refused() {
     let directory = TempDir::new("daemon-lock");
     let state_file = directory.write("state.toml", &state(&directory));
     let socket = directory.join("control.sock");
-    // Every daemon of this test reports to one socket: the first reports once,
-    // and the refused ones exit without a report.
     let readiness =
         ReadinessSocket::bind(directory.join("notify.sock")).expect("a bindable readiness socket");
 
@@ -223,8 +217,6 @@ fn a_second_daemon_process_on_the_same_state_file_is_refused() {
         "a refused startup must not leave a socket behind"
     );
 
-    // The link follows the state file through the rename, so the claim has to be
-    // about the file and not about the spelling.
     let mut client = ControlClient::connect(&socket).expect("connects");
     client.apply(&Request::NamespaceCreate {
         namespace: NamespaceSpec::new(NamespaceName::new("mutated").expect("a valid name")),
@@ -336,11 +328,6 @@ fn nodes_held(control: &mut ControlClient) -> usize {
     sessions.iter().map(|session| session.nodes).sum()
 }
 
-/// The descriptor limit belongs to a process, so the server runs in a process
-/// of its own, and the limit is lowered for the serving process. The children
-/// that exist only through a rule come last in a listing, so the entry of
-/// another graft follows the host entries. The server opens it, while a host
-/// entry it already has a node for costs a stat and no descriptor.
 #[test]
 fn a_listing_reply_that_fails_after_earlier_entries_leaves_no_node() {
     let directory = TempDir::new("daemon-listing-fails");
@@ -385,7 +372,6 @@ target = "{elsewhere}"
         "the daemon must serve: {}",
         stderr_of(&mut daemon.child)
     );
-    // The serving process is the only child of voidportd.
     let pid = only_child(Pid::from_child(&daemon.child))
         .unwrap_or_else(|found| {
             panic!("voidportd runs {found} serving processes, and it must run one")
@@ -409,10 +395,6 @@ target = "{elsewhere}"
     );
     assert_eq!(listed.len(), 3);
 
-    // Lowered to zero for the rest of the life of the daemon so no new
-    // descriptor can be allocated even after the descriptor budget evicts
-    // every cached node descriptor. Everything below uses connections the
-    // daemon already has.
     let _not_restored = prlimit(
         Some(pid),
         Resource::Nofile,
@@ -429,8 +411,6 @@ target = "{elsewhere}"
         status::MFILE
     );
 
-    // The client gave back each host entry the failed reply carried, so one
-    // `forget` per entry of the first reply empties the table.
     for entry in &listed {
         client.forget(entry.entry.node_id, 1);
     }

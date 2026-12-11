@@ -33,8 +33,6 @@ struct PinnedGraft {
 }
 
 impl Grafts {
-    /// # Errors
-    /// Returns [`GraftError`] with the first graft target that fails to open or `statx`.
     pub fn pin(table: &RuleTable) -> Result<Self, GraftError> {
         let mut pinned = BTreeMap::new();
         for target in table.graft_targets() {
@@ -105,8 +103,6 @@ pub const fn out_of_descriptors(errno: Errno) -> bool {
     matches!(errno, Errno::MFILE | Errno::NFILE)
 }
 
-/// # Errors
-/// Returns the host errno from `openat2` (including `ENOENT`, `EXDEV`, or `EMFILE`/`ENFILE`).
 pub fn pin_child(parent: BorrowedFd<'_>, name: &Name) -> Result<OwnedFd, Errno> {
     retry_eintr(|| {
         openat2(
@@ -119,14 +115,10 @@ pub fn pin_child(parent: BorrowedFd<'_>, name: &Name) -> Result<OwnedFd, Errno> 
     })
 }
 
-/// # Errors
-/// Returns the host errno from `dup` or `openat2`, or `ENOMEM` on allocation failure.
 pub fn pin_relative(graft: BorrowedFd<'_>, relative: &[Name]) -> Result<OwnedFd, Errno> {
     pin_relative_with(graft, relative, CONTAINMENT)
 }
 
-/// # Errors
-/// Returns the host errno from `dup` or `openat2` (including `ELOOP` on any symlink), or `ENOMEM`.
 pub fn pin_relative_no_symlinks(
     graft: BorrowedFd<'_>,
     relative: &[Name],
@@ -166,22 +158,15 @@ fn join_components(components: &[Name]) -> Result<Vec<u8>, Errno> {
     Ok(path)
 }
 
-/// # Errors
-/// Returns the host errno from `F_DUPFD_CLOEXEC`.
 pub fn dup(fd: BorrowedFd<'_>) -> Result<OwnedFd, Errno> {
     retry_eintr(|| fcntl_dupfd_cloexec(fd, 0))
 }
 
-/// # Errors
-/// Returns the host errno from opening `/proc/self/fd/<fd>`.
 pub fn reopen(pinned: BorrowedFd<'_>, flags: OFlags) -> Result<OwnedFd, Errno> {
     let path = proc_path(pinned);
     retry_eintr(|| open(path.as_str(), flags | OFlags::CLOEXEC, Mode::empty()))
 }
 
-/// # Errors
-/// Returns `EWOULDBLOCK` if opening would block on a host lease break, or any host errno from
-/// `open` or `F_SETFL`.
 pub fn open_without_waiting(pinned: BorrowedFd<'_>, flags: OFlags) -> Result<OwnedFd, Errno> {
     let fd = reopen(pinned, flags | OFlags::NONBLOCK)?;
     if !flags.contains(OFlags::NONBLOCK) {
@@ -208,8 +193,6 @@ pub struct Opened {
     pub created: Option<OwnedFd>,
 }
 
-/// # Errors
-/// Returns the host errno from `openat2` or reopening the newly created descriptor as `O_PATH`.
 pub fn create_or_pin(
     parent: BorrowedFd<'_>,
     name: &Name,
@@ -282,8 +265,6 @@ pub enum MadeEntry<'a> {
 }
 
 impl MadeEntry<'_> {
-    /// # Errors
-    /// Returns the host errno from `readlinkat` when verifying a symlink target.
     pub fn matches(
         self,
         pinned: BorrowedFd<'_>,
@@ -362,11 +343,6 @@ fn requests_write(flags: OFlags) -> bool {
     flags.intersects(OFlags::WRONLY | OFlags::RDWR | OFlags::TRUNC | OFlags::APPEND)
 }
 
-/// # Errors
-/// Returns `ESTALE` if the live rule hid or removed the entry, the host entry vanished, or the
-/// node identity diverged under the active [`ReopenPolicy`]; `EROFS` if write flags are requested
-/// on a live read-only or immutable rule; `ENXIO` if a non-`O_PATH` open targets a special host
-/// node (`FileKind::Other`); or the underlying host errno.
 pub fn reopen_backing(
     table: &RuleTable,
     grafts: &Grafts,
@@ -378,8 +354,6 @@ pub fn reopen_backing(
     reopen_backing_inner(table, grafts, path, flags, expected, policy, false)
 }
 
-/// # Errors
-/// As [`reopen_backing`], plus `EWOULDBLOCK` if opening would wait on a host lease break.
 pub fn reopen_backing_without_waiting(
     table: &RuleTable,
     grafts: &Grafts,

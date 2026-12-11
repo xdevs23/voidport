@@ -59,8 +59,6 @@ pub enum CollectError {
     Incomplete(Box<IncompleteAttempt>),
 }
 
-/// Its message contains the text of every failure, joined by `; `. None of the
-/// failures is its source, so the message is one line.
 #[derive(Debug)]
 pub struct IncompleteAttempt {
     pub id: u64,
@@ -257,8 +255,6 @@ pub enum CleanupError {
     WaitExit(#[source] std::io::Error),
 }
 
-/// The message contains the text of every failure, joined by `; `. None of the
-/// failures is its source.
 #[derive(Debug)]
 pub struct IngestFailure {
     pub failures: Vec<MaildirFailure>,

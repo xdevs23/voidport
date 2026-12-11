@@ -5,17 +5,12 @@ use zerocopy::byteorder::native_endian::{U32, U64};
 
 use crate::abi;
 
-/// Seconds before 1970 are negative, and the nanoseconds count forward from
-/// the second.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Timestamp {
     pub seconds: i64,
     pub nanoseconds: u32,
 }
 
-/// [`FileType::Unknown`] has no file type bits: the kernel rejects attributes
-/// without a file type with `EIO` (`fuse_valid_type` in `fs/fuse/fuse_i.h`,
-/// Linux 7.3), and a directory entry without one shows as `DT_UNKNOWN`.
 fn type_bits(kind: FileType) -> u32 {
     match kind {
         FileType::Unknown => 0,
@@ -31,7 +26,6 @@ pub(crate) fn dirent_type(kind: FileType) -> u32 {
 pub struct Permissions(u32);
 
 impl Permissions {
-    /// Drops the file type bits of `mode` and any bit above them.
     #[must_use]
     pub fn from_mode(mode: u32) -> Self {
         Self(mode & 0o7777)
@@ -42,7 +36,6 @@ impl Permissions {
 pub struct Attributes {
     pub ino: u64,
     pub size: u64,
-    /// The size in 512-byte blocks.
     pub blocks: u64,
     pub atime: Timestamp,
     pub mtime: Timestamp,
@@ -82,12 +75,9 @@ impl Attributes {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub node: u64,
-    /// Tells this node from an earlier one with the same node id.
     pub generation: u64,
     pub attributes: Attributes,
-    /// How long the kernel may resolve the name without asking again.
     pub entry_valid: Duration,
-    /// How long the kernel may use the attributes without asking again.
     pub attr_valid: Duration,
 }
 
@@ -144,8 +134,6 @@ pub(crate) mod tests {
         assert_eq!(dirent_type(FileType::Unknown), 0);
     }
 
-    /// A time before 1970 stores its negative seconds as two's complement,
-    /// which the kernel reads.
     #[test]
     fn attributes_encode_as_the_kernel_reads_them() {
         let encoded = attributes().encode();

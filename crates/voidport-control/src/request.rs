@@ -1,6 +1,3 @@
-//! One line of JSON is one [`Request`], tagged by an `op` field. A modification
-//! of a rule is a remove followed by an add.
-
 use serde::{Deserialize, Serialize};
 
 use crate::listener::Listener;
@@ -17,11 +14,8 @@ macro_rules! requests {
             $variant:ident $fields:tt => $operation:literal
         ),+ $(,)?
     ) => {
-        /// Lets parsing tell an unknown operation from invalid arguments for a
-        /// known one.
         pub const OPERATIONS: &[&str] = &[$($operation),+];
 
-        /// Mutating variants carry policy in its [source form](crate::policy).
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(tag = "op", deny_unknown_fields)]
         pub enum Request {
@@ -52,8 +46,6 @@ requests! {
     NamespaceCreate {
         namespace: NamespaceSpec,
     } => "namespace-create",
-    /// Deletes a namespace. Sessions already resolved against it keep their
-    /// snapshot; new handshakes fail.
     NamespaceDelete {
         name: NamespaceName,
     } => "namespace-delete",
@@ -64,12 +56,8 @@ requests! {
     RuleRemove {
         namespace: NamespaceName,
         path: String,
-        /// A rule is keyed by its path, match and names file together. Absent
-        /// removes the rule that has no match.
         #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
         r#match: Option<String>,
-        /// Absent removes the rule that has no names file, so the base rule
-        /// of a directory and its child allowlist are removed one at a time.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         names_file: Option<String>,
     } => "rule-remove",
@@ -90,15 +78,10 @@ requests! {
         namespace: NamespaceName,
         mode: PermissionMode,
     } => "permission-set",
-    /// Live at the next open: descriptions already open still have the posture
-    /// they were opened with.
     DirectIoSet {
         namespace: NamespaceName,
         posture: HostDirectIo,
     } => "direct-io-set",
-    /// Off, presentation masks them and a chmod attempting to set them is
-    /// refused. The recorded bits are kept, so turning the switch back on
-    /// presents them again.
     PrivilegedBitsSet {
         namespace: NamespaceName,
         enabled: bool,
@@ -108,36 +91,19 @@ requests! {
         mode: AuthMode,
     } => "auth-set",
     SessionList {} => "session-list",
-    /// The reply lists the sessions still registered once the server has no
-    /// data connection open and has handled the end of every one, so a session
-    /// in the reply outlived its connections. When the server shuts down
-    /// first, the reply is the error [`ErrorCode::ShuttingDown`].
     SessionListOnceDisconnected {} => "session-list-once-disconnected",
-    /// The reply shows the endpoint it actually bound, which is the name
-    /// `listener-remove` takes.
     ListenerAdd {
         listener: Listener,
     } => "listener-add",
-    /// Sessions already accepted on it keep serving and end by the ordinary
-    /// connection-death rules.
     ListenerRemove {
         endpoint: String,
     } => "listener-remove",
-    /// Resolves one path under the rules of a namespace. Changes nothing.
     Resolve {
         namespace: NamespaceName,
         path: String,
     } => "resolve",
 }
 
-/// Parses one request line. The three failure classes (not JSON, unknown
-/// operation, wrong arguments) are answered with a structured error and the
-/// connection lives on.
-///
-/// # Errors
-///
-/// A [`ControlError`] with [`ErrorCode::MalformedRequest`],
-/// [`ErrorCode::UnknownOperation`] or [`ErrorCode::InvalidRequest`].
 pub fn parse_request(line: &[u8]) -> Result<Request, ControlError> {
     let value: serde_json::Value = serde_json::from_slice(line)
         .map_err(|error| ControlError::new(ErrorCode::MalformedRequest, error.to_string()))?;
@@ -334,7 +300,6 @@ mod tests {
         let OwnershipSpec::Map { uid_map, .. } = ownership else {
             panic!("expected map ownership");
         };
-        // The sentinel survives the wire unresolved.
         assert_eq!(uid_map[0].host, IdSentinel::Uid.into());
         assert_eq!(
             serde_json::to_string(&request).expect("serializable"),

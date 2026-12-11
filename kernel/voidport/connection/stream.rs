@@ -20,18 +20,13 @@ use crate::wire::{read_header, read_message, Caller, Message, PieceReader};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SendMode {
-    /// Any signal ends the wait of a caller.
     Foreground,
-    /// Only a fatal signal ends the wait of the cleanup, which a kernel
-    /// thread sleeps through without counting as hung.
     Cleanup,
 }
 
 #[pin_data]
 pub(super) struct StreamLink {
     stream: Stream,
-    /// The single serialization point of the stream: every frame is written
-    /// while it is held, so two frames never interleave on the socket.
     #[pin]
     send: Mutex<Sending>,
     #[pin]
@@ -65,12 +60,6 @@ impl StreamLink {
         }
     }
 
-    /// Reserves the writing of one complete frame without holding a mutex
-    /// over peer I/O. Every waiter leaves with `EIO` once the connection
-    /// ended, which wakes it, so none waits behind a frame that a dying
-    /// connection never finishes. A signal that [`SendMode`] lets through
-    /// ends the wait with `ERESTARTSYS`. Releasing the sender wakes both
-    /// classes.
     fn sender(&self, mode: SendMode) -> Result<Sender<'_>> {
         let mut send = self.send.lock();
         loop {
@@ -91,15 +80,11 @@ impl StreamLink {
         self.stream.send_interruptibly(frame).map(|_| ())
     }
 
-    /// Writes a Cancel frame for `request_id` on the stream. Callers decide
-    /// whether a failure is fatal to the connection (closing an active
-    /// read-ahead stream) or advisory (cancelling a waiting request).
     fn cancel_stream(
         &self,
         connection: &Connection,
         request_id: u64,
     ) -> core::result::Result<(), Death> {
-        // Sending ends only once the death of the connection is recorded.
         let _serialized = self.sender(SendMode::Cleanup).map_err(|error| {
             if error == ERESTARTSYS {
                 Death::Transport(error)
@@ -116,10 +101,6 @@ impl StreamLink {
             .map_err(Death::Transport)
     }
 
-    /// Feeds the stream of the rest of the reply to the read `request_id`
-    /// from `source` through `handoff` until the stream ends, and returns
-    /// what the reply still owes. `rest` is what is left of the piece read
-    /// last. The connection goes back once the stream ended.
     fn feed_stream(
         &self,
         connection: &Connection,
@@ -140,9 +121,6 @@ impl StreamLink {
     }
 }
 
-/// Ends the connection when `source`, the reader of a reply whose closing
-/// piece was read, holds bytes it took in ahead and never read: they belong
-/// to no message, and the next message would start without them.
 fn caught_up(source: &PieceReader<'_>) -> core::result::Result<(), Death> {
     if source.is_caught_up() {
         Ok(())
@@ -158,10 +136,6 @@ impl Link for StreamLink {
         Ok(None)
     }
 
-    /// The data that follows a frame is part of it here. While the frame and
-    /// its data are sent, only a fatal signal ends the send, and the
-    /// connection with it: a long send that any signal could end partway
-    /// would end the connection at every signal.
     fn transmit(
         &self,
         connection: &Connection,
@@ -187,7 +161,6 @@ impl Link for StreamLink {
         {
             let mut state = connection.state.lock();
             if state.death.is_some() {
-                // Connection burial has already retired this claim.
                 return Transmit::Dead;
             }
             if !state.arm(ticket, reply.clone()) {
@@ -198,7 +171,6 @@ impl Link for StreamLink {
             }
             state.carried = true;
         }
-        // The data of a read arrives in the pieces of its reply.
         let mut data_left = match request.data {
             PageData::Write(_) => request.data_len,
             PageData::None | PageData::Read(_) => 0,
@@ -238,7 +210,6 @@ impl Link for StreamLink {
         {
             let mut state = connection.state.lock();
             if state.death.is_some() {
-                // Connection burial has already retired this claim.
                 return Err(EIO);
             }
             if !state.arm(&mut ticket, reply) {
@@ -251,13 +222,9 @@ impl Link for StreamLink {
         if let Err(error) = self.send_cleanup_frame(frame) {
             connection.bury(Death::Transport(error));
         }
-        // The table owns completion. The producer can send the next request
-        // immediately, without retaining this reply or waiting for the peer.
         Ok(())
     }
 
-    /// Writes the forget under the send lock, so it is recorded and written
-    /// in the order of the frames on the stream.
     fn forget(
         &self,
         connection: &Connection,
@@ -301,10 +268,6 @@ impl Link for StreamLink {
             .map_err(|fault| Death::Protocol(Fault::Framing(fault)))?;
         match head.kind() {
             FrameKind::Response => {}
-            // A notification is the reply to no request, so it wakes no
-            // waiter and retires no id. One that does not fit the buffer, or
-            // that the mount does not know, is read to its end and dropped,
-            // pieces included.
             FrameKind::Notification => {
                 let mut buffer = [0u8; NOTIFICATION_LEN];
                 let Message::Whole(message) =
@@ -327,8 +290,6 @@ impl Link for StreamLink {
         let raw_opcode = head.opcode.get();
         let armed = match connection.route(request_id, raw_opcode) {
             Ok(armed) => armed,
-            // Cleanup completion must follow source termination, even when
-            // the receiver owns the last buffer of the reply.
             Err((death, Some(armed))) => {
                 let removed = Removed {
                     request_id,
@@ -343,8 +304,6 @@ impl Link for StreamLink {
         let opcode = armed.opcode;
         let reply = armed.into_reply();
         let Some(mut landing) = reply.begin_fill() else {
-            // A reply that is not waiting for a message is one the death path
-            // already ended, and a death is recorded once.
             return Err(Death::Local("a response lost its waiting storage"));
         };
         let removed = |landing| Removed {
@@ -353,8 +312,6 @@ impl Link for StreamLink {
             reply: reply.clone(),
             landing: Some(landing),
         };
-        // The reply is read through one reader, which reads every length
-        // word it takes in ahead before the closing piece of the reply.
         let source = PieceReader::new(stream);
         if let Err(death) = fill(&source, &header, &mut landing, &mut Arrival::Inline) {
             return Err(connection.lose(death, removed(landing)));
@@ -369,8 +326,6 @@ impl Link for StreamLink {
             }
             return Ok(reply.end_fill(landing));
         };
-        // The rest of the reply is the stream of the read, which this thread
-        // feeds before it reads anything else on the connection.
         connection.park(&streaming.0);
         let received = reply.end_fill(landing);
         self.feed_stream(connection, request_id, &source, streaming, received)
@@ -380,14 +335,6 @@ impl Link for StreamLink {
         self.stream.discard_to_end()
     }
 
-    /// The call that ends sending records the death, so it is recorded once.
-    /// The death is recorded and the socket shut under the send lock, so a
-    /// task that sees the death and buries the connection finds it already
-    /// ended, and a clean close is never turned into an abrupt one. A clean
-    /// end records the death before the end of file, so a reply the server
-    /// sends after it finds every waiter already failed, and it waits for a
-    /// frame in progress to end before it shuts the sending direction. The
-    /// send lock is acquired before the state lock.
     fn end(&self, connection: &Connection, ending: Ending, death: Death) -> bool {
         let mut send = self.send.lock();
         if send.ended() {
@@ -401,8 +348,6 @@ impl Link for StreamLink {
             }
             Ending::Clean => {
                 let streaming = connection.record(death);
-                // The server streams to the end of the file until its
-                // connection ends, and a drain would read all of it.
                 if streaming {
                     self.stream.shutdown();
                     send.shut();
@@ -416,7 +361,6 @@ impl Link for StreamLink {
         true
     }
 
-    /// The write of a cut frame returns on the shut socket.
     fn wait_for_senders(&self) {
         let mut send = self.send.lock();
         while !send.sender_at_loss().lets_loss_take_forgets() {
@@ -429,8 +373,6 @@ impl Link for StreamLink {
     }
 }
 
-/// Whether more bytes of a frame follow, while `left` bytes of its data are
-/// still to be sent.
 fn continued(left: usize) -> Continued {
     if left > 0 {
         Continued::Follows
@@ -439,8 +381,6 @@ fn continued(left: usize) -> Continued {
     }
 }
 
-/// Sends the bytes of `part` on `stream`, which no signal but a fatal one
-/// ends. `continued` tells whether more bytes of the frame follow the part.
 fn send_part(stream: &Stream, part: &Part, continued: Continued) -> Result {
     part.map(|bytes| {
         // SAFETY: `map` maps the `part.len()` bytes of the part for the call.

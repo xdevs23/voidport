@@ -10,7 +10,6 @@ use rustix::io::{Errno, ReadWriteFlags};
 
 use crate::retry_eintr;
 
-// Minimum Linux logical block device sector size used only when STATX_DIOALIGN is unsupported.
 const MIN_LOGICAL_SECTOR: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -44,9 +43,6 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    /// # Errors
-    /// Returns [`TransferError::Errno`] from `statx`, or [`TransferError::DirectIoUnsupported`]
-    /// when `direct` is requested and `STATX_DIOALIGN` reports zero alignment.
     pub fn of(fd: BorrowedFd<'_>, direct: bool) -> Result<Self, TransferError> {
         let stat = retry_eintr(|| {
             statx(
@@ -59,9 +55,6 @@ impl Transfer {
         Self::from_stat(&stat, direct)
     }
 
-    /// # Errors
-    /// Returns [`TransferError::DirectIoUnsupported`] when `direct` is requested and
-    /// `STATX_DIOALIGN` is present with a zero alignment field.
     pub fn from_stat(stat: &Statx, direct: bool) -> Result<Self, TransferError> {
         let block = (stat.stx_blksize as usize).max(1);
         if !direct {
@@ -170,8 +163,6 @@ impl FileOffset {
         self.0
     }
 
-    /// # Errors
-    /// Returns `EINVAL` if `self + by` exceeds `off_t::MAX`.
     pub fn advanced(self, by: usize) -> Result<Self, Errno> {
         libc::off_t::try_from(by)
             .ok()
@@ -181,8 +172,6 @@ impl FileOffset {
     }
 }
 
-/// # Errors
-/// Returns the host errno from `F_GETFL` or `F_SETFL`.
 pub fn set_direct(fd: BorrowedFd<'_>, direct: bool) -> Result<(), Errno> {
     let flags = retry_eintr(|| fcntl_getfl(fd))?;
     let next = if direct {
@@ -196,14 +185,10 @@ pub fn set_direct(fd: BorrowedFd<'_>, direct: bool) -> Result<(), Errno> {
     Ok(())
 }
 
-/// # Errors
-/// Returns the host errno from `pread`.
 pub fn pread(fd: BorrowedFd<'_>, into: &mut [u8], offset: FileOffset) -> Result<usize, Errno> {
     retry_eintr(|| rustix::io::pread(fd, &mut *into, offset.get()))
 }
 
-/// # Errors
-/// Returns the host errno from `preadv`.
 pub fn preadv(
     fd: BorrowedFd<'_>,
     bufs: &mut [IoSliceMut<'_>],
@@ -212,14 +197,10 @@ pub fn preadv(
     retry_eintr(|| rustix::io::preadv(fd, bufs, offset.get()))
 }
 
-/// # Errors
-/// Returns the host errno from `pwrite`.
 pub fn pwrite(fd: BorrowedFd<'_>, from: &[u8], offset: FileOffset) -> Result<usize, Errno> {
     retry_eintr(|| rustix::io::pwrite(fd, from, offset.get()))
 }
 
-/// # Errors
-/// Returns the host errno from `pwritev2`.
 pub fn pwritev2(
     fd: BorrowedFd<'_>,
     from: &[IoSlice<'_>],
@@ -229,8 +210,6 @@ pub fn pwritev2(
     retry_eintr(|| rustix::io::pwritev2(fd, from, offset.get(), flags))
 }
 
-/// # Errors
-/// Returns the host errno from `pwritev2` with `RWF_APPEND`.
 pub fn pwritev2_append(
     fd: BorrowedFd<'_>,
     from: &[IoSlice<'_>],
@@ -239,14 +218,10 @@ pub fn pwritev2_append(
     retry_eintr(|| rustix::io::pwritev2(fd, from, 0, flags | ReadWriteFlags::APPEND))
 }
 
-/// # Errors
-/// Returns the host errno from `ftruncate`.
 pub fn ftruncate(fd: BorrowedFd<'_>, length: FileOffset) -> Result<(), Errno> {
     retry_eintr(|| rustix::fs::ftruncate(fd, length.get()))
 }
 
-/// # Errors
-/// Returns the host errno from `fallocate`.
 pub fn fallocate(
     fd: BorrowedFd<'_>,
     mode: FallocateFlags,
@@ -256,14 +231,10 @@ pub fn fallocate(
     retry_eintr(|| rustix::fs::fallocate(fd, mode, offset.get(), length.get()))
 }
 
-/// # Errors
-/// Returns the host errno from `fsync`.
 pub fn fsync(fd: BorrowedFd<'_>) -> Result<(), Errno> {
     retry_eintr(|| rustix::fs::fsync(fd))
 }
 
-/// # Errors
-/// Returns the host errno from `fdatasync`.
 pub fn fdatasync(fd: BorrowedFd<'_>) -> Result<(), Errno> {
     retry_eintr(|| rustix::fs::fdatasync(fd))
 }

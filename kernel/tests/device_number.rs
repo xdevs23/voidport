@@ -5,7 +5,6 @@ mod device_number;
 
 use device_number::decode;
 
-/// `new_encode_dev` of the kernel.
 fn encode(major: u32, minor: u32) -> u32 {
     (minor & 0xff) | (major << 8) | ((minor & !0xff) << 12)
 }

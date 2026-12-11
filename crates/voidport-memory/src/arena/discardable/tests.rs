@@ -14,8 +14,6 @@ fn bytes(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Leaves the page at `offset` as the reclaim of a lazily freed page does:
-/// it reads back as zeros.
 fn drop_page(kept: &Discardable, offset: usize) {
     let page = kept.lent.region.at(offset, page_size());
     // SAFETY: one page of the mapping, of which no slice exists while its
@@ -23,8 +21,6 @@ fn drop_page(kept: &Discardable, offset: usize) {
     unsafe { madvise(page, page_size(), Advice::LinuxDontNeed) }.expect("the page drops");
 }
 
-/// The kernel drops a lazily freed page only once it runs short of memory,
-/// which a host that gives the other tests their memory does not.
 #[test]
 fn bytes_whose_pages_the_kernel_kept_come_back_whole() {
     let memory = Memory::host();

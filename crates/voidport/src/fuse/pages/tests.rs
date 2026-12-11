@@ -23,14 +23,10 @@ pub(crate) struct Dropper {
     drops: Mutex<Vec<(u64, u64, Option<u64>)>>,
     grants: Mutex<Vec<Grant>>,
     names: Mutex<Vec<(u64, Vec<u8>)>>,
-    /// The results of the next drops of names, success once they run out.
     name_results: Mutex<VecDeque<Result<(), Errno>>>,
-    /// How many of the next drops fail, of pages and of grants alike.
     failing: Mutex<usize>,
-    /// What each of them fails with.
     failure: Errno,
     pausing: Option<Pausing>,
-    /// Pauses each drop of a name of the directory it names.
     pausing_names: Option<Pausing>,
     name_drops: Mutex<NameDrops>,
     ended: mpsc::UnboundedSender<u64>,
@@ -44,7 +40,6 @@ struct Pausing {
     go: Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
-/// The drops of names under way, now and at most at once.
 #[derive(Debug, Default)]
 struct NameDrops {
     under_way: usize,
@@ -52,9 +47,6 @@ struct NameDrops {
 }
 
 impl Pausing {
-    /// Waits for a go when `node_id` is the node it pauses. A test that
-    /// stopped watching the starts, or ended, leaves nothing to tell or to
-    /// wait for.
     fn pause(&self, node_id: u64) {
         if self.node_id != node_id {
             return;
@@ -68,7 +60,6 @@ impl Pausing {
     }
 }
 
-/// A test end of a [`Pausing`] of node `node_id`.
 fn paused(node_id: u64) -> (Pausing, Pauses) {
     let (started, starts) = mpsc::unbounded_channel();
     let (go, gone) = std::sync::mpsc::channel();
@@ -101,7 +92,6 @@ impl Invalidate for Dropper {
         self.drops.lock().unwrap().push((node_id, offset, len));
         self.fail()?;
         match self.ended.send(node_id) {
-            // The test may have stopped watching the ends.
             Ok(()) | Err(mpsc::error::SendError(_)) => {}
         }
         Ok(())
@@ -150,12 +140,10 @@ impl Dropper {
         self.grants.lock().unwrap().clone()
     }
 
-    /// The names dropped from the kernel cache, each in its directory.
     pub(crate) fn names(&self) -> Vec<(u64, Vec<u8>)> {
         self.names.lock().unwrap().clone()
     }
 
-    /// The most drops of names that were under way at once.
     pub(crate) fn most_name_drops_at_once(&self) -> usize {
         self.name_drops.lock().unwrap().most
     }
@@ -204,8 +192,6 @@ impl Dropper {
     }
 }
 
-/// The socket a test reads the feed of a guardian from, and the writer of
-/// the feed, which ends with it.
 pub(crate) struct GuardianEnd {
     socket: OwnedFd,
     _writing: Tasks,
@@ -219,7 +205,6 @@ impl Deref for GuardianEnd {
     }
 }
 
-/// The feed of a guardian, and the end the guardian reads it from.
 pub(crate) fn feed() -> (Arc<Feed>, GuardianEnd) {
     feed_in(&Memory::host())
 }
@@ -269,8 +254,6 @@ fn pages_with(file_io: FileIo, dropper: Dropper) -> (Arc<PageCache>, Arc<Dropper
     (pages, dropper, guardian)
 }
 
-/// The first `failing` drops fail for a lack of memory, which a later try can
-/// pass.
 pub(crate) fn plain(failing: usize) -> (Dropper, mpsc::UnboundedReceiver<u64>) {
     let (ended, endings) = mpsc::unbounded_channel();
     let dropper = Dropper {
@@ -299,7 +282,6 @@ pub(crate) fn pausing(node_id: u64) -> (Dropper, Pauses, mpsc::UnboundedReceiver
     (dropper, pauses, endings)
 }
 
-/// Each drop of a name of directory `parent` waits for a go.
 pub(crate) fn pausing_names(parent: u64) -> (Dropper, Pauses) {
     let (pausing, pauses) = paused(parent);
     let dropper = Dropper {
@@ -384,8 +366,6 @@ async fn a_waiting_request_goes_ahead_once_a_drop_starts() {
         let pages = Arc::clone(&pages);
         async move { pages.released(7).await }
     });
-    // The drop waits for a page locked past the request by the readahead of
-    // the request.
     pauses.started.recv().await.expect("the first pass starts");
     assert!(
         !pending(&mut read).await,
@@ -420,7 +400,6 @@ async fn every_request_during_a_pass_goes_ahead_and_forces_one_more_pass() {
         }
     });
 
-    // From the second pass on, each request lies past the spans of the pass.
     for offset in [0, 2 * page, 4 * page] {
         pauses.started.recv().await.expect("a pass starts");
         let mut read = Box::pin(pages.fill(7, offset, page, Access::PageCache));
@@ -706,9 +685,6 @@ fn a_lapse_whose_list_allocation_fails_completes_after_a_wake() {
     });
 }
 
-/// Each of the two shards holds half the nodes of a list of [`LARGE`] bytes,
-/// so the list grows for the later shard into an allocation that no other one
-/// of the test thread has.
 #[test]
 fn cancelling_a_hold_after_a_later_shard_fails_unmarks_every_shard() {
     alone_on_a_runtime(async || {
@@ -869,8 +845,6 @@ async fn a_node_is_forgotten_once_the_kernel_gave_every_lookup_back() {
     let (pages, dropper, _guardian) = pages(plain(0).0);
     pages.looked_up(7).await;
     pages.fill(7, 0, 4096, Access::PageCache).await;
-    // A lookup gives the node a new inode before the forget of the old
-    // inode arrives.
     pages.looked_up(7).await;
     assert!(!pages.forget(7, 1), "a lookup is left");
     lapsed(&pages).await;
@@ -920,7 +894,6 @@ fn a_count_is_removed_at_zero_and_an_uncounted_node_is_told_apart() {
     assert_eq!(counts.give_back(7, 1), Remaining::Uncounted);
 }
 
-/// Opens a handle of node `node_id`, of which only the count matters here.
 async fn open(pages: &PageCache, node_id: u64) {
     let _flags_of_a_reply_not_sent = pages.opened(node_id, Pages::UntilClose).await;
 }

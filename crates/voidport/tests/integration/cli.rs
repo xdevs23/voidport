@@ -9,9 +9,6 @@ use support::{Fixture, fuse_client};
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::{ReadinessSocket, Startup};
 
-/// These tests never open a file or directory inside their mounts, so no
-/// descriptor of the test process can make such a mount busy when the test
-/// unmounts it.
 fn read_in_child(path: &Path) -> Vec<u8> {
     let output = Program::new("cat").arg(path).output().expect("cat runs");
     assert!(
@@ -66,8 +63,6 @@ impl Mounted {
 }
 
 impl Drop for Mounted {
-    /// A mount the test failed to take down must not outlive it: a stale FUSE
-    /// mountpoint breaks every later run.
     fn drop(&mut self) {
         let Some(child) = self.child.as_mut() else {
             return;
@@ -117,8 +112,6 @@ fn the_binary_mounts_and_unmounts() {
         "the mount process exited with {}: {said}",
         output.status,
     );
-    // A warning here would report a successful unmount as a failed one in every
-    // client log.
     assert!(
         !said.contains("WARN"),
         "an unmount that succeeded warned:\n{said}"

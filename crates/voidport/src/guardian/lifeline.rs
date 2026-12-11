@@ -1,29 +1,3 @@
-//! The dispatch thread of the mount locks a priority-inheriting futex, in
-//! memory that the guardian maps too, before it reads its first request, and
-//! the guardian waits to lock it. The dispatch thread ends only once the client
-//! can no longer reply to the mount. The kernel hands the futex of a thread that
-//! ends to its waiter while it releases the futexes of the thread, in `exit_mm`
-//! (`exit_pi_state_list`, `kernel/futex/core.c`). That comes after every read
-//! the thread made has returned, and before the exit of the thread drops its
-//! share of the files of the process (`exit_files`, `kernel/exit.c`), so before
-//! the last thread to exit closes them. Once the guardian has the futex, no
-//! thread reads a request any more and the exit has closed no file yet. The
-//! guardian can then reply to every request the client had read, and to the
-//! requests that closing a file of the mount sends, such as the flush of a file
-//! the client has open on its own mount, which the exit waits for. A pidfd
-//! becomes readable only once the exit is past closing the files.
-//!
-//! The guardian follows only a lifeline whose futex is locked, since it would
-//! lock a futex that no thread has locked yet at once. The dispatch thread may
-//! end before the guardian follows the lifeline. The kernel hands a futex over
-//! only to a waiter, so the futex of that thread still contains its thread ID,
-//! and the guardian counts the thread as ended. This needs the guardian in the
-//! PID namespace of the client. The kernel may give the thread ID of a holder
-//! that has exited to a new thread, and a guardian that waits on the futex only
-//! after that would wait for the new thread. So the dispatch thread also hands
-//! the guardian a pidfd of itself, which becomes readable once it has exited,
-//! and the dispatch thread counts as ended once either shows it.
-
 use std::ffi::c_void;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -81,8 +55,6 @@ impl Lifeline {
         self.memory.try_clone().map_err(LifelineError::Share)
     }
 
-    /// The mapping is needed only to take the futex: the kernel hands it over at
-    /// the end of the thread without reading it.
     pub(super) fn hold(&self) -> Result<OwnedFd, LifelineError> {
         let mapping = Mapping::new(&self.memory)?;
         futex::lock_pi(mapping.futex(), futex::Flags::empty(), None)
@@ -98,12 +70,6 @@ pub(super) struct Waiting {
     pub(super) watcher: JoinHandle<Result<(), LifelineError>>,
 }
 
-/// A futex cannot be polled: a thread waits on the futex, and its end of a
-/// socket pair closes when it returns. A watcher polls that socket and the
-/// pidfd of the dispatch thread, and its end of `gone` closes once the
-/// dispatch thread has ended. A wait on the futex of a thread that had exited
-/// before it began may wait for a new thread with that ID: it ends with that
-/// thread or with this process, and the watcher does not wait for it.
 pub(super) fn follow(memory: OwnedFd, pidfd: OwnedFd) -> Result<Waiting, LifelineError> {
     let bytes = fstat(&memory).map_err(LifelineError::Memory)?.st_size;
     if usize::try_from(bytes).ok() != Some(size_of::<AtomicU32>()) {
@@ -111,7 +77,6 @@ pub(super) fn follow(memory: OwnedFd, pidfd: OwnedFd) -> Result<Waiting, Lifelin
     }
     let mapping = Mapping::new(&memory)?;
     match futex::trylock_pi(mapping.futex(), futex::Flags::empty()) {
-        // Locked by the dispatch thread, which runs or has ended.
         Err(Errno::WOULDBLOCK | HOLDER_ENDED) => {}
         Ok(_) => return Err(LifelineError::Unheld),
         Err(errno) => return Err(LifelineError::Futex(errno)),
@@ -155,12 +120,6 @@ impl DispatchThread {
     }
 }
 
-/// A wait whose thread was seen to exit through its pidfd first is not joined:
-/// it waits on a thread that took over the ID of the exited one, or returns at
-/// once where no thread did. A wait on a priority-inheriting futex restarts
-/// after a signal and ends only with the thread it waits on, so nothing here
-/// can end it, and a join could wait for a thread of another program. It ends
-/// at the latest with the guardian.
 fn watch(thread: DispatchThread) -> Result<(), LifelineError> {
     let handed_over = {
         let mut ready = [
@@ -185,16 +144,11 @@ fn pair() -> Result<(OwnedFd, OwnedFd), LifelineError> {
     .map_err(LifelineError::Socket)
 }
 
-/// A lock of a futex fails with this error when its holder had ended before the
-/// lock: no thread with the ID in the futex exists any more, or that thread has
-/// released its futexes (`handle_exit_race`, `kernel/futex/pi.c`).
 const HOLDER_ENDED: Errno = Errno::SRCH;
 
 fn wait(memory: &OwnedFd) -> Result<(), LifelineError> {
     let mapping = Mapping::new(memory)?;
     match futex::lock_pi(mapping.futex(), futex::Flags::empty(), None) {
-        // The kernel handed the futex over, or the thread had ended before
-        // this one waited.
         Ok(()) | Err(HOLDER_ENDED) => Ok(()),
         Err(errno) => Err(LifelineError::Futex(errno)),
     }

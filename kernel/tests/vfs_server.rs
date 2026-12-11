@@ -62,8 +62,6 @@ impl<S: Connection> Handle for S {
 struct Link<S> {
     connection: u64,
     stream: S,
-    /// Whether a read or a write found the transport of the connection
-    /// ended, by an end of file, a reset or a broken pipe.
     ended: bool,
 }
 
@@ -108,8 +106,6 @@ pub(super) fn send(stream: &mut dyn Stream, reply: &[u8]) -> Result<Flow> {
     Ok(Flow::Next)
 }
 
-/// Once the peer has ended, a wait for a value that is not there fails
-/// instead of waiting for ever, and names the failure that ended the peer.
 pub(super) struct Rendezvous<T> {
     waited: Mutex<Waited<T>>,
     changed: Condvar,
@@ -125,7 +121,6 @@ enum Ended {
     Failed(SharedFailure),
 }
 
-/// A failure of the peer that both the case and a wait it cut short report.
 pub(super) type SharedFailure = Arc<dyn std::error::Error + Send + Sync>;
 
 impl<T> Rendezvous<T> {
@@ -221,9 +216,6 @@ pub(super) trait Behaviour: Send + Sync {
 
     fn statfs(&self, _reply: &mut StatfsResponse) {}
 
-    /// Runs when `frame` arrives in the session `serial`, before the peer
-    /// applies it. Any flow but [`Flow::Next`] leaves the request unapplied
-    /// and unanswered.
     fn arrived(&self, _state: &State, _serial: u64, _frame: &Frame<'_>) -> Result<Flow> {
         Ok(Flow::Next)
     }
@@ -290,9 +282,6 @@ impl Listed {
     }
 }
 
-/// The cursor the peer hands out after its entry `index`. The module reads
-/// none of it, so its head has the high bits set and is lower for a later
-/// entry, which no 64-bit position could carry or order.
 pub(super) fn cursor_after(index: u64) -> DirCursor {
     let mut bytes = [0; 16];
     bytes[..8].copy_from_slice(&(!index).to_be_bytes());
@@ -300,8 +289,6 @@ pub(super) fn cursor_after(index: u64) -> DirCursor {
     DirCursor::from_bytes(bytes)
 }
 
-/// The index of the entry a listing from `cursor` resumes after, `None` for a
-/// cursor the peer never handed out.
 fn resumed_after(cursor: DirCursor) -> Option<u64> {
     if cursor.is_start() {
         return Some(0);
@@ -367,9 +354,6 @@ impl State {
         }
     }
 
-    /// The peer refuses the subscription to the recalls, as a server that
-    /// cannot send them does, so the mount sends requests on every connection
-    /// it dials, the first one included.
     pub(super) fn refusing_subscription(self) -> Self {
         Self {
             subscribes: false,
@@ -491,7 +475,6 @@ impl State {
             .cloned()
     }
 
-    /// Cuts every session, and fails with the first cut that failed.
     fn cut(&self) -> Result {
         let sessions = self.sessions.lock().unwrap().clone();
         sessions
@@ -675,7 +658,6 @@ impl Behaviour for LateRelease {
             self.progress.update(|progress| progress.end_seen = true);
             self.progress.wait(|progress| progress.end_released)?;
         }
-        // The module still reads after it ended its sending direction.
         let connection = stream.connection();
         let mut replies = self.replies.lock().unwrap();
         for (_, reply) in replies.iter().filter(|(on, _)| *on == connection) {
@@ -706,12 +688,7 @@ pub(super) fn generation(state: &State, index: u64) -> u64 {
     }
 }
 
-/// The most one read reply of this peer carries, less than a page, so a folio
-/// is filled by several replies that each end short without the exhausted
-/// bit, and the module asks again from where each stopped.
 const REPLY_LIMIT: usize = 3000;
-/// The piece size this peer streams a read reply in, which no page boundary
-/// divides.
 const PIECE_LEN: usize = 1000;
 const LARGE_LEN: usize = 1024 * 1024 + 3;
 
@@ -752,8 +729,6 @@ pub(super) fn check_large(file: &File, state: &State) -> Result {
             assert_eq!(slice, expected[start..end], "boundary {boundary}");
         }
     }
-    // A folio filled only up to the payload leaves a zero tail. The same
-    // comparison must reject that tail, not merely validate the byte count.
     let mut corrupt = actual;
     corrupt[payload..page].fill(0);
     assert_ne!(
@@ -804,15 +779,10 @@ pub(super) fn attributes(index: u64, state: &State) -> Attr {
     value
 }
 
-/// A window far longer than a case, so no lapse drops the cached pages.
 pub(super) const WINDOW_NS: u64 = 3_600_000_000_000;
 
-/// A window short enough that a case waits for a renewal, and long enough
-/// that a renewal is answered within it.
 pub(super) const SHORT_WINDOW_NS: u64 = 4_000_000_000;
 
-/// The mount caches the pages of a file opened with `KEEP_CACHE` only once it
-/// subscribed to the recalls of the leases.
 pub(super) fn subscribed(id: u64, frame: &Frame<'_>) -> Result<Vec<u8>> {
     frame.request::<SubscribeRequest>()?;
     let subscribed = SubscribeResponse {
@@ -821,8 +791,6 @@ pub(super) fn subscribed(id: u64, frame: &Frame<'_>) -> Result<Vec<u8>> {
     response(id, &subscribed, &[])
 }
 
-/// Grants a window of `window_ns`, renewed every half of it, or no window
-/// when it is zero.
 pub(super) fn renewed(id: u64, frame: &Frame<'_>, window_ns: u64) -> Result<Vec<u8>> {
     frame.request::<RenewRequest>()?;
     let window = RenewResponse {
@@ -838,8 +806,6 @@ pub(super) fn error_reply(id: u64, opcode: Opcode, errno: i32) -> Result<Vec<u8>
     Ok(reply.to_vec())
 }
 
-/// The next request on `stream`, or none at an end of file between two
-/// requests.
 pub(super) fn next_request(stream: &mut impl Read) -> Result<Option<Vec<u8>>> {
     let mut first = [0];
     if stream.read(&mut first)? == 0 {
@@ -957,9 +923,6 @@ impl Session {
         last
     }
 
-    /// Records the end of the session. A session that ended owns every
-    /// reference still live in it: every explicit cleanup was matched against
-    /// its individual full ID before it was counted down.
     fn finish(&self) {
         let serial = self.serial;
         let records = self.records.lock().unwrap();
@@ -1012,10 +975,6 @@ impl Session {
         .reply(frame)
     }
 
-    /// The answer to the outcome request `id`. As the server does, the peer
-    /// answers once the connection it asks about is closed and every request
-    /// read from that connection has ended, and closes it first, so an answer
-    /// of "not started" stays true.
     fn outcome(&self, id: u64, request: Request<'_, OutcomeRequest>) -> Result<Vec<u8>> {
         let asked = request.body();
         let (connection, request_id) = (asked.connection_id.get(), asked.request_id.get());
@@ -1097,9 +1056,6 @@ impl Replying<'_> {
                 frame.request::<StatfsRequest>()?;
                 let mut reply = StatfsResponse::default();
                 self.state.behaviour.statfs(&mut reply);
-                // The frame writer refuses a reserved field that is not zero,
-                // so the reply is written without it, and its body then
-                // overwritten with the statistics as they are.
                 let valid = StatfsResponse {
                     reserved: U32::ZERO,
                     ..reply
@@ -1124,7 +1080,6 @@ impl Replying<'_> {
                 response(id, &PingResponse::new(), &[])?
             }
             Opcode::Renew => renewed(id, frame, WINDOW_NS)?,
-            // This peer writes every reply whole, so a cancel ends nothing.
             Opcode::Cancel => {
                 frame.request::<CancelRequest>()?;
                 return Ok(None);
@@ -1362,10 +1317,6 @@ fn serve_link<S: Connection>(session: &Session, mut link: Link<S>, mut flow: Flo
         let bytes = match next_request(&mut link) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => break,
-            // The module can end a connection at any point: a close with a
-            // reply unread resets it, and an abrupt end cuts a request short.
-            // Bytes that the module still sends on a connection this peer
-            // shut down reset it as well.
             Err(_) if link.ended => break,
             Err(source) => {
                 let connection = link.connection;
@@ -1386,10 +1337,6 @@ fn serve_link<S: Connection>(session: &Session, mut link: Link<S>, mut flow: Flo
             .deliver(state, session.serial, &frame, reply, &mut link)
         {
             Ok(flow) => flow,
-            // A request read before the module or this peer ended the
-            // connection finds no one to reply to: a release is asynchronous,
-            // and the unmount, a cut of the session or an outcome or retire
-            // request about the connection can end it first.
             Err(_) if link.ended => break,
             Err(source) => {
                 return Err(LinkFailure::Write {
@@ -1416,7 +1363,6 @@ fn serve_link<S: Connection>(session: &Session, mut link: Link<S>, mut flow: Flo
     Ok(())
 }
 
-/// A failure on a connection whose transport has not ended.
 #[derive(Debug)]
 enum LinkFailure {
     Read {
@@ -1471,8 +1417,6 @@ fn serve_accepted<S: Connection>(
         state.behaviour.hello(state, serial, reply, &mut link)?
     } else {
         match state.behaviour.join(state, serial, id, reply, &mut link) {
-            // A teardown of the mount cancels the dial of a join that has
-            // sent its hello and closes its connection.
             Err(_) if link.ended => return Ok(()),
             joined => joined?,
         }
@@ -1571,9 +1515,6 @@ impl<S> Opened<S> {
         self.session.cut()
     }
 
-    /// The cut of the session without the stream, since a copy of the stream
-    /// left open would leave the connection open after the mount closed its
-    /// end.
     pub(super) fn into_cut(self) -> impl FnOnce() -> Result + Send + 'static {
         let session = self.session;
         move || session.cut()
@@ -1594,8 +1535,6 @@ fn serve_connection<S: Connection>(
     report: Report,
 ) -> Result<Option<u64>> {
     let accepted = (|| -> Result<Option<(Arc<Session>, Link<S>, (u64, Vec<u8>), bool)>> {
-        // A dial that the module cancelled before its hello ends here, and one
-        // it cancelled after the hello ends at the write of the reply.
         let Some(bytes) = next_request(&mut stream)? else {
             return Ok(None);
         };
@@ -1626,7 +1565,6 @@ fn serve_connection<S: Connection>(
             }
         };
         let Some(link) = session.attach(stream)? else {
-            // Only a join comes after the end of its session.
             return Ok(None);
         };
         let reply = session.accepting(id, &link)?;
@@ -1641,8 +1579,6 @@ fn serve_connection<S: Connection>(
     Ok(run(&session, link, (id, &reply), opens, report)?.then_some(session.serial))
 }
 
-/// A hello past the last session gets no reply, and its connection is closed,
-/// as is a connection that ends before its hello.
 pub(super) fn serve_sessions<L: Listener>(
     listener: &L,
     sessions: u64,
@@ -1666,7 +1602,6 @@ pub(super) fn serve_sessions<L: Listener>(
         loop {
             let stream = match listener.next_unless_stopped() {
                 Ok(Some(stream)) => stream,
-                // This peer stopped the listener, or the case did.
                 Ok(None) => break,
                 Err(error) => {
                     failed(&fail(state, error.into(), report));

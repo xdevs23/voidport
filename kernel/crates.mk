@@ -154,7 +154,7 @@ $(obj)/voidport_bindings.o: $(src)/../transport/voidport_bindings.rs $(obj)/tran
 	$(call if_changed,rustc_crate)
 
 $(obj)/voidport_transport.o: private crate_compiler = $(RUSTC_OR_CLIPPY)
-$(obj)/voidport_transport.o: private crate_flags = --edition=2021 \
+$(obj)/voidport_transport.o: private crate_flags = --edition=2021 -Amissing_docs \
 	--extern kernel --extern pin_init \
 	--extern voidport_bindings=$(obj)/libvoidport_bindings.rlib \
 	--extern voidport_proto=$(obj)/libvoidport_proto.rlib \

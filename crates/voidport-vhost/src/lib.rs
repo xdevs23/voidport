@@ -1,6 +1,3 @@
-//! The parts of the virtio device of voidport that the server and the keeper
-//! share.
-
 #![forbid(unsafe_code)]
 
 pub mod backend;

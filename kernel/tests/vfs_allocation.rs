@@ -17,14 +17,6 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use voidport_proto::opcode::Opcode;
 
-/// Limits the failures to allocations with module code among their callers, so
-/// they never hit the module loader or the system call paths around the module,
-/// whose failures the kernel may report as warnings. x86_64, the only
-/// architecture the guests run on, maps every module above the kernel's own
-/// text, and no other module is on the paths a sweep follows. Allocations that
-/// may sleep (ignore-gfp-wait N) and page allocations of every order
-/// (min-order 0) count as well, and the kernel stays silent about a failure it
-/// injects (verbose 0).
 fn limit_injection_to_the_module() -> Result {
     let modules = kernel_text_end()?;
     for injection in ["failslab", "fail_page_alloc"] {
@@ -96,9 +88,6 @@ fn outcome(result: libc::c_long) -> std::io::Result<()> {
     }
 }
 
-/// The run in which no allocation fails must succeed, and at least one run must
-/// fail an allocation. The call makes system calls only, on memory prepared
-/// before, so nothing but the kernel allocates while the countdown runs.
 fn sweep(
     name: &str,
     injection: &FailNth,
@@ -113,8 +102,6 @@ fn sweep(
     )
 }
 
-/// Setting up allocates in the calling thread, so it runs before the countdown
-/// is armed.
 fn sweep_prepared<T>(
     name: &str,
     mut prepare: impl FnMut() -> Result<(T, FailNth)>,
@@ -175,7 +162,6 @@ fn mount_attempts(injection: &FailNth) -> Result {
     let stop = listener.try_clone()?;
     let peer = std::thread::spawn(move || -> Result {
         let state = Arc::new(State::with(Arc::new(Severable)));
-        // The peer serves sessions until the case shuts the listener down.
         serve_sessions(&listener, u64::MAX, &state, |_| Ok(()), &|_| {})
     });
     let options = format!("addr=127.0.0.1,port={port}");
@@ -246,7 +232,6 @@ impl BusySession {
         let readers = spawn_readers(DISTINCT.start..DISTINCT.start + 1);
         withhold.wait(Opcode::Read, 1)?;
         assert_eq!(counter("requests_in_flight")?, 1);
-        // The connection of the subscription, and the one of the read.
         assert_eq!(counter("connections_live")?, 2);
         Ok(Self {
             state,

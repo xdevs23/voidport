@@ -1,7 +1,3 @@
-//! What one operator does through the CLI, another sees in the TUI. The
-//! interface runs headless through `voidport_test_support::tui`, so this test
-//! cannot pass without having read the server.
-
 use crate::support::{Ctl as _, TempDir, server};
 use voidport_test_support::tui::Harness;
 use voidport_tui::model::Screen;

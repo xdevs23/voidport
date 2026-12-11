@@ -1,18 +1,3 @@
-//! Nothing blocks the dispatch loop. The dispatch thread reads and dispatches
-//! one request at a time, so a callback that waited for the server would stall
-//! every other operation of the mount, and a blocking `setlk` would stall it for
-//! as long as another mount holds the lock. Each callback captures what it
-//! needs, hands the work to the async runtime of the mount, and replies from
-//! there. A forget is queued with the client, which sends it from a task. The
-//! loop calls into one adapter, which has no state that a callback mutates in
-//! place. `VoidportFs::negotiate` runs during the `FUSE_INIT` exchange, before
-//! the loop exists.
-//!
-//! The kernel node id is the server node id.
-//!
-//! `access` never arrives, because the mount sets `default_permissions`, so the
-//! guest kernel checks the presented bits itself.
-
 pub mod attr;
 pub mod cache;
 pub mod dir;
@@ -67,11 +52,6 @@ use crate::guardian::Feed;
 use crate::mount::{FileIo, Privileged};
 use crate::signal::{SignalState, Wait};
 
-/// A leased file caches its pages across opens (`FOPEN_KEEP_CACHE`), because the
-/// server recalls them before anybody else writes it. A file that others may
-/// write unnoticed is read past the page cache (`FOPEN_DIRECT_IO`). A shared
-/// mapping of it works where the kernel takes `FUSE_DIRECT_IO_ALLOW_MMAP`
-/// ([`VoidportFs::negotiate`]), and fails with `ENODEV` on a kernel without it.
 #[must_use]
 fn fopen_flags(pages: Pages) -> FopenFlags {
     match pages {
@@ -82,10 +62,6 @@ fn fopen_flags(pages: Pages) -> FopenFlags {
 }
 
 impl FileIo {
-    /// `Direct` adds `FOPEN_DIRECT_IO` to the flags for what the server
-    /// returns. The flags of a leased file still contain `FOPEN_KEEP_CACHE`,
-    /// since without it every open drops the pages that mappings of the file
-    /// use, such as those of a program that runs from it.
     #[must_use]
     fn open_flags(self, pages: Pages) -> FopenFlags {
         match self {
@@ -94,10 +70,6 @@ impl FileIo {
         }
     }
 
-    /// `Direct` drops the pages of a file at the release of its last handle,
-    /// because the guest kernel fills the page cache for a splice, a sendfile
-    /// or a readahead hint even on a file opened with `FOPEN_DIRECT_IO`
-    /// (`fuse_splice_read`, `fs/fuse/file.c`).
     fn drops_pages_at_last_release(self) -> bool {
         match self {
             Self::AsServed => false,
@@ -105,11 +77,6 @@ impl FileIo {
         }
     }
 
-    /// `Direct` opens every file past the page cache, and the guest kernel
-    /// fails a shared mapping of such a file unless it `granted`
-    /// `FUSE_DIRECT_IO_ALLOW_MMAP`. A mapping has to work, so without that
-    /// flag the mount reads and writes as served. The server leases the file
-    /// before a page of such a mapping is read.
     fn keeping_mappings(self, granted: InitFlags) -> Self {
         match self {
             Self::Direct if !granted.contains(InitFlags::DIRECT_IO_ALLOW_MMAP) => Self::AsServed,
@@ -118,14 +85,8 @@ impl FileIo {
     }
 }
 
-/// How long the guest kernel may use a name or attributes from a reply before
-/// it asks the server again. Nothing recalls what the server did not grant, so
-/// a host change is seen by the next request only when the guest caches them
-/// for zero time.
 const NO_VALIDITY: Duration = Duration::ZERO;
 
-/// The kernel cuts this to its longest timeout (`fuse_time_to_jiffies`,
-/// `fs/fuse/dir.c`).
 const UNTIL_RECALLED: Duration = Duration::MAX;
 
 fn validity(kept: Kept) -> Duration {
@@ -164,7 +125,6 @@ impl Presentation {
 pub(crate) struct VoidportFs {
     client: Arc<Client>,
     runtime: tokio::runtime::Handle,
-    /// The tasks of the requests, which belong to the mount.
     tasks: Arc<Tasks>,
     present: Presentation,
     inflight: Arc<InFlight>,
@@ -173,10 +133,6 @@ pub(crate) struct VoidportFs {
 }
 
 impl VoidportFs {
-    /// # Errors
-    ///
-    /// The refusal of the host to start the first thread that sends the drops
-    /// of the cache.
     pub(crate) fn new(
         client: Arc<Client>,
         runtime: tokio::runtime::Handle,
@@ -198,26 +154,6 @@ impl VoidportFs {
         })
     }
 
-    /// Each capability is required: without `FUSE_DO_READDIRPLUS` the kernel
-    /// sends plain readdir, for which it does no `nlookup` accounting; without
-    /// `FUSE_POSIX_LOCKS` it satisfies record locks guest-locally and the server
-    /// never sees them, and so `flock(2)` locks without `FUSE_FLOCK_LOCKS`;
-    /// without `FUSE_AUTO_INVAL_DATA` a same-size overwrite from
-    /// elsewhere stays invisible to a held-open descriptor indefinitely; without
-    /// `FUSE_HAS_RESEND` the guardian cannot have the requests a dead client had
-    /// read sent again, so a page it cached could outlive the client. A kernel
-    /// without them fails the mount.
-    ///
-    /// `FUSE_DIRECT_IO_ALLOW_MMAP` is asked for only on `--direct-io`
-    /// (`FileIo::Direct`), where the server leases a file before a mapping
-    /// reads its pages. On an ordinary mount, a file opened past the page
-    /// cache has no recalls behind it, so a shared mapping of it must stay
-    /// refused with `ENODEV`. Where `--direct-io` is asked for on a kernel
-    /// without `FUSE_DIRECT_IO_ALLOW_MMAP`, the mount falls back to reading as
-    /// served (`FileIo::keeping_mappings`).
-    ///
-    /// FUSE sends no `flock(2)` lock of a directory (`fuse_dir_operations` in
-    /// `fs/fuse/dir.c` has no `flock`), so those stay guest-local per mount.
     pub(crate) fn negotiate(self, init: &mut Init) -> Result<Self, MissingCapabilities> {
         init.require(
             InitFlags::DO_READDIRPLUS
@@ -271,9 +207,6 @@ impl VoidportFs {
         self.spawn_waiting(request, Wait::Killable, work);
     }
 
-    /// The callback is counted as owed from here, before the dispatch loop is
-    /// let go, so there is no instant where the kernel has handed over a request
-    /// that nothing accounts for, until the work is finished or dropped.
     fn spawn_waiting<F>(&self, request: Request, wait: Wait, work: impl FnOnce(Interrupt) -> F)
     where
         F: Future<Output = ()> + Send + 'static,
@@ -349,36 +282,12 @@ impl VoidportFs {
         });
     }
 
-    /// The wire has only a single-node form, so a batch becomes one FORGET
-    /// per node.
     fn forget(&self, request: Request, forget: Forget) {
         self.cache.forget(forget.node, forget.lookups);
         self.client
             .queue_forget(caller_of(request), forget.node, forget.lookups);
     }
 
-    /// The kernel interrupts a request for every signal that wakes the thread
-    /// that made the request, also for one that the thread then discards,
-    /// catches or stops on (`request_wait_answer` in `fs/fuse/dev.c`, Linux
-    /// 6.18). A local filesystem ends a read or a lookup only for a signal that
-    /// ends the process and finishes it after any other, but an `EINTR` from
-    /// the server is passed to the program as it is, and programs such as
-    /// Node.js do not repeat such a read. So an interrupt ends the request only
-    /// when a signal pending for that thread ends a call that waits as the
-    /// request does. A request whose caller thread is outside the pid
-    /// namespace of the connection, or has signals that cannot be read, runs
-    /// to its answer.
-    ///
-    /// The kernel sends one interrupt for a request and then waits through
-    /// later signals without telling the server. So while no pending signal
-    /// ends the call, a task of the mount reads the signals of the caller
-    /// thread again until one does or the request has its answer
-    /// ([`InFlight::raise_once_signalled`]). The interrupt itself is taken,
-    /// so the kernel does not send it again.
-    ///
-    /// An interrupt for a request whose callback is not registered, because
-    /// the request was answered meanwhile, is answered `EAGAIN` at once. Once
-    /// the request has its reply, the kernel stops sending interrupts for it.
     fn interrupt(&self, interrupt: voidport_fuse::Interrupt, reply: ReplyInterrupt) {
         match self.inflight.interrupt(interrupt.target, signals_of) {
             Delivery::Unregistered => reply.retry(),
@@ -471,12 +380,6 @@ impl VoidportFs {
         });
     }
 
-    /// A device node is refused here, before the wire, so `mknod /dev/…` costs
-    /// no round trip and cannot depend on the posture of the server. The host
-    /// inode is a marker: once this reply says `S_IFIFO`, the guest kernel
-    /// installs its own pipe operations and no open, read or write for it
-    /// reaches the server, so pipe data and `AF_UNIX` rendezvous live in this
-    /// guest's kernel.
     fn mknod(&self, request: Request, mknod: Mknod<'_>, reply: ReplyEntry) {
         if metadata::mknod_kind(mknod.mode).is_none() {
             reply.error(Errno::PERM);
@@ -591,10 +494,6 @@ impl VoidportFs {
         });
     }
 
-    /// The flags are forwarded verbatim: the server decides which flags a reopen
-    /// may honour, and `O_APPEND` reaches the host descriptor only because
-    /// nothing here filters it out. Interpreting flags on this side would put
-    /// the decision in two places.
     fn open(&self, request: Request, open: Open, reply: ReplyOpen) {
         let (client, caller, cache) = (self.client(), caller_of(request), self.pages());
         self.spawn(request, |interrupt| async move {
@@ -609,9 +508,6 @@ impl VoidportFs {
         });
     }
 
-    /// A short FUSE read means end of file, so a short wire answer that is not
-    /// the end, one whose closing piece lacks the exhausted bit, is continued
-    /// here from where it stopped, into the same buffer.
     fn read(&self, request: Request, read: Read, reply: ReplyData) {
         let (client, caller, pages) = (self.client(), caller_of(request), self.pages());
         self.spawn(request, |interrupt| async move {
@@ -626,8 +522,6 @@ impl VoidportFs {
                 size,
                 access,
             } = read;
-            // Before the request goes out, so that a recall of the node can
-            // hold it back.
             let filled = pages.fill_for(&client, node, offset, u64::from(size), access);
             if let Err(error) = filled.await {
                 return reply.error(error);
@@ -643,22 +537,10 @@ impl VoidportFs {
         });
     }
 
-    /// On a handle the guest opened `O_APPEND` the offset is advisory, since
-    /// the host places the data at the end of the file. The suid-kill mark of
-    /// the kernel is sent with the continuation too, because stripping twice
-    /// changes nothing.
     fn write(&self, request: Request, write: Write<'_>, reply: ReplyWrite) {
         let (client, caller, pages) = (self.client(), caller_of(request), self.pages());
-        // Set by the kernel on a direct-io write by a caller without the
-        // file-mode privilege. Nothing is negotiated for it, so the kernel
-        // still strips the bits everywhere else. This is the one case the
-        // kernel cannot handle itself, because the bits are recorded on the
-        // server.
         let strip = write.kill_suid_gid;
         let access = write.access;
-        // The data borrows the buffer of the dispatch thread, which reads the
-        // next request into it once this callback returns, so the copy lives
-        // until the write is settled.
         let data = client.copy_of(write.data);
         let at = Placement {
             node_id: write.node,
@@ -670,9 +552,6 @@ impl VoidportFs {
                 caller,
                 interrupt: &interrupt,
             };
-            // Held back like a read: the kernel stores the bytes of a write
-            // in its page cache, and the writeback of a dirty page, which a
-            // drop of the pages starts, arrives here.
             let filled = pages.fill_for(&client, at.node_id, at.offset, data.len() as u64, access);
             if let Err(error) = filled.await {
                 return reply.error(error);
@@ -685,8 +564,6 @@ impl VoidportFs {
         });
     }
 
-    /// No interrupt ends it: the kernel has closed the descriptor already, and
-    /// the locks of a program that released them must not remain in the server.
     fn flush(&self, request: Request, flush: Flush, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
         self.spawn(request, |_| async move {
@@ -697,9 +574,6 @@ impl VoidportFs {
         });
     }
 
-    /// Releases a handle. No interrupt ends it, as no interrupt ends a flush.
-    /// A drop of the pages runs before the reply, while the kernel still has
-    /// a reference to the inode for the release (`fuse_prepare_release`).
     fn release(&self, request: Request, release: Release, reply: ReplyEmpty) {
         let (client, caller, pages) = (self.client(), caller_of(request), self.pages());
         self.spawn(request, |_| async move {
@@ -712,8 +586,6 @@ impl VoidportFs {
         });
     }
 
-    /// Also called for fsyncdir. The wire has one sync request, and the server
-    /// syncs a file or a directory by the kind of the handle.
     fn fsync(&self, request: Request, fsync: Fsync, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
         self.spawn(request, |interrupt| async move {
@@ -728,9 +600,6 @@ impl VoidportFs {
         });
     }
 
-    /// No page cache flags here: a directory handle has no file data, and its
-    /// listing never reads through the page cache. `FOPEN_CACHE_DIR` is not set
-    /// either.
     fn opendir(&self, request: Request, open: Open, reply: ReplyOpen) {
         let (client, caller) = (self.client(), caller_of(request));
         let directories = Arc::clone(&self.directories);
@@ -753,8 +622,6 @@ impl VoidportFs {
         });
     }
 
-    /// The handle names the cursor table its `opendir` made, which a handle
-    /// the kernel never opened has none of.
     fn directory_read(&self, read: Readdir) -> Result<DirectoryRead, Errno> {
         let cursors = self.directories.cursors(read.handle).ok_or(Errno::BADF)?;
         Ok(DirectoryRead {
@@ -765,10 +632,6 @@ impl VoidportFs {
         })
     }
 
-    /// The kernel does no `nlookup` accounting for this call, so every entry
-    /// returned is given straight back with a compensating `forget`. Once
-    /// `FUSE_DO_READDIRPLUS` is negotiated the kernel does not take this path; it
-    /// exists so that a kernel which does cannot leak server nodes.
     fn readdir(&self, request: Request, read: Readdir, reply: ReplyDirectory) {
         let (client, caller) = (self.client(), caller_of(request));
         let privileged = self.present.privileged;
@@ -824,8 +687,6 @@ impl VoidportFs {
         });
     }
 
-    /// No interrupt ends it, as no interrupt ends a release. A directory does
-    /// not have pages to drop. Its cursor table goes with it.
     fn releasedir(&self, request: Request, release: Release, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
         self.directories.close(release.handle);
@@ -891,9 +752,6 @@ impl VoidportFs {
         });
     }
 
-    /// The wire sizes the answer in guest bytes, the length of the list built
-    /// here, so `ERANGE` is decided by the server against the number the kernel
-    /// compares against.
     fn listxattr(&self, request: Request, listxattr: Listxattr, reply: ReplyXattr) {
         let (client, caller) = (self.client(), caller_of(request));
         let Listxattr { node, size } = listxattr;
@@ -944,9 +802,6 @@ impl VoidportFs {
         });
     }
 
-    /// The kernel resolves the conflicting pid through its own pid namespace and
-    /// finds nothing there, because an OFD lock on the host has no owning
-    /// process, so a guest sees a conflict pid of 0.
     fn getlk(&self, request: Request, getlk: Getlk, reply: ReplyLock) {
         let (client, caller) = (self.client(), caller_of(request));
         let lock = wire_lock(getlk.owner, &getlk.lock);
@@ -967,14 +822,6 @@ impl VoidportFs {
         });
     }
 
-    /// A waiting lock parks on the server until the range frees. This callback
-    /// returns immediately and waits on the runtime, so the mount keeps serving
-    /// everything else meanwhile.
-    ///
-    /// A caught signal ends a waiting lock as it ends `F_SETLKW` on a local
-    /// filesystem: the kernel turns its `EINTR` into `ERESTARTSYS`
-    /// (`fuse_setlk` in `fs/fuse/file.c`), and the call starts again after a
-    /// handler installed with `SA_RESTART`.
     fn setlk(&self, request: Request, setlk: Setlk, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
         let lock = wire_lock(setlk.owner, &setlk.lock);
@@ -1031,25 +878,10 @@ impl From<LockKind> for LockType {
     }
 }
 
-/// A namespace contains regular files, directories and symlinks, and only the
-/// first two are ever open, so the ready set is the requested set, narrowed to
-/// the events such a node can report. No notification is ever owed, so
-/// `FUSE_POLL_SCHEDULE_NOTIFY` is ignored. Nothing here waits, so this replies
-/// on the dispatch loop, not through the runtime.
 fn poll_ready(poll: &Poll, reply: ReplyPoll) {
     reply.ready(poll.events.intersection(ALWAYS_READY));
 }
 
-/// A terminal query (`TCGETS2`, issued by `tcgetattr(3)` and `isatty(3)`) gets
-/// `ENOTTY`, as the host filesystem answers it. The wire has no ioctl
-/// operation, and passing it to the host would produce the same `ENOTTY` after
-/// a round trip.
-///
-/// Any other command gets the unmapped reply, `ENOSYS` with a warning. The
-/// kernel turns that `ENOSYS` into `ENOTTY` for the caller and keeps sending
-/// `FUSE_IOCTL` for the next command (`fs/fuse/ioctl.c`), so every unmapped
-/// ioctl warns again. That is why the terminal query gets its `ENOTTY` here: a program that
-/// issues it on every file it opens would otherwise write one warning per call.
 fn refuse_ioctl(ioctl: &Ioctl<'_>, reply: ReplyIoctl) {
     if ioctl_type(ioctl.command) == TERMINAL_IOCTL {
         return reply.error(Errno::NOTTY);
@@ -1066,9 +898,6 @@ fn refuse_ioctl(ioctl: &Ioctl<'_>, reply: ReplyIoctl) {
     reply.error(Errno::NOSYS);
 }
 
-/// What a node that is always ready may report: data to read, room to write, and
-/// the two `*NORM` spellings. `POLLERR`, `POLLHUP` and `POLLPRI` are never
-/// invented.
 const ALWAYS_READY: PollEvents = PollEvents::POLLIN
     .union(PollEvents::POLLOUT)
     .union(PollEvents::POLLRDNORM)
@@ -1076,15 +905,10 @@ const ALWAYS_READY: PollEvents = PollEvents::POLLIN
 
 const TERMINAL_IOCTL: u32 = b'T' as u32;
 
-/// The type field of an ioctl command number, in the Linux encoding: direction,
-/// size, type, number.
 const fn ioctl_type(cmd: u32) -> u32 {
     (cmd >> 8) & 0xff
 }
 
-/// Sends the release with the fields set by the kernel. A directory release
-/// never has a lock holder, since FUSE passes `flock(2)` locks to the server
-/// only for files.
 async fn release_handle(client: &Client, caller: Caller, release: Release) -> Result<(), Errno> {
     client
         .release(
@@ -1098,11 +922,6 @@ async fn release_handle(client: &Client, caller: Caller, release: Release) -> Re
         .await
 }
 
-/// A read that received bytes before an errno or an interrupt answers with
-/// those bytes, as a local read that fails partway returns what it read. One
-/// that received none answers the errno. A short answer keeps only the memory
-/// of its bytes, so the answers and the buffer of the next read hold at most
-/// the memory of `size` bytes.
 async fn serial_read(
     client: &Client,
     origin: Origin<'_>,
@@ -1148,9 +967,6 @@ async fn serial_read(
     Ok(received)
 }
 
-/// The bytes of a read, in the order they arrived. Each continuation of a
-/// short answer reads into a buffer of its own, because the buffer goes with a
-/// request that an interrupt ends, and the reply sends every buffer as it is.
 #[derive(Default)]
 struct Received {
     segments: Vec<Segment>,
@@ -1159,7 +975,6 @@ struct Received {
 
 enum Segment {
     Read(Data),
-    /// The segments before, copied together once a reply would take no more.
     Joined(Buffer),
 }
 
@@ -1173,8 +988,6 @@ impl Segment {
 }
 
 impl Received {
-    /// Room for one more segment, so that no allocation waits after the read.
-    /// The segments are joined into one first once a reply takes no more.
     async fn make_room(&mut self, client: &Client) {
         if self.segments.len() >= ReplyData::MAX_SLICES {
             let mut joined = client.buffer(self.len).await;
@@ -1192,13 +1005,11 @@ impl Received {
             .await;
     }
 
-    /// Within the room of [`Self::make_room`].
     fn push(&mut self, data: Data) {
         self.len += data.filled().len();
         self.segments.push(Segment::Read(data));
     }
 
-    /// The bytes received, or `error` where none were.
     fn or_if_empty(self, error: Errno) -> Result<Self, Errno> {
         if self.len > 0 { Ok(self) } else { Err(error) }
     }
@@ -1211,7 +1022,6 @@ impl Received {
         }
     }
 
-    /// One slice per segment, in `room`, which has a place for each.
     fn slices<'a>(&'a self, room: &'a mut [io::IoSlice<'a>]) -> Option<&'a [io::IoSlice<'a>]> {
         let slices = room.get_mut(..self.segments.len())?;
         for (slice, segment) in slices.iter_mut().zip(&self.segments) {
@@ -1299,8 +1109,6 @@ impl EntryReply {
         }
     }
 
-    /// The lookup is counted before the reply is sent, so that the forget that
-    /// gives it back finds it counted.
     async fn counted(&self, entry: &crate::client::Entry) -> Entry {
         self.cache.pages().looked_up(entry.node_id).await;
         self.present.entry(entry)
@@ -1329,10 +1137,6 @@ fn signals_of(thread: Pid, wait: Wait) -> Signals {
     }
 }
 
-/// The pauses between the tries of something the kernel tells no one about
-/// when it changes. The seed only has to differ between two mounts, so that
-/// they do not try in lockstep, and the hash builder the standard library
-/// seeds from the system is that much randomness.
 fn jittered_pauses() -> Pauses {
     use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 
@@ -1347,9 +1151,6 @@ fn caller_of(request: Request) -> Caller {
     }
 }
 
-/// A chmod through a masked mount needs the mode the server has: one extra round
-/// trip, on a chmod, on a mount that opted out, and nothing on every other mount
-/// and operation.
 async fn preserve_privileged(
     client: &Client,
     origin: Origin<'_>,
@@ -1476,8 +1277,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The answer of a short read: `bytes`, and a closing piece that does not
-    /// mark the end of the file.
     fn short_answer(request_id: u64, bytes: &[u8]) -> Vec<u8> {
         let mut buffer = [0u8; 64];
         let mut answer = FrameWriter::response(&mut buffer, &LIMITS, request_id, &ReadResponse)
@@ -1513,8 +1312,6 @@ pub(crate) mod tests {
         (client.expect("the mount"), server)
     }
 
-    /// The refusal is in place only on the thread that copies the name, so
-    /// the request of the other thread allocates as before.
     #[test]
     fn a_refused_name_copy_parks_its_dispatch_thread_alone() {
         alone_on_a_runtime(async || {
@@ -1572,8 +1369,6 @@ pub(crate) mod tests {
         });
     }
 
-    /// The target is copied once its answer is read, which the client does
-    /// only once the test yields after writing it.
     #[test]
     fn a_refused_link_target_copy_parks_its_request_until_a_wake() {
         use voidport_proto::length::wire_len;
@@ -1642,7 +1437,6 @@ pub(crate) mod tests {
         assert_eq!(reading.await.expect("joined"), Ok(vec![b"abc".to_vec()]));
     }
 
-    /// The slices of the reply of `received`, each as bytes of its own.
     fn replied(received: &Received) -> Vec<Vec<u8>> {
         let mut room = [io::IoSlice::new(&[]); ReplyData::MAX_SLICES];
         let slices = received
@@ -1651,7 +1445,6 @@ pub(crate) mod tests {
         slices.iter().map(|slice| slice.to_vec()).collect()
     }
 
-    /// The bytes of memory the segments of `received` hold.
     fn held(received: &Received) -> usize {
         let held = received.segments.iter().map(|segment| match segment {
             Segment::Read(data) => data.held(),
@@ -1754,8 +1547,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// After a forget, the server answers the next lookup of the same host
-    /// inode with a new node id and generation, but with the same `ino`.
     #[test]
     fn a_new_node_id_after_a_forget_keeps_the_presented_inode_number() {
         let present = Presentation {
@@ -1782,8 +1573,6 @@ pub(crate) mod tests {
 
     #[test]
     fn the_terminal_ioctls_are_told_apart_from_the_others() {
-        // The rest of the terminal family gets the same error. `FICLONE` (type
-        // `0x94`) remains unmapped.
         assert_eq!(ioctl_type(0x802C_542A), TERMINAL_IOCTL, "TCGETS2");
         assert_eq!(ioctl_type(0x5401), TERMINAL_IOCTL, "TCGETS");
         assert_eq!(ioctl_type(0x5413), TERMINAL_IOCTL, "TIOCGWINSZ");

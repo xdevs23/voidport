@@ -19,8 +19,6 @@ use crate::socket::HandedUnixSocket;
 
 const FD_EXHAUSTION_BACKOFF: Duration = Duration::from_millis(25);
 
-/// # Errors
-/// Returns an `io::Error` if converting `socket` into a non-blocking Tokio listener fails.
 pub async fn serve(
     socket: HandedUnixSocket,
     service: StateService,

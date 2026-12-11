@@ -29,8 +29,6 @@ use crate::cli::{Args, Command, SERVING_COMMAND, ServingArgs, ShareArgs, WorkerA
 use crate::tui::{Logging, Presenting, ServingLog};
 
 fn main() -> ExitCode {
-    // Installed before the command line is parsed: working out the launch
-    // logs, and a later subscriber would drop those records.
     tui::install();
     let plan = match plan(Args::parse()) {
         Ok(plan) => plan,
@@ -39,7 +37,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Before the runtime starts its worker threads, which `run` brings up.
     if matches!(plan, Plan::Serve { .. } | Plan::Worker { .. }) {
         reclaim::confine_arenas();
     }
@@ -53,8 +50,6 @@ fn main() -> ExitCode {
 
 #[tokio::main]
 async fn run(plan: Plan) -> ExitCode {
-    // Registered before anything is bound or written, so a failure is only a
-    // launch that does not happen.
     let terminated = match terminated() {
         Ok(terminated) => terminated,
         Err(error) => {
@@ -124,9 +119,6 @@ async fn hold(
     present: Option<Logging>,
     terminated: impl Future<Output = ()>,
 ) -> ExitCode {
-    // A plain launch logs to stderr, so stdout contains only the mount
-    // commands. A presented launch moves the log of both processes off the
-    // terminal.
     let serving_log = match present.as_ref().map(Logging::redirect_serving).transpose() {
         Ok(serving_log) => serving_log,
         Err(error) => {
@@ -177,8 +169,6 @@ async fn hold(
         },
     )
     .await;
-    // Before an interface is told, so that it cannot connect to a socket
-    // whose serving process has ended.
     drop(held);
     if !stopped_as_asked(ended, announced, present.as_ref()).await {
         return ExitCode::FAILURE;
@@ -187,9 +177,7 @@ async fn hold(
     ExitCode::SUCCESS
 }
 
-/// What the holder did once the first serving process was ready.
 enum Announced {
-    /// Readiness could not be reported, so voidportd stops.
     Unreported,
     Printed,
     Presenting(Presenting),
@@ -223,8 +211,6 @@ fn announce(
     Announced::Printed
 }
 
-/// A presented launch logs into a file, so a start that fails before
-/// anything was presented is reported on the terminal too.
 async fn stopped_as_asked(
     ended: Ended,
     announced: Option<Announced>,
@@ -257,7 +243,6 @@ async fn stopped_as_asked(
     }
 }
 
-/// Read back by [`plan`] through [`ServingArgs`].
 fn serving_arguments(config: &DaemonConfig, control_socket: &Path) -> Vec<OsString> {
     let mut arguments = vec![
         SERVING_COMMAND.into(),
@@ -300,8 +285,6 @@ async fn serve(config: &DaemonConfig, control_socket: &Path) -> Result<()> {
 
 #[derive(Debug)]
 enum Plan {
-    /// The process the operator starts, which has the sockets open and starts
-    /// the process that serves them.
     Hold {
         config: DaemonConfig,
         present: Option<Logging>,
@@ -314,7 +297,6 @@ enum Plan {
         state_file: PathBuf,
     },
     Attach {
-        /// `None` is resolved in [`attach_socket`], because the lookup connects.
         socket: Option<PathBuf>,
         logging: Logging,
     },
@@ -372,14 +354,12 @@ fn plan(args: Args) -> Result<Plan> {
         config = config.with_control_socket(path);
     }
     let present = tui.then(|| Logging::choose(log_file, Some(&config.state_file)));
-    // The Logs screen tails this file through `server-info` in either mode.
     if let Some(Logging::File(path)) = &present {
         config = config.with_log_file(path.clone());
     }
     Ok(Plan::Hold { config, present })
 }
 
-/// Runs after [`plan`], because the lookup connects.
 fn attach_socket(socket: Option<PathBuf>) -> Result<PathBuf> {
     match socket {
         Some(socket) => Ok(socket),
@@ -389,7 +369,6 @@ fn attach_socket(socket: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 fn seed(share: ShareArgs) -> Result<Seed> {
-    // `DIR` is taken as typed, so a link is shared as a link.
     let working_directory = std::env::current_dir().context("cannot read the working directory")?;
     let shared = SharedPath::from_typed(&share.directory, &working_directory)?;
     if let Some(notice) = shared.notice() {
@@ -402,8 +381,6 @@ fn seed(share: ShareArgs) -> Result<Seed> {
     } else {
         ShareMode::Rw
     };
-    // The vsock port is validated later through the port rule of the state
-    // document, like a configured one.
     let listeners = share
         .addr
         .into_iter()
@@ -426,8 +403,6 @@ fn default_state_file() -> Result<PathBuf> {
     Ok(state_file)
 }
 
-/// Both signal streams are registered before the future exists, so a
-/// registration failure is raised. A resolved future means stop.
 fn terminated() -> io::Result<impl Future<Output = ()> + Send + 'static> {
     use tokio::signal::unix::{SignalKind, signal};
 

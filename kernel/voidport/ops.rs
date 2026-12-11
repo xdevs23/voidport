@@ -43,15 +43,9 @@ pub(crate) trait Operation: RequestBody + Copy {
     type Response: ResponseBody;
     type Output;
 
-    /// Reads the node a successful reply gives, which a forget gives back.
     const NODE: Option<DecodeId> = None;
-    /// Reads the handle a successful reply opens, which a release gives back.
     const HANDLE: Option<DecodeId> = None;
 
-    /// Reserves, before the request about `node_id` is sent, one record for
-    /// each reference a successful reply leaves on the server, as `owed::of`
-    /// returns for the opcode. The build checks that the operation reads
-    /// exactly those references from its reply.
     fn cleanup(&self, caller: Caller, _node_id: u64) -> Result<Option<KBox<Cleanup>>> {
         const {
             let owed = owed::of(Self::OPCODE);
@@ -86,8 +80,6 @@ pub(crate) trait Operation: RequestBody + Copy {
         self
     }
 
-    /// The buffer the reply message is read into: its fixed body and the
-    /// bound of its variable part.
     fn reply_capacity(&self) -> usize {
         reply_capacity::<Self::Response>(0)
     }
@@ -99,41 +91,26 @@ pub(crate) trait Operation: RequestBody + Copy {
         landing: &Landing,
     ) -> core::result::Result<Self::Output, ExtractError>;
 
-    /// What an error reply with the wire status `status` gives: by default,
-    /// the error that the status contains.
     fn refused(&self, status: i32) -> core::result::Result<Self::Output, ExtractError> {
         Err(ExtractError::Local(peer_error(status)))
     }
 }
 
-/// An operation whose request has data in pages: a write sends its data
-/// after the frame, and the reply to a read fills the pages of its range.
 pub(crate) trait Paged: Operation {
-    /// The request, with no more than `len` bytes of that data, for a link
-    /// that sends only a part of the data. The caller asks again for the
-    /// rest, as after a short reply.
     fn cut(self, len: usize) -> Self;
 }
 
 #[derive(Clone)]
 pub(crate) enum Expect {
     Nothing,
-    /// The data of a read, straight into the pages of this range.
     Read(ReadRange),
-    /// A listing's entries, into a buffer of this many bytes: the size the
-    /// request asks for.
     Entries(usize),
-    /// Data pieces, into a buffer of this many bytes: the reply the server
-    /// stored for a request an outcome request asks about.
     Bytes(usize),
 }
 
-/// What a request does while no session serves the mount.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unserved {
-    /// It waits until a session serves the mount.
     Waits,
-    /// It fails with `EAGAIN`, for a task that no signal can end a wait of.
     Fails,
 }
 
@@ -144,8 +121,6 @@ pub(crate) struct Request<'a, Q> {
     pub(crate) payload: &'a [u8],
     pub(crate) data: Option<&'a dyn Data>,
     pub(crate) expect: Expect,
-    /// Fits the request to the first bytes of its data in pages, set for a
-    /// [`Paged`] operation, which alone has such data.
     pub(crate) cut: Option<fn(Q, usize) -> Q>,
     pub(crate) unserved: Unserved,
 }
@@ -172,14 +147,10 @@ impl<'a, Q> Request<'a, Q> {
         Self { payload, ..self }
     }
 
-    /// The request whose reply streams its pieces into a buffer, as `expect`
-    /// sets. A read uses [`Request::reading`].
     pub(crate) fn expecting(self, expect: Expect) -> Self {
         Self { expect, ..self }
     }
 
-    /// The data of the request that lies in pages: the data of a write, or
-    /// the pages of a read.
     pub(crate) fn page_data(&self) -> PageData<'_> {
         match (self.data, &self.expect) {
             (Some(data), _) => PageData::Write(data),
@@ -207,7 +178,6 @@ impl<'a, Q: Paged> Request<'a, Q> {
     }
 }
 
-/// A lookup admission cannot alias the mount root or the absent-node sentinel.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EntryNodeId(u64);
 
@@ -232,8 +202,6 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    /// A looked-up entry: its mode must name a kind this filesystem
-    /// instantiates, which is what the validation decides.
     fn of(entry: &EntryOut) -> core::result::Result<Self, ExtractError> {
         let node_id = EntryNodeId::new(entry.node_id.get())?;
         crate::node::validate_attr(&entry.attr)?;
@@ -247,7 +215,6 @@ impl Entry {
 
 pub(crate) struct DirItem {
     pub(crate) name: KVec<u8>,
-    /// The inode number the listing presents; the entry is not instantiated.
     pub(crate) ino: u64,
     pub(crate) next_cookie: DirCursor,
     pub(crate) entry_type: EntryType,
@@ -268,8 +235,6 @@ pub(crate) fn open_flags(flags: u32) -> OpenFlags {
     named
 }
 
-/// The [`DecodeId`] that reads the ID at `$field` of the body of a successful
-/// reply of type `$response`, and none from an error reply.
 macro_rules! decode_on_success {
     ($response:ty, $($field:ident).+) => {
         Some(|frame| match frame.response::<$response>()? {
@@ -305,7 +270,6 @@ macro_rules! entry_operations {
 
 pub(crate) use entry_operations;
 
-/// A lookup answered with the absence of the name gives no node.
 impl Operation for LookupRequest {
     type Response = LookupResponse;
     type Output = Granted<Option<Entry>>;
@@ -389,8 +353,6 @@ impl Operation for SetattrRequest {
 
 fn live_attr(attr: &Attr) -> core::result::Result<Attr, ExtractError> {
     crate::node::validate_attr(attr).map_err(|error| match error {
-        // Every live inode has a supported kind. A refresh naming another
-        // kind remains stale even when that kind has no operation table.
         ExtractError::Local(error) if error.to_errno() == -(bindings::EOPNOTSUPP as c_int) => {
             ExtractError::Local(crate::errno::estale())
         }
@@ -403,7 +365,6 @@ impl Operation for ReadlinkRequest {
     type Response = ReadlinkResponse;
     type Output = KVec<u8>;
 
-    /// A link target is a path, bounded by the kernel's `PATH_MAX`.
     fn reply_capacity(&self) -> usize {
         reply_capacity::<ReadlinkResponse>(bindings::PATH_MAX as usize)
     }
@@ -439,7 +400,6 @@ impl Operation for StatfsRequest {
     }
 }
 
-/// An all-zero reply is the answer of the synthetic directory and passes.
 pub(crate) fn statfs_is_consistent(stat: &StatfsResponse) -> bool {
     let zero = [
         u64::from(stat.bsize.get()),
@@ -470,8 +430,6 @@ pub(crate) fn statfs_is_consistent(stat: &StatfsResponse) -> bool {
         && stat.bavail.get() <= stat.bfree.get()
 }
 
-/// The handle that the reply to an open returns, and how long the server
-/// lets the handle cache the pages of the file.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OpenReply {
     handle: u64,
@@ -487,8 +445,6 @@ impl OpenReply {
     }
 }
 
-/// A handle that the server opened in the session of `generation`, and how
-/// long the handle caches the pages of the file.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Opened {
     pub(crate) handle: u64,
@@ -497,8 +453,6 @@ pub(crate) struct Opened {
 }
 
 impl Session {
-    /// The handle of `reply`, which arrived on `source`. The handle caches
-    /// pages only while the session has a lease subscription.
     pub(crate) fn opened(&self, reply: OpenReply, source: &Connection) -> Opened {
         Opened {
             handle: reply.handle,
@@ -539,10 +493,6 @@ impl Operation for ReadRequest {
     type Response = ReadResponse;
     type Output = Read;
 
-    /// The data streamed into the caller's folio. A closing piece with an
-    /// errno after some pieces is the short read it is, and the caller asks
-    /// again from where it stopped; one with an errno before any piece is the
-    /// errno.
     fn extract(
         &self,
         _: &ReadResponse,
@@ -580,17 +530,11 @@ impl Operation for ReaddirplusRequest {
         .map(Some)
     }
 
-    /// A page of entry bytes, the size of the buffer the VFS gives a
-    /// directory read. It is the stop rule the server streams to, and the
-    /// size of the buffer the entries land in.
     fn prepare(mut self) -> Self {
         self.size = U32::new(PAGE_SIZE as u32);
         self
     }
 
-    /// The entries that streamed after the reply, and whether the directory
-    /// is exhausted. A closing piece with an errno is the errno; every entry
-    /// of the reply is given back by the cleanup either way.
     fn extract(
         &self,
         _: &ReaddirplusResponse,
@@ -608,9 +552,6 @@ impl Operation for ReaddirplusRequest {
         let mut items = KVec::new();
         for item in DirEntryIter::new(landing.pieces.entries()) {
             let item = item?;
-            // A listing shows every entry the host has, also one whose mode
-            // describes no kind, which a lookup rejects; only the identity,
-            // the attributes and the type word are checked here.
             EntryNodeId::new(item.header.entry.node_id.get())?;
             crate::node::validate_listed_attr(&item.header.entry.attr)?;
             let mode = item.header.entry.attr.mode.get();
@@ -619,8 +560,6 @@ impl Operation for ReaddirplusRequest {
             if entry_type != EntryType::Unknown && from_mode != Some(entry_type) {
                 return Err(voidport_proto::error::FramingError::InvalidEntryType.into());
             }
-            // Linux filesystem components exclude separators, string terminators
-            // and dot entries. The VFS supplies its own dot entries.
             if item.tail.is_empty()
                 || item.tail == b"."
                 || item.tail == b".."
@@ -651,9 +590,6 @@ impl Operation for ReaddirplusRequest {
 }
 
 impl Session {
-    /// A lookup that finds an entry transfers one admission to the caller.
-    /// An immutable session answers a name without one with none, and the
-    /// grants of the absence.
     pub(crate) fn lookup(
         &self,
         caller: Caller,
@@ -711,10 +647,6 @@ impl Session {
         Ok(self.opened(reply, &source))
     }
 
-    /// # Errors
-    ///
-    /// The server's errno, [`crate::session::handed`] when the caller left
-    /// while the reply was streaming into a folio, or a transport error.
     pub(crate) fn read_into(
         &self,
         through: Through,
@@ -725,9 +657,6 @@ impl Session {
         self.call(Request::new(through.caller, through.node_id, body).reading(range))
     }
 
-    /// As [`Self::read_into`], with the server asked to go on past `range`
-    /// with the bytes that follow: the stream of the rest of the reply comes
-    /// with the read when the range filled before the reply closed.
     pub(crate) fn read_ahead(
         &self,
         through: Through,
@@ -740,8 +669,6 @@ impl Session {
         self.call_ahead(Request::new(through.caller, through.node_id, body).reading(range))
     }
 
-    /// Lists a directory from `cookie`: the entries of one page, and whether
-    /// the directory is exhausted after them.
     pub(crate) fn readdirplus(
         &self,
         caller: Caller,
@@ -779,9 +706,6 @@ impl Session {
     }
 }
 
-/// A read through `handle` from `offset` of as many bytes as `range` has room
-/// for, into the pages the range is in, and past them when the range reads
-/// ahead.
 fn read_request(handle: u64, offset: u64, range: &ReadRange) -> Result<ReadRequest> {
     let size = u32::try_from(range.remaining()).unwrap_or(u32::MAX);
     if size == 0 {
@@ -809,9 +733,6 @@ fn copy<A: kernel::alloc::Allocator>(
     Ok(owned)
 }
 
-/// The payload of a request with two regions: `first`, then `second`. It is
-/// allocated before the request enters its reclaim scope, so it enters one of
-/// its own.
 fn joined(first: &[u8], second: &[u8]) -> Result<KVVec<u8>> {
     let _scope = NoFsScope::enter();
     let mut payload = KVVec::with_capacity(first.len() + second.len(), GFP_KERNEL)?;

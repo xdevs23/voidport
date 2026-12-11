@@ -1,8 +1,3 @@
-//! A framing error poisons the byte stream, since the length fields of the
-//! stream cannot be trusted any further. This includes a frame with an unknown
-//! opcode, because the header has no total length to skip the frame by. A
-//! well-framed request that cannot be satisfied gets an error response.
-
 use core::fmt;
 
 use crate::frame::FrameKind;
@@ -11,7 +6,6 @@ use crate::limits::Part;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum FramingError {
-    /// `needed` is the total number of bytes the frame requires, header included.
     Incomplete {
         needed: usize,
     },
@@ -66,9 +60,6 @@ pub enum FramingError {
     NotificationRequestId {
         request_id: u64,
     },
-    /// Ids are unique among the outstanding requests that expect a response. A
-    /// request without a response (`forget`, `cancel`) retires its id when its
-    /// frame is accepted.
     DuplicateRequestId {
         request_id: u64,
     },
@@ -106,8 +97,6 @@ pub enum FramingError {
         flags: u32,
     },
     EmptyWindowRange,
-    /// The range ends past the end of the 64-bit space of the file or of the
-    /// window.
     WindowRangeOverflow,
 }
 

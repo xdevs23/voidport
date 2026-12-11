@@ -24,8 +24,6 @@ const HELPER_SOCKET: RawFd = 3;
 
 const HELPER_VARIABLE: &str = "FUSERMOUNT_PATH";
 
-/// Where the helper is looked for, in order: by name on `PATH`, then where
-/// distributions install it when `PATH` misses those directories.
 const HELPERS: [&str; 6] = [
     "fusermount3",
     "fusermount",
@@ -38,10 +36,6 @@ const HELPERS: [&str; 6] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fusermount(OsString);
 
-/// `FUSERMOUNT_PATH` names the only helper to use where it is set.
-/// Otherwise the first of `fusermount3` and `fusermount` found on `PATH`,
-/// in `/sbin` or in `/bin` is used. A helper counts as found when it can be
-/// started.
 #[must_use]
 pub fn fusermount() -> Option<Fusermount> {
     if let Some(named) = std::env::var_os(HELPER_VARIABLE) {
@@ -54,7 +48,6 @@ pub fn fusermount() -> Option<Fusermount> {
         .map(Fusermount)
 }
 
-/// Whether `helper` can be started; what it answers does not matter.
 fn starts(helper: &OsStr) -> bool {
     Program::new(helper)
         .arg("-h")
@@ -98,9 +91,6 @@ impl Fusermount {
             .inspect_err(|_| self.unmount_after_failed_start(mountpoint, before))
     }
 
-    /// The fusermount3 helper that an auto-unmount starts writes to the
-    /// standard error of this process, because it lives as long as the mount
-    /// and nothing would read a pipe of it.
     fn start(&self, mountpoint: &Path, options: &MountOptions) -> Result<Mounted, MountError> {
         let (ours, theirs) = socketpair(
             AddressFamily::UNIX,
@@ -109,8 +99,6 @@ impl Fusermount {
             None,
         )
         .map_err(|error| MountError::Helper(error.into()))?;
-        // The helper of an auto-unmount is handed on with the mountpoint, to
-        // a process that may have another working directory.
         let unmounted_at = options
             .auto_unmount
             .as_ref()
@@ -131,8 +119,6 @@ impl Fusermount {
                 Stream::Piped
             })
             .spawn();
-        // The socket shows that the helper has ended only once no copy of its
-        // end is open here.
         drop(theirs);
         let helper = spawned.map_err(MountError::Start)?;
 
@@ -178,11 +164,6 @@ impl Fusermount {
         })
     }
 
-    /// # Errors
-    ///
-    /// The error of the start of the helper or of the wait for it, and
-    /// [`UnmountError::Refused`] where the helper did not unmount, also where
-    /// nothing is mounted on `mountpoint`.
     pub fn unmount(&self, mountpoint: &Path) -> Result<(), UnmountError> {
         let output = Program::new(&self.0)
             .args(["-u", "-q", "-z", "--"])
@@ -201,16 +182,6 @@ impl Fusermount {
         })
     }
 
-    /// Unmounts `mountpoint` where the connection on it has ended. A mount
-    /// whose connection is still open, such as one made by another process
-    /// meanwhile, is not unmounted. A failed unmount counts as success once
-    /// `mountpoint` shows no ended connection, since another process
-    /// unmounted it.
-    ///
-    /// # Errors
-    ///
-    /// The error of [`Fusermount::unmount`] while `mountpoint` still shows
-    /// the ended connection.
     pub fn unmount_if_connection_ended(&self, mountpoint: &Path) -> Result<(), UnmountError> {
         if !connection_ended(mountpoint) {
             return Ok(());
@@ -221,8 +192,6 @@ impl Fusermount {
         }
     }
 
-    /// A helper that fails or is killed after it mounted leaves the mount it
-    /// made on `mountpoint`, with a connection that has ended.
     fn unmount_after_failed_start(&self, mountpoint: &Path, before: Result<MountId, Errno>) {
         match (before, MountId::of(mountpoint)) {
             (Ok(before), Ok(after)) if before == after => {}
@@ -238,10 +207,6 @@ impl Fusermount {
     }
 }
 
-/// The mount on a path. The kernel never gives the unique id of a mount to
-/// another mount. A kernel that does not report that id (before Linux 6.8)
-/// gives the device number of the filesystem instead, which the kernel gives
-/// to another filesystem once the first is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MountId {
     Unique(u64),
@@ -249,8 +214,6 @@ enum MountId {
 }
 
 impl MountId {
-    /// `AT_STATX_DONT_SYNC` lets the kernel answer without a request to a FUSE
-    /// mount that no process may read.
     fn of(path: &Path) -> Result<Self, Errno> {
         let unique = StatxFlags::from_bits_retain(linux_raw_sys::general::STATX_MNT_ID_UNIQUE);
         let flags = AtFlags::STATX_DONT_SYNC | AtFlags::NO_AUTOMOUNT;
@@ -268,11 +231,6 @@ impl MountId {
     }
 }
 
-/// A `statfs` on the mount fails with `ENOTCONN` once its connection has ended
-/// (`fuse_statfs` in `fs/fuse/inode.c`). A process that read requests from the
-/// connection and is exiting can close its descriptor of the connection after
-/// the request went out, and that request fails with `ECONNABORTED` once the
-/// connection ends, so it is sent again.
 fn connection_ended(mountpoint: &Path) -> bool {
     loop {
         match rustix::fs::statfs(mountpoint) {
@@ -283,21 +241,8 @@ fn connection_ended(mountpoint: &Path) -> bool {
     }
 }
 
-/// The helper unmounts once every copy of the end of its socket is closed, in
-/// every process that has one: when this is dropped, or when this process
-/// ends, and when each [`AutoUnmountCopy`] is dropped.
-///
-/// Before it unmounts, the helper checks that the mountpoint still has the
-/// same FUSE mount and that an open of it fails because the connection has
-/// ended, so this is dropped after the descriptor of the connection is
-/// closed (see [`Device`]). A check that sends a request to a connection that
-/// no process reads would wait for a reply, and a check that a process still
-/// serving the connection replies to finds the mount alive and leaves it. A
-/// mount that the helper leaves is unmounted by the drop of [`Helper`].
 #[derive(Debug)]
 pub(crate) struct AutoUnmount {
-    /// The end of the socket. It comes before the helper, so that it is
-    /// closed before the drop waits for the helper.
     socket: OwnedFd,
     helper: Helper,
 }
@@ -312,9 +257,6 @@ impl AutoUnmount {
     }
 }
 
-/// The helper checks the mountpoint only once the socket in here is closed
-/// as well, and `helper` and `mountpoint` let a process unmount itself first,
-/// with [`Fusermount::unmount`].
 #[derive(Debug)]
 pub struct AutoUnmountCopy {
     pub socket: OwnedFd,
@@ -322,11 +264,6 @@ pub struct AutoUnmountCopy {
     pub helper: Fusermount,
 }
 
-/// The helper of an auto-unmount. The drop waits for the helper, which ends
-/// once it has unmounted, or found the mount gone, and then unmounts the
-/// mount where the helper left it. The helper starts its check only once
-/// every copy of the end of its socket is closed, so the drop waits for the
-/// copies in other processes as well.
 #[derive(Debug)]
 struct Helper {
     child: Child,
@@ -348,19 +285,6 @@ impl Drop for Helper {
     }
 }
 
-/// The mount made by the helper of an auto-unmount, with the id read on
-/// `mountpoint` once the helper handed over the connection.
-///
-/// The check that the helper makes before it unmounts misses the mount where
-/// other mounts leave the copy of the mount namespace made for the check
-/// while it reads `/proc/mounts`, as they do when another process removes the
-/// directories the mounts sit on. The check counts the entries, adds entries
-/// with a bind mount, and skips as many entries as it counted before it looks
-/// for the mount, so each mount that left meanwhile shifts the match onto one
-/// of the added entries (`check_is_mount_child` in `util/fusermount.c` of
-/// libfuse 3.18). The helper then ends with success and leaves the mount.
-/// [`HelperMount::unmount_if_left`] can go once the installed libfuse checks
-/// the mount without counting the entries.
 #[derive(Debug)]
 struct HelperMount {
     program: Fusermount,
@@ -401,7 +325,6 @@ enum Presence {
     Unreadable(Errno),
 }
 
-/// A mountpoint that is gone (`ENOENT`, `ENOTDIR`) has no mount.
 fn presence(read: Result<MountId, Errno>, wanted: MountId) -> Presence {
     match read {
         Ok(id) if id == wanted => Presence::Same,
@@ -418,10 +341,6 @@ fn end(socket: OwnedFd, helper: Child) {
     }
 }
 
-/// A copy of the end of the helper may live on in another process, such as
-/// one started by the helper, so the socket alone does not show that the
-/// helper ended: its process is watched as well, where the kernel gives out a
-/// descriptor for it.
 fn receive_descriptor(socket: &OwnedFd, helper: &Child) -> io::Result<Received> {
     let Ok(ended) = pidfd_open(Pid::from_child(helper), PidfdFlags::empty()) else {
         return Ok(receive(socket, RecvFlags::empty())?);
@@ -485,7 +404,6 @@ fn receive(socket: &OwnedFd, flags: RecvFlags) -> Result<Received, Errno> {
 }
 
 fn refused(socket: OwnedFd, helper: Child, reason: NotReceived) -> MountError {
-    // A helper that waits for this end to close never ends otherwise.
     drop(socket);
     match helper.wait_with_output() {
         Ok(output) => MountError::Refused {
@@ -617,8 +535,6 @@ mod tests {
             None,
         )
         .expect("a socket pair");
-        // `cat` stands in for the helper: it reads its end until the socket
-        // closes, and then ends.
         let helper = Program::new("cat")
             .stdin(Stream::Descriptor(theirs.as_fd()))
             .stderr(Stream::Inherit)

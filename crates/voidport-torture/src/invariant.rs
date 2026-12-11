@@ -1,18 +1,3 @@
-//! The [`Outage`] windows, in which the harness took the server away, are
-//! exempt from the throughput check, because a mount completes nothing while
-//! its server is away. The exemption covers only the stretch an outage
-//! covered: a judged window is ten seconds of clean time, stitched from the
-//! stretches no outage overlapped. Standing a whole window down because an
-//! outage touched it would switch the check off for the whole run at any
-//! restart cadence shorter than the window. A request waits for the server
-//! instead of failing, so a transport errno met in an outage counts as one met
-//! anywhere else, with one exception: `EIO` for an operation in flight at a
-//! hard kill, one that started before the kill and ended after it. The kill
-//! lasts from the `SIGKILL` until the process is gone. Whether the killed
-//! server applied a request the mount sends only once is unknown, and `EIO` is
-//! the answer of the mount for such a request. The watchdog of each class, the
-//! resource bounds and the findings filed by workers stay armed throughout.
-
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,9 +11,6 @@ use crate::metrics::{Class, ClassSnapshot, Metrics};
 use crate::reference::Reference;
 use crate::resource::Sample;
 
-/// The errnos that mean the mount itself failed, not the operation. Everything
-/// else a torture worker meets is a legitimate answer under concurrent churn,
-/// such as `ENOENT` for a name another worker just unlinked.
 const TRANSPORT_ERRNOS: [(i32, &str); 4] = [
     (5, "EIO"),
     (19, "ENODEV"),
@@ -222,35 +204,21 @@ impl Violation {
     }
 }
 
-/// An outage opens when the restart arm is about to signal and closes only
-/// when it has proven every mount serving again, so the checks stand down for
-/// exactly the interval the harness caused, and the healing that ends it is
-/// itself asserted.
 #[derive(Debug, Default)]
 pub struct Outage {
-    /// More than one at a time cannot happen, because the restart class is a
-    /// single worker.
     open: AtomicU64,
-    /// The intervals and not a single last closed mark, because the checks ask
-    /// whether an outage covered a given stretch of the run.
     windows: Mutex<VecDeque<(u64, u64)>>,
-    /// A worker that took an answer before the restart and compares it after
-    /// reads this to know whether both answers are about the same server
-    /// lifetime.
     generation: AtomicU64,
     hard_kills_begun: AtomicU64,
     hard_kills_ended: AtomicU64,
 }
 
-/// What an operation knows of the hard kills when it starts.
 #[derive(Clone, Copy, Debug)]
 pub struct OperationStart {
     hard_kills_ended: u64,
 }
 
 impl OperationStart {
-    /// Asked when the operation ends: whether `errno` is `EIO` and a hard kill
-    /// that had not ended when the operation started has begun since.
     #[must_use]
     pub fn excuses(self, outage: &Outage, errno: Option<i32>) -> bool {
         errno == Some(Errno::IO.raw_os_error())
@@ -258,8 +226,6 @@ impl OperationStart {
     }
 }
 
-/// The checks only ask about the last few seconds of a run. The bound keeps
-/// the record of an hours-long soak from growing with its restart count.
 const REMEMBERED_OUTAGES: usize = 64;
 
 impl Outage {
@@ -290,7 +256,6 @@ impl Outage {
         self.generation.load(Ordering::SeqCst)
     }
 
-    /// `kill` sends the `SIGKILL` and returns once the process is gone.
     pub fn record_hard_kill<T>(&self, kill: impl FnOnce() -> T) -> T {
         let _previous_begun = self.hard_kills_begun.fetch_add(1, Ordering::SeqCst);
         let killed = kill();
@@ -320,9 +285,6 @@ impl Outage {
     }
 }
 
-/// The invariants of the watcher are read off counters. These cannot be: only
-/// the worker that added a hidden rule knows the name it is about, and only
-/// the arm that restarted the server knows which mounts owed it a recovery.
 #[derive(Debug, Default)]
 pub struct Findings {
     filed: Mutex<Vec<Violation>>,
@@ -343,12 +305,6 @@ impl Findings {
     }
 }
 
-/// The reference does filesystem work on a plain directory of the host,
-/// outside every mount, so a busy machine slows it as much as the mounts and
-/// a server that sends no replies does not slow it. An operation is stalled
-/// once the reference has completed as many operations again as during the
-/// whole load, and at least one. No clock is involved, so every wait for a
-/// verdict ends.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Ending {
     during_the_load: u64,
@@ -365,34 +321,18 @@ impl Ending {
         reference.completed() >= self.stalled_at()
     }
 
-    /// The count of reference operations at which the operations still in
-    /// flight are judged stalled.
     pub(crate) fn stalled_at(self) -> u64 {
         self.during_the_load
             .saturating_add(self.during_the_load.max(1))
     }
 }
 
-/// The listeners, the control socket and its connections, the state file, the
-/// descriptors held open on graft targets and the ones being opened again.
-/// Generous on purpose: this is a leak check, not an audit.
 const DESCRIPTOR_SLACK: u64 = 2048;
 
-/// The bounds are computed from the shape of the run, because an absolute
-/// number would mean something different at every intensity. The budget of
-/// the node descriptor cache moves while the server runs, so each sample is
-/// held to the budget it publishes itself.
 #[derive(Clone, Copy, Debug)]
 pub struct Ceilings {
-    /// The bound at the start of the run: [`Self::beside_the_cache`] and the
-    /// budget published then. `None` where the server published none.
     pub fds: Option<u64>,
-    /// The budget published at the start of the run, for a sample that
-    /// publishes none. `None` where the server published none either: nothing
-    /// but the host bounds that cache then.
     pub node_descriptors: Option<u64>,
-    /// The descriptors of the server besides its node cache: those of the
-    /// baseline, the handles and [`DESCRIPTOR_SLACK`].
     pub beside_the_cache: u64,
     pub nodes: u64,
     pub handles: u64,
@@ -403,12 +343,6 @@ pub struct Ceilings {
 }
 
 impl Ceilings {
-    /// A node per entry per mount, a handle per open file per worker, and a
-    /// resident set that may double. The descriptor term does not depend on the
-    /// working set: it is the budget of the node cache plus the handles plus
-    /// [`DESCRIPTOR_SLACK`]. A server with a budget below its working set that
-    /// goes back to a descriptor per node fails this within seconds of the
-    /// walk starting.
     #[must_use]
     pub fn for_run(baseline: &Sample, entries: u64, mounts: u64, workers: u64) -> Self {
         let nodes = entries * mounts * 4 + 4096;
@@ -487,10 +421,6 @@ impl Watch {
         }
     }
 
-    /// The window-based checks fire only when a window has elapsed. The stretch
-    /// between two observations that an outage overlapped contributes its
-    /// transport errnos and not its time, so a window is ten seconds of clean
-    /// time stitched across as many outages as it takes.
     #[must_use]
     pub fn observe(
         &mut self,
@@ -538,10 +468,6 @@ impl Watch {
         violations
     }
 
-    /// A run measured in operations has no clock to stitch windows from, so it
-    /// is judged once, at the end of its load: by the resource bounds against
-    /// the sample taken then, and by every transport errno met since the watch
-    /// was made. An errno met in an outage counts, as it does in a window.
     #[must_use]
     pub fn conclude(
         mut self,
@@ -558,9 +484,6 @@ impl Watch {
         violations
     }
 
-    /// Measured on the clean clock. A completion is progress whenever it
-    /// happened, outage or not. What is forbidden is a whole clean window in
-    /// which nothing completed.
     fn throughput(&self, elapsed_ms: u64) -> Option<Violation> {
         let window_ms = u64::try_from(self.ceilings.window.as_millis()).unwrap_or(u64::MAX);
         (self.clean_ms.saturating_sub(self.progress_ms) >= window_ms).then_some(
@@ -586,19 +509,6 @@ impl Watch {
             .collect()
     }
 
-    /// `created` is how many names the run has made. It is added to the node
-    /// bound, because a node lives as long as the guest kernel holds its lookup
-    /// and a guest without memory pressure holds unused dentries indefinitely, so
-    /// one node per name ever named is the honest ceiling. It is not added to the
-    /// descriptor bounds: a bound that grew with the names could never notice
-    /// descriptors following names again. The descriptors of nodes whose last
-    /// name a guest removed are added to the descriptor bound of the same sample,
-    /// since each one belongs to a node the guest still uses.
-    ///
-    /// The node cache is held to the budget the same sample publishes, which
-    /// the server moves while it runs, or else to the one of the baseline.
-    /// Without either, nothing but the host bounds the cache and the
-    /// descriptors of the server.
     fn resources(&self, elapsed_ms: u64, sample: &Sample, created: u64) -> Vec<Violation> {
         let unnamed = sample.unnamed_node_descriptors.unwrap_or(0);
         let budget = sample
@@ -638,9 +548,6 @@ impl Watch {
         .collect()
     }
 
-    /// [`Class::Remount`] is exempt: its operation is taking a transport down,
-    /// and the kernel reporting a channel that has gone away is that operation
-    /// working.
     fn transport(&self, elapsed_ms: u64) -> Vec<Violation> {
         let mut violations = Vec::new();
         for (class, counts) in self
@@ -683,8 +590,6 @@ fn errno_deltas(
         .collect()
 }
 
-/// Only the classes that make new names count: everything else works over
-/// names whose nodes the base bound covers.
 fn created_names(snapshot: &[(Class, ClassSnapshot)]) -> u64 {
     snapshot
         .iter()
@@ -698,9 +603,6 @@ fn created_names(snapshot: &[(Class, ClassSnapshot)]) -> u64 {
         .sum()
 }
 
-/// Threads are not checked here: the pool of the server keeps its idle
-/// threads, so comparing the pool after a storm against a baseline taken
-/// before the load compares a warm pool with a fresh one.
 #[must_use]
 pub fn retained(baseline: &Sample, after: &Sample) -> Vec<Violation> {
     [
@@ -910,8 +812,6 @@ mod tests {
             .collect()
     }
 
-    /// The server lowers its budget under pressure, so a sample past the
-    /// budget it publishes leaks even below the budget the run started with.
     #[test]
     fn a_sample_is_held_to_the_budget_it_publishes_and_not_the_one_at_the_start() {
         let baseline = Sample {
@@ -1111,8 +1011,6 @@ mod tests {
         );
     }
 
-    /// No grace and no window: the errnos of the first operation count as much
-    /// as those of the last.
     #[test]
     fn a_run_measured_in_operations_judges_every_transport_errno_at_its_end() {
         let metrics = Metrics::default();
@@ -1216,8 +1114,6 @@ mod tests {
         assert!(outage.overlaps(50_000, 60_000));
     }
 
-    /// The window fills at the 26th second and not at the 25th, since the
-    /// second that the outage overlapped is not clean time.
     #[test]
     fn an_errno_met_in_an_outage_counts_and_its_time_does_not() {
         let metrics = Metrics::default();
@@ -1321,9 +1217,6 @@ mod tests {
         assert_eq!(churn.excused_eio(), 1);
     }
 
-    /// At a heavy intensity every ten-second stretch of the run has an outage in
-    /// it, so a check that stood a whole window down for one would stand down for
-    /// the entire run.
     #[test]
     fn a_run_that_restarts_faster_than_its_window_is_still_judged() {
         let metrics = Metrics::default();
@@ -1353,8 +1246,6 @@ mod tests {
         );
     }
 
-    /// An outage lasts seconds and the watchdog waits minutes, so exempting the
-    /// watchdog would exempt a real deadlock.
     #[test]
     fn the_progress_watchdog_is_not_exempted_by_an_outage() {
         let metrics = Metrics::default();

@@ -19,7 +19,6 @@ use voidport_test_support::{
 use voidportd::data::Transport;
 use voidportd::holder::{END_BEFORE_READY, UNEXPECTED_END};
 
-/// voidportd as an operator starts it, with its log in a file of the test.
 struct Voidportd {
     process: KilledOnDrop,
     log: PathBuf,
@@ -67,7 +66,6 @@ impl Voidportd {
         fs::read_to_string(&self.log).expect("the log is text")
     }
 
-    /// Returns the log once voidportd has exited.
     fn stop(mut self) -> String {
         kill_process(self.pid(), Signal::TERM).expect("the signal is delivered");
         let status = self.process.child.wait().expect("voidportd exits");
@@ -171,8 +169,6 @@ fn a_killed_serving_process_is_replaced_on_the_sockets_the_holder_has_open() {
     let before = listeners(&mut ControlClient::connect(&case.control).expect("connects"));
 
     first.kill();
-    // Whether or not the next serving process runs yet, connections are not
-    // refused.
     let mut tcp = WireClient::tcp(tcp_address(&before)).expect("tcp accepts");
     let mut unix = WireClient::unix(&case.data).expect("unix accepts");
     let mut vsock =
@@ -220,8 +216,6 @@ fn a_listener_added_at_runtime_is_held_across_a_restart_until_it_is_removed() {
     let voidportd = Voidportd::start(&case, &readiness, "voidportd.log");
     let added = case.directory.join("added.sock");
     let mut control = ControlClient::connect(&case.control).expect("connects");
-    // The case already has a listener on 127.0.0.1:0, so another address of
-    // the loopback network makes this entry distinct.
     let tcp = add(
         &mut control,
         Listener::Tcp {
@@ -287,8 +281,6 @@ fn sigint_and_sigterm_at_the_serving_process_alone_change_nothing() {
     let voidportd = Voidportd::start(&case, &readiness, "voidportd.log");
     let serving = voidportd.serving();
 
-    // A fatal signal ends every thread as it is sent, so a reply after it
-    // comes from a process it did not end.
     for signal in [Signal::INT, Signal::TERM] {
         kill_process(serving.pid(), signal).expect("the signal is delivered");
     }

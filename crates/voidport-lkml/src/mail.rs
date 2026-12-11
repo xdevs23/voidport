@@ -1,4 +1,3 @@
-//! Interpretation uses public structured mail APIs; raw bytes remain authoritative.
 use email_address::EmailAddress;
 use mail_parser::{Address, HeaderName, HeaderValue, MessageParser};
 use serde::{Deserialize, Serialize};
@@ -22,9 +21,6 @@ pub struct Mailbox {
     pub domain: String,
 }
 impl Mailbox {
-    /// # Errors
-    ///
-    /// Fails when `value` is not an email address.
     pub fn parse(value: &str) -> Result<Self, AddressError> {
         let address: EmailAddress = value.parse().map_err(AddressError)?;
         Ok(Self {
@@ -50,9 +46,6 @@ pub enum AuthorError {
     Address(#[from] AddressError),
 }
 
-/// # Errors
-///
-/// Fails when `values` is empty or one of them is not an email address.
 pub fn authors(values: &[String]) -> Result<Vec<Mailbox>, AuthorError> {
     if values.is_empty() {
         return Err(AuthorError::Empty);
@@ -112,15 +105,9 @@ fn ids(header: &mail_parser::Header<'_>, raw: &[u8]) -> IdField {
         .iter()
         .map(ToString::to_string)
         .collect();
-    // mail-parser also returns Text for broken-client, bracket-less input.
-    // Validate the original field with a public Message-ID grammar, not mailbox
-    // rules: ID domains can be dot-atoms or literals that are not DNS/IP names.
-    // Keep the original parser values even when the grammars disagree.
     let usable = std::str::from_utf8(&raw[header.offset_start..header.offset_end])
         .ok()
         .and_then(|field| {
-            // Delivered LF mail is accepted by mail-parser. The validation
-            // library expects CRLF folds; this copy never replaces source data.
             let field = field.trim().replace("\r\n", "\n").replace('\n', "\r\n");
             <email_format::rfc5322::headers::InReplyTo as email_format::TryFrom<&str>>::try_from(
                 field.as_str(),
@@ -256,14 +243,9 @@ pub fn interpret(raw: &[u8], policy: &[Mailbox]) -> Metadata {
 pub struct Links {
     pub message_ids: BTreeMap<String, Vec<String>>,
     pub relationships: BTreeMap<String, Relationship>,
-    /// Every artifact belongs to exactly one thread. A thread is keyed by the
-    /// smallest digest among its members.
     pub threads: BTreeMap<String, Thread>,
 }
 impl Links {
-    /// Adds the entries of `changes`, which replace the entries under their
-    /// keys. Added artifacts only ever merge threads, so a thread replaces
-    /// every thread keyed by one of its members.
     pub fn fold(&mut self, changes: Links) {
         self.message_ids.extend(changes.message_ids);
         self.relationships.extend(changes.relationships);
@@ -300,25 +282,11 @@ pub struct Relationship {
     pub missing: BTreeSet<String>,
     pub cycles: BTreeSet<String>,
 }
-/// Artifacts connected through Message-IDs, directly or through other members.
-/// An artifact is joined to its Message-ID and to every ID in its In-Reply-To and
-/// References fields, whether or not the corpus has a message with that ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Thread {
-    /// Members without a resolved parent. A root with a parent candidate follows
-    /// a message that is missing. A thread in which every member has a resolved
-    /// parent, as in a cycle, has no root.
     pub roots: BTreeSet<String>,
     pub members: BTreeSet<String>,
 }
-/// Computes the links of `messages`, pairs of digest and metadata. Every
-/// thread is computed from its own members only, so the links of a set of
-/// whole threads equal the corpus-wide entries for those threads.
-///
-/// # Panics
-///
-/// Only where the walk over the parents is broken and leaves a message it
-/// never entered.
 pub fn links<'a>(messages: impl IntoIterator<Item = (&'a String, &'a Metadata)>) -> Links {
     let messages: BTreeMap<&String, &Metadata> = messages.into_iter().collect();
     let mut out = Links::default();
@@ -346,7 +314,6 @@ pub fn links<'a>(messages: impl IntoIterator<Item = (&'a String, &'a Metadata)>)
             missing: BTreeSet::new(),
             cycles: BTreeSet::new(),
         };
-        // Explicit DFS colors distinguish cycles from converging variant branches.
         let mut active = BTreeSet::new();
         let mut visited = BTreeSet::new();
         let mut stack = vec![((*digest).clone(), false)];
@@ -363,7 +330,6 @@ pub fn links<'a>(messages: impl IntoIterator<Item = (&'a String, &'a Metadata)>)
             if !visited.insert(current.clone()) {
                 continue;
             }
-            // Every active message is visited, so one visited just now is new here.
             let _new = active.insert(current.clone());
             stack.push((current.clone(), true));
             if let Some(parent) = &messages[&current].parent {
@@ -395,8 +361,6 @@ fn threads(
         .collect();
     let mut assigned = BTreeSet::new();
     let mut threads = BTreeMap::new();
-    // Visiting the artifacts in ascending digest order makes each new thread
-    // begin at its smallest member, which is its key.
     for start in messages.keys().copied() {
         if assigned.contains(start) {
             continue;

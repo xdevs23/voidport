@@ -90,8 +90,6 @@ impl HeldSocket {
 }
 
 impl Held {
-    /// # Errors
-    /// Returns [`ListenerError`] on the first endpoint that fails to bind.
     pub fn bind(
         lock: LockDescriptors,
         control: UnixSocket,

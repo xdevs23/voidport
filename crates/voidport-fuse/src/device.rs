@@ -16,16 +16,11 @@ use crate::stop::Stop;
 
 const LAST_STANDARD_STREAM: i32 = 2;
 
-/// The highest errno the kernel takes in a reply: `fuse_dev_do_write` in
-/// `fs/fuse/dev.c` (Linux 7.3) fails a reply whose error is -512 or lower
-/// with `EINVAL`.
 const LAST_ERRNO: i32 = 511;
 
 #[derive(Debug)]
 pub(crate) struct Device {
     descriptor: OwnedFd,
-    /// Comes after `descriptor`, so that the descriptor is closed before the
-    /// socket.
     auto_unmount: Option<AutoUnmount>,
 }
 
@@ -36,10 +31,6 @@ impl Device {
         Self::new(descriptor)
     }
 
-    /// Takes a descriptor of `/dev/fuse`, moved above the standard streams,
-    /// where whatever this process writes to a closed stream, such as a log
-    /// line, would be sent to the kernel as a reply, and makes its reads
-    /// return at once where no request is queued.
     pub(crate) fn new(descriptor: OwnedFd) -> io::Result<Self> {
         let descriptor = above_standard_streams(descriptor)?;
         rustix::io::ioctl_fionbio(&descriptor, true)?;
@@ -63,18 +54,12 @@ impl Device {
             .transpose()
     }
 
-    /// Each descriptor has a separate list of the requests read through it,
-    /// and a reply is matched only against the list of the descriptor that
-    /// receives it.
     pub(crate) fn clone_connection(&self) -> io::Result<Self> {
         let clone = Self::open()?;
         attach::attach(clone.descriptor.as_fd(), self.descriptor.as_fd())?;
         Ok(clone)
     }
 
-    /// A read that ends without a request is made again: one whose request
-    /// the kernel aborted while it was copied, and one that a signal
-    /// interrupted. Where no request is queued, this waits for one first.
     pub(crate) fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
         loop {
             match rustix::io::read(&self.descriptor, &mut *buffer) {
@@ -87,12 +72,6 @@ impl Device {
         }
     }
 
-    /// A queued request costs one read. Only where none is queued does this
-    /// wait, for a request or for the stop. The kernel takes a queued request
-    /// back when the process that waits for it is killed
-    /// (`request_wait_answer` in `fs/fuse/dev.c`, Linux 7.2.10), so a read
-    /// after the wait can find nothing, and returns at once since the reads
-    /// of this descriptor do not wait.
     pub(crate) fn read_unless_stopped(
         &self,
         buffer: &mut [u8],
@@ -111,10 +90,6 @@ impl Device {
         Ok(None)
     }
 
-    /// Whether the kernel has ended the connection, after which no reply
-    /// reaches a request. The kernel reports it as an error condition of every
-    /// descriptor of the connection (`fuse_dev_poll` in `fs/fuse/dev.c`,
-    /// Linux 7.3).
     pub(crate) fn connection_ended(&self) -> bool {
         let mut reported = [PollFd::new(&self.descriptor, PollFlags::empty())];
         poll(&mut reported, Some(&Timespec::default()))
@@ -125,18 +100,11 @@ impl Device {
         self.write(unique, 0, payload)
     }
 
-    /// The kernel takes only errnos from 1 to 511, so anything else is sent as
-    /// `EIO`.
     pub(crate) fn reply_error(&self, unique: u64, error: Errno) -> Result<(), Errno> {
         self.write(unique, -reply_errno(error), [&[], &[]])
     }
 
     pub(crate) fn notify(&self, code: NotifyCode, payload: [&[u8]; 2]) -> Result<(), Errno> {
-        // A notification is a message for request 0, with its code in place of
-        // the error. Linux returns EINVAL when a notification races umount2
-        // clearing `fc->sb` (`fuse_notify_inval_inode` / `fuse_notify_inc_epoch`);
-        // when the device already polls POLLERR, report that as ENODEV so
-        // teardown callers recognize the mount is gone.
         match self.write(0, code.wire(), payload) {
             Err(Errno::INVAL) if self.connection_ended() => Err(Errno::NODEV),
             other => other,
@@ -153,10 +121,6 @@ impl Device {
         rustix::io::writev(&self.descriptor, &parts).map(drop)
     }
 
-    /// The header and every slice of `payload` go in one `writev`, which the
-    /// kernel takes as one message, so no byte of the payload is copied here.
-    /// A payload of more than [`PAYLOAD_SLICES`] slices, or longer than one
-    /// message takes, is not written and fails with `E2BIG`.
     pub(crate) fn reply_ok_vectored(
         &self,
         unique: u64,
@@ -171,12 +135,8 @@ impl Device {
     }
 }
 
-/// The most slices of a payload that one `writev` takes after the header of
-/// its message: `UIO_MAXIOV`, the most slices any `writev` takes, less one.
 pub(crate) const PAYLOAD_SLICES: usize = linux_raw_sys::general::UIO_MAXIOV as usize - 1;
 
-/// The bytes of every slice of `payload` together, or `E2BIG` where they pass
-/// the address space.
 fn payload_len(payload: &[impl Deref<Target = [u8]>]) -> Result<usize, Errno> {
     payload
         .iter()
@@ -184,7 +144,6 @@ fn payload_len(payload: &[impl Deref<Target = [u8]>]) -> Result<usize, Errno> {
         .ok_or(Errno::TOOBIG)
 }
 
-/// The header of a message whose payload is `payload` bytes long.
 fn header(unique: u64, error: i32, payload: usize) -> Result<OutHeader, Errno> {
     let length = size_of::<OutHeader>()
         .checked_add(payload)
@@ -203,9 +162,6 @@ fn wait(ready: &mut [PollFd<'_>]) -> Result<(), Errno> {
     }
 }
 
-/// `descriptor`, moved to a number above the standard streams where it has
-/// the number of one, which it only has when that stream was closed. The
-/// moved descriptor is closed on `exec`.
 pub(crate) fn above_standard_streams(descriptor: OwnedFd) -> io::Result<OwnedFd> {
     if descriptor.as_raw_fd() > LAST_STANDARD_STREAM {
         return Ok(descriptor);
@@ -244,9 +200,6 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// A datagram socket separates every message, as the device does. A read
-    /// past the last request returns no bytes, which ends every loop that reads
-    /// the device.
     pub(crate) fn kernel(requests: &[Vec<u8>]) -> (Device, UnixDatagram) {
         let (ours, theirs) = UnixDatagram::pair().expect("a socket pair");
         for request in requests {

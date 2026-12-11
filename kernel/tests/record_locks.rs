@@ -46,17 +46,13 @@ fn reap(pid: libc::pid_t) -> io::Result<libc::c_int> {
     Ok(status)
 }
 
-/// The kinds of lock that an open file description owns.
 #[derive(Clone, Copy, Debug)]
 enum DescriptionLock {
     Flock,
-    /// A write lock over the whole file placed with `F_OFD_SETLK`.
     Record,
 }
 
 impl DescriptionLock {
-    /// Places the lock through `file` without waiting. Returns the errno of a
-    /// failed placement.
     fn try_place(self, file: &File) -> Result<(), Option<i32>> {
         let placed = match self {
             // SAFETY: the descriptor is open.
@@ -74,9 +70,6 @@ impl DescriptionLock {
     }
 }
 
-/// The locks of an open file description end with the close of the
-/// description: another description, which got `EAGAIN` while the first owned
-/// the lock, places the lock at the first attempt once `close` returned.
 fn close_ends_description_locks(path: &Path) -> io::Result<()> {
     for kind in [DescriptionLock::Flock, DescriptionLock::Record] {
         let open = || OpenOptions::new().read(true).write(true).open(path);
@@ -118,10 +111,6 @@ pub(super) fn run(path: &Path) -> io::Result<()> {
     );
     drop(file);
 
-    // The waiter's lock cannot be granted while the host process holds its
-    // own, whenever the Setlk of the waiter reaches the server. Its exit
-    // closes the file, and the close releases the lock on the server before
-    // the exit completes.
     let waiter = start_waiter(&CString::new(path.as_os_str().as_bytes())?)?;
     host("lock-release")?;
     let status = reap(waiter)?;

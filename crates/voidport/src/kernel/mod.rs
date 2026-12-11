@@ -1,9 +1,3 @@
-//! The module reads typed options and parses no URL. Every value goes to the
-//! kernel as one parameter of its own through the filesystem context API, so no
-//! byte of a value is read as option syntax. The mount source is the URL as it
-//! was written, so that a tool such as `mount -a`, which compares the mount
-//! table with fstab, finds the mount.
-
 mod log;
 mod options;
 #[cfg(test)]
@@ -42,15 +36,10 @@ const STRING_MAX: usize = 255;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Availability {
     Usable,
-    /// The module is not loaded, or the kernel has no filesystem context API.
     NoModule,
     NotPermitted,
 }
 
-/// # Errors
-///
-/// [`KernelError::Context`] for a filesystem context that fails to open for
-/// another reason than a missing module or a missing permission.
 pub fn availability() -> Result<Availability, KernelError> {
     match open_context() {
         Ok(_) => Ok(Availability::Usable),
@@ -67,8 +56,6 @@ pub fn can_dial(endpoint: &Endpoint) -> bool {
 
 fn open_context() -> Result<OwnedFd, KernelError> {
     fsopen(FILESYSTEM_TYPE, FsOpenFlags::FSOPEN_CLOEXEC).map_err(|error| match error {
-        // A kernel without fsopen has no filesystem context API, and the
-        // module cannot be loaded there.
         Errno::NODEV | Errno::NOSYS => KernelError::NoModule,
         Errno::PERM => KernelError::NotPermitted,
         error => KernelError::Context {
@@ -91,7 +78,6 @@ impl Server {
 enum Address {
     Tcp(SocketAddr),
     Unix(PathBuf),
-    /// Virtio filesystem device tag.
     Virtio(String),
 }
 
@@ -162,9 +148,6 @@ impl Servers {
     }
 }
 
-/// Tries `attempt` on each server in order until one mounts. A refusal from a
-/// server lets the next one be tried, and any other failure, or a refusal
-/// from the last server, ends the attempt with it.
 fn first_mounted(
     servers: &Servers,
     mut attempt: impl FnMut(&Server) -> Result<(), KernelError>,
@@ -265,11 +248,6 @@ pub struct PendingMount<'a> {
 }
 
 impl<'a> PendingMount<'a> {
-    /// # Errors
-    ///
-    /// A URL that does not parse or that the module cannot dial, an option
-    /// that selects the share, a target that cannot be opened, a host that
-    /// does not resolve, or a value longer than a kernel mount option takes.
     pub fn new(
         written: &'a str,
         target: &Path,
@@ -312,10 +290,6 @@ impl<'a> PendingMount<'a> {
         })
     }
 
-    /// # Errors
-    ///
-    /// The failure of the first server, or of the last one when every server
-    /// refused the mount.
     pub fn make(self) -> Result<(), KernelError> {
         first_mounted(&self.servers, |server| {
             mount_share(
@@ -368,13 +342,6 @@ fn mount_share(
     })
 }
 
-/// The options of the module and read-only go through a reconfiguration of its
-/// filesystem, and then the attributes of the mount itself.
-///
-/// # Errors
-///
-/// A target that cannot be picked or remounted, or options the filesystem
-/// does not take.
 pub fn remount(target: &Path, options: &KernelMountOptions) -> Result<(), KernelError> {
     let at_target = |source: Errno| KernelError::Target {
         target: target.to_owned(),

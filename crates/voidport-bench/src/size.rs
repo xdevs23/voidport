@@ -1,5 +1,3 @@
-//! Sizes from the command line, multiplied out without wrapping.
-
 use anyhow::{Context as _, Result};
 
 pub fn kib(count: usize) -> Result<usize> {

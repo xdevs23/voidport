@@ -25,7 +25,6 @@ pub(crate) fn run() -> Result {
     assert_eq!(counter("reads_in_flight")?, READ_REQUESTS as u64);
     assert_eq!(counter("requests_in_flight")?, READ_REQUESTS as u64);
     assert!(counter("reads_peak")? >= READ_REQUESTS as u64);
-    // Metadata needs no slot set aside for it while every request waits.
     let gets = state.gets.load(Ordering::SeqCst);
     stat(&metadata, libc::AT_STATX_FORCE_SYNC)?;
     drop(released);
@@ -35,7 +34,6 @@ pub(crate) fn run() -> Result {
         READ_REQUESTS as u64 + RELEASES
     );
     assert!(counter("requests_peak")? >= READ_REQUESTS as u64 + RELEASES);
-    // A connection carries one request at a time.
     assert!(counter("connections_live")? >= READ_REQUESTS as u64 + RELEASES);
     assert_eq!(counter("handles_released")?, 0);
     stat(&metadata, libc::AT_STATX_FORCE_SYNC)?;

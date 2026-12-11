@@ -558,8 +558,6 @@ async fn on_stop_fails_queued_mutations_immediately_while_in_flight_is_blocked()
     }));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(matches!(queued_fut.as_mut().poll(&mut cx), Poll::Pending));
-    // A FIFO read on the same actor finishes only after the earlier Mutate is queued in
-    // `pending_mutations`.
     assert_eq!(
         service.request(Request::NamespaceList {}).await,
         Response::ok(Reply::NamespaceList {
@@ -702,8 +700,6 @@ async fn state_actor_reclaim_prunes_closed_subscribers_and_stays_responsive() ->
         .await?;
     drop(closed_sub);
 
-    // Parking an actor on OOM triggers a reclaim round; it wakes only once `StateActor::on_reclaim`
-    // actually prunes the dropped subscriber and reports reclaimed memory.
     let (probe, probe_runner) =
         spawn_actor_with_memory(OomWakeProbe { parked_once: false }, &memory);
     probe.ask(|reply| reply).await?;

@@ -9,13 +9,9 @@ use voidport_session::backoff::Pauses;
 use crate::client::{Interrupt, Raise};
 use crate::signal::Wait;
 
-/// The callbacks the kernel is owed, so that an interrupt is delivered to the
-/// callback for the same request.
 #[derive(Debug, Default)]
 pub(crate) struct InFlight {
     callbacks: Mutex<HashMap<u64, OwedCallback>>,
-    /// Tells the callbacks owed for one `unique` apart, so the ticket of a
-    /// replaced callback leaves the callback that replaced it.
     generations: AtomicU64,
 }
 
@@ -23,39 +19,26 @@ pub(crate) struct InFlight {
 struct OwedCallback {
     generation: u64,
     raise: Raise,
-    /// The thread that sent the request, `None` for one outside the pid
-    /// namespace of the connection.
     caller_thread: Option<Pid>,
     wait: Wait,
-    /// Dropped with the callback, which ends every watch of its caller
-    /// thread ([`Answered`]).
     answered: watch::Sender<()>,
 }
 
-/// What the signals pending for the caller thread of a request do to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Signals {
     EndTheCall,
     LeaveItRunning,
-    /// The signals of the thread cannot be read, so none ends the call.
     Unreadable,
 }
 
-/// What an interrupt did to the request it names.
 #[derive(Debug)]
 pub(super) enum Delivery {
-    /// The callback of the request is not registered.
     Unregistered,
     Raised,
-    /// The caller thread is outside the pid namespace of the connection, or
-    /// its signals cannot be read, so the call runs to its answer.
     Declined,
-    /// No signal pending for the caller thread ends the call yet.
     Postponed(Answered),
 }
 
-/// Ends once the callback of a request is answered or dropped, which is when
-/// a signal of its caller thread no longer matters.
 #[derive(Debug)]
 pub(super) struct Answered {
     unique: u64,
@@ -64,8 +47,6 @@ pub(super) struct Answered {
 }
 
 impl Answered {
-    /// The callback never sends a value, so the only change it reports is
-    /// its drop.
     async fn wait(&mut self) {
         let _callback_dropped = self.callback.changed().await;
     }
@@ -85,8 +66,6 @@ impl InFlight {
             raise,
             caller_thread,
             wait,
-            // `watch::Sender::new` cannot return an error, so a refusal of its
-            // channel aborts the process.
             answered: watch::Sender::new(()),
         };
         if self.lock().insert(unique, owed).is_some() {
@@ -103,10 +82,6 @@ impl InFlight {
         (ticket, interrupt)
     }
 
-    /// `signals` reads what the signals pending for the caller thread do to
-    /// a call that waits as the request does. It runs without the lock of the
-    /// callbacks, so a slow read holds up no other request, and a callback
-    /// answered or replaced during the read counts as unregistered.
     pub(super) fn interrupt(
         &self,
         unique: u64,
@@ -115,17 +90,6 @@ impl InFlight {
         self.deliver(unique, None, signals)
     }
 
-    /// Reads the signals of the caller thread of a postponed interrupt again
-    /// after each of `pauses`, and raises the callback once one of them ends
-    /// the call. Returns once the callback is raised, answered or dropped, or
-    /// once the signals cannot be read.
-    ///
-    /// The kernel sends one interrupt for a request and then waits through
-    /// later signals without telling the server, and no system call reports a
-    /// signal sent to another thread when it arrives. So a signal that arrives
-    /// after the interrupt is seen only by reading the signals again, which
-    /// the jittered [`Pauses`] space out: the time a person waits after
-    /// Ctrl-C is the length of the pause drawn then.
     pub(super) async fn raise_once_signalled(
         &self,
         mut answered: Answered,
@@ -146,8 +110,6 @@ impl InFlight {
         }
     }
 
-    /// As [`Self::interrupt`], for the callback of `generation` alone where
-    /// one is given.
     fn deliver(
         &self,
         unique: u64,
@@ -179,8 +141,6 @@ impl InFlight {
         delivered.unwrap_or(Delivery::Unregistered)
     }
 
-    /// Runs `act` under the lock on the callback owed for `unique`, if it is
-    /// the one of `generation` where one is given.
     fn with_owed<T>(
         &self,
         unique: u64,
@@ -204,8 +164,6 @@ impl InFlight {
     }
 }
 
-/// Dropping a ticket is how a callback whose task is dropped instead of
-/// finished, as a released runtime does, stops being counted.
 #[derive(Debug)]
 pub(super) struct Ticket {
     owed: Arc<InFlight>,

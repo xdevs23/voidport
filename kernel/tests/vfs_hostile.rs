@@ -287,13 +287,6 @@ fn join(peer: std::thread::JoinHandle<Result>) -> Result {
     peer.join().map_err(|_| "hostile peer failed")?
 }
 
-/// Observes a fault that ends the connection of `hostile`, and unmounts
-/// `/vfs-options`. The connection ends before the unmount, which ends every
-/// other one: the module ends it, or the peer did when it cut the reply. A
-/// buffered read asks again once its read-ahead failed, and that request
-/// waits for a session that the peer no longer serves. The forced unmount
-/// ends the wait, and it detaches the mount, which that reader holds until
-/// then.
 fn observe_ended(fault: Fault, hostile: &State) -> Result<std::io::Result<Option<u8>>> {
     std::thread::scope(|scope| {
         let observer = scope.spawn(|| observe(fault));

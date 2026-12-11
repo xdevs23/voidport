@@ -105,8 +105,6 @@ fn a_seeded_launch_writes_the_share_and_prints_its_mount_command() {
     assert_eq!(document.server.listeners.len(), 1);
     let namespace = document.namespace(&name("share")).expect("seeded");
     assert_eq!(namespace.rules, vec![seed.rule()]);
-    // The rule path is the absolute host path of the directory, replicated, so the
-    // guest sees the hierarchy it has here.
     let shared = directory.join("project");
     assert_eq!(
         namespace.rules[0].path,
@@ -119,7 +117,6 @@ fn a_seeded_launch_writes_the_share_and_prints_its_mount_command() {
     );
     assert_eq!(namespace.rules[0].mode, ShareMode::Rw);
 
-    // The summary is derived from the listener as it bound, so the port is real.
     let summary = server.launch_summary().expect("a seeded launch reports");
     assert_eq!(summary.namespace, name("share"));
     assert_eq!(summary.mounts.len(), 1);
@@ -185,8 +182,6 @@ fn a_seeded_vsock_launch_writes_the_listener_and_prints_the_cid_a_guest_dials() 
     let server = RunningServer::start(&config(&state_file).with_seed(seed.clone()), &directory)
         .expect("the seeded server starts");
 
-    // Port 0 on the wildcard cid that a command line without a cid gets. A restart
-    // picks a port again.
     let document = load_document(&state_file).expect("the seeded file loads");
     assert_eq!(
         document.server.listeners,
@@ -203,8 +198,6 @@ fn a_seeded_vsock_launch_writes_the_listener_and_prints_the_cid_a_guest_dials() 
 
     let port = voidport_test_support::bound_vsock_port(&server.service().listeners());
 
-    // The cid printed is the one a guest dials its host at, because a wildcard bind
-    // has no address of its own.
     let summary = server.launch_summary().expect("a seeded launch reports");
     assert_eq!(summary.mounts.len(), 1);
     assert_eq!(
@@ -347,8 +340,6 @@ fn a_second_share_composes_beside_the_first_instead_of_flattening() {
 
 #[test]
 fn a_share_that_names_no_control_socket_binds_one_beside_the_state_file() {
-    // The compiled default is under `/run/voidport`, which a non-root user cannot
-    // bind, so the two-command flow seeds its own socket.
     let directory = TempDir::new("startup-seeded-socket");
     let state_file = directory.join("state.toml");
     let beside = directory.join(SEEDED_CONTROL_SOCKET);
@@ -399,8 +390,6 @@ fn a_share_seeds_no_control_socket_when_the_launch_or_the_document_names_one() {
     let state_file = directory.join("state.toml");
     let flag = directory.join("flag.sock");
 
-    // The command line named one: nothing is seeded, because the document must not
-    // name a path this server does not bind.
     let server = RunningServer::start(
         &config_without_socket(&state_file)
             .with_control_socket(&flag)
@@ -419,7 +408,6 @@ fn a_share_seeds_no_control_socket_when_the_launch_or_the_document_names_one() {
     assert!(!directory.join(SEEDED_CONTROL_SOCKET).exists());
     drop(server);
 
-    // The document names one, so it wins and is left exactly as written.
     let directory = TempDir::new("startup-socket-configured");
     let configured = directory.join("configured.sock");
     let state_file = directory.write(

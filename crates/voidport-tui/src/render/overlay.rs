@@ -10,12 +10,8 @@ use crate::model::{Dialog, Model};
 
 pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
     if model.help {
-        // Nearly the whole frame: at the supported minimum width a narrower box
-        // wraps the longest binding rows.
         let area = centered(area, 90, 90);
         frame.render_widget(Clear, area);
-        // The list is longer than any supported terminal, so it scrolls and the
-        // title shows where in it the operator is.
         let rows = help_rows();
         let scroll = model.help_scroll.min(rows.saturating_sub(1));
         frame.render_widget(
@@ -114,7 +110,6 @@ fn help_lines() -> Vec<Line<'static>> {
 
 fn chords(binding: &Binding) -> String {
     if binding.keys.is_empty() {
-        // The text-entry binding: no chord of its own, every printable key.
         return "any character".to_owned();
     }
     binding

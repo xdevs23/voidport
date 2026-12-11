@@ -18,10 +18,6 @@ use tokio::time::Instant;
 
 const PSI_MEMORY_PATH: &str = "/proc/pressure/memory";
 const NR_OPEN_PATH: &str = "/proc/sys/fs/nr_open";
-// Linux Documentation/accounting/psi.rst ("Triggers"):
-// trigger minimum window is 500ms; unprivileged triggers require 2s multiples (probed in 1s steps
-// so both 1s and 2s boundaries are hit); write format is "full <stall_us> <window_us>\0" with %u
-// window_us.
 const PSI_MIN_WINDOW_US: u32 = 500_000;
 const PSI_WINDOW_STEP_US: u32 = 1_000_000;
 
@@ -87,9 +83,6 @@ impl PsiPressureSource {
         Self::new(PathBuf::from(PSI_MEMORY_PATH))
     }
 
-    /// # Errors
-    /// Returns an `io::Error` if opening the PSI file, arming the smallest accepted trigger
-    /// window, or registering with the Tokio reactor fails.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let (async_fd, window) = arm_psi_trigger(path.as_ref())?;
         Ok(Self {
@@ -329,8 +322,6 @@ pub struct ManualPressureHandle {
 }
 
 impl ManualPressureHandle {
-    /// # Errors
-    /// Returns [`PressureClosed`] if the paired [`ManualPressure`] receiver has been dropped.
     pub fn set(&self, level: PressureLevel) -> Result<(), PressureClosed> {
         self.tx.send(level).map_err(|_| PressureClosed)
     }
@@ -361,9 +352,6 @@ pub struct NofileLimit {
     pub hard: Option<u64>,
 }
 
-/// # Errors
-/// Returns an `io::Error` if reading `/proc/sys/fs/nr_open` fails unexpectedly or raising
-/// the soft limit up to the permitted ceiling fails.
 pub fn raise_nofile_to_os_maximum() -> io::Result<NofileLimit> {
     let initial = getrlimit(Resource::Nofile);
     let nr_open = read_nr_open()?;
@@ -512,7 +500,6 @@ mod tests {
         let deadline = elevated_until;
         assert!(deadline.is_some());
 
-        // Dropping an in-flight wait_next_psi_step preserves the original deadline.
         {
             let mut in_flight =
                 std::pin::pin!(wait_next_psi_step(window, &mut elevated_until, &mut events));
@@ -528,7 +515,6 @@ mod tests {
         assert!(matches!(recovered, PsiStep::Emit(PressureLevel::Normal)));
         assert!(elevated_until.is_none());
 
-        // An error while elevated disables the watcher and returns Normal; while normal returns None.
         elevated_until = Some(Instant::now() + window);
         assert!(
             tx.send(PsiEvent::Failed(io::Error::other("epollerr")))

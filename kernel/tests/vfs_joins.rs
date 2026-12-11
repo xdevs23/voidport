@@ -150,8 +150,6 @@ fn silent(joining: &Joining, state: &State) -> Result {
 fn teardown(joining: &Joining) -> Result {
     let file = File::open("/vfs-options/a")?;
     joining.withhold.set(&[Opcode::Lookup]);
-    // The child closes the descriptor of the file that it inherits, so that
-    // the close in this process releases the file.
     let descriptor = file.as_raw_fd();
     let child = fork_child(|| {
         unsafe { libc::close(descriptor) };
@@ -161,9 +159,6 @@ fn teardown(joining: &Joining) -> Result {
     drop(file);
     joining.joins.wait(|joins| joins.arrived == 1)?;
     Supervision::new().kill_and_reap(child, "the lookup")?;
-    // The reply that no caller waits for any more goes out, so the peer holds
-    // no copy of its connection, which would keep the end of the peer open
-    // through the unmount.
     joining.withhold.flush()
 }
 

@@ -1,8 +1,3 @@
-//! A session asked for as immutable opens only where every rule at and
-//! beneath its path is immutable, tells so in its reply, and ends when the
-//! rules of its namespace change, while a session that is not immutable
-//! stays.
-
 #![forbid(unsafe_code)]
 
 use voidport_test_server as support;
@@ -14,7 +9,6 @@ use voidport_control::{NamespaceName, Request, Rule, ShareMode};
 use voidport_proto::ops::handshake::Mutability;
 use voidport_proto::ops::recall::Grants;
 
-/// `/tree/sub` is immutable beneath the writable `/tree`.
 fn immutable_sub(label: &str) -> Fixture {
     let fixture = Fixture::start(label);
     fixture.server.connect().apply(&Request::RuleAdd {
@@ -72,7 +66,6 @@ fn an_immutable_session_answers_a_missing_name_with_its_granted_absence() {
         .hello_immutable("plain", "/tree/sub")
         .expect("the immutable session opens");
     assert_eq!(opened.mutability(), Mutability::Immutable);
-    // Grants need a route for their recalls and a window.
     let mut route = fixture.server.dial();
     assert_eq!(
         route

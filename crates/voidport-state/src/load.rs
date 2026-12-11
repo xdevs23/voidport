@@ -17,9 +17,6 @@ pub struct LoadedState {
     pub registry: Registry,
 }
 
-/// # Errors
-/// Returns [`LoadError`] if `path` does not end in a file name, cannot be read or parsed,
-/// or fails validation.
 pub fn load(path: &Path, environment: &Environment) -> Result<LoadedState, LoadError> {
     if path.file_name().is_none() {
         return Err(LoadError::InvalidPath {
@@ -47,8 +44,6 @@ pub fn load(path: &Path, environment: &Environment) -> Result<LoadedState, LoadE
     })
 }
 
-/// # Errors
-/// Returns [`LoadError`] if reading, parsing, or server settings validation fails.
 pub fn load_server(path: &Path) -> Result<ServerChecked, LoadError> {
     ServerChecked::check(load_document(path)?)
 }
@@ -57,8 +52,6 @@ pub fn load_server(path: &Path) -> Result<ServerChecked, LoadError> {
 pub struct ServerChecked(StateDocument);
 
 impl ServerChecked {
-    /// # Errors
-    /// Returns [`LoadError::ServerSettings`] if server settings are invalid.
     pub fn check(document: StateDocument) -> Result<Self, LoadError> {
         document
             .server
@@ -78,8 +71,6 @@ impl ServerChecked {
     }
 }
 
-/// # Errors
-/// Returns [`LoadError::Io`] on read failure or [`LoadError::Parse`] on invalid TOML.
 pub fn load_document(path: &Path) -> Result<StateDocument, LoadError> {
     let text = fs::read_to_string(path).map_err(|source| LoadError::Io {
         path: path.to_path_buf(),
@@ -91,9 +82,6 @@ pub fn load_document(path: &Path) -> Result<StateDocument, LoadError> {
     })
 }
 
-/// # Errors
-/// Returns [`LoadError::DuplicateNamespace`] if a namespace name appears more than once,
-/// or [`LoadError::Namespace`] if building any namespace fails.
 pub fn validate(
     document: &ServerChecked,
     environment: &Environment,
@@ -101,9 +89,6 @@ pub fn validate(
     rebuild_registry(None, document.document(), environment)
 }
 
-/// # Errors
-/// Returns [`LoadError::DuplicateNamespace`] if a namespace name appears more than once,
-/// or [`LoadError::Namespace`] if building any namespace fails.
 pub fn rebuild_registry(
     previous: Option<&Registry>,
     document: &StateDocument,

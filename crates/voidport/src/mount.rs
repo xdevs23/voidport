@@ -1,37 +1,3 @@
-//! A mount is torn down in this order: unmount, close the connection, end the
-//! kernel connection, join the FUSE session.
-//!
-//! 1. The kernel unmount takes the mountpoint away, or the last program using a
-//!    detached mountpoint has let go of it, so nothing in this mount namespace
-//!    can send a callback any more. Every read and write is then
-//!    blocked, and once the pages are shown gone the server is told that the
-//!    guest caches no page of the session, so that it gives every lease of the
-//!    session up at once (`Mount::give_up_leases`).
-//! 2. Closing the connection fails every outstanding wire request, including a
-//!    blocking `setlk` parked on the server, which nothing else would wake. The
-//!    callbacks that the adapter still owns answer `EIO` instead of waiting
-//!    forever.
-//! 3. Ending the kernel connection lets the session loop finish where the
-//!    unmount alone does not (`KernelConnection`). A session loop whose kernel
-//!    connection could not be ended is stopped (`Mount::end_session`), and the
-//!    guardian of the mount ends once the pages are shown gone and the kernel
-//!    connection has ended (`Mount::stop_serving`).
-//! 4. Joining completes, and only afterwards is the runtime that the callbacks
-//!    reply from released, so that the join cannot wait on cancelled tasks.
-//!
-//! A program that uses the mountpoint, also one still returning from a system
-//! call handled by the mount, prevents the kernel from unmounting it.
-//!
-//! A mount that is reconnecting or degraded pauses its recovery while the
-//! kernel unmounts ([`Client::pause_recovery`]), so that nothing dials a
-//! server or waits out a pause while the mountpoint comes down. When the
-//! kernel does not unmount the mountpoint at once, the mount still handles
-//! requests and resumes the recovery ([`Client::resume_recovery`]).
-//!
-//! The FUSE layer never unmounts, so the end of the session unmounts nothing.
-//! After a `SIGKILL`, only the `auto_unmount` option of the `fusermount3`
-//! helper removes the mountpoint ([`AutoUnmount`]).
-
 mod connection;
 
 use std::io;
@@ -67,21 +33,8 @@ pub struct MountOptions {
     pub reach: Reach,
     pub access: Access,
     pub auto_unmount: AutoUnmount,
-    /// Masked, every attribute this mount presents has the bits masked and a
-    /// chmod that would set one fails. A chmod through such a mount sends the
-    /// bits stored on the server back unchanged, so mounts that show them are
-    /// unaffected.
     pub privileged_bits: Privileged,
-    /// Direct, reads and writes through this mount go past the page cache of
-    /// the guest. Mappings of a file still use it, and over FUSE so do splice,
-    /// sendfile and readahead hints until no handle of the file is left open.
-    /// Over FUSE, a kernel that cannot map a file read past its page cache
-    /// leaves the mount reading as served.
     pub file_io: FileIo,
-    /// Immutable, the mount asks the server for a session beneath which
-    /// nothing changes, and the kernel keeps every name, attribute and
-    /// extended attribute it read for as long as the session lasts. Only the
-    /// kernel module mounts so, and the mount is read-only.
     pub mutability: Mutability,
 }
 
@@ -98,31 +51,24 @@ impl Default for MountOptions {
     }
 }
 
-/// Who may reach a mount over FUSE. A mount through the kernel module is
-/// reachable by every user already.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
     MountingUser,
     EveryUser,
 }
 
-/// `ReadOnly` has the kernel refuse write-class operations as well, in
-/// addition to the share modes of the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     ReadWrite,
     ReadOnly,
 }
 
-/// Whether the kernel is asked to release the mountpoint when the client is
-/// killed. Asking needs the fusermount helper and [`Reach::EveryUser`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoUnmount {
     IfPossible,
     Never,
 }
 
-/// Unlike `nosuid`, which still shows the bits, masking hides them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Privileged {
     #[default]
@@ -130,12 +76,9 @@ pub enum Privileged {
     Masked,
 }
 
-/// How the guest kernel reads and writes the data of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileIo {
-    /// Through the page cache whenever the server allows it for the open.
     AsServed,
-    /// Past the page cache for every open.
     Direct,
 }
 
@@ -151,7 +94,6 @@ impl MountOptions {
         }
     }
 
-    /// The helper found here is the one that mounts.
     fn auto_unmount_helper(&self) -> Option<Fusermount> {
         (self.auto_unmount == AutoUnmount::IfPossible && self.reach == Reach::EveryUser)
             .then(voidport_fuse::fusermount)
@@ -169,23 +111,17 @@ pub struct Mount {
     mountpoint: PathBuf,
     client: Arc<Client>,
     cache: Arc<MountCache>,
-    /// Released when the mount is dropped, after the client is closed.
     held: Option<Lapse>,
     inflight: Arc<InFlight>,
     connection: KernelConnection,
     unmounts_itself: bool,
     guardian: Option<Guardian>,
     session: Option<Serving>,
-    /// Aborted and joined on the runtime before the runtime goes.
     tasks: Arc<Tasks>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl Mount {
-    /// # Errors
-    ///
-    /// A [`MountError`] for a runtime, client, subscription, cache, mount,
-    /// session or guardian that cannot be started.
     pub fn new(
         url: &MountUrl,
         mountpoint: &Path,
@@ -256,10 +192,6 @@ impl Mount {
         let (guardian, session) = match started {
             Ok(started) => started,
             Err(unserved) => {
-                // The session has ended while the page cache still has a
-                // descriptor of it, so no request to the mount is answered.
-                // Ending the connection fails every request, so that no caller
-                // waiting on the mount keeps it busy for the unmount.
                 report_unended(connection.abort());
                 if !unmounts_itself {
                     discard(mountpoint);
@@ -313,14 +245,6 @@ impl Mount {
         Arc::clone(&self.client)
     }
 
-    /// A signal that arrives before [`Self::serve_until_signalled`] runs waits in
-    /// the returned [`Signals`] and ends the mount as soon as that function runs.
-    /// Dropping the [`Signals`] ends the wait for them.
-    ///
-    /// # Errors
-    ///
-    /// [`SignalError::Ended`] for a mount that has ended, and the error of the
-    /// runtime when it cannot install the signal handlers.
     pub fn catch_signals(&self) -> Result<Signals, SignalError> {
         use tokio::signal::unix::{SignalKind, signal};
 
@@ -340,16 +264,12 @@ impl Mount {
             Arc::clone(&self.client),
             self.connection.abort_handle(),
         );
-        // The handlers live on the runtime of the mount, the only reactor this
-        // process has. The teardown they trigger runs on the thread that calls
-        // `serve_until_signalled`.
         self.tasks.spawn_on(
             async move {
                 let signal = tokio::select! {
                     _ = &mut ending => return,
                     signal = next_signal(&mut interrupt, &mut terminate) => signal,
                 };
-                // Nothing receives this once the mount has ended.
                 let _mount_ended = raised.send(Ending::Signal(signal));
                 let signal = tokio::select! {
                     _ = &mut ending => return,
@@ -359,20 +279,10 @@ impl Mount {
                     signal = signal.name(),
                     "The mount ends now. Programs with open files get errors."
                 );
-                // Sent before the abort, so that a teardown waiting for a
-                // detached mount receives it before the end of the session
-                // that the abort causes.
                 let _mount_ended = raised.send(Ending::Signal(signal));
-                // The connection ends here, on the runtime, because the
-                // teardown thread may itself wait in the kernel for it. The
-                // abort comes first, so that the kernel fails the requests
-                // still waiting before an interrupted callback replies to one.
-                // Without an abort file, the interrupts and the close still
-                // fail every request that waits for the server.
                 report_unended(abort.abort());
                 inflight.interrupt_all();
                 client.close();
-                // A counter of an eventfd that is written once cannot overflow.
                 let _counted = rustix::io::write(&*raised_again, &1_u64.to_ne_bytes());
             },
             runtime.handle(),
@@ -385,22 +295,6 @@ impl Mount {
         })
     }
 
-    /// `SIGINT` and `SIGTERM` unmount the mountpoint, so that a Ctrl-C does not
-    /// leave a mountpoint behind. They are caught by [`Self::catch_signals`],
-    /// which has to run first.
-    ///
-    /// Where a program still uses the mountpoint, the first signal detaches it,
-    /// and the mount handles requests from that program until the kernel ends
-    /// the connection once the last program has let go. A second signal ends
-    /// the connection at once.
-    ///
-    /// A session that ended with an error leaves the mount in place, and its
-    /// guardian answers the requests to it. The connection is ended then, and
-    /// the mountpoint unmounted, or left to the helper of an auto-unmount.
-    ///
-    /// # Errors
-    ///
-    /// Whatever ended the FUSE session, or the refusal of the kernel to unmount.
     pub fn serve_until_signalled(mut self, signals: Signals) -> Result<(), TeardownError> {
         let Some(session) = self.session.take() else {
             return Ok(());
@@ -412,8 +306,6 @@ impl Mount {
             task,
         } = signals;
         let (thread, stopper) = session.split();
-        // The join runs off this thread so a signal can be noticed while it is
-        // still waiting.
         let joining = std::thread::Builder::new()
             .name("voidport-session".to_owned())
             .spawn(move || {
@@ -423,13 +315,6 @@ impl Mount {
             .map_err(TeardownError::Join)?;
 
         match next_ending(&endings) {
-            // The session ended under us. Without an error, somebody unmounted
-            // the mountpoint and the kernel side is over. With one, the mount is
-            // still there, so its connection is ended and the mountpoint
-            // unmounted here, or by the helper of an auto-unmount once the mount
-            // is dropped. Nothing shows that the pages are gone, so the guardian
-            // gets no end, and drops them, since the dispatch thread has
-            // ended.
             Ending::Session => {
                 drop(task);
                 drop(stopper);
@@ -465,9 +350,6 @@ impl Mount {
             Err(error) => {
                 task.end();
                 self.client.close();
-                // The guardian replies to the requests to the mountpoint once
-                // this process has exited. The tasks of the runtime end with
-                // the process.
                 drop(stopper);
                 if let Err(error) = join(joining) {
                     tracing::error!(%error, "the session of the mount ended with an error");
@@ -490,16 +372,12 @@ impl Mount {
                     "New programs see an empty folder. Programs with open files can still use them. The client exits after the last program closes those files. Press Ctrl-C again to end the mount now."
                 );
                 match next_ending(endings) {
-                    // A second signal still ends the wait for the kernel to
-                    // destroy a connection that another process aborted.
                     Ending::Session => {
                         let served = join(joining);
                         let ended = self.end_after_the_kernel_ended(stopper, served, Some(second));
                         task.end();
                         ended
                     }
-                    // The signal task has ended the connection. Where it has
-                    // no abort file, the stopper ends the session loop.
                     Ending::Signal(_) => {
                         task.end();
                         drop(stopper);
@@ -512,9 +390,6 @@ impl Mount {
         served
     }
 
-    /// A task of the mount that panicked is reported here, before the runtime
-    /// it ran on goes. The threads that send the drops of the cache are joined
-    /// after the tasks, since a task may still wait for a drop.
     fn end_runtime(&mut self) {
         if let Some(runtime) = self.runtime.take() {
             runtime.block_on(async {
@@ -524,7 +399,6 @@ impl Mount {
         }
     }
 
-    /// A mount that is still mounted afterwards gets its recovery back.
     fn unmount_with_recovery_paused(&self) -> io::Result<()> {
         self.client.pause_recovery();
         let unmounted = unmount(&self.mountpoint);
@@ -534,8 +408,6 @@ impl Mount {
         unmounted
     }
 
-    /// The kernel does not report when the last program has let go of a busy
-    /// mountpoint, but it ends the connection then, which ends the session.
     fn unmount_or_detach(&self) -> io::Result<Unmounted> {
         match self.unmount_with_recovery_paused() {
             Ok(()) => Ok(Unmounted::AtOnce),
@@ -546,17 +418,6 @@ impl Mount {
         }
     }
 
-    /// Every read and write is blocked first, until the mount is dropped, and
-    /// every request in flight is cancelled, so that a request waiting in the
-    /// server ends and the pages it has locked unlock. The server is told only
-    /// once the pages are shown gone: the kernel destroyed the connection, which
-    /// it does with the superblock and every page of it once the last mount of
-    /// the connection is gone, or else every page was dropped. A drop the kernel
-    /// rejects for another reason, such as on a connection another process
-    /// aborted, does not show that, and neither does a kernel without `fusectl`,
-    /// where a destroyed connection cannot be told from a live one. The leases
-    /// then remain until the window has passed. Without the runtime this returns
-    /// `false`.
     fn give_up_leases(&mut self) -> bool {
         let (held, nodes) = self.cache.hold();
         self.held = Some(held);
@@ -568,11 +429,6 @@ impl Mount {
         };
         runtime.block_on(async {
             let gone = cache.shown_gone(nodes, destroyed).await;
-            // The mount is tearing down and any final drops above have already
-            // run. Closing the notification pool before relinquishing or
-            // closing the client ensures late recalls do not write to a
-            // superblock the kernel has already torn down (which returns
-            // EINVAL on /dev/fuse).
             cache.close().await;
             if gone && let Err(errno) = client.relinquish(Caller::default()).await {
                 tracing::warn!(%errno, "the server was not told that the mount caches no page, so the leases of the session remain until the window has passed");
@@ -581,11 +437,6 @@ impl Mount {
         })
     }
 
-    /// # Errors
-    ///
-    /// [`TeardownError::Unmount`] for a mountpoint the kernel does not
-    /// unmount, which leaves the mount serving, and
-    /// [`TeardownError::Session`] for a session that ended with an error.
     pub fn unmount(&mut self) -> Result<(), TeardownError> {
         let Some(session) = self.session.take() else {
             return Ok(());
@@ -597,14 +448,6 @@ impl Mount {
         self.take_down(session, Unmounted::AtOnce)
     }
 
-    /// Where a program still uses the mountpoint, it is detached, `detached`
-    /// runs, and this returns once the last program has let go.
-    ///
-    /// # Errors
-    ///
-    /// [`TeardownError::Unmount`] for a mountpoint the kernel neither unmounts
-    /// nor detaches, which leaves the mount in place, and
-    /// [`TeardownError::Session`] for a session that ended with an error.
     pub fn unmount_once_unused(&mut self, detached: impl FnOnce()) -> Result<(), TeardownError> {
         let Some(session) = self.session.take() else {
             return Ok(());
@@ -624,9 +467,6 @@ impl Mount {
     }
 
     fn take_down(&mut self, session: Serving, unmounted: Unmounted) -> Result<(), TeardownError> {
-        // Ending the session waits for the replies of `stop_serving` to arrive at
-        // the kernel, so the runtime that the replying tasks run on is released
-        // last.
         let ended = match unmounted {
             Unmounted::AtOnce => self.end_session(session),
             Unmounted::Detached => {
@@ -639,9 +479,6 @@ impl Mount {
         ended.map_err(TeardownError::Session)
     }
 
-    /// Without an error, the session ended because the kernel ended the
-    /// connection, and the removal of the connection, which follows, is waited
-    /// for until `stop` is readable, so that the pages can be shown gone.
     fn end_after_the_kernel_ended<E>(
         &mut self,
         stopper: Stopper,
@@ -662,12 +499,6 @@ impl Mount {
         self.end_serving(stopper, || thread.join())
     }
 
-    /// The session loop ends by itself once the abort of the kernel connection
-    /// has ended the connection, so `wait_for_the_end` runs before the stopper
-    /// is dropped. Where the connection could not be aborted, the session loop
-    /// is stopped first instead, so that it does not wait for a copy of the
-    /// mount in another mount namespace, and the kernel ends the connection
-    /// once the guardian and this process have closed every descriptor of it.
     fn end_serving<T>(&mut self, stopper: Stopper, wait_for_the_end: impl FnOnce() -> T) -> T {
         if let Err(unended) = self.stop_serving() {
             report_unended(Err(unended));
@@ -679,19 +510,6 @@ impl Mount {
         ended
     }
 
-    /// The leases are given up over the connection before it closes. The
-    /// guardian replies, once this process exits, to the requests that the
-    /// session loop read and left without a reply. It ends only once the pages
-    /// are shown gone, and the abort ended the connection or the connection has
-    /// no abort file. Without one, the kernel unmount ended the connection, or
-    /// [`Self::end_session`] stops the session loop, whose callbacks reply to
-    /// every request it read, and closes the descriptors of the connection in
-    /// this process. Otherwise the guardian is dropped without an end, and drops
-    /// the pages once the client can no longer reply.
-    ///
-    /// # Errors
-    ///
-    /// The [`AbortError`] of a kernel connection that could not be ended.
     fn stop_serving(&mut self) -> Result<(), AbortError> {
         let gone = self.give_up_leases();
         let guardian = self.guardian.take();
@@ -707,8 +525,6 @@ impl Mount {
     }
 }
 
-/// The server lets a session without a subscription cache no pages. It sends
-/// recalls and removed names on the subscription, which hands each to `cache`.
 async fn subscribe_for_cache(
     client: &Arc<Client>,
     cache: Arc<dyn CacheNotices>,
@@ -716,8 +532,6 @@ async fn subscribe_for_cache(
     recalls_offered(Subscription::open_for_cache(Arc::clone(client), cache).await)
 }
 
-/// The shares are read to their end, so the subscription remains open and
-/// hands on each recall and removed name sent on it.
 fn serve_subscription(runtime: &Handle, tasks: &Tasks, mut shares: Subscription) {
     tasks.spawn_on(
         async move { while shares.next().await.is_some() {} },
@@ -725,9 +539,6 @@ fn serve_subscription(runtime: &Handle, tasks: &Tasks, mut shares: Subscription)
     );
 }
 
-/// The server leases a file only within the window the mount renews, so the
-/// first renewal is answered before the mount serves. A lapse of the window
-/// stops the client reading ahead as well.
 fn start_renewing(
     runtime: &tokio::runtime::Runtime,
     tasks: &Tasks,
@@ -776,9 +587,6 @@ async fn next_signal(
     }
 }
 
-/// The thread that joins the session keeps a sender until it has sent the end
-/// of the session ([`SessionEnded`]), so a closed channel means that the
-/// session has ended as well.
 fn next_ending(endings: &Receiver<Ending>) -> Ending {
     endings.recv().unwrap_or(Ending::Session)
 }
@@ -806,7 +614,6 @@ fn discard(mountpoint: &Path) {
 pub struct Signals {
     ended: Sender<Ending>,
     endings: Receiver<Ending>,
-    /// Readable once the second signal has ended the connection.
     second: Arc<OwnedFd>,
     task: SignalTask,
 }
@@ -817,13 +624,10 @@ enum Ending {
     Signal(StopSignal),
 }
 
-/// Sends [`Ending::Session`] when dropped, also while its thread unwinds from
-/// a panic, so that the teardown always learns that the session has ended.
 struct SessionEnded(Sender<Ending>);
 
 impl Drop for SessionEnded {
     fn drop(&mut self) {
-        // Nothing receives this once the teardown has joined.
         let _teardown_over = self.0.send(Ending::Session);
     }
 }
@@ -843,14 +647,10 @@ impl StopSignal {
     }
 }
 
-/// Dropped, it ends the task that catches the signals.
 #[derive(Debug)]
 struct SignalTask(tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>);
 
 impl SignalTask {
-    /// Returns once the task has ended, so that no signal acts after this. The
-    /// task drops the sender handed to it as it ends, also where a second
-    /// signal ended it first.
     fn end(self) {
         let (ended, task_ended) = tokio::sync::oneshot::channel();
         if self.0.send(ended).is_ok() {
@@ -860,21 +660,6 @@ impl SignalTask {
 }
 
 impl Drop for Mount {
-    /// Nothing handles requests for the mount once this value is gone, so a
-    /// mount whose kernel unmount fails is ended all the same: recovery stops
-    /// for good, its pages are dropped, and the kernel connection ends, so every
-    /// request to it fails. A thread of this process that waited for a reply
-    /// instead would leave the descriptors of the connection open in this
-    /// process, so the connection would never end, and neither would the thread
-    /// or the process.
-    ///
-    /// The connection is aborted through its abort file in `fusectl`, because
-    /// that ends it at once, whichever descriptors of it are open. Where that
-    /// fails, the session loop is stopped instead, and the kernel aborts the
-    /// connection once its last descriptor is closed (`fuse_dev_release`,
-    /// `fs/fuse/dev.c`). The guardian closes its copy when it exits, and this
-    /// process closes the others when the fields of the mount are dropped after
-    /// this function.
     fn drop(&mut self) {
         if let Err(error) = self.unmount() {
             tracing::error!(
@@ -897,23 +682,13 @@ impl Drop for Mount {
     }
 }
 
-/// A busy mountpoint surfaces the `EBUSY` of the kernel instead of being
-/// detached behind the back of the guest.
-///
-/// # Errors
-///
-/// The error of the kernel, such as `EBUSY` for a busy mountpoint.
 pub fn unmount(mountpoint: &Path) -> io::Result<()> {
     rustix::mount::unmount(mountpoint, UnmountFlags::empty()).map_err(io::Error::from)
 }
 
-/// How the kernel took the mountpoint out of the directory tree.
 #[derive(Clone, Copy, Debug)]
 enum Unmounted {
-    /// Nothing used the mountpoint.
     AtOnce,
-    /// Programs still use the mountpoint, and the kernel ends the connection
-    /// once the last of them has let go.
     Detached,
 }
 
@@ -944,8 +719,6 @@ pub enum MountError {
         #[source]
         source: StartError,
     },
-    /// The connection was ended, and the mountpoint unmounted again, by the
-    /// helper of an auto-unmount where the mount has one.
     #[error("the FUSE session could not be started")]
     Serve(#[source] SessionError),
     #[error(
@@ -957,10 +730,6 @@ pub enum MountError {
     ImmutableOverFuse,
 }
 
-/// Only a server that does not send recalls on the transport of the mount fails
-/// the subscription with `EOPNOTSUPP`. Such a server does not lease a file to
-/// the mount, so the mount does not cache a page, and a read into the page
-/// cache fails.
 fn recalls_offered<T>(subscribed: Result<T, Errno>) -> Result<Option<T>, MountError> {
     match subscribed {
         Ok(subscription) => Ok(Some(subscription)),
@@ -1010,8 +779,6 @@ mod tests {
         assert!(mounted.allow_other);
     }
 
-    /// Asking for it anywhere other than on a mount with `--allow-other` and the
-    /// helper would turn a convenience into a mount failure.
     #[test]
     fn auto_unmount_is_only_asked_for_where_the_platform_takes_it() {
         let user_only = MountOptions::default();

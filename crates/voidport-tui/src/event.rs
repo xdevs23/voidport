@@ -5,8 +5,6 @@ use voidport_control::{ControlError, NamespaceName, Reply, Request};
 
 use crate::tail::LogRead;
 
-/// A stale answer, from a view that has moved on, is discarded instead of
-/// being reported as the outcome of something else.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Correlation(pub u64);
 
@@ -81,8 +79,6 @@ pub enum Effect {
         correlation: Correlation,
         request: Request,
     },
-    /// The path comes from the answer of the server, so a different file, or a
-    /// different server after a reconnect, is followed.
     ReadLog {
         path: PathBuf,
     },

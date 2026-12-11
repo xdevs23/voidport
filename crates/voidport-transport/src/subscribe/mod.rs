@@ -77,14 +77,10 @@ impl Snapshot {
         self.0.len()
     }
 
-    /// # Errors
-    /// Returns [`FramingError`] if encoding fails.
     pub fn begin(&self) -> Result<FixedFrame, FramingError> {
         encode::snapshot_begin(self.count())
     }
 
-    /// # Errors
-    /// Returns [`FramingError`] if encoding fails.
     pub fn end() -> Result<FixedFrame, FramingError> {
         encode::snapshot_end()
     }

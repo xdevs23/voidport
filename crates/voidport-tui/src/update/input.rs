@@ -10,8 +10,6 @@ use crate::model::{Confirm, Dialog, Form, Model, Pending, Screen, Selection, Sta
 pub(super) const PAGE: isize = 10;
 
 pub(super) fn key(model: &mut Model, key: KeyEvent) -> Vec<Effect> {
-    // Quit and suspend come first in every state: in raw mode no signal exists
-    // to fall back on if a form swallowed them.
     if let Some(action) = keys::action(Context::Anywhere, key) {
         return act(model, action);
     }
@@ -106,7 +104,6 @@ fn act(model: &mut Model, action: Action) -> Vec<Effect> {
             model.logs.cycle_level();
             Vec::new()
         }
-        // Reachable only inside a dialog or a filter, both handled above.
         Action::Confirm
         | Action::NextField
         | Action::PreviousField
@@ -127,8 +124,6 @@ fn step(model: &mut Model, delta: isize) -> Vec<Effect> {
         return Vec::new();
     }
     if model.screen == Screen::Logs {
-        // Down is towards the newest line, a smaller distance from the bottom of the
-        // view.
         model.logs.scroll(-delta);
         return Vec::new();
     }
@@ -210,11 +205,7 @@ fn add_rule(model: &mut Model) -> Vec<Effect> {
     open(model, Dialog::Form(Form::rule_add(name)))
 }
 
-/// The request contains the path and, for a pattern rule or an allowlist rule,
-/// the match or the names file of the selected rule: the path alone would
-/// identify another rule where a directory has several kinds.
 fn remove_rule(model: &mut Model) -> Vec<Effect> {
-    // Read off the rule before the dialog, which borrows the model mutably.
     let selected = model
         .selected_rule()
         .map(|rule| (rule.key().to_string(), rule.clone()));
@@ -261,9 +252,6 @@ fn cycle_mode(model: &mut Model) -> Vec<Effect> {
     Vec::new()
 }
 
-/// The request contains the value that the screen shows, parsed back through
-/// the protocol type, because a hardcoded variant would send a value nobody
-/// chose once a second variant exists.
 fn apply_mode(model: &mut Model) -> Vec<Effect> {
     let Some(namespace) = model.selected_namespace() else {
         model.status = Status::failure("no namespace is selected");
@@ -303,8 +291,6 @@ fn apply_mode(model: &mut Model) -> Vec<Effect> {
     submit(model, request, description)
 }
 
-/// One at a time: a second mutation before the first is answered is rejected
-/// with a plain message.
 pub(super) fn submit(model: &mut Model, request: Request, description: String) -> Vec<Effect> {
     if let Some(pending) = &model.pending {
         model.status = Status::failure(format!("{} is still in flight", pending.description));
@@ -341,8 +327,6 @@ fn filter(model: &mut Model, key: KeyEvent) -> Vec<Effect> {
     Vec::new()
 }
 
-/// A control or alt chord never types: a terminal that reports `Ctrl-N` as
-/// the character `n` would otherwise put an `n` in a form.
 pub(super) fn typed(key: KeyEvent) -> Option<char> {
     match key.code {
         KeyCode::Char(character)

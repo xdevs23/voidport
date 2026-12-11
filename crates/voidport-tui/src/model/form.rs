@@ -5,7 +5,6 @@ use voidport_control::{
     UnmappedPolicy,
 };
 
-/// Why the values of a form make no request.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FormError {
     #[error(transparent)]
@@ -89,8 +88,6 @@ const UNMAPPED: &[&str] = &["squash", "hide", "passthrough"];
 pub(crate) const PERMISSION_MODES: &[&str] = &["passthrough"];
 pub(crate) const AUTH_MODES: &[&str] = &["none"];
 
-/// A form in progress survives a reconnect. Its eventual submit is judged by
-/// the server like any mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Form {
     pub(crate) kind: FormKind,
@@ -145,8 +142,6 @@ impl Form {
         )
     }
 
-    /// Pre-filled with the policy of the server: the operation replaces the
-    /// policy whole, so the operator must see what is replaced.
     #[must_use]
     pub(crate) fn ownership(namespace: NamespaceName, current: &OwnershipSpec) -> Self {
         let (unmapped, squash_user, squash_group, uid_map, gid_map) = match current {
@@ -293,8 +288,6 @@ impl Form {
                         gid_map: Vec::new(),
                     },
                 };
-                // Parsed back from what the choice fields show, because a hardcoded variant
-                // would stop matching the screen once a second one is defined.
                 let permission = self.value(1).parse::<PermissionMode>()?;
                 let auth = self.value(2).parse::<AuthMode>()?;
                 Ok(Request::NamespaceCreate {
@@ -304,7 +297,6 @@ impl Form {
                         direct_io: HostDirectIo::default(),
                         auth,
                         ownership,
-                        // A create takes the default; the switch has an operation of its own.
                         privileged_bits: true,
                         rules: Vec::new(),
                         xattr: Vec::new(),
@@ -571,8 +563,6 @@ mod tests {
         );
     }
 
-    /// The choice lists and the protocol types must list the same values,
-    /// because the form sends the type parsed from the shown name.
     #[test]
     fn every_offered_mode_is_a_mode_the_protocol_defines() {
         for choice in PERMISSION_MODES {

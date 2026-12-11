@@ -160,12 +160,9 @@ fn parser_contexts() -> Result {
     Ok(())
 }
 
-/// A page whose cursors do not move the listing, which would never end.
 #[derive(Clone, Copy, Debug)]
 enum CookieFault {
-    /// Each entry hands back the cursor of the entry before it.
     Repeat = 1,
-    /// Each entry hands back the start of the listing.
     Start = 2,
 }
 
@@ -184,16 +181,8 @@ impl CookieFault {
     }
 }
 
-/// How far the moved cursor of an entry is from the one it had: past every
-/// entry of the peer, so no moved cursor is one the peer handed out before.
 const MOVED_CURSORS: u64 = 10;
 
-/// The peer hands out cursors whose head has the high bits set and falls from
-/// one entry to the next. `telldir` hands back the positions the module maps
-/// them to, and `seekdir` to one resumes the listing after its entry, in any
-/// order of seeks. A rewind frees the positions of the listings before it, so
-/// a listing over cursors the directory moved meanwhile hands out the first
-/// positions again instead of new ones.
 fn seek_through_listing(directory: &CStr, replies: &Replies) -> Result {
     let stream = unsafe { libc::opendir(directory.as_ptr()) };
     if stream.is_null() {
@@ -265,8 +254,6 @@ struct Replies {
     oversized: AtomicBool,
     refreshed_mode: Mutex<Option<u32>>,
     cookie_fault: Mutex<Option<CookieFault>>,
-    /// The listing from the start hands out other cursors for its entries,
-    /// as a directory changed since the last listing does.
     moved_cursors: AtomicBool,
     credentials: AtomicBool,
     credentials_seen: Mutex<BTreeSet<Credential>>,
@@ -331,10 +318,6 @@ impl Behaviour for Replies {
     }
 
     fn entry(&self, _serial: u64, _opcode: Opcode, _index: u64, entry: &mut EntryOut) {
-        // The module hashes a node by its ID with the generation turned by
-        // half a word. This generation cancels every bit of the ID, so every
-        // node hashes to 7, which the case checks in the hashes the kernel
-        // records.
         entry.generation = U64::new((entry.node_id.get() ^ 7).rotate_right(32));
     }
 
@@ -538,8 +521,6 @@ fn exercise(port: u16, state: &State, replies: &Replies) -> Result {
     );
     assert_eq!(unsafe { libc::munlock(page, 4096) }, 0);
     assert_eq!(unsafe { libc::munmap(page, 4096) }, 0);
-    // FIFOs, sockets and device nodes appear with their kind. A mode whose
-    // file type bits name no kind cannot become an inode.
     for (index, kind) in [
         (4000, libc::S_IFIFO),
         (4001, libc::S_IFCHR),
@@ -622,8 +603,6 @@ fn exercise(port: u16, state: &State, replies: &Replies) -> Result {
 
 pub(crate) fn run() -> Result {
     load_module()?;
-    // The unspecified IPv6 address also accepts IPv4 connections, so the one
-    // listener serves the IPv4 session and the IPv6 one.
     let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0))?;
     let port = listener.local_addr()?.port();
     let replies = Arc::new(Replies::default());

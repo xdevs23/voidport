@@ -150,8 +150,6 @@ fn replay(directory: &Directory, log: AttemptLog) -> Result<(), ReplayError> {
     Ok(())
 }
 
-/// The daemon is recorded as terminated when no failure of the cleanup is among
-/// `failures`.
 fn outcome(exit_code: Option<i32>, failures: &[AttemptFailure]) -> Result<Outcome, ClockError> {
     Ok(Outcome {
         state: if failures.is_empty() {

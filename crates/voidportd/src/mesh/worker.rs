@@ -576,8 +576,6 @@ async fn shutdown_worker(mut rt: WorkerRuntime, mut drain: DrainHandles) {
     tracing::info!(worker = worker_id.0, "spillover worker stopped");
 }
 
-/// # Errors
-/// Returns an `io::Error` if IPC initialization, runtime setup, or initial registry construction fails.
 pub async fn run_worker(state_file: PathBuf, ipc_fd: OwnedFd) -> io::Result<()> {
     if let Err(error) = set_parent_process_death_signal(Some(Signal::TERM)) {
         tracing::warn!(%error, "failed to set PR_SET_PDEATHSIG for spillover worker");

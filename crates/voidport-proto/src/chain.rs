@@ -1,45 +1,3 @@
-//! A descriptor chain contains one message and the room for its reply.
-//!
-//! ```text
-//! readable := [ChainHead 16][frame][data of a write]
-//! writable := [reply area: reply_len bytes][data area]
-//! ```
-//!
-//! A chain belongs to a channel, a number the driver chooses. A channel is one
-//! connection of a session. A `Hello` on a channel that is not open opens it,
-//! and a chain made available before the reply to that `Hello` finds the
-//! channel not open. The chains of one channel are handled at the same time
-//! and finish in any order, so a driver that needs two requests ordered makes
-//! the second available once the first has finished.
-//!
-//! The bytes of the data pieces of a read reply go to the data area, one piece
-//! after the other, and only the length in front of each piece remains in the
-//! reply area. A `forget` has no reply, and nothing is written for it.
-//!
-//! A listen chain carries the notifications of its channel:
-//!
-//! ```text
-//! readable := [ChainHead 16]
-//! writable := [reply area: reply_len bytes]
-//! ```
-//!
-//! The device keeps it until it has a notification for the channel, writes
-//! that notification whole into the reply area and finishes the chain. A
-//! notification longer than the reply area is not sent. A snapshot part with
-//! more entries than fit goes out as several parts, each in a chain of its
-//! own. A listen chain still kept when its channel ends finishes with nothing
-//! written.
-//!
-//! A close chain ends the channel given in its head, and a reset chain ends
-//! every channel of the device. A driver that has just taken over the device
-//! sends a reset first. Nothing is written for either.
-//!
-//! The length reported for a finished chain is the number of bytes written into
-//! both areas. Nothing is written for a chain on a channel that is not open,
-//! for a chain that cannot be read or replied to whole, or for a chain with a
-//! malformed frame. The last two end the channel, so a request that finishes
-//! with nothing written shows the driver that its channel is closed.
-
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -63,7 +21,6 @@ mod chain_kinds {
 
 wire_struct! {
     pub struct ChainHead {
-        /// A reset belongs to no channel and has zero here.
         pub channel: U64,
         pub kind: U32,
         pub reply_len: U32,
@@ -106,9 +63,6 @@ impl ChainHead {
         bytes
     }
 
-    /// # Errors
-    ///
-    /// When the kind is unknown, or a reset names a channel.
     pub fn kind(&self) -> Result<ChainKind, FramingError> {
         let kind = match self.kind.get() {
             chain_kinds::FRAME => ChainKind::Frame,

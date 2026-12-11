@@ -27,9 +27,6 @@ struct LinksV3 {
 }
 impl TryFrom<ManifestV3> for CorpusState {
     type Error = StorageError;
-    /// Converts every record unchanged. Only the list of threads becomes a
-    /// map keyed by their smallest members. The state has no segment until a
-    /// writer converts the corpus.
     fn try_from(manifest: ManifestV3) -> Result<Self, StorageError> {
         let mut threads = BTreeMap::new();
         for thread in manifest.links.threads {

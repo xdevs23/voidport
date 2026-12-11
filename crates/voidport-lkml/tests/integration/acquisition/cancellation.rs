@@ -33,8 +33,6 @@ fn terminal_publication_keeps_recorded_signal_identity() {
         assert_eq!(reserved.records.attempts.len(), 2);
         assert_eq!(reserved.records.attempts[0], earlier.records.attempts[0]);
         assert_eq!(reserved.records.attempts[1].state, AttemptState::Running);
-        // A directory in place of the staging file makes the terminal
-        // publication fail before its rename.
         fs::create_dir(fixture.output.join(".manifest.tmp")).unwrap();
         rustix::process::kill_process(rustix::process::Pid::from_child(&child), signal).unwrap();
         let output = child.wait_with_output().unwrap();

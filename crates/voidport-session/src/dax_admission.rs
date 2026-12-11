@@ -1,22 +1,7 @@
-//! Which reads of a file a DAX window maps. A read of pages the window does
-//! not map goes over the wire, which rents them. Mapping a range of the file
-//! into the window buys it: a map now and an unmap at eviction, after which a
-//! read copies from the window. Renting costs, for each read, how much longer
-//! the wire takes than a copy from the window would. [`Rent`] rents until the
-//! rent paid on a range reaches the price of buying it, and then buys.
-//!
-//! Every cost is a running mean of what the device measured, so no latency of
-//! a device is assumed. [`TileGeometry`] picks the range of the file that a
-//! buy maps.
-
 use core::fmt;
 
 use crate::window_extents::{WindowLayout, WindowLayoutError};
 
-/// A sum of measurements and the weight they were taken over, such as
-/// nanoseconds over maps or over bytes copied. Each measurement is at most
-/// `u64::MAX` over a weight of at least one, so the mean is at most
-/// `u64::MAX` and the total overflows only after the weight does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Measurements {
     total: u128,
@@ -24,9 +9,6 @@ struct Measurements {
 }
 
 impl Measurements {
-    /// Adds `value`, measured over `weight`. When the weight would overflow,
-    /// the measurements before are halved first, which keeps their mean and
-    /// gives the newer ones more weight. A weight of zero measures nothing.
     fn record(&mut self, value: u64, weight: u64) {
         if weight == 0 {
             return;
@@ -54,9 +36,6 @@ impl Measurements {
         }
     }
 
-    /// The mean over `weight`, rounded down, such as the nanoseconds of a
-    /// copy of that many bytes. `None` before any measurement. Neither
-    /// product overflows: the mean and `weight` are at most `u64::MAX`.
     fn over(self, weight: u64) -> Option<u128> {
         let (whole, fraction) = div_rem_u128_by_u64(self.total, self.weight)?;
         let (scaled, _) =
@@ -65,9 +44,6 @@ impl Measurements {
     }
 }
 
-/// Divides `dividend` by `divisor`, returning `(quotient, remainder)`, without
-/// 128-bit division intrinsics (`__udivti3`/`__umodti3`), which not every
-/// `no_std` target links.
 fn div_rem_u128_by_u64(dividend: u128, divisor: u64) -> Option<(u128, u64)> {
     if divisor == 0 {
         return None;
@@ -88,8 +64,6 @@ fn div_rem_u128_by_u64(dividend: u128, divisor: u64) -> Option<(u128, u64)> {
     Some((quotient, u64::try_from(rem).ok()?))
 }
 
-/// What the device measured: the running means of a map and of an unmap of a
-/// range, and of a copy from the window per byte.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Price {
     map: Measurements,
@@ -106,41 +80,31 @@ impl Price {
         self.unmap.record(unmap_ns, 1);
     }
 
-    /// Records a copy of `bytes` bytes from the window that took `copy_ns`.
     pub fn record_copy(&mut self, bytes: u64, copy_ns: u64) {
         self.copy.record(copy_ns, bytes);
     }
 
-    /// The mean map, or `None` before a map is measured.
     #[must_use]
     pub(crate) fn map_ns(&self) -> Option<u128> {
         self.map.over(1)
     }
 
-    /// The mean unmap, or `None` before an unmap is measured.
     #[must_use]
     pub(crate) fn unmap_ns(&self) -> Option<u128> {
         self.unmap.over(1)
     }
 
-    /// A copy of `bytes` bytes from the window at the mean rate, or `None`
-    /// before a copy is measured.
     #[must_use]
     pub(crate) fn copy_ns(&self, bytes: u64) -> Option<u128> {
         self.copy.over(bytes)
     }
 
-    /// The price of buying a range: a map and an unmap. `None` before a map is
-    /// measured. An unmap not measured yet adds nothing, so until the first
-    /// eviction the price is the map alone.
     #[must_use]
     pub(crate) fn buy_ns(&self) -> Option<u128> {
         Some(self.map_ns()? + self.unmap_ns().unwrap_or(0))
     }
 }
 
-/// A read of pages that the window does not map, served over the wire in
-/// `wire_ns`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Miss {
     pub bytes: u64,
@@ -149,31 +113,16 @@ pub struct Miss {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionDecision {
-    /// The range stays unmapped, and its reads go over the wire.
     Rent,
-    /// The range is mapped into the window.
     Buy,
 }
 
-/// The net rent paid on one range of a file, or on one file, since it was
-/// last bought: for each miss, how much longer the wire took than a copy of
-/// its bytes from the window. A read that the wire serves faster than the
-/// window adds no rent. A copy not measured yet counts as free, so the whole
-/// wire time is rent until the first copy from the window.
-///
-/// Whatever reads follow, as long as none reads faster over the wire than
-/// from the window, this pays at most twice what the best choice in hindsight
-/// pays, plus the rent of that one triggering read. The price is the one
-/// measured when the range is bought.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rent {
     paid_ns: u128,
 }
 
 impl Rent {
-    /// Adds the net rent of `miss`, and buys once the rent paid reaches the
-    /// price of buying, which starts the rent over. A miss with net rent buys
-    /// while no map is measured, so the buy measures one.
     #[must_use]
     pub fn admit(&mut self, price: &Price, miss: Miss) -> AdmissionDecision {
         let copy_ns = price.copy_ns(miss.bytes).unwrap_or(0);
@@ -191,7 +140,6 @@ impl Rent {
     }
 }
 
-/// A range of a file, in bytes. It is not empty and ends within `u64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileExtent {
     offset: u64,
@@ -215,15 +163,12 @@ impl FileExtent {
     }
 }
 
-/// The mapped ranges of a file closest to an offset on each side.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Neighbors {
     pub left: Option<FileExtent>,
     pub right: Option<FileExtent>,
 }
 
-/// Why a page size, a largest hardware unit and a window length make no
-/// tiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeometryError {
     Window(WindowLayoutError),
@@ -255,12 +200,6 @@ impl core::error::Error for GeometryError {
     }
 }
 
-/// The ranges of a file that a buy maps. The natural tile of a file is its
-/// whole pages rounded up to a power of two, at least one page and at most
-/// the largest unit: the largest hardware unit, or the largest block of the
-/// window when that is shorter. A range is a tile aligned to its length,
-/// clamped to the whole pages of the file and to the unmapped gap around the
-/// read. The last page of a file that ends within a page is never mapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TileGeometry {
     layout: WindowLayout,
@@ -268,11 +207,6 @@ pub struct TileGeometry {
 }
 
 impl TileGeometry {
-    /// # Errors
-    ///
-    /// When `page_size` or `largest_hardware_unit` is not a power of two, when
-    /// the unit is shorter than a page, or when `window_len` is zero or not a
-    /// whole number of pages.
     pub fn new(
         page_size: u64,
         largest_hardware_unit: u64,
@@ -301,8 +235,6 @@ impl TileGeometry {
         self.layout
     }
 
-    /// The natural tile of a file of `file_len` bytes, or `None` for a file
-    /// shorter than one page.
     #[must_use]
     pub(crate) fn natural_tile(self, file_len: u64) -> Option<u64> {
         let whole_pages = self.layout.round_down_to_page(file_len);
@@ -313,13 +245,6 @@ impl TileGeometry {
         })
     }
 
-    /// The range that a buy for a read at `offset` maps: the natural tile
-    /// around it, capped to `largest_free_block` rounded down to a power of
-    /// two so it fits the window without an eviction, and clamped to the
-    /// whole pages of the file and to the gap between `neighbors`. `None`
-    /// when `offset` is mapped already, past the whole pages of the file, in
-    /// a file shorter than one page, or when that block is shorter than a
-    /// page.
     #[must_use]
     pub fn opportunistic_range(
         self,

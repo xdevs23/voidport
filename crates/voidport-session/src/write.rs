@@ -1,17 +1,11 @@
 use core::cmp::Ordering;
 
-/// What the client does next with one write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum Next<E> {
-    /// Send the bytes from `from` on, at the offset of the write plus `from`.
-    Send {
-        from: u64,
-    },
+    Send { from: u64 },
     Return(u64),
     Fail(E),
-    /// Fail the write with `EIO`: the reply counted more bytes than its
-    /// request contained.
     Overrun,
 }
 
@@ -23,10 +17,6 @@ pub fn start<E>(length: u64) -> Next<E> {
     }
 }
 
-/// A short reply sends the rest from where it stopped. A reply that counts no
-/// byte returns the bytes written so far. An errno fails the write only when no
-/// byte was written, as a failing local write returns what it wrote. `from` is
-/// below `length`.
 pub fn next<E>(length: u64, from: u64, reply: Result<u32, E>) -> Next<E> {
     match reply {
         Err(error) if from == 0 => Next::Fail(error),

@@ -13,9 +13,6 @@ use super::pattern::Pattern;
 
 mod immutable;
 
-/// The engine treats it as opaque: it never resolves, canonicalizes or opens it.
-/// A relative target is resolved against the directory of the state file at
-/// load and opened as an `O_PATH` descriptor at graft time.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HostTarget(String);
 
@@ -49,9 +46,6 @@ impl fmt::Display for HostTarget {
     }
 }
 
-/// Each graft is an open descriptor, and resolution below one runs `openat2`
-/// with `RESOLVE_BENEATH` from it, so the consumer needs the graft and the
-/// relative components, never a reassembled absolute path.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HostBacking {
     graft: Arc<HostTarget>,
@@ -87,8 +81,6 @@ impl HostBacking {
         self.extend(core::slice::from_ref(name))
     }
 
-    /// The subtree test of the rewrite after a rename: swapping the old prefix
-    /// for the new one re-points everything recorded beneath a moved directory.
     #[must_use]
     pub fn strip_prefix(&self, prefix: &Self) -> Option<&[Name]> {
         if self.graft != prefix.graft || !self.relative.starts_with(&prefix.relative) {
@@ -106,19 +98,12 @@ impl HostBacking {
     }
 }
 
-/// Parsing and validation happen at the [`RuleTable::build`] boundary, so no
-/// partially validated rule escapes into the engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleSpec {
-    /// The rule path: a namespace path, one ending in `/*` for a wildcard, or the
-    /// directory whose children the match covers.
     pub path: String,
     pub mode: ShareMode,
-    /// The glob over child names, for a pattern rule, which is mode-only.
     pub matches: Option<String>,
     pub target: Option<HostTarget>,
-    /// The child names a child allowlist admits from its target, which it
-    /// needs. Never given with a match.
     pub names: Option<BTreeSet<Name>>,
 }
 
@@ -146,8 +131,6 @@ impl RuleSpec {
         self
     }
 
-    /// Path first, so the defect reported for a broken rule set is the one at
-    /// the smallest path whatever order the rules came in.
     fn inspection_order(&self) -> (&str, Option<&str>, Option<&BTreeSet<Name>>) {
         (&self.path, self.matches.as_deref(), self.names.as_ref())
     }
@@ -170,7 +153,6 @@ type KeyedPatterns = BTreeMap<NamespacePath, BTreeMap<Pattern, ShareMode>>;
 
 type KeyedAllowlists = BTreeMap<NamespacePath, ChildAllowlist>;
 
-/// Every rule of a set under its key, before the checks that span rules.
 #[derive(Default)]
 struct KeyedRules {
     literals: KeyedLiterals,
@@ -188,7 +170,6 @@ type RuleChildIndex = BTreeMap<NamespacePath, RuleChildren>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiteralRule {
     pub mode: ShareMode,
-    /// `None` exactly when the rule is [`ShareMode::Hidden`].
     pub backing: Option<HostBacking>,
 }
 
@@ -204,16 +185,8 @@ pub struct RuleTable {
 }
 
 impl RuleTable {
-    /// The result does not depend on the order the rules arrive in.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first [`TableError`] found. Rules are examined in path order
-    /// within each check, so the error is a function of the rule set.
     pub fn build(rules: impl IntoIterator<Item = RuleSpec>) -> Result<Self, TableError> {
         let keyed = Self::key_rules(rules)?;
-        // A component decision is only well defined once at most one pattern can cover
-        // any name.
         Self::check_pattern_overlap(&keyed.patterns)?;
         Self::check_reachability(&keyed)?;
         Self::check_default_backing(&keyed)?;
@@ -248,15 +221,10 @@ impl RuleTable {
         self.literals.get(path)
     }
 
-    /// The share subscription enumerates these: a wildcard is a per-directory
-    /// default, not a share, and the engine cannot name its children without a
-    /// `readdir`. Hidden rules are yielded, and the caller filters them.
     pub fn literal_rules(&self) -> impl Iterator<Item = (&NamespacePath, &LiteralRule)> {
         self.literals.iter()
     }
 
-    /// Resolution uses this child index so that a component lookup does not
-    /// allocate an owned namespace path.
     #[must_use]
     pub(crate) fn literal_child(
         &self,
@@ -272,8 +240,6 @@ impl RuleTable {
         self.wildcards.get(directory).copied()
     }
 
-    /// At most one pattern can cover `name`, because overlapping patterns are
-    /// refused at build.
     #[must_use]
     pub fn pattern(&self, directory: &NamespacePath, name: &Name) -> Option<ShareMode> {
         self.patterns_at(directory)
@@ -296,8 +262,6 @@ impl RuleTable {
         self.allowlists.get(directory)
     }
 
-    /// Each allowlist under the directory it lists children of, in path order.
-    /// The share subscription reports such a directory as a share.
     pub fn child_allowlists(&self) -> impl Iterator<Item = (&NamespacePath, &ChildAllowlist)> {
         self.allowlists.iter()
     }
@@ -309,9 +273,6 @@ impl RuleTable {
             .is_some_and(|names| names.contains(name))
     }
 
-    /// The candidates for enumerating a synthesized directory, in the order
-    /// of their ids. The caller still resolves each name, which filters
-    /// hidden entries.
     #[must_use]
     pub fn structural_children(&self, directory: &NamespacePath) -> &[RuleChild] {
         self.rule_children
@@ -320,8 +281,6 @@ impl RuleTable {
             .unwrap_or_default()
     }
 
-    /// The candidates a host-backed directory lists after its host entries,
-    /// in the order of their ids.
     pub(crate) fn children_after_host_entries(&self, directory: &NamespacePath) -> &[RuleChild] {
         self.rule_children
             .get(directory)
@@ -329,19 +288,12 @@ impl RuleTable {
             .unwrap_or_default()
     }
 
-    /// Whether a host-backed `directory` lists `name` after its host
-    /// entries, from the rules, and not among them.
     pub(crate) fn lists_after_host_entries(&self, directory: &NamespacePath, name: &Name) -> bool {
         self.rule_children
             .get(directory)
             .is_some_and(|children| children.lists_after_host_entries(name))
     }
 
-    /// Gives every rule child the id it has in `previous`, the table this one
-    /// replaces, so a listing that resumes after an id `previous` handed out
-    /// resumes in this table where it left off. A child that `previous` does
-    /// not give its directory takes the next id of `ids`, and so does every
-    /// child where there is no `previous`.
     pub fn number_children_after(&mut self, previous: Option<&Self>, ids: &mut RuleChildIds) {
         for (directory, children) in &mut self.rule_children {
             let before = previous.and_then(|previous| previous.rule_children.get(directory));
@@ -349,8 +301,6 @@ impl RuleTable {
         }
     }
 
-    /// The server opens these as `O_PATH` descriptors when it builds a namespace:
-    /// one per distinct target, however many children an allowlist lists.
     #[must_use]
     pub fn graft_targets(&self) -> BTreeSet<&HostTarget> {
         self.literals
@@ -361,8 +311,6 @@ impl RuleTable {
             .collect()
     }
 
-    /// Rules are sorted by key before inspection, so the defect reported for a
-    /// broken rule set does not depend on its order.
     fn key_rules(rules: impl IntoIterator<Item = RuleSpec>) -> Result<KeyedRules, TableError> {
         let mut sorted: Vec<RuleSpec> = rules.into_iter().collect();
         sorted.sort_by(|left, right| left.inspection_order().cmp(&right.inspection_order()));
@@ -372,9 +320,6 @@ impl RuleTable {
                 path: rule.path.clone(),
                 source,
             })?;
-            // A pattern rule is mode-only: the backing of the enclosing rule already
-            // supplies what it refines. An allowlist needs a target and is checked
-            // apart.
             let refuses_target = match &path {
                 RulePath::Wildcard(_) | RulePath::Pattern(_) => true,
                 RulePath::Literal(_) => rule.mode == ShareMode::Hidden,
@@ -418,8 +363,6 @@ impl RuleTable {
         Ok(keyed)
     }
 
-    /// The mode is checked before the target, so a hidden allowlist is refused
-    /// as hidden whether or not it names a target.
     fn key_allowlist(
         path: &RulePath,
         mode: ShareMode,
@@ -435,8 +378,6 @@ impl RuleTable {
         }
     }
 
-    /// Refused at the boundary and never adjudicated at lookup: two rules claiming
-    /// one name have no precedence between them.
     fn check_pattern_overlap(patterns: &KeyedPatterns) -> Result<(), TableError> {
         for (directory, at_level) in patterns {
             let matches: Vec<&Pattern> = at_level.keys().collect();
@@ -454,10 +395,6 @@ impl RuleTable {
         Ok(())
     }
 
-    /// Each component is decided as resolution decides it (literal, then child
-    /// allowlist, then pattern, then wildcard), so a listed child or an admitting
-    /// pattern makes a deeper rule reachable and a hidden pattern cuts the chain
-    /// like a hidden wildcard.
     fn check_reachability(keyed: &KeyedRules) -> Result<(), TableError> {
         let KeyedRules {
             literals,
@@ -465,9 +402,6 @@ impl RuleTable {
             patterns,
             allowlists,
         } = keyed;
-        // A literal rule governs its own last component, so only its ancestors have
-        // to admit it. A wildcard, pattern or allowlist rule needs its whole
-        // directory path admitted.
         let literal_paths = literals
             .keys()
             .map(|path| (RulePath::Literal(path.clone()), path.depth() - 1));
@@ -494,15 +428,12 @@ impl RuleTable {
                 let name = &path.components()[depth];
                 let hidden_by = match literals.get(&entry) {
                     Some((ShareMode::Hidden, _)) => Some(RulePath::Literal(entry)),
-                    // A literal rule beats both defaults.
                     Some(_) => None,
-                    // A listed child is admitted whatever the defaults say.
                     None if listing_allowlist(allowlists, &path, depth + 1).is_some() => None,
                     None => match covering_pattern(patterns, &directory, name) {
                         Some((matches, ShareMode::Hidden)) => {
                             Some(pattern_rule(&directory, matches))
                         }
-                        // An admitting pattern beats the wildcard beneath it.
                         Some(_) => None,
                         None => match wildcards.get(&directory) {
                             Some(ShareMode::Hidden) => Some(RulePath::Wildcard(directory)),
@@ -521,8 +452,6 @@ impl RuleTable {
         Ok(())
     }
 
-    /// A directory is host-backed below an admitting literal rule and below a
-    /// listed child of an allowlist.
     fn check_default_backing(keyed: &KeyedRules) -> Result<(), TableError> {
         let KeyedRules {
             literals,
@@ -551,8 +480,6 @@ impl RuleTable {
         Ok(())
     }
 
-    /// Rules are processed by increasing depth, so the backing of an enclosing
-    /// graft is known before a rule derives from it.
     fn derive_backings(
         keyed: KeyedLiterals,
         allowlists: &KeyedAllowlists,
@@ -577,8 +504,6 @@ impl RuleTable {
         Ok(literals)
     }
 
-    /// The innermost ancestor that resolution re-points decides: a literal rule
-    /// on it, or else an allowlist listing it, as resolution orders the two.
     fn derive_backing(
         resolved: &BTreeMap<NamespacePath, LiteralRule>,
         allowlists: &KeyedAllowlists,
@@ -597,8 +522,6 @@ impl RuleTable {
         })
     }
 
-    /// An allowlist synthesizes its directory and every ancestor that nothing
-    /// else backs, as a literal rule does.
     fn index_children(
         literals: &BTreeMap<NamespacePath, LiteralRule>,
         allowlists: &KeyedAllowlists,
@@ -608,7 +531,6 @@ impl RuleTable {
                 .keys()
                 .filter_map(|path| Some((path.parent()?, (path.last()?.clone(), path.clone())))),
         );
-        // Nothing is reachable beneath a hidden rule.
         let admitting_literals = literals
             .iter()
             .filter(|(_, rule)| rule.mode.admits())
@@ -625,8 +547,6 @@ impl RuleTable {
     }
 }
 
-/// The first `components` components of `path`, each with the directory
-/// before it.
 fn leading_components(
     path: &NamespacePath,
     components: usize,
@@ -634,8 +554,6 @@ fn leading_components(
     (0..components).map(move |depth| (path.prefix(depth), path.components()[depth].clone()))
 }
 
-/// The children of every directory a rule names a child of, numbered from
-/// `ids`.
 fn index_rule_children(
     literal_children: &LiteralChildIndex,
     intermediate_children: &ChildIndex,
@@ -668,7 +586,6 @@ fn index_rule_children(
         .collect()
 }
 
-/// Each directory with the children named under it.
 fn group_by_directory<Child, Children>(
     entries: impl Iterator<Item = (NamespacePath, Child)>,
 ) -> BTreeMap<NamespacePath, Children>
@@ -692,9 +609,6 @@ fn pattern_rule(directory: &NamespacePath, matches: &Pattern) -> RulePath {
     RulePath::pattern(directory.clone(), matches.clone())
 }
 
-/// The allowlist that lists the entry at `path.prefix(depth)`, from the
-/// directory above it, over the not-yet-built table. `None` for the root,
-/// which no directory lists.
 fn listing_allowlist<'a>(
     allowlists: &'a KeyedAllowlists,
     path: &NamespacePath,
@@ -706,8 +620,6 @@ fn listing_allowlist<'a>(
         .filter(|allowlist| allowlist.covers(&path.components()[parent]))
 }
 
-/// Keyed lookup over the not-yet-built table, so validation resolves a
-/// component as [`RuleTable::pattern`] does over the built one.
 fn covering_pattern<'a>(
     patterns: &'a KeyedPatterns,
     directory: &NamespacePath,
@@ -826,7 +738,6 @@ mod tests {
             backing_of(&table, "/project/docs").as_deref(),
             Some("graft=\"/srv/elsewhere/docs\" relative=\"\"")
         );
-        // The re-target becomes the enclosing graft for what sits beneath it.
         assert_eq!(
             backing_of(&table, "/project/docs/notes.txt").as_deref(),
             Some("graft=\"/srv/elsewhere/docs\" relative=\"notes.txt\"")
@@ -959,7 +870,6 @@ mod tests {
 
     #[test]
     fn a_pattern_needs_a_host_backed_directory() {
-        // The root is synthesized, so a pattern on it has nothing to match against.
         let root = RuleTable::build([RuleSpec::new("/", ShareMode::Ro).with_match("x-*")])
             .expect_err("nothing to match against");
         assert_eq!(
@@ -969,7 +879,6 @@ mod tests {
             }
         );
 
-        // `/a` here is synthesized: only `/a/b` is grafted.
         let synthesized = RuleTable::build([
             RuleSpec::new("/a/b", ShareMode::Rw).with_target("/srv/b"),
             RuleSpec::new("/a", ShareMode::Ro).with_match("x-*"),
@@ -1001,8 +910,6 @@ mod tests {
             assert!(named.contains("/a"), "{named} names the directory");
         }
 
-        // Includes the pair that is disjoint only because a leading `*` never covers a
-        // dotfile.
         for (left, right) in [("a*b", "b*a"), ("proj-*", "project-*"), ("*x", ".x*")] {
             drop(
                 RuleTable::build([
@@ -1026,7 +933,6 @@ mod tests {
 
     #[test]
     fn an_admitting_pattern_keeps_a_deeper_rule_alive() {
-        // The pattern admits `project-one`, so the deeper rule is reachable.
         let table = RuleTable::build(
             family_rules()
                 .into_iter()
@@ -1247,7 +1153,6 @@ mod tests {
 
     #[test]
     fn a_wildcard_needs_a_host_backed_directory() {
-        // The root is synthesized, so a root wildcard has nothing to enumerate.
         let root = RuleTable::build([RuleSpec::new("/*", ShareMode::Ro)])
             .expect_err("nothing to enumerate");
         assert_eq!(
@@ -1257,7 +1162,6 @@ mod tests {
             }
         );
 
-        // `/a` here is synthesized: only `/a/b` is grafted.
         let synthesized = RuleTable::build([
             RuleSpec::new("/a/b", ShareMode::Rw).with_target("/srv/b"),
             RuleSpec::new("/a/*", ShareMode::Ro),

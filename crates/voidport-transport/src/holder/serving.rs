@@ -30,8 +30,6 @@ pub struct Serving {
     pub stopped: Stopped,
 }
 
-/// # Errors
-/// Returns [`HolderError`] if hand-over fails, or the error returned by `serve_fn`.
 pub async fn serve<E: From<HolderError>>(
     pair: OwnedFd,
     state_file: &Path,
@@ -120,8 +118,6 @@ fn require_no_descriptors(descriptors: &[OwnedFd]) -> Result<(), HolderError> {
 pub struct Ready(Arc<PairEnd>);
 
 impl Ready {
-    /// # Errors
-    /// Returns [`HolderError::Exchange`] if sending fails.
     pub async fn report(self) -> Result<(), HolderError> {
         let ready = Outgoing::new(&ToHolder::Ready, []).map_err(HolderError::Exchange)?;
         self.0.send(&ready).await.map_err(HolderError::Exchange)
@@ -233,8 +229,6 @@ impl ListenerSockets for Holder {
 pub struct Stopped(oneshot::Receiver<Result<(), HolderError>>);
 
 impl Stopped {
-    /// # Errors
-    /// Returns [`HolderError`] if the holder IPC failed abnormally.
     pub async fn asked(self) -> Result<(), HolderError> {
         self.0.await.unwrap_or(Err(HolderError::Gone))
     }

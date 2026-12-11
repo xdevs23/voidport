@@ -1,6 +1,3 @@
-//! The backend channel of a vhost-user frontend, on which a backend sends
-//! requests of its own, served on a thread of its own.
-
 use std::io;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
@@ -11,23 +8,11 @@ use std::thread::JoinHandle;
 use vhost::vhost_user::{Error, FrontendReqHandler, VhostUserFrontendReqHandler};
 
 pub struct BackendChannel {
-    /// The end the thread reads, duplicated: shutting it down ends the read
-    /// the thread blocks in. The library keeps the other end open itself, so
-    /// the backend closing its end never ends that read.
     reading: UnixStream,
     thread: JoinHandle<()>,
 }
 
 impl BackendChannel {
-    /// Serves the requests of the backend with `handler` on a thread named
-    /// `name`, and returns the end of the channel to hand to the backend.
-    /// `reply_ack` tells whether the frontend and the backend agreed on
-    /// `VHOST_USER_PROTOCOL_F_REPLY_ACK`.
-    ///
-    /// # Errors
-    ///
-    /// The error of making the channel, duplicating its ends or starting the
-    /// thread.
     pub fn serve<S>(handler: Arc<S>, reply_ack: bool, name: &str) -> io::Result<(Self, OwnedFd)>
     where
         S: VhostUserFrontendReqHandler + Send + Sync + 'static,
@@ -55,16 +40,10 @@ impl BackendChannel {
         Ok((Self { reading, thread }, handed))
     }
 
-    /// Ends the channel for the backend without waiting for the thread: a
-    /// reply the backend waits for reads the end of the channel, and the
-    /// thread serves no request after the one it serves. [`Self::stop`] waits
-    /// for the thread.
     pub(crate) fn disconnect_peer(&self) {
         shut_down(&self.reading, Shutdown::Both);
     }
 
-    /// Answers the request being served, serves no other, and waits for the
-    /// thread to end.
     pub fn stop(self) {
         let Self { reading, thread } = self;
         shut_down(&reading, Shutdown::Read);
@@ -80,8 +59,6 @@ fn shut_down(reading: &UnixStream, how: Shutdown) {
     }
 }
 
-/// A request the handler refused was answered with the refusal, and the next
-/// one is served. Anything else ends the channel.
 fn serve<S: VhostUserFrontendReqHandler>(requests: &mut FrontendReqHandler<S>) {
     loop {
         match requests.handle_request() {

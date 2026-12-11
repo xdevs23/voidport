@@ -1,6 +1,3 @@
-//! The datagram socket a started server finds in `NOTIFY_SOCKET` and reports
-//! readiness on, as `sd_notify(3)` describes.
-
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixDatagram;
@@ -19,7 +16,6 @@ pub enum Startup {
     Exited,
 }
 
-/// The socket file is removed when this is dropped.
 #[derive(Debug)]
 pub struct ReadinessSocket {
     path: PathBuf,
@@ -27,9 +23,6 @@ pub struct ReadinessSocket {
 }
 
 impl ReadinessSocket {
-    /// # Errors
-    ///
-    /// Returns why the path cannot be bound.
     pub fn bind(path: PathBuf) -> io::Result<Self> {
         let socket = UnixDatagram::bind(&path)?;
         Ok(Self { path, socket })
@@ -40,24 +33,11 @@ impl ReadinessSocket {
         &self.path
     }
 
-    /// Waits for `child`, a server this process started.
-    ///
-    /// # Errors
-    ///
-    /// Returns why no pidfd of the child can be opened, or why [`Self::wait`]
-    /// fails.
     pub fn wait_for(&self, child: &Child) -> io::Result<Startup> {
         let exited = pidfd_open(Pid::from_child(child), PidfdFlags::empty())?;
         self.wait(exited)
     }
 
-    /// `exited` becomes readable once the server has exited. A report sent
-    /// before the exit is received first.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the socket or `exited` cannot be polled, or a report cannot
-    /// be received whole.
     pub fn wait(&self, exited: impl AsFd) -> io::Result<Startup> {
         loop {
             let mut events = [
@@ -74,8 +54,6 @@ impl ReadinessSocket {
         }
     }
 
-    /// The length of the datagram is read before the datagram, so a report of
-    /// any length is received whole.
     fn received_ready(&self) -> io::Result<bool> {
         let length = rustix::net::recv(
             &self.socket,

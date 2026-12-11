@@ -1,7 +1,3 @@
-//! A session of a device whose opens take a lease: it subscribes, so the
-//! server can recall what it leased, and renews the window the guest replies
-//! to a recall within.
-
 #![forbid(unsafe_code)]
 
 use rustix::fs::OFlags;
@@ -17,12 +13,8 @@ use zerocopy::byteorder::little_endian::U32;
 use crate::frontend::{Device, REPLY_LEN, Wait, body, frame, hello, lookup_in_session, open_node};
 use voidport_test_server::wire::ROOT;
 
-/// Room for the snapshot of the one rule of the namespace the tests share,
-/// and for a notification after it.
 const LISTEN_CHAINS: usize = 4;
 
-/// Opens a session on `channel`, whose notifications arrive in listen chains
-/// on queue `listening`, and whose requests go through queue 0.
 pub fn leasing_session(device: &mut Device<'_>, wait: &impl Wait, channel: u64, listening: usize) {
     let reply = device.exchange(wait, 0, channel, &hello(1), &[], &[REPLY_LEN]);
     assert_eq!(
@@ -48,9 +40,6 @@ pub fn leasing_session(device: &mut Device<'_>, wait: &impl Wait, channel: u64, 
     let _subscribed: SubscribeResponse = body(&reply);
 }
 
-/// Renews the recall window on `channel`, looks up `name` before renewing so
-/// the lookup takes no delegation that a writable open would have to recall,
-/// and opens `name` with `flags` under a lease.
 pub fn leased_open(
     device: &mut Device<'_>,
     wait: &impl Wait,

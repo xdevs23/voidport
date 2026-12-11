@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use percent_encoding::{AsciiSet, CONTROLS, percent_encode};
 use voidport_control::{ANY_CID, NamespaceName};
 
-// Linux UAPI `VMADDR_CID_HOST` from `linux/vm_sockets.h`.
 const VMADDR_CID_HOST: u32 = 2;
 
 pub const SECURITY_SECTION: &str = "the Security section of the voidport README";

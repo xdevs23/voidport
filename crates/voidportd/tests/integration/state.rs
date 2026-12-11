@@ -19,8 +19,6 @@ use voidportd::state::{
     InstanceLock, LoadError, LockError, StateDocument, load, load_document, persist,
 };
 
-/// A portable state file: an id sentinel and a relative host target, the two
-/// things a mutation must not resolve.
 const PORTABLE: &str = r#"
 [[namespaces]]
 name = "portable"
@@ -159,7 +157,6 @@ fn a_sentinel_resolves_against_the_injected_identity() {
     let path = directory.write("state.toml", PORTABLE);
     let loaded = load(&path, &environment(directory.path())).expect("the state file loads");
     let namespace = loaded.registry.get(&name("portable")).expect("built");
-    // 4242/4243 is the injected identity, not that of this process.
     assert_eq!(
         namespace.ownership().forward(HostIds::new(4242, 4243)),
         OwnerPresentation::Visible(GuestIds::new(0, 0))
@@ -210,8 +207,6 @@ fn a_dead_configuration_refuses_startup_naming_namespace_and_rule() {
     assert!(matches!(error, LoadError::Namespace { .. }));
 }
 
-/// A file that could load what the control plane refuses would be a second
-/// policy language, so both go through one validation boundary.
 #[test]
 fn a_state_file_is_refused_for_every_attribute_rule_the_control_plane_refuses() {
     let cases = [
@@ -447,8 +442,6 @@ fn a_failing_persist_reports_the_path_it_could_not_write() {
     persist(&StateDocument::default(), &path).expect("persists");
     let document = load_document(&path).expect("parses");
 
-    // A directory that has gone away is the one persist failure a test can
-    // force whatever it runs as.
     fs::remove_file(&path).expect("removable");
     fs::remove_dir(&state_dir).expect("removable");
     let error = persist(&document, &path).expect_err("the directory is gone");
@@ -467,8 +460,6 @@ fn a_second_instance_is_refused_while_the_first_holds_the_lock() {
     assert!(matches!(error, LockError::Held { .. }));
     assert!(error.to_string().contains("already owns"), "{error}");
 
-    // The lock is on a sibling file, so it survives the rename a durable
-    // persist performs. That is why the state file itself is not locked.
     let document = load_document(&path).expect("parses");
     persist(&document, &path).expect("persists");
     assert!(matches!(
@@ -488,9 +479,6 @@ fn a_second_instance_reaching_the_same_file_by_another_name_is_refused() {
     fs::hard_link(&path, &alias).expect("a second name for the same file");
 
     let _first = InstanceLock::acquire(&path).expect("the first instance takes the lock");
-    // Each name has a sidecar, so the sidecar alone would let two daemons serve one
-    // file. The inode of the state file is what makes the claim about the file and
-    // not about the name.
     let error = InstanceLock::acquire(&alias).expect_err("the same file, under another name");
     assert!(matches!(error, LockError::Held { .. }), "{error}");
     assert!(error.to_string().contains("already owns"), "{error}");
@@ -505,10 +493,6 @@ fn a_second_instance_reaching_the_same_file_through_a_symlink_is_refused() {
 
     let _first = InstanceLock::acquire(&path).expect("the first instance takes the lock");
 
-    // A symlink resolves afresh every time, so it follows the state file
-    // through the rename a durable persist performs: the inode locked at
-    // startup is gone and the alias names the new one. The claim has to
-    // survive that, or a second daemon walks in after the first mutation.
     let document = load_document(&path).expect("parses");
     persist(&document, &path).expect("persists");
 

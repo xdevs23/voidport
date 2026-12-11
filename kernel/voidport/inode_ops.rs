@@ -90,7 +90,6 @@ pub(crate) unsafe extern "C" fn lookup(
             // null for a negative result); `d_splice_alias` consumes the
             // reference and attaches the dentry.
             let alias = unsafe { bindings::d_splice_alias(inode, dentry) };
-            // The name is granted to the dentry that the splice attached.
             let named = if alias.is_null() { dentry } else { alias };
             if from_err_ptr(named).is_ok() {
                 // SAFETY: the attached dentry is live, and its inode, where it
@@ -103,8 +102,6 @@ pub(crate) unsafe extern "C" fn lookup(
     }
 }
 
-/// A resolved name: its inode, null for a name that does not exist, what the
-/// reply granted of it, and the epoch of the names read before the lookup.
 struct Resolved {
     inode: *mut bindings::inode,
     grants: Grants,
@@ -133,8 +130,6 @@ unsafe fn resolve(dir: *mut bindings::inode, dentry: *mut bindings::dentry) -> R
             grants,
             epoch,
         }),
-        // A name that does not exist is a negative dentry, not an error. An
-        // immutable session grants the absence, any other answers `ENOENT`.
         Ok(Granted {
             value: None,
             grants,
@@ -152,9 +147,6 @@ unsafe fn resolve(dir: *mut bindings::inode, dentry: *mut bindings::dentry) -> R
     }
 }
 
-/// The referenced inode of an entry a reply to a request sent at the write
-/// count `sent_at` admitted in the directory `dir`, with the lookup counted.
-///
 /// # Safety
 ///
 /// `dir` is a live inode of a live voidport superblock.
@@ -168,23 +160,12 @@ pub(crate) unsafe fn inode_of(
     // SAFETY: `dir->i_sb` is the live superblock the inode belongs to.
     unsafe { iget((*dir).i_sb, node_id, entry.generation, &entry.attr, sent_at) }.inspect_err(
         |_| {
-            // The reply counted a lookup on the server that no inode of the
-            // guest records, so it is given straight back.
             // SAFETY: as above.
             unsafe { session_of((*dir).i_sb) }.forget(caller, node_id, 1);
         },
     )
 }
 
-/// Only the read, write and execute bits of `mask` depend on file attributes:
-/// `generic_permission()` grants a mask without them (such as `MAY_OPEN` for a
-/// newly created file or `MAY_ACCESS` for `F_OK`) regardless of mode, uid, and
-/// gid while `get_inode_acl` returns no ACL (see `acl_permission_check()` in
-/// `fs/namei.c`, Linux 7.3 and 7.4). Skipping the refresh matches
-/// `nfs_permission()`, avoids an extra `GETATTR` after `CREATE`, and prevents
-/// an `SA_RESTART` signal from aborting `open(O_CREAT | O_EXCL)` after the
-/// host file already exists. Any other mask rejects lock-free RCU walks with
-/// `ECHILD` so the VFS retries in a sleepable context.
 unsafe extern "C" fn permission(idmap: Idmap, inode: *mut bindings::inode, mask: c_int) -> c_int {
     const MODE_RIGHTS: c_int =
         (bindings::MAY_READ | bindings::MAY_WRITE | bindings::MAY_EXEC) as c_int;
@@ -208,7 +189,6 @@ unsafe extern "C" fn get_link(
     inode: *mut bindings::inode,
     callback: *mut bindings::delayed_call,
 ) -> *const c_char {
-    // A path walk in its lock-free phase cannot sleep to fetch the target.
     if dentry.is_null() {
         return Error::from_errno(ECHILD.to_errno()).to_ptr();
     }
@@ -241,7 +221,6 @@ impl Link {
     }
 }
 
-/// Boxes `target` with a trailing NUL, as `get_link` must return.
 fn link_buffer(target: KVec<u8>) -> Result<KBox<Link>> {
     let _scope = crate::task::NoFsScope::enter();
     let mut target = target;
@@ -254,8 +233,6 @@ unsafe extern "C" fn free_link(arg: *mut c_void) {
     drop(unsafe { KBox::from_raw(arg.cast::<Link>()) });
 }
 
-/// The attributes come from the server, unless a grant covers them, and a
-/// changed size or mtime drops the cached data.
 unsafe extern "C" fn getattr(
     idmap: Idmap,
     path: *const bindings::path,

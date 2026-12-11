@@ -10,18 +10,6 @@ use rustix::mount::{MountPropagationFlags, mount_change};
 use rustix::thread::{UnshareFlags, unshare_unsafe};
 use voidport_spawn::Program;
 
-/// The kernel does not end a FUSE connection while any mount of it exists, and
-/// a process outside the test binary that copies the mount namespace has a
-/// mount of every test in its copy. The test binary therefore moves into a
-/// mount namespace of its own before `main`, while it has one thread, because
-/// `unshare` moves only the calling thread.
-///
-/// Every mount of the new namespace is downstream of the mount it was copied
-/// from (`MS_SLAVE`): an unmount of a shared mount in the namespace the binary
-/// started in also removes it from the namespace of the test, and a mount of a
-/// test does not propagate out. A mount made in the namespace the binary
-/// started in after the move shows in the namespace of the test, and a copy a
-/// test makes has it for the life of that copy.
 // SAFETY: Unavoidable: the test harness starts its threads in `main`, and only
 // a constructor runs before it. Safe forms tried:
 // * A cargo `runner` that starts the binary under `unshare` also wraps `cargo
@@ -39,11 +27,8 @@ use voidport_spawn::Program;
 #[unsafe(link_section = ".init_array")]
 static ENTER_OWN_NAMESPACE: extern "C" fn() = enter_own_namespace;
 
-/// Contains the path of the mount namespace the first test binary started in.
-/// Only [`this_test_binary`] sets it.
 const STARTED_IN_VARIABLE: &str = "VOIDPORT_TEST_STARTED_IN_NAMESPACE";
 
-/// The path of the mount namespace the first test binary started in.
 static STARTED_IN: OnceLock<io::Result<PathBuf>> = OnceLock::new();
 
 extern "C" fn enter_own_namespace() {
@@ -72,17 +57,10 @@ fn move_into_own_namespace() -> io::Result<PathBuf> {
             &errno.into(),
         )
     })?;
-    // The descriptor stays open until the process ends, so that the path
-    // leads to the namespace for every process the tests start meanwhile.
     let descriptor = started_in.into_raw_fd();
     Ok(format!("/proc/{}/fd/{descriptor}", std::process::id()).into())
 }
 
-/// A test binary started by a test runs in the namespace of that test or in a
-/// copy of it, and both differ from the namespace the first test binary
-/// started in. A value left in a shell leads to no namespace once the process
-/// that had it open has ended, or to the namespace the shell and this binary
-/// run in.
 fn check_started_by_test_binary(started_in: PathBuf) -> io::Result<PathBuf> {
     let started_in_identity = namespace_identity(&started_in).map_err(|error| {
         failed(
@@ -117,8 +95,6 @@ fn failed(step: &str, error: &io::Error) -> io::Error {
     )
 }
 
-/// Panics with the cause where the test binary is not in a mount namespace of
-/// its own.
 pub(crate) fn expect_own_namespace() {
     if let Err(error) = started_in() {
         panic!("{error}");
@@ -137,13 +113,6 @@ fn started_in() -> &'static io::Result<PathBuf> {
     })
 }
 
-/// This test binary, to be run again by a test. It runs in the namespace it
-/// is started in, so it has the mounts of the test.
-///
-/// # Panics
-///
-/// Panics where the path of the test binary cannot be read, or where the test
-/// binary did not move into a mount namespace of its own.
 #[must_use]
 pub fn this_test_binary() -> Program<'static> {
     Program::new(env::current_exe().expect("the test binary has a path"))
@@ -152,13 +121,6 @@ pub fn this_test_binary() -> Program<'static> {
 
 const OWN_NETWORK_VARIABLE: &str = "VOIDPORT_TEST_OWN_NETWORK";
 
-/// Runs `body` in a network namespace of its own. The outer invocation runs the
-/// same test again through `unshare`; the inner invocation prints a completion
-/// marker that the outer one requires, so an empty or filtered test run fails.
-///
-/// # Panics
-///
-/// Panics where the test binary cannot be re-executed or the inner test fails.
 pub fn run_in_own_network_namespace(test_name: &str, body: impl FnOnce()) {
     let completed = format!("{test_name} completed in its own network namespace");
     if env::var_os(OWN_NETWORK_VARIABLE).is_some() {

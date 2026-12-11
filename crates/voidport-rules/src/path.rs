@@ -8,8 +8,6 @@ use super::pattern::{Pattern, PatternError};
 
 pub(crate) const WILDCARD: &str = "*";
 
-/// The empty component list is the namespace root. A clone shares the
-/// components.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NamespacePath(Arc<[Name]>);
 
@@ -19,17 +17,10 @@ impl NamespacePath {
         Self(Arc::from([]))
     }
 
-    /// # Errors
-    ///
-    /// Returns [`PathError::NotAbsolute`] if the path does not start with `/`,
-    /// and [`PathError::Component`] if a component is not a valid [`Name`].
     pub fn parse(path: &str) -> Result<Self, PathError> {
         Self::parse_bytes(path.as_bytes())
     }
 
-    /// # Errors
-    ///
-    /// As [`Self::parse`].
     pub fn parse_bytes(path: &[u8]) -> Result<Self, PathError> {
         let Some(rest) = path.strip_prefix(b"/") else {
             return Err(PathError::NotAbsolute);
@@ -66,8 +57,6 @@ impl NamespacePath {
         self.0.len()
     }
 
-    /// The bytes of the canonical form, `/` for the root and `/` before each
-    /// component otherwise, without spelling it.
     #[must_use]
     pub fn canonical_len(&self) -> usize {
         if self.is_root() {
@@ -98,13 +87,11 @@ impl NamespacePath {
         }
     }
 
-    /// Whether this path is `ancestor` or lies beneath it.
     #[must_use]
     pub(crate) fn is_within(&self, ancestor: &Self) -> bool {
         self.0.starts_with(&ancestor.0)
     }
 
-    /// A larger `depth` is clamped to the whole path.
     #[must_use]
     pub fn prefix(&self, depth: usize) -> Self {
         Self(self.0[..depth.min(self.depth())].into())
@@ -123,18 +110,11 @@ impl fmt::Display for NamespacePath {
     }
 }
 
-/// The four kinds are disjoint keys: a literal rule at `/a`, a wildcard rule
-/// `/a/*`, a pattern rule on `/a` and a child allowlist on `/a` coexist. A
-/// pattern is keyed by `(directory, match)`, and a directory has at most one
-/// child allowlist.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RulePath {
     Literal(NamespacePath),
     Wildcard(NamespacePath),
-    /// Boxed so that a rule key is as wide as a namespace path: keys travel
-    /// inside every table error, which is returned by value.
     Pattern(Box<PatternKey>),
-    /// The directory whose listed children a child allowlist admits.
     Allowlist(NamespacePath),
 }
 
@@ -145,14 +125,6 @@ pub struct PatternKey {
 }
 
 impl RulePath {
-    /// A trailing `*` component makes the rule a wildcard over the preceding
-    /// directory, and `*` anywhere else is rejected. A component that contains a
-    /// `*` is an ordinary literal name.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PathError`] for a non-absolute path, an invalid component, a
-    /// misplaced `*`, or a literal rule on the root.
     pub fn parse(path: &str) -> Result<Self, PathError> {
         let parsed = NamespacePath::parse(path)?;
         let wildcards = parsed
@@ -171,14 +143,6 @@ impl RulePath {
         }
     }
 
-    /// The path names the directory whose children the match selects. The root is
-    /// allowed, and a `*` component is refused.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::parse`], plus [`PathError::WildcardWithMatch`] for a `*`
-    /// component and [`PathError::InvalidMatch`] for a match the pattern syntax
-    /// rejects.
     pub(crate) fn parse_match(path: &str, matches: &str) -> Result<Self, PathError> {
         let directory = NamespacePath::parse(path)?;
         if directory
@@ -193,13 +157,6 @@ impl RulePath {
         Ok(Self::pattern(directory, matches))
     }
 
-    /// The path names the directory whose listed children the allowlist admits.
-    /// The root is allowed, and a `*` component is refused.
-    ///
-    /// # Errors
-    ///
-    /// As [`NamespacePath::parse`], plus [`PathError::WildcardWithNames`] for a
-    /// `*` component.
     pub fn parse_allowlist(path: &str) -> Result<Self, PathError> {
         let directory = NamespacePath::parse(path)?;
         if directory
@@ -217,9 +174,6 @@ impl RulePath {
         Self::Pattern(Box::new(PatternKey { directory, matches }))
     }
 
-    /// The namespace path the rule is attached to: the entry itself for a
-    /// literal rule, the parent directory for a wildcard, pattern or allowlist
-    /// rule.
     #[must_use]
     pub fn path(&self) -> &NamespacePath {
         match self {
@@ -230,12 +184,6 @@ impl RulePath {
 }
 
 impl fmt::Display for RulePath {
-    /// The path of a literal rule, `<directory>/*` for a wildcard,
-    /// `<directory> --match '<glob>'` for a pattern and `<directory>
-    /// --names-file` for a child allowlist. This is a second spelling of
-    /// `voidport_control::RuleKey`, without the file, which the engine never
-    /// sees. The engine does not depend on the protocol crate. The protocol
-    /// crate cannot depend on this one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Literal(path) => write!(f, "{path}"),
@@ -446,7 +394,6 @@ mod tests {
         assert_eq!(rule.matches().map(Pattern::as_str), Some("project-*"));
         assert_eq!(rule.to_string(), "/a --match 'project-*'");
 
-        // Whether anything backs the root is the question of the table.
         let root = RulePath::parse_match("/", "x*").unwrap();
         assert_eq!(root.path(), &NamespacePath::root());
         assert_eq!(root.to_string(), "/ --match 'x*'");

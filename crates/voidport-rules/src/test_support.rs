@@ -36,9 +36,6 @@ impl RuleSpec {
     }
 }
 
-/// The entries a listing of `directory` sends, composed as the server
-/// composes a reply: [`host_entries`], then [`rule_child_entries`] from the
-/// first rule child.
 pub(crate) fn list(
     table: &RuleTable,
     directory: &DirContext,
@@ -49,9 +46,6 @@ pub(crate) fn list(
     entries
 }
 
-/// Each name of `host_names` that [`RuleTable::lists_from_rules`] leaves to
-/// the host and its lookup admits, in the order of `host_names`. A
-/// synthesized directory has no host entries.
 pub(crate) fn host_entries(
     table: &RuleTable,
     directory: &DirContext,
@@ -67,8 +61,6 @@ pub(crate) fn host_entries(
         .collect()
 }
 
-/// The rule children of `directory` after the one with the id `after` that
-/// their lookup admits, whatever the host directory has.
 pub(crate) fn rule_child_entries(
     table: &RuleTable,
     directory: &DirContext,
@@ -104,8 +96,6 @@ pub(crate) fn dir(table: &RuleTable, raw: &str) -> DirContext {
     table.walk(&path(raw)).expect("reachable directory")
 }
 
-/// Rendered as its graft and relative components, never as an assembled
-/// absolute host path.
 pub(crate) fn describe_backing(backing: &HostBacking) -> String {
     let relative = backing
         .relative()

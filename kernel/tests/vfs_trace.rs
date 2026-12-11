@@ -35,8 +35,6 @@ fn mount_tracing() -> Result {
     Ok(())
 }
 
-/// Dropping the probe disables it and removes its filter, and a probe defined
-/// for it, so a failing case does not leave it for the next case.
 pub(super) struct Probe {
     pub(super) name: &'static str,
     defined: bool,
@@ -47,8 +45,6 @@ impl Probe {
         Self::define_filtered(name, definition, "0")
     }
 
-    /// Records the hits that pass `filter`, a filter of the trace events, and
-    /// `"0"` records every hit.
     fn define_filtered(name: &'static str, definition: &str, filter: &str) -> Result<Self> {
         mount_tracing()?;
         define_probe(&format!("p:{name} {definition}"))?;
@@ -59,12 +55,10 @@ impl Probe {
         .start(filter)
     }
 
-    /// Each record has the pid of the task that wakes `task`.
     pub(super) fn wakeups_of(task: libc::pid_t) -> Result<Self> {
         Self::tracepoint("sched/sched_waking", &format!("pid == {task}"))
     }
 
-    /// The tracepoint `name` of the kernel, such as `sched/sched_waking`.
     fn tracepoint(name: &'static str, filter: &str) -> Result<Self> {
         mount_tracing()?;
         Self {
@@ -76,7 +70,6 @@ impl Probe {
 
     fn start(self, filter: &str) -> Result<Self> {
         fs::write(format!("{TRACING}/events/{}/filter", self.name), filter)?;
-        // Opening the trace for writing with truncation empties it.
         fs::write(format!("{TRACING}/trace"), "")?;
         self.enable("1")?;
         Ok(self)
@@ -104,7 +97,6 @@ impl Drop for Probe {
     }
 }
 
-/// The tasks that hit a probe, in the order they hit it.
 pub(super) struct ProbeHits {
     pipe: BufReader<File>,
     probes: Vec<Probe>,
@@ -115,7 +107,6 @@ impl ProbeHits {
         Self::read(Probe::define(name, definition)?)
     }
 
-    /// Records the hits of the task `task` alone.
     pub(super) fn record_of(
         name: &'static str,
         definition: &str,
@@ -125,18 +116,10 @@ impl ProbeHits {
         Self::read(Probe::define_filtered(name, definition, &filter)?)
     }
 
-    /// Records from here on, in place of the probe before, each time the task
-    /// `task` goes to sleep in a wait that no signal but a fatal one ends. The
-    /// trace has one pipe at a time, and a child forked while the probe before
-    /// recorded holds this pipe open as well.
     pub(super) fn then_uninterruptible_sleeps_of(self, task: libc::pid_t) -> Result<Self> {
         drop(self.probes);
-        // The tracepoint reports such a sleep as TASK_UNINTERRUPTIBLE, 2,
-        // also for a killable one.
         let filter = format!("prev_pid == {task} && prev_state == 2");
         let probe = Probe::tracepoint("sched/sched_switch", &filter)?;
-        // The probe empties the trace as it starts, and the hits of the probe
-        // before that the pipe already read go with its buffer.
         Ok(Self::through(self.pipe.into_inner(), vec![probe]))
     }
 
@@ -144,8 +127,6 @@ impl ProbeHits {
         Self::read_all(vec![probe])
     }
 
-    /// Reads the hits of every probe of `probes` in one pipe, in the order
-    /// of their times.
     fn read_all(probes: Vec<Probe>) -> Result<Self> {
         let pipe = File::open(format!("{TRACING}/trace_pipe"))?;
         Ok(Self::through(pipe, probes))
@@ -158,7 +139,6 @@ impl ProbeHits {
         }
     }
 
-    /// Waits for the next hit by a task whose name starts with `prefix`.
     pub(super) fn next(&mut self, prefix: &str) -> Result<String> {
         loop {
             let record = self.next_record()?;
@@ -169,8 +149,6 @@ impl ProbeHits {
         }
     }
 
-    /// Waits for the next hit, which only the child `child` can bring about,
-    /// and fails once the child has ended.
     pub(super) fn next_hit_while_running(&mut self, child: libc::pid_t) -> Result {
         let exit = exit_of(child)?;
         match self.next_record_before(&exit)? {
@@ -179,9 +157,6 @@ impl ProbeHits {
         }
     }
 
-    /// Waits for the next hit, and returns `None` once `exit`, the exit of
-    /// the task that the hit waits for, is readable while the trace has no
-    /// hit.
     fn next_record_before(&mut self, exit: &OwnedFd) -> Result<Option<TraceRecord>> {
         if self.pipe.buffer().is_empty() {
             let mut polled =
@@ -202,7 +177,6 @@ impl ProbeHits {
         self.next_record().map(Some)
     }
 
-    /// Whether the trace has a hit that a read takes without waiting.
     fn has_hit(&self) -> Result<bool> {
         if !self.pipe.buffer().is_empty() {
             return Ok(true);
@@ -229,27 +203,14 @@ impl ProbeHits {
     }
 }
 
-/// Writes a reply on a connection of the mount in parts, each once the
-/// thread that reads the connection took in every part before it and waits
-/// for more. The connection is of the Unix domain, whose write wakes the
-/// thread that waits to read it before the write returns, so that thread is
-/// the one the write woke. The other threads of connections, such as one
-/// that takes in the reply to a release, count for nothing.
 pub(super) struct PacedWriter {
-    /// The task that writes each part: the wakeups that the probe records
-    /// are those of this task.
     writer: libc::pid_t,
-    /// The thread of the connection that the first part woke, with its
-    /// exit.
     thread: Option<(libc::pid_t, OwnedFd)>,
     hits: ProbeHits,
 }
 
-/// What the probe of a [`PacedWriter`] recorded of a thread of a connection.
 enum Sched {
-    /// The writer woke the thread.
     Woken(libc::pid_t),
-    /// The thread went to sleep in a wait that any signal ends.
     Slept(libc::pid_t),
 }
 
@@ -268,28 +229,18 @@ impl Sched {
     }
 }
 
-/// How far the thread of the connection got with a part.
 enum Part {
-    /// The write woke no thread of a connection.
     Unseen,
-    /// The thread woke for the part.
     Woken,
-    /// The thread went to sleep after the last wakeup of the part, with
-    /// every byte of it taken in.
     TakenIn,
 }
 
 impl PacedWriter {
-    /// Starts to record the wakeups that this task brings to the threads of
-    /// connections, and each time a thread of a connection goes to sleep in a
-    /// wait that any signal ends, such as a receive that waits for bytes.
-    /// Each part goes out from this task.
     pub(super) fn start() -> Result<Self> {
         // SAFETY: gettid reads no memory and cannot fail.
         let writer = unsafe { libc::gettid() };
         let wakeups = format!("common_pid == {writer} && comm ~ \"{CONNECTION_TASK}*\"");
         let wakeups = Probe::tracepoint("sched/sched_waking", &wakeups)?;
-        // The tracepoint reports such a sleep as TASK_INTERRUPTIBLE, 1.
         let sleeps = format!("prev_comm ~ \"{CONNECTION_TASK}*\" && prev_state == 1");
         let sleeps = Probe::tracepoint("sched/sched_switch", &sleeps)?;
         Ok(Self {
@@ -299,9 +250,6 @@ impl PacedWriter {
         })
     }
 
-    /// Writes `part` on `connection`, and returns once the thread of the
-    /// connection took in every byte of it and waits for more. The thread
-    /// waits for the part as it is written, so the write wakes it.
     pub(super) fn write<W: Write + ?Sized>(&mut self, connection: &mut W, part: &[u8]) -> Result {
         // SAFETY: gettid reads no memory and cannot fail.
         let caller = unsafe { libc::gettid() };
@@ -313,9 +261,6 @@ impl PacedWriter {
             .into());
         }
         connection.write_all(part)?;
-        // Every wakeup of the write is in the trace once the write returned.
-        // A part of several buffers may wake the thread for each of them, and
-        // only a sleep after the last wakeup comes with every byte taken in.
         let mut seen = Part::Unseen;
         while self.hits.has_hit()? {
             match Sched::of(&self.hits.next_record()?)? {
@@ -357,7 +302,6 @@ impl PacedWriter {
             .is_some_and(|(thread, _)| *thread == task)
     }
 
-    /// Waits until the thread woken for the part goes to sleep again.
     fn wait_taken_in(&mut self) -> Result {
         let (thread, exit) = self.thread.as_ref().ok_or(PacingError::NoneWoken)?;
         loop {
@@ -372,8 +316,6 @@ impl PacedWriter {
     }
 }
 
-/// A part of a [`PacedWriter`] that no thread of a connection took in as
-/// the writer expects.
 pub(super) enum PacingError {
     OtherWriter {
         writer: libc::pid_t,
@@ -418,8 +360,6 @@ impl std::fmt::Display for PacingError {
     }
 }
 
-// The guest tests end with the error they return, which the test binary
-// prints with `Debug`.
 impl std::fmt::Debug for PacingError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, formatter)
@@ -428,8 +368,6 @@ impl std::fmt::Debug for PacingError {
 
 impl std::error::Error for PacingError {}
 
-/// A child that ended while a probe waited for a hit that only the child
-/// could bring about.
 pub(super) enum ChildEnded {
     Exited {
         child: libc::pid_t,
@@ -442,8 +380,6 @@ pub(super) enum ChildEnded {
 }
 
 impl ChildEnded {
-    /// Reads how the child `child` ended from `exit`, and leaves it to be
-    /// reaped.
     fn of(child: libc::pid_t, exit: &OwnedFd) -> Result<Self> {
         // SAFETY: siginfo_t is plain data, for which zeroes are a value.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -482,8 +418,6 @@ impl std::fmt::Display for ChildEnded {
     }
 }
 
-// The guest tests end with the error they return, which the test binary
-// prints with `Debug`.
 impl std::fmt::Debug for ChildEnded {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, formatter)

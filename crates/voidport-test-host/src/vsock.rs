@@ -1,7 +1,6 @@
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 
-/// A machine where this path exists reports vsock support.
 pub const LOOPBACK_MODULE: &str = "/sys/module/vsock_loopback";
 
 #[must_use]
@@ -9,10 +8,6 @@ pub fn claims_support() -> bool {
     Path::new(LOOPBACK_MODULE).exists()
 }
 
-/// # Errors
-///
-/// Returns the error of the first step that fails, or an error where the echo
-/// differs from the bytes sent.
 pub fn probe() -> io::Result<()> {
     let (mut dialed, mut accepted) = loopback_pair()?;
     dialed.write_all(b"ping")?;
@@ -30,32 +25,20 @@ pub fn probe() -> io::Result<()> {
     }
 }
 
-/// Returns the dialed end and the accepted end.
-///
-/// # Errors
-///
-/// Returns the error of the first socket call that fails.
 pub fn loopback_pair() -> io::Result<(vsock::VsockStream, vsock::VsockStream)> {
-    // The kernel picks the port as part of the bind, so no other process can take it first.
     let listener =
         vsock::VsockListener::bind_with_cid_port(vsock::VMADDR_CID_ANY, libc::VMADDR_PORT_ANY)?;
     let port = listener.local_addr()?.port();
-    // The kernel completes the connection into the backlog of the listener, so
-    // the dial returns before the accept.
     let dialed = vsock::VsockStream::connect_with_cid_port(vsock::VMADDR_CID_LOCAL, port)?;
     let (accepted, _) = listener.accept()?;
     Ok((dialed, accepted))
 }
 
-/// On a machine that reports vsock support, a failing probe panics. `false` is
-/// returned only where the kernel has no loopback transport.
 #[must_use]
 pub fn preflight() -> bool {
     decide(claims_support(), probe())
 }
 
-/// Separate from `preflight`, so a test can check the results on a machine that
-/// reports support.
 fn decide(claims: bool, probe: io::Result<()>) -> bool {
     match probe {
         Ok(()) => true,

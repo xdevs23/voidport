@@ -1,6 +1,3 @@
-//! A completed handshake is the probe of the reconnect machine, so an adapter
-//! may install the connection the moment this module accepts its reply.
-
 use core::fmt;
 
 use voidport_proto::PROTOCOL_VERSION;
@@ -13,16 +10,8 @@ use voidport_proto::ops::handshake::{
     HelloReply, HelloRequest, Mutability, Pings, RemovedNames, hello_flags,
 };
 
-/// The first id of every connection. The data-request counter starts after
-/// it, so request ids are allocated monotonically and never reused across the
-/// whole connection, not only after the handshake. Request ids are
-/// per-connection by the wire contract, so a replacement connection starts them
-/// over.
 pub const HELLO_REQUEST_ID: u64 = 1;
 
-/// The root of a FUSE mount is `FUSE_ROOT_ID` in the kernel, which is 1. It is
-/// also the one node id that the generation-disjoint allocator of the server
-/// never hands out, which lets a stale mount heal by walking from the root.
 pub const ROOT_NODE_ID: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,42 +30,19 @@ pub struct Accepted<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HandshakeError {
-    ProtocolVersion {
-        announced: u32,
-        expected: u32,
-    },
-    /// The flag word of the reply. A nonzero reserved field arrives as
-    /// [`HandshakeError::Malformed`] instead.
-    ReservedFlags {
-        flags: u32,
-    },
-    RootNodeId {
-        announced: u64,
-        expected: u64,
-    },
-    Refused {
-        status: i32,
-    },
-    AnsweredAnother {
-        request_id: u64,
-        expected: u64,
-    },
-    Malformed {
-        fault: FramingError,
-    },
+    ProtocolVersion { announced: u32, expected: u32 },
+    ReservedFlags { flags: u32 },
+    RootNodeId { announced: u64, expected: u64 },
+    Refused { status: i32 },
+    AnsweredAnother { request_id: u64, expected: u64 },
+    Malformed { fault: FramingError },
     MissingToken,
-    /// The reply confirms another mutability of the session than the hello
-    /// asked for: a server of an earlier version ignores the request for an
-    /// immutable session.
-    Mutability {
-        asked: Mutability,
-    },
+    Mutability { asked: Mutability },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disposition {
     Retry,
-    /// The server answered that it cannot serve the mount now.
     Unservable,
 }
 
@@ -91,9 +57,6 @@ pub enum Refusal {
     Other,
 }
 
-/// The errno values of the caller's system for each refusal a server may
-/// answer while it can serve the mount later. Their numbers differ between
-/// systems, so the adapter supplies its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RefusalErrnos<E> {
     pub intr: E,
@@ -105,8 +68,6 @@ pub struct RefusalErrnos<E> {
 }
 
 impl<E: PartialEq> RefusalErrnos<E> {
-    /// Each refusal a server may lift later has a class of its own, and every
-    /// other errno is [`Refusal::Other`].
     #[must_use]
     pub fn classify(&self, errno: &E) -> Refusal {
         [
@@ -125,7 +86,6 @@ impl<E: PartialEq> RefusalErrnos<E> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// The connect found no socket listening at the endpoint.
     NothingListens,
     Transport,
     Local,
@@ -152,9 +112,6 @@ impl Failure {
         }
     }
 
-    /// Whether a change of the network may let the next attempt succeed. A
-    /// connect that nothing listened to has reached the host, and a server
-    /// that answered was reached as well.
     #[must_use]
     pub fn network_change_may_help(self) -> bool {
         match self {
@@ -163,8 +120,6 @@ impl Failure {
         }
     }
 
-    /// What a failed join of one more connection into a session means for
-    /// that session. Only a transport failure leaves the session in place.
     #[must_use]
     pub(crate) fn join(self) -> Join {
         match self {
@@ -249,10 +204,6 @@ pub fn request_len(namespace: &[u8], subpath: &[u8]) -> usize {
     FrameWriter::request_len::<HelloRequest>(namespace.len() + subpath.len())
 }
 
-/// # Errors
-///
-/// [`TooLong`] when the namespace and the subpath do not fit their length
-/// fields, their bound in `limits` or `buffer`.
 pub fn request<'a>(
     buffer: &'a mut [u8],
     limits: &Limits,
@@ -267,8 +218,6 @@ pub fn request<'a>(
         removed_names,
         mutability,
     );
-    // The handshake sends a zeroed request head, because it addresses no node
-    // and no caller.
     let head = RequestHead::new(0, 0, 0, 0);
     let mut writer = FrameWriter::request(buffer, limits, HELLO_REQUEST_ID, &head, &body)
         .map_err(|_| TooLong)?;
@@ -282,9 +231,6 @@ pub fn join_request_len(token: &[u8]) -> usize {
     FrameWriter::request_len::<HelloRequest>(token.len())
 }
 
-/// # Errors
-///
-/// [`TooLong`] when the token does not fit its length field or `buffer`.
 pub fn join_request<'a>(
     buffer: &'a mut [u8],
     limits: &Limits,
@@ -298,17 +244,6 @@ pub fn join_request<'a>(
     writer.finish().map_err(|_| TooLong)
 }
 
-/// The frame is matched to its request exactly like every later reply, not as
-/// the one frame exempt from that discipline. A reply without a token opens a
-/// session no other connection can join, and the core fails it.
-///
-/// # Errors
-///
-/// When the frame is malformed, which includes a token longer than
-/// [`TOKEN_LEN_MAX`](voidport_proto::ops::handshake::TOKEN_LEN_MAX), when it
-/// answers another request, refuses the handshake, announces another protocol
-/// version, reserved flags or another root, carries no token, or confirms
-/// another mutability than `asked`, which a join never asks for.
 pub fn session<'a>(
     bytes: &'a [u8],
     limits: &Limits,
@@ -706,9 +641,6 @@ mod tests {
             })
         );
 
-        // The wire crate does not encode a reply that breaks these checks, so
-        // the frame is built by hand from a conforming one, as a peer that
-        // ignores the rule would put it on the wire.
         let mut bytes = framed(&conforming(), TOKEN, HELLO_REQUEST_ID);
         let flags = body_offset() + core::mem::offset_of!(HelloReply, flags);
         bytes[flags..flags + 4].copy_from_slice(&1u32.to_le_bytes());
@@ -717,8 +649,6 @@ mod tests {
             Err(HandshakeError::ReservedFlags { flags: 1 })
         );
 
-        // The wire crate checks the reserved field of the reply, so it arrives
-        // as a malformed reply and not as an error class of this crate.
         let mut bytes = framed(&conforming(), TOKEN, HELLO_REQUEST_ID);
         let reserved = body_offset() + core::mem::offset_of!(HelloReply, reserved);
         bytes[reserved..reserved + 4].copy_from_slice(&7u32.to_le_bytes());
@@ -777,8 +707,6 @@ mod tests {
             session(b"not a frame at all", &LIMITS, Mutability::Mutable),
             Err(HandshakeError::Malformed { .. })
         ));
-        // A well-framed answer to another operation is malformed as a
-        // handshake, whatever else it is.
         let mut other = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
         let wrong_opcode =
             FrameWriter::error_response(&mut other, HELLO_REQUEST_ID, Opcode::Lookup, -2)

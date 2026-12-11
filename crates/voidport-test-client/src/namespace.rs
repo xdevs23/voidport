@@ -28,23 +28,11 @@ const COPY_STOPPED: [&str; 7] = [
     "sh",
 ];
 
-/// The copy has a mount of every filesystem mounted at that moment, and the
-/// kernel does not end a FUSE connection while any mount of it exists, so the
-/// mounts of other tests that a path resolves to are detached in the copy
-/// before `program` starts. A hidden mount of another test stays, because no
-/// path resolves to it. The mounts below `kept` are not detached.
-///
-/// # Panics
-///
-/// Panics where `unshare` does not run, does not stop before the program or
-/// does not copy the mount namespace, or where the copy cannot be continued.
 #[must_use]
 pub fn spawn_in_copy(program: Program<'_>, kept: &[&Path]) -> KilledOnDrop {
     spawn_in_copy_of(program, None, |copy| detach_other_tests(copy, kept))
 }
 
-/// Starts `program` in a copy of the namespace at `namespace`, or of the
-/// namespace of the test, and runs `while_stopped` in between.
 fn spawn_in_copy_of(
     program: Program<'_>,
     namespace: Option<&Path>,
@@ -77,10 +65,6 @@ fn detach_other_tests(copy: Pid, kept: &[&Path]) {
     if detached.is_empty() {
         return;
     }
-    // Without `--no-canonicalize`, `umount` looks the mountpoint up, which
-    // waits on a FUSE server that does not answer. `umount` fails on a mount
-    // removed from the copy by the kernel meanwhile, because another test
-    // removed its mountpoint, so only the mounts left afterwards count.
     let unmounted = Program::new("nsenter")
         .arg(format!("--target={copy}"))
         .args(["--mount", "umount", "--lazy", "--no-canonicalize", "--"])
@@ -120,11 +104,6 @@ fn device(mounted: &MountInfo) -> Dev {
     rustix::fs::makedev(major, minor)
 }
 
-/// A hidden mount is left out. Such a mount exists when a test runs in a
-/// namespace copied from one with test mounts in `/tmp`, and then mounts a
-/// scratch filesystem on `/tmp`. The namespace of the test has the same
-/// hidden mount, so the connection of that mount remains open whether or not
-/// the copy detaches it.
 fn mounts_to_detach<'table>(table: &'table [MountInfo], kept: &[&Path]) -> Vec<&'table MountInfo> {
     let reachable = ReachableMounts::of(table);
     table
@@ -139,30 +118,17 @@ fn mounts_to_detach<'table>(table: &'table [MountInfo], kept: &[&Path]) -> Vec<&
         .collect()
 }
 
-/// An unmount in the test process does not affect the copy. A copy made by
-/// [`Self::start`] has every filesystem mounted below `kept` until it ends. A
-/// copy made by [`Self::start_of_started_in_namespace`] copies the namespace
-/// the test binary started in, as a process outside the test binary does, and
-/// has no mount of the test.
 #[derive(Debug)]
 pub struct NamespaceCopy {
     process: KilledOnDrop,
 }
 
 impl NamespaceCopy {
-    /// # Panics
-    ///
-    /// Panics where the test lacks `CAP_SYS_ADMIN` or the copy cannot be
-    /// started.
     #[must_use]
     pub fn start(kept: &[&Path]) -> Self {
         Self::start_with(|cat| spawn_in_copy(cat, kept))
     }
 
-    /// # Panics
-    ///
-    /// Panics where the test lacks `CAP_SYS_ADMIN`, the test binary did not
-    /// move into a mount namespace of its own, or the copy cannot be started.
     #[must_use]
     pub fn start_of_started_in_namespace() -> Self {
         Self::start_with(|cat| spawn_in_copy_of(cat, Some(started_in_namespace()), |_| {}))
@@ -185,9 +151,6 @@ impl NamespaceCopy {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics where the mountpoint cannot be read.
     #[must_use]
     pub fn has_mount_of(&self, mountpoint: &Path) -> bool {
         let mounted = fs::metadata(mountpoint).expect("the mount serves").dev();
@@ -196,9 +159,6 @@ impl NamespaceCopy {
             .any(|copied| device(copied) == mounted)
     }
 
-    /// # Panics
-    ///
-    /// Panics where the copy cannot be asked for its state.
     pub fn exists(&mut self) -> bool {
         self.process
             .child
@@ -207,9 +167,6 @@ impl NamespaceCopy {
             .is_none()
     }
 
-    /// # Panics
-    ///
-    /// Panics where the copy does not exit or exits unsuccessfully.
     pub fn release(mut self) {
         drop(self.process.child.stdin.take());
         let status = self.process.child.wait().expect("the copy exits");

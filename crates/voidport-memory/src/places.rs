@@ -1,7 +1,3 @@
-//! A place is room for one element in collections that a lock guards, kept
-//! spare for a caller that reserved it outside the lock, where it could still
-//! park, and spends it under the lock, where it cannot.
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -9,13 +5,11 @@ use crate::{Attempt, Memory, Refused};
 
 #[derive(Debug)]
 struct Ledger {
-    /// Spare places promised to nobody.
     free: AtomicUsize,
     memory: Arc<Memory>,
 }
 
 impl Ledger {
-    /// Takes `count` free places, or returns `None` when fewer are free.
     fn take(self: &Arc<Self>, count: usize) -> Option<Promise> {
         let _earlier = self
             .free
@@ -30,14 +24,10 @@ impl Ledger {
     }
 }
 
-/// Hands out free places without the lock of their collections.
 #[derive(Clone, Debug)]
 pub struct Places(Arc<Ledger>);
 
 impl Places {
-    /// `count` places: free ones, or else ones `promise` reserves under the
-    /// lock of the collections, which parks while the host refuses them.
-    /// Free places given back while it is parked end the park too.
     pub async fn promise(
         &self,
         count: usize,
@@ -52,8 +42,6 @@ impl Places {
             .await
     }
 
-    /// [`Self::promise`] without waiting: `None` when the host refuses the
-    /// room.
     pub fn optional(
         &self,
         count: usize,
@@ -62,16 +50,12 @@ impl Places {
         self.take(count).or_else(|| self.0.memory.optional(promise))
     }
 
-    /// `count` free places, or `None` while fewer are free.
     #[must_use]
     pub fn take(&self, count: usize) -> Option<Promise> {
         self.0.take(count)
     }
 }
 
-/// Kept with its collections, under their lock. It counts the free places and
-/// every promised one, and the collections have at least that much spare room
-/// whenever their lock is free.
 #[derive(Debug)]
 pub struct Spare {
     ledger: Arc<Ledger>,
@@ -95,33 +79,16 @@ impl Spare {
         Places(Arc::clone(&self.ledger))
     }
 
-    /// The memory whose allocations a given-back place wakes.
     #[must_use]
     pub fn memory(&self) -> &Arc<Memory> {
         &self.ledger.memory
     }
 
-    /// The free and the promised places, which the collections keep spare.
     #[must_use]
     pub fn accounted(&self) -> usize {
         self.accounted
     }
 
-    /// `count` places, free ones first. When fewer places are free than
-    /// `count`, `reserve` grows every collection to spare room for the number
-    /// of places it gets: every promised place plus `count`. `reserve` returns
-    /// the spare room that every collection has after the growth. The free
-    /// places are spare room already, so the growth counts them once.
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] when `reserve` returns [`Refused`], or when every promised
-    /// place plus `count` overflows `usize`. Both leave the places unchanged.
-    ///
-    /// # Panics
-    ///
-    /// When `attempt` comes from another memory, more places are free than
-    /// accounted, or `reserve` returns less spare room than it gets.
     pub fn promise(
         &mut self,
         attempt: &Attempt<'_>,
@@ -160,30 +127,10 @@ impl Spare {
         })
     }
 
-    /// One place of `promise`, for an element the caller puts into the
-    /// collections now.
-    ///
-    /// # Errors
-    ///
-    /// [`Spent`] when every place of `promise` is spent.
-    ///
-    /// # Panics
-    ///
-    /// When `promise` is of other places.
     pub fn spend(&mut self, promise: &mut Promise) -> Result<(), Spent> {
         self.spend_many(promise, 1)
     }
 
-    /// `count` places of `promise`, for elements the caller puts into the
-    /// collections now. Either all of them are spent or none is.
-    ///
-    /// # Errors
-    ///
-    /// [`Spent`] when fewer than `count` places are left.
-    ///
-    /// # Panics
-    ///
-    /// When `promise` is of other places.
     pub fn spend_many(&mut self, promise: &mut Promise, count: usize) -> Result<(), Spent> {
         assert!(
             Arc::ptr_eq(&self.ledger, &promise.ledger),
@@ -198,13 +145,6 @@ impl Spare {
         Ok(())
     }
 
-    /// The spare room the collections must keep: every promised place. The
-    /// free places are taken back first, so that a shrink may give their room
-    /// back, and [`Self::credit`] frees what the collections have after it.
-    ///
-    /// # Panics
-    ///
-    /// When more places are free than accounted.
     pub fn kept(&mut self) -> usize {
         let free = self.ledger.free.swap(0, Ordering::SeqCst);
         self.accounted = self
@@ -214,12 +154,6 @@ impl Spare {
         self.accounted
     }
 
-    /// Frees the spare room the collections have beyond the accounted places,
-    /// which wakes the allocations parked on the memory.
-    ///
-    /// # Panics
-    ///
-    /// When `spare` is less than the accounted places.
     pub fn credit(&mut self, spare: usize) {
         let surplus = spare
             .checked_sub(self.accounted)
@@ -232,9 +166,6 @@ impl Spare {
     }
 }
 
-/// Free places that [`Spare::promise`] takes out of the ledger under the lock.
-/// `drop` gives the places left in `places` back to the free places, also when
-/// `reserve` returns [`Refused`] or unwinds.
 struct Taken<'a> {
     free: &'a AtomicUsize,
     places: usize,
@@ -257,8 +188,6 @@ impl Drop for Taken<'_> {
     }
 }
 
-/// Places promised to one caller. The places left unspent become free when it
-/// is dropped, which wakes the allocations parked on the memory.
 #[derive(Debug)]
 pub struct Promise {
     ledger: Arc<Ledger>,
@@ -276,11 +205,6 @@ impl Promise {
         self.places == 0
     }
 
-    /// Adds the places of `other`, which must be of the same collections.
-    ///
-    /// # Panics
-    ///
-    /// When `other` is of other places.
     pub fn join(&mut self, mut other: Self) {
         assert!(
             Arc::ptr_eq(&self.ledger, &other.ledger),
@@ -302,7 +226,6 @@ impl Drop for Promise {
     }
 }
 
-/// Every place of a promise is spent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Spent;
 
@@ -311,7 +234,6 @@ mod tests {
     use super::*;
     use crate::Room;
 
-    /// A collection guarded by its lock, with its places.
     struct Guarded {
         items: Vec<u64>,
         spare: Spare,
@@ -335,9 +257,6 @@ mod tests {
         }
     }
 
-    /// Test collections that at least double `room` on every growth, as a hash
-    /// map or a vector does, and record in `reserved` the room that every call
-    /// of `reserve` asks for.
     struct Doubling {
         room: usize,
         reserved: Vec<usize>,
@@ -359,7 +278,6 @@ mod tests {
             self.promise_calling_during_growth(attempt, count, || {})
         }
 
-        /// [`Self::promise`], calling `during` inside `reserve`.
         fn promise_calling_during_growth(
             &mut self,
             attempt: &Attempt<'_>,
@@ -389,8 +307,6 @@ mod tests {
         }
     }
 
-    /// Collections with four accounted places: two promised to the returned
-    /// promise and two free.
     fn two_promised_two_free(memory: &Arc<Memory>) -> (Doubling, Promise) {
         let mut table = Doubling::with_room(memory, 0);
         let held = table.promised(2);
@@ -399,7 +315,6 @@ mod tests {
         (table, held)
     }
 
-    /// Counts the free places by taking each one and giving every one back.
     fn free_places(places: &Places) -> usize {
         let taken: Vec<Promise> = std::iter::from_fn(|| places.take(1)).collect();
         taken.len()

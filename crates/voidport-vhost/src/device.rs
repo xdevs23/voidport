@@ -1,7 +1,3 @@
-//! What the device offers a frontend: what voidport's protocol needs and
-//! nothing else. A queue is whatever index the frontend sets up, and its size is
-//! the size the frontend gives.
-
 use std::num::NonZeroU32;
 
 use vhost::vhost_user::{Error, VhostUserProtocolFeatures, VhostUserVirtioFeatures};
@@ -16,37 +12,20 @@ pub(crate) const FEATURES: u64 = (1 << VIRTIO_F_VERSION_1)
     | (1 << VIRTIO_RING_F_EVENT_IDX)
     | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
 
-/// The parts of vhost-user every voidport device offers. A frontend that
-/// takes `CONFIGURE_MEM_SLOTS` adds and removes the regions of guest memory one
-/// at a time, so the regions it maps into the shared memory window of a device
-/// do not count against the regions a single `SET_MEM_TABLE` message carries.
 pub const PROTOCOL_FEATURES: VhostUserProtocolFeatures = VhostUserProtocolFeatures::REPLY_ACK
     .union(VhostUserProtocolFeatures::INFLIGHT_SHMFD)
     .union(VhostUserProtocolFeatures::CONFIGURE_MEM_SLOTS);
 
-/// Maximum guest memory regions advertised for `GET_MAX_MEM_SLOTS`: bounded
-/// only by signed 32-bit `int` (which vhost frontends such as QEMU use for
-/// `vhost_backend_memslots_limit`) so the backend adds no cap of its own.
 pub(crate) const MEMORY_SLOTS: u64 = 0x7fff_ffff;
 
-/// How many queues a frontend can set up: as many as a kick and a call can be
-/// given for, since their messages give the queue in eight bits.
 pub const QUEUES: u16 = 1 << u8::BITS;
 
-/// The length of the tag in `struct virtio_fs_config`, from
-/// `include/uapi/linux/virtio_fs.h` of Linux 7.2.10, checked 2026-12-03.
 pub(crate) const FS_TAG_LEN: usize = 36;
 
-/// The shared memory region a virtio-fs device maps file ranges into,
-/// `VIRTIO_FS_SHMCAP_ID_CACHE` of `include/uapi/linux/virtio_fs.h` of Linux
-/// 7.2.10, checked 2026-12-03.
 pub const FS_CACHE_SHMID: u8 = 0;
 
 const FS_CONFIG_LEN: usize = FS_TAG_LEN + size_of::<u32>();
 
-/// The configuration space of a virtio-fs device, `struct virtio_fs_config`:
-/// the tag the guest mounts the device by, padded with zero bytes, and the
-/// number of request queues, little-endian.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FsConfig {
     tag: [u8; FS_TAG_LEN],
@@ -54,10 +33,6 @@ pub struct FsConfig {
 }
 
 impl FsConfig {
-    /// # Errors
-    ///
-    /// [`FsConfigError`] when the tag is empty, longer than [`FS_TAG_LEN`]
-    /// bytes or holds a NUL byte, or the device would have no request queue.
     pub fn new(tag: &str, request_queues: u32) -> std::result::Result<Self, FsConfigError> {
         let bytes = tag.as_bytes();
         if bytes.is_empty() {
@@ -85,13 +60,6 @@ impl FsConfig {
         self.request_queues
     }
 
-    /// The `size` bytes of the configuration space from `offset`, as a
-    /// frontend reads them.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidParam`] when the range does not lie within the
-    /// configuration space.
     pub fn read(&self, offset: u32, size: u32) -> Result<Vec<u8>> {
         let mut space = [0; FS_CONFIG_LEN];
         let (tag, queues) = space.split_at_mut(FS_TAG_LEN);

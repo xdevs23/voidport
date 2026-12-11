@@ -1,7 +1,3 @@
-//! A torture run that panics or is interrupted with a mount still in place
-//! leaves a mountpoint that breaks every later run, so every mount unmounts
-//! itself on drop.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,19 +24,11 @@ impl TortureMount {
         &self.mountpoint
     }
 
-    /// Stored with the mount, never recomputed: it is the one source for the
-    /// namespace, the subpath and the endpoint that a worker derives from the
-    /// mount.
     #[must_use]
     pub fn url(&self) -> &MountUrl {
         &self.url
     }
 
-    /// A worker that still uses the mount when this runs is waited for.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the mount cannot be taken down.
     pub fn unmount(&mut self) -> Result<(), TeardownError> {
         let Some(mount) = self.mount.as_mut() else {
             return Ok(());
@@ -54,7 +42,6 @@ impl TortureMount {
         })?;
         self.mount = None;
         self.listed = None;
-        // An unmounted mountpoint is litter, not state.
         if let Err(error) = std::fs::remove_dir(&self.mountpoint)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -75,8 +62,6 @@ impl Drop for TortureMount {
     }
 }
 
-/// A fleet contains every URL the run was given, because mounts are dealt out
-/// over them in order: a two-URL run with two mounts puts one on each.
 #[derive(Debug)]
 pub struct Fleet {
     urls: Vec<MountUrl>,
@@ -87,9 +72,6 @@ pub struct Fleet {
 }
 
 impl Fleet {
-    /// # Errors
-    ///
-    /// Returns an error where no URL is given or one of them does not parse.
     pub fn new(
         urls: &[String],
         root: &Path,
@@ -119,14 +101,6 @@ impl Fleet {
         &self.urls
     }
 
-    /// The caller passes the URL instead of an index into the fleet, so that
-    /// the mount and everything a worker derives from that URL cannot come
-    /// apart.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the mountpoint cannot be made or the mount cannot be
-    /// established.
     pub fn mount(&self, label: &str, url: &MountUrl) -> anyhow::Result<TortureMount> {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
         let mountpoint = self.root.join(format!("mnt-{label}-{sequence}"));
@@ -154,17 +128,11 @@ impl Fleet {
     }
 }
 
-/// The one selector: the mount, the neighbour mount and the URL of a worker
-/// are all computed with this, so none of them can be computed over a different
-/// length and point at a different server.
 pub(crate) fn mount_index(index: u64, count: usize) -> usize {
     let count = u64::try_from(count).expect("a count of mounts");
     usize::try_from(index % count).expect("an index below a count of mounts")
 }
 
-/// Mountpoints under `root` that the kernel still knows about, read from the
-/// mount table of the process, the only place a leak is visible after the
-/// harness dropped everything it holds.
 #[must_use]
 pub fn mounted_under(root: &Path) -> Vec<String> {
     let Ok(table) = std::fs::read_to_string("/proc/self/mounts") else {
@@ -179,8 +147,6 @@ pub fn mounted_under(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Loop devices backed by a file under `root`. The harness makes none, so a run
-/// that ends with one left something behind.
 #[must_use]
 pub fn loop_devices_under(root: &Path) -> Vec<(String, String)> {
     let Ok(entries) = std::fs::read_dir("/sys/block") else {
@@ -211,8 +177,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A mount of `url` that was never made, for code that only reads where a
-    /// mount is and what it serves.
     pub(crate) fn unmounted_mount(mountpoint: PathBuf, url: MountUrl) -> TortureMount {
         TortureMount {
             mount: None,

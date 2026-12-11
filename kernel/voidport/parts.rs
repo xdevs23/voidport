@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! Reads no kernel object: the host tests compile this file on its own.
-
-/// Each part as `(start, length)`, in order.
 pub(crate) fn within_pages(
     position: usize,
     len: usize,

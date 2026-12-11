@@ -27,16 +27,8 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    /// Nothing is left half-taken when this fails.
-    ///
-    /// # Errors
-    ///
-    /// Fails when raw mode, the alternate screen or the cursor cannot be set.
     pub fn acquire() -> io::Result<Self> {
         install_panic_hook();
-        // The takeover below is the last step. A failure before it leaves the
-        // terminal untouched, and no fallible step follows it that could return
-        // while the terminal is raw.
         let inner = ratatui::Terminal::new(CrosstermBackend::new(stdout()))?;
         enable()?;
         Ok(Self { inner, taken: true })
@@ -47,9 +39,6 @@ impl Terminal {
         Ok((size.width, size.height))
     }
 
-    /// # Errors
-    ///
-    /// Fails when the frame cannot be written to the terminal.
     pub fn draw(&mut self, model: &Model) -> io::Result<()> {
         self.inner
             .draw(|frame| render::draw(frame, model))
@@ -58,14 +47,10 @@ impl Terminal {
 
     pub(crate) fn suspend(&mut self, model: &Model) -> io::Result<()> {
         self.restore()?;
-        // Raising the signal on this process makes Ctrl-Z in raw mode behave like
-        // Ctrl-Z anywhere else.
         rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TSTP)
             .map_err(io::Error::from)?;
         enable()?;
         self.taken = true;
-        // A fresh terminal instead of `clear()`: ratatui's clear asks the terminal
-        // where the cursor is, and the input thread would read that answer.
         self.inner = ratatui::Terminal::new(CrosstermBackend::new(stdout()))?;
         self.draw(model)
     }
@@ -81,14 +66,10 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        // A failed restore cannot be reported from a destructor.
         drop(self.restore());
     }
 }
 
-/// If the alternate screen or the cursor cannot be written, raw mode is left
-/// again before the failure is returned, because no [`Terminal`] exists yet
-/// to restore it on drop.
 fn enable() -> io::Result<()> {
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen, Hide).inspect_err(|_| {
@@ -96,8 +77,6 @@ fn enable() -> io::Result<()> {
     })
 }
 
-/// Every step runs, also after one failed, so the terminal is restored as far
-/// as it can be, and the first failure is returned.
 fn restore_terminal() -> io::Result<()> {
     let mut out = stdout();
     let left = execute!(out, LeaveAlternateScreen, Show);
@@ -111,7 +90,6 @@ fn install_panic_hook() {
     INSTALLED.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            // The panic message is printed next and must be readable.
             drop(restore_terminal());
             previous(info);
         }));
@@ -138,9 +116,6 @@ impl Input {
         }
     }
 
-    /// # Errors
-    ///
-    /// The panic of the input thread, whose message the panic hook printed.
     pub(crate) fn stop(&mut self) -> std::thread::Result<()> {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.take().map_or(Ok(()), JoinHandle::join)
@@ -166,8 +141,6 @@ fn pump(events: &Sender<Event>, stop: &AtomicBool) {
             return;
         };
         let translated = match event {
-            // Release events reach us only where the terminal supports the
-            // kitty protocol; acting on them would double every keystroke.
             terminal_event::Event::Key(key)
                 if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
             {

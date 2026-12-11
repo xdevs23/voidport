@@ -1,8 +1,3 @@
-//! A passthrough filesystem for tests that can fail or delay the directory sync
-//! after the rename that moves `manifest.json` into place, and counts the write
-//! requests of every file renamed into place. Nothing outside the filesystem can
-//! make that sync fail or stop a process between the rename and the sync.
-
 use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, eventfd, poll},
     fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, renameat_with, statat},
@@ -33,10 +28,7 @@ use voidport_fuse::{
 };
 
 const MANIFEST: &str = "manifest.json";
-/// The node id the kernel gives the root of a FUSE mount.
 const ROOT_ID: u64 = 1;
-/// The kernel asks again for every attribute and name, so it never shows a
-/// state the directory no longer has.
 const TTL: Duration = Duration::ZERO;
 
 #[derive(Default)]
@@ -61,22 +53,17 @@ struct Writes {
 }
 
 struct Passthrough {
-    /// A descriptor for every node the kernel looked up, by inode number. An
-    /// open descriptor stops the inode number from being handed out again.
     nodes: Mutex<HashMap<u64, Arc<File>>>,
     plan: Arc<Mutex<Plan>>,
     writes: Arc<Mutex<Writes>>,
 }
 
-/// The path that opens `node` again, whatever its name has become.
 fn path_of(node: &File) -> String {
     format!("/proc/self/fd/{}", node.as_raw_fd())
 }
 fn reopen(node: &File, options: &OpenOptions) -> io::Result<File> {
     options.open(path_of(node))
 }
-/// Converts `value` to the width `T` that the filesystem interface has, or
-/// fails with the error of the conversion.
 fn fit<T: TryFrom<U>, U>(value: U) -> io::Result<T>
 where
     T::Error: std::error::Error + Send + Sync + 'static,
@@ -348,8 +335,6 @@ impl FaultyFilesystem {
         )
         .expect("mount the faulty filesystem, which needs /dev/fuse");
         let session = std::thread::spawn(move || {
-            // The stopper is dropped only once the session has returned, so
-            // that only the end of the connection ends the session.
             let (stop, _running) = voidport_fuse::stop().unwrap();
             session.serve(&stop)
         });
@@ -371,15 +356,10 @@ impl FaultyFilesystem {
         self.plan.lock().unwrap().sync = SyncOutcome::Hold(arrived.try_clone().unwrap());
         arrived
     }
-    /// A process cannot end while a request it sent to the filesystem waits for
-    /// its reply, so a process killed at the held sync ends only now.
     pub fn release_held_sync(&self) {
         let held = self.plan.lock().unwrap().held.take();
         held.expect("a held sync").ok();
     }
-    /// A process started with `voidport_spawn` gets no file of the test
-    /// process, so a process started by another test does not make the unmount
-    /// fail.
     pub fn unmount(mut self) {
         unmount(&self.mountpoint, UnmountFlags::empty()).unwrap_or_else(|errno| {
             panic!(
@@ -407,10 +387,6 @@ pub fn wait_for_held_sync(arrived: &OwnedFd, process: &mut Child) {
     );
 }
 
-/// The test can end while a process it started still has a file open in the
-/// filesystem or runs with its working directory in it. A plain unmount fails
-/// then, and the mount would remain in the mount table. A detached mount leaves
-/// the table at once.
 impl Drop for FaultyFilesystem {
     fn drop(&mut self) {
         if self.session.is_some()

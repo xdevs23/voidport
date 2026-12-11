@@ -14,8 +14,6 @@ pub struct StreamItem<'a, H: StreamEntry> {
 }
 
 #[derive(Debug)]
-/// Yields an error and then stops, so a truncated or lying entry is never
-/// mistaken for the end of the stream.
 pub struct StreamIter<'a, H: StreamEntry + 'a> {
     rest: &'a [u8],
     failed: bool,
@@ -61,8 +59,6 @@ impl<'a, H: StreamEntry + 'a> Iterator for StreamIter<'a, H> {
 }
 
 #[derive(Debug)]
-/// The stream is built before the frame that contains it, because the payload
-/// length that the frame declares is the length of the finished stream.
 pub struct StreamWriter<'a, H: StreamEntry + 'a> {
     buf: &'a mut [u8],
     written: usize,
@@ -84,14 +80,6 @@ impl<'a, H: StreamEntry + 'a> StreamWriter<'a, H> {
         self.written
     }
 
-    /// When the entry does not fit, the caller stops enumerating and resumes
-    /// from the cookie of the entry in the next request.
-    ///
-    /// # Errors
-    ///
-    /// [`FramingError::TailLengthMismatch`] when `tail` differs from the
-    /// length that `header` declares, and [`FramingError::BufferTooSmall`]
-    /// when the entry does not fit.
     pub fn push(&mut self, header: &H, tail: &[u8]) -> Result<(), FramingError> {
         if header.tail_len() as usize != tail.len() {
             return Err(FramingError::TailLengthMismatch {

@@ -138,7 +138,6 @@ fn a_join_with_a_token_that_does_not_verify_is_refused_with_eacces() {
         &EncodingKey::from_secret(b"a shared secret"),
     )
     .expect("signed");
-    // The token fits the length bound, so the refusal comes from the signature.
     assert!(hmac.len() <= token.len(), "the token fits the length bound");
     assert_eq!(
         fixture.server.dial().join(hmac.as_bytes()).err(),
@@ -186,9 +185,6 @@ fn a_join_carrying_a_namespace_or_a_subpath_is_refused() {
     assert_eq!(session(&fixture).connections, 1);
 }
 
-/// The length of the longest token in the format of the server: the token of the
-/// largest session id, with the process id `token` names and a signature of
-/// the one length Ed25519 signatures have.
 fn longest_token(token: &[u8]) -> usize {
     let (_, key) = key_file(&TempDir::new("longest-token-key"), "key.pem");
     let claims = serde_json::json!({
@@ -261,8 +257,6 @@ fn the_session_ends_with_its_last_connection_and_not_before() {
     let mut second = join(&fixture, &first);
     let nodes = session(&fixture).nodes;
     drop(first);
-    // A request answered after the other connection left is answered in the same
-    // session.
     fixture.server.until(|| session(&fixture).connections == 1);
     second
         .getattr(ROOT)
@@ -447,8 +441,6 @@ fn joins_dropped_before_a_request_leave_nothing_held() {
     drop(joined);
     fixture.server.until(|| session(&fixture).connections == 1);
 
-    // The server answered this hello, so it attached the connection, and the
-    // end of the stream closes it; the reply is never read.
     let mut unread = fixture.server.dial();
     let token = first.token().to_vec();
     let token_len = wire_len(token.len()).expect("the token length fits the field");
@@ -485,8 +477,6 @@ fn an_outcome_for_a_connection_that_read_nothing_is_stale() {
     first.retire(id).expect("answered as retired");
 }
 
-// Whichever request the server reads first, both connections get a reply or
-// end.
 #[test]
 fn settlement_requests_naming_each_other_both_end() {
     let fixture = Fixture::start("settle-each-other");
@@ -545,8 +535,6 @@ fn a_write_cut_off_answers_a_short_count_or_never_started() {
 
     fs::write(&host, b"").expect("an empty file");
     let (first, mut asking, write) = cut(piece + piece / 2, OFlags::RDWR);
-    // The first piece reaches the file before the question is asked: asking
-    // closes the connection, and a write it closed first never started.
     fixture
         .server
         .until(|| fs::read(&host).expect("host").len() >= piece);
@@ -584,8 +572,6 @@ fn a_write_cut_off_answers_a_short_count_or_never_started() {
     );
 }
 
-/// The smallest offset at which a one-byte write fails, with `EFBIG` or `EINVAL`.
-/// Found by writing into a probe file beside `path`, which is removed after.
 fn refused_from(path: &Path) -> u64 {
     use std::os::unix::fs::FileExt as _;
 
@@ -676,7 +662,6 @@ fn a_lock_request_on_a_held_range_whose_connection_closes_never_started() {
         },
         &[],
     );
-    // A reply to a later request shows the server has read the lock request.
     first.fence();
     assert_eq!(
         asking.outcome(first.connection_id(), waiting),
@@ -711,7 +696,6 @@ fn a_lock_granted_as_its_connection_closes_is_cancelled_or_kept() {
         },
         &[],
     );
-    // A reply to a later request shows the server has read the lock request.
     first.fence();
 
     let unlock = SetlkRequest {
@@ -806,8 +790,6 @@ fn a_cancelled_lock_wait_ends_with_eintr_and_takes_nothing() {
     );
 }
 
-/// The host opens a FIFO for reading only once a writer opens it, and the
-/// test opens one only after the stop has begun.
 #[test]
 fn a_request_received_before_a_graceful_stop_is_answered() {
     let mut fixture = Fixture::start("graceful-stop");
@@ -824,7 +806,6 @@ fn a_request_received_before_a_graceful_stop_is_answered() {
         let stopping = scope.spawn(|| fixture.server.stop());
         until(|| stopping.is_finished(), || !socket.exists());
         let mut writer = None;
-        // A writer that does not wait opens only while a reader waits.
         until(
             || stopping.is_finished(),
             || {
@@ -855,7 +836,6 @@ fn a_lock_wait_at_a_graceful_stop_ends_with_eintr() {
         },
         &[],
     );
-    // A reply to a later request shows the server has read the lock request.
     first.fence();
 
     fixture.server.stop();
@@ -1012,10 +992,6 @@ fn a_listing_skips_a_removed_entry_too_long_for_the_room_left() {
     );
 }
 
-/// Mounted at the namespace root, whose entries come from the rules: every rule
-/// that grafts a host directory is hidden once the policy hides every user that
-/// owns files on the host, and `s`, a directory that exists only on the way to
-/// a rule, is the one entry no ownership hides.
 #[test]
 fn a_listing_skips_a_hidden_entry_too_long_for_the_room_left() {
     let fixture = Fixture::start("listing-hidden-unfit");

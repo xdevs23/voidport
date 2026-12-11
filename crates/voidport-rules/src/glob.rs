@@ -1,17 +1,6 @@
-//! Only `*` is a metacharacter.
-
 const STAR: u8 = b'*';
 const DOT: u8 = b'.';
 
-/// Only a literal leading dot covers a leading dot, as in the child-pattern
-/// automaton used for overlap analysis. Attribute names cannot begin with a dot,
-/// so that rule does not apply to xattrs.
-///
-/// The prefix and suffix are anchored. Between them, each literal run takes
-/// its earliest match: a later match cannot leave more room for the next run.
-/// `memmem` searches in linear time, and each successful search consumes the
-/// bytes it searched. Total work is linear in pattern plus name length, even
-/// for arbitrarily long runs of stars.
 pub(super) fn covers_bytes(pattern: &[u8], name: &[u8]) -> bool {
     if name.first() == Some(&DOT) && pattern.first() != Some(&DOT) {
         return false;

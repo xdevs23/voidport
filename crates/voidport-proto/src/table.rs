@@ -1,7 +1,3 @@
-//! Each function matches its registry exhaustively, so an opcode added without
-//! a body does not compile. The macro that declares a body asserts at compile
-//! time that the table lists that body for its opcode.
-
 use core::mem::size_of;
 
 use crate::error::FramingError;

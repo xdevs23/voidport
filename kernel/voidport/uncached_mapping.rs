@@ -1,32 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! A private mapping of a file that the server opened without a lease, or a
-//! shared mapping of such a file that can never write. The page cache of a
-//! file contains only bytes that a lease confirms, so each page of the mapping
-//! comes from a read from the server as the page faults, into a separate page
-//! that other reads and mappings of the file do not share, as [`read_page`]
-//! describes. A write to a page of a private mapping copies the page, as in
-//! any private mapping. A shared mapping shows the bytes that each page had
-//! when the page faulted. It does not show later writes, since the server
-//! does not send recalls for a file without a lease.
-//!
-//! A fault that may release the lock of the mapping reads the page with the
-//! lock released, and leaves the page to the retry of the fault, as
-//! [`crate::fault::pending`] describes, so a read from the server does not
-//! block the address space. Only a fault that may not release the lock reads
-//! with the lock held.
-//!
-//! The pages of the mapping are not in the page cache of the file, but
-//! `unmap_mapping_range` unmaps them as well, since it unmaps a range of the
-//! file in every mapping of the file. A truncation calls it, so a later fault
-//! past the new end of the file fails. Collapsing cached pages into a huge
-//! page frees the page tables of every mapping of the file without anonymous
-//! pages, which would leak the pages of this mapping (`retract_page_tables` in
-//! `mm/khugepaged.c` of 7.3.7 and 7.4-rc5, checked on 2026-12-06). Those
-//! kernels collapse only the page cache of a file whose address space accepts
-//! folios of the size of a huge page (`file_thp_enabled` in
-//! `mm/huge_memory.c`), and the address space of a voidport file does not.
-
 use core::mem::ManuallyDrop;
 
 use kernel::bindings;
@@ -49,22 +22,15 @@ static UNCACHED_VM_OPS: Table<bindings::vm_operations_struct> =
         ..pin_init::zeroed()
     });
 
-/// What a read of a page of the file returned.
 type PageRead = core::result::Result<Option<Page>, PageUnreadable>;
 
-/// A page read paired with the inode's uncached invalidation generation
-/// observed before starting the read.
 struct StampedRead {
     generation: u64,
     read: PageRead,
 }
 
-/// The pages that faults of the mapping read with its lock released.
 type ReadPages = Pending<StampedRead>;
 
-/// Sets up `vma` to read each page from the server as the page faults, and
-/// excludes `vma` from transparent huge pages.
-///
 /// # Safety
 ///
 /// `vma` is a new mapping of an open voidport file, which `f_op->mmap` is
@@ -83,8 +49,6 @@ pub(crate) unsafe fn attach(vma: *mut bindings::vm_area_struct) -> Result {
     Ok(())
 }
 
-/// A copy of the mapping, made by a fork or a split, shares the pages read by
-/// the mapping.
 unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes the new copy of a mapping that `attach`
     // set up, of an open voidport file whose inode lives as long.
@@ -94,8 +58,6 @@ unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
     }
 }
 
-/// Releases the pages read by a closed mapping. The last mapping that shares
-/// them frees the pages that no fault used.
 unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes a mapping that ends, which `attach` set
     // up or `open` copied, of an open voidport file whose inode lives as long.
@@ -105,9 +67,6 @@ unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     }
 }
 
-/// Whether `generation` is still current and no exclusive invalidation of
-/// `inode` is in progress.
-///
 /// # Safety
 ///
 /// `inode` is a live, initialised voidport inode.
@@ -120,13 +79,6 @@ unsafe fn is_fresh(inode: *mut bindings::inode, generation: u64) -> bool {
     unsafe { uncached_generation(inode) == generation }
 }
 
-/// Gives the fault the page that a read from the server returned. The retry
-/// of a fault that read the page with the lock released uses that page first
-/// if no concurrent invalidation superseded it. Otherwise a fault that may
-/// release the lock of the mapping reads with the lock released and leaves the
-/// page to the retry, as [`crate::fault::pending`] describes. A fault that may
-/// not release the lock reads with the lock held, retrying if invalidated
-/// concurrently.
 unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {
     // SAFETY: the fault code passes a live fault in a mapping that `attach`
     // set up, of a voidport file that the mapping has open, and holds the
@@ -159,8 +111,6 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
     let _scope = NoFsScope::enter();
     let _signals = FatalSignalsOnly::enter();
     let read_stamped = || {
-        // Wait for any active exclusive invalidation without holding the
-        // invalidate lock across network I/O.
         // SAFETY: as above.
         if unsafe { Locked::invalidate(inode, Hold::Shared) }.is_err() {
             return StampedRead {
@@ -195,11 +145,6 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
     }
 }
 
-/// Gives `read`, the page of the fault `vmf`, to the fault, which maps or
-/// copies the page and then drops the one reference to the page. A fault past
-/// the end of the file fails with `SIGBUS`, and a fault whose page the read
-/// could not return fails as [`FaultFailure`] describes.
-///
 /// # Safety
 ///
 /// `vmf` is a live fault that holds the lock of its mapping.

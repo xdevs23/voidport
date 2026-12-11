@@ -16,8 +16,6 @@ use voidportd::state::Environment;
 
 use crate::{ControlClient, TempDir, until};
 
-/// The holder side and the serving side of the server both run in the test
-/// process, so a test can read their descriptor table through `/proc/self/fd`.
 #[derive(Debug)]
 pub struct RunningServer {
     socket: PathBuf,
@@ -31,19 +29,6 @@ pub struct RunningServer {
 }
 
 impl RunningServer {
-    /// The server shares `directory`, the directory its state file lies in.
-    /// The directory is therefore removed only once the server is dropped.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the daemon does not start.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the state file does not lie in `directory`, a listener
-    /// reports an endpoint that does not parse, the runtime or the socket pair
-    /// cannot be made, the exchange between the holder side and the serving
-    /// side fails or the control plane stops serving with an error.
     pub fn start(config: &DaemonConfig, directory: &TempDir) -> Result<Self, StartupError> {
         assert!(
             config.state_file.starts_with(directory.path()),
@@ -73,8 +58,6 @@ impl RunningServer {
                     .expect_err("the server thread reports its start before it returns"),
             ),
         };
-        // The endpoints as reported by the control plane, where a configured
-        // port 0 is resolved.
         let listeners = service.listeners();
         let bound = |transport: Transport| {
             listeners
@@ -100,7 +83,6 @@ impl RunningServer {
         })
     }
 
-    /// What a launch with a seed prints.
     #[must_use]
     pub fn launch_summary(&self) -> Option<&LaunchSummary> {
         self.launch_summary.as_ref()
@@ -116,17 +98,11 @@ impl RunningServer {
         &self.service
     }
 
-    /// # Panics
-    ///
-    /// Panics where no tcp data listener is configured.
     #[must_use]
     pub fn data_tcp(&self) -> SocketAddr {
         self.data_tcp.expect("a tcp data listener is configured")
     }
 
-    /// # Panics
-    ///
-    /// Panics where no unix data listener is configured.
     #[must_use]
     pub fn data_unix(&self) -> &Path {
         self.data_unix
@@ -134,15 +110,11 @@ impl RunningServer {
             .expect("a unix data listener is configured")
     }
 
-    /// # Panics
-    ///
-    /// Panics where the control socket does not accept the connection.
     #[must_use]
     pub fn connect(&self) -> ControlClient {
         ControlClient::connect(&self.socket).expect("the control socket accepts connections")
     }
 
-    /// Whether the server has been stopped or its thread has ended by itself.
     #[must_use]
     pub fn has_exited(&self) -> bool {
         self.thread.as_ref().is_none_or(JoinHandle::is_finished)
@@ -152,11 +124,7 @@ impl RunningServer {
         until(|| self.has_exited(), condition);
     }
 
-    /// # Panics
-    ///
-    /// Panics where the server thread panicked.
     pub fn stop(&mut self) {
-        // The sender dropped ends the wait of the server, as a sent value would.
         drop(self.shutdown.take());
         if let Some(thread) = self.thread.take() {
             thread.join().expect("the server thread exits cleanly");
@@ -164,18 +132,12 @@ impl RunningServer {
     }
 }
 
-/// Once `stop` returns, both planes have ended and the server has flushed
-/// every record store. Nothing writes into the directory any more when the
-/// fields are dropped.
 impl Drop for RunningServer {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
-/// Runs the holder side and the serving side over a socket pair, as the two
-/// processes of voidportd do, until `shutdown` resolves. `started` gets the
-/// service once it serves, or why it does not start.
 fn hold_and_serve(
     mut held: Held,
     config: &DaemonConfig,
@@ -247,8 +209,6 @@ pub fn daemon_config(state_file: &Path) -> DaemonConfig {
     DaemonConfig::new(state_file).with_control_socket(directory.join("control.sock"))
 }
 
-/// The real invoking identity, because only the identity of the server can be
-/// applied without `CAP_CHOWN`.
 #[must_use]
 pub fn invoking_environment(state_dir: &Path) -> Environment {
     Environment::new(
@@ -269,8 +229,6 @@ pub fn open_descriptors(path: &Path) -> usize {
         .count()
 }
 
-/// The flags a descriptor was opened with are in `/proc/self/fdinfo`. The
-/// request that asked for them cannot be read back.
 #[must_use]
 pub fn descriptor_flags(path: &Path) -> Vec<u32> {
     let Ok(entries) = fs::read_dir("/proc/self/fd") else {

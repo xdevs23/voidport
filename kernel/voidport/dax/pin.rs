@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! Pinning the extent that maps a byte of a file: the one the mount has, or
-//! one the server maps now. A new extent maps the range of the byte that the
-//! largest free block of the window holds without an eviction
-//! ([`voidport_session::dax_admission::TileGeometry::opportunistic_range`]),
-//! and while no free block holds a page, an idle extent is taken back first.
-
 use kernel::prelude::*;
 use kernel::sync::{Arc, MutexGuard};
 use voidport_proto::ops::dax::WindowAccess;
@@ -19,10 +13,6 @@ use crate::stats::{self, Event};
 use crate::task::NoFsScope;
 
 impl DaxMount {
-    /// Pins the extent that maps the byte at `offset` of `file`, whose size
-    /// is `file_end`, mapped for `access`, only when the mount has it ready
-    /// and the fills of the file go ahead as [`Self::fills`] tells. Never
-    /// waits.
     pub(crate) fn pin_ready(
         &self,
         file: &DaxFile,
@@ -49,12 +39,6 @@ impl DaxMount {
         self.pin_at(&mut state, id, file, file_end)
     }
 
-    /// Whether the fills of `file` go ahead, which [`Self::pin`] waits for.
-    /// [`Self::pin`] waits for every file while the window of the grants
-    /// lapses, since the server then takes back the ranges a session still
-    /// maps after a window recall. Only for a file whose extents a lease
-    /// covers ([`Cover::Lease`]) does it wait for the recalls of the file
-    /// too: the window recalls of the server cover the other extents.
     fn fills(&self, file: &DaxFile) -> bool {
         match file.cover {
             Cover::Lease => self.gate.may_fill(file.node_id),
@@ -62,43 +46,10 @@ impl DaxMount {
         }
     }
 
-    /// How many truncations of the files of the mount began to take extents
-    /// back, which [`Self::pin`] compares.
     pub(crate) fn truncations(&self) -> u64 {
         self.state.lock().truncations
     }
 
-    /// Pins the extent that maps the byte at `offset` of `file`, whose size
-    /// is `file_end` when [`Self::truncations`] returned `truncations`, mapped
-    /// for `access`: the one the mount has, or one the server maps now. An
-    /// extent mapped for reading only, and one whose connection ended, is
-    /// taken back first. While no free block of the
-    /// window holds a page, an idle extent is taken back: the one of the
-    /// mount the clock picks, or else one of another mount on the device.
-    /// Without an idle extent, the pin waits until an extent of the window is
-    /// free or idle. A map the server refuses with `ENOSPC` or `ENOMEM` takes
-    /// an idle extent back and maps again, while one is left. The backend
-    /// channel of vhost 0.17.0 drops the error of the frontend, so the server
-    /// refuses a map the host had no room for, such as one past the memory
-    /// slots of KVM or the `vm.max_map_count` of the frontend, with `EIO`, as
-    /// it refuses every other failure of the frontend. The first map of the
-    /// pin refused with `EIO` takes an idle extent back and maps once more,
-    /// which frees the one host mapping that a full host lacked, and the pin
-    /// fails with `EIO` once a map is refused with `EIO` again. Once the map
-    /// left the window full, an idle extent is taken back ahead, off the path
-    /// of the pin. While the fills of the file wait as [`Self::fills`] tells,
-    /// the call waits with them.
-    /// A map that the server refuses with `EAGAIN`, since it recalls the
-    /// file, waits until the recall it sent first arrived, and the fills of
-    /// the file go on. A map whose extent a lapse took back meanwhile is
-    /// unmapped, and the pin starts again. A signal ends the waits and the
-    /// maps again after `ENOSPC` or `ENOMEM` with `ERESTARTSYS`. `EINVAL`
-    /// for a byte past the last whole page of the file, `EOPNOTSUPP` for
-    /// `access` for reading only once the server answered a map for reading
-    /// only with it, `ENODEV` once the device is being removed or the server
-    /// maps nothing for the session, and `EAGAIN` before it adds an extent
-    /// once a truncation began after `truncations`, whose take-back may have
-    /// passed the extent, and which `file_end` may no longer bound.
     pub(crate) fn pin<'a>(
         self: &'a Arc<Self>,
         file: &DaxFile,
@@ -176,10 +127,6 @@ impl DaxMount {
             })?;
             let sessions_ended = state.sessions_ended;
             drop(state);
-            // The extent is in the mount before the gate is read, so a
-            // recall that arrives after the read finds the extent and waits
-            // until the server mapped it, and one that arrived before stops
-            // the map.
             let epoch = self.gate.epoch();
             if !self.fills(file) {
                 state = self.state.lock();
@@ -201,8 +148,6 @@ impl DaxMount {
             state = self.state.lock();
             self.changed.notify_all();
             if state.extents.get(id).is_none() {
-                // A lapse or the removal of the device took the extent back
-                // while the server mapped it.
                 let revoked = state.revoked;
                 drop(state);
                 if let Ok(mapped) = mapped {
@@ -236,8 +181,6 @@ impl DaxMount {
                         state.read_only_maps = ReadOnlyMaps::Work;
                     }
                     if !self.session.window_mapping_lives(&mapped) {
-                        // The carrier ended after the reply, and the server
-                        // took the range back with its channel.
                         drop(state.extents.remove(id));
                         drop(state);
                         mapped.abandon();
@@ -297,8 +240,6 @@ impl DaxMount {
         }
     }
 
-    /// Pins the ready extent `id`, which now maps `file`, whose size is
-    /// `file_end`, for the inode of the caller.
     fn pin_at<'a>(
         &'a self,
         state: &mut State,
@@ -324,12 +265,6 @@ impl DaxMount {
         })
     }
 
-    /// Ends a pin of the extent `id`, which copied as `copy` measured. The
-    /// last pin of an extent that the server no longer maps for the mount,
-    /// since its connection ended or the device is being removed, takes it
-    /// back at once, as it takes back one covered by window recalls whose
-    /// file no shared mapping maps through the window any more, such as one a
-    /// fault mapped with the lock of its mapping released.
     pub(super) fn unpin(&self, id: ExtentId, copy: Option<CopyMeasured>) {
         let mut guard = self.state.lock();
         let state = &mut *guard;
@@ -354,7 +289,6 @@ impl DaxMount {
         self.window.report_idle();
     }
 
-    /// Whether the server still maps the range of `extent` for the mount.
     pub(super) fn lives(&self, extent: &Extent) -> bool {
         extent
             .mapped
@@ -372,8 +306,6 @@ impl DaxMount {
         Ok(state)
     }
 
-    /// Waits, with the lock released, until the fills of `file` go ahead as
-    /// [`Self::fills`] tells, and returns the lock.
     fn wait_to_fill<'a>(
         &'a self,
         state: MutexGuard<'a, State>,
@@ -387,11 +319,6 @@ impl DaxMount {
         Ok(self.state.lock())
     }
 
-    /// Makes room for a map while no free block of the window holds a page:
-    /// takes back the idle extent of the mount that the clock picks, or else
-    /// one of another mount on the device, or else waits until an extent of
-    /// the window is free or idle after [`crate::virtio::ShmWindow::changes`]
-    /// returned `seen`. Returns the lock, which it releases meanwhile.
     fn make_room<'a>(
         &'a self,
         mut state: MutexGuard<'a, State>,
@@ -407,11 +334,6 @@ impl DaxMount {
         Ok(self.state.lock())
     }
 
-    /// Takes back an idle extent for a map the server refused with `error`,
-    /// which the host may have had no room for: the one of the mount that the
-    /// clock picks, or else one of another mount on the device. `error` once
-    /// no extent of the window is idle. Returns the lock, which it releases
-    /// meanwhile.
     fn relieve_host<'a>(
         &'a self,
         mut state: MutexGuard<'a, State>,

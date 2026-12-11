@@ -200,7 +200,6 @@ impl Session {
         if !status.success() {
             return Err(AcquisitionError::SetupFailed(status));
         }
-        // The documented command returns one numeric PID, not human diagnostics.
         let bytes = self
             .directory
             .read(AttemptLog::Setup.stdout())
@@ -216,13 +215,7 @@ impl Session {
         self.daemon = Some(daemon);
         Ok(())
     }
-    /// SIGKILL is enough: the daemon is started for this attempt only and writes
-    /// state only to the private directories of the attempt, so a graceful
-    /// shutdown would preserve nothing.
     async fn cleanup(&mut self) -> Result<(), CleanupError> {
-        // Setup can end before the PID reply arrives. daemon-pid then runs only
-        // inside the private client state of this attempt, and starts a daemon
-        // there when none is running, which the kill below stops as well.
         if self.daemon.is_none() {
             let mut identify =
                 self.start_lei(&["daemon-pid".into()], AttemptLog::CleanupIdentify)?;
@@ -247,7 +240,6 @@ impl Session {
             }
         }
         let Some(daemon) = self.daemon.as_ref() else {
-            // Without a PID only the daemon itself can be asked to stop.
             let status = self
                 .start_lei(
                     &["daemon-kill".into(), "--signal".into(), "KILL".into()],
@@ -262,11 +254,9 @@ impl Session {
             return Err(CleanupError::Unidentified);
         };
         match rustix::process::pidfd_send_signal(daemon, Signal::KILL) {
-            // ESRCH means that the daemon has already exited and been reaped.
             Ok(()) | Err(Errno::SRCH) => {}
             Err(error) => return Err(CleanupError::Signal(error)),
         }
-        // The process descriptor becomes readable once the daemon has exited.
         AsyncFd::with_interest(daemon.as_fd(), Interest::READABLE)
             .map_err(CleanupError::Watch)?
             .readable()
@@ -304,7 +294,6 @@ impl Session {
         if let Err(error) = cleanup {
             failures.push(AttemptFailure::Cleanup(error));
         }
-        // Mail already delivered is retained even when the client exits nonzero.
         if let Err(failure) = ingest(corpus, attempt, &self.directory) {
             failures.push(AttemptFailure::Ingestion(*failure));
         }
@@ -315,12 +304,6 @@ impl Session {
     }
 }
 
-/// # Errors
-///
-/// Fails when `lei` is not found, when the signal handlers cannot be
-/// installed, when the sources or authors are invalid or differ from those of
-/// the corpus, when the corpus cannot be opened, verified or written, when an
-/// attempt fails to complete, and when a signal cancels the run.
 pub async fn collect(options: Collect) -> Result<(), CollectError> {
     let tool = tool()?;
     let mut signals = Signals::new().map_err(CollectError::Signals)?;

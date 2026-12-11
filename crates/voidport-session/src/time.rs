@@ -1,10 +1,5 @@
-//! Only differences and orderings of an [`Instant`] are meaningful.
-
 use core::time::Duration;
 
-/// Ordered and subtractable; both operations saturate, so an adapter whose
-/// clock is coarse or whose origin is far in the past cannot produce a wrapped
-/// deadline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant(u64);
 
@@ -48,11 +43,6 @@ pub enum DeadlineVerdict {
     Wait(Duration),
 }
 
-/// The deadline itself proceeds, so a wait never runs past it by the clock's
-/// resolution. A reading from before the deadline was computed waits the whole
-/// distance, and a deadline saturated at the clock's end stays ahead of every
-/// reading but the last one. The adapter converts the duration to its own
-/// timeout and compares nothing.
 #[must_use]
 pub fn deadline_verdict(deadline: Instant, now: Instant) -> DeadlineVerdict {
     let remaining = deadline.saturating_duration_since(now);
@@ -92,9 +82,6 @@ mod tests {
 
     #[test]
     fn a_reading_before_the_origin_of_a_deadline_saturates() {
-        // The deadline was computed from a reading of 900. An earlier reading
-        // waits the whole distance, and the subtraction the other way round
-        // is no time at all instead of a wrapped span.
         let origin = Instant::from_nanos(900);
         let deadline = origin.saturating_add(Duration::from_nanos(100));
         assert_eq!(
@@ -123,8 +110,6 @@ mod tests {
             deadline_verdict(Instant::ORIGIN, end),
             DeadlineVerdict::Proceed
         );
-        // The largest window a mount can ask for saturates at the clock's end
-        // and is still a wait from any reading a running clock can produce.
         let never = Instant::from_nanos(1).saturating_add(Duration::MAX);
         assert_eq!(never, end);
         assert_eq!(

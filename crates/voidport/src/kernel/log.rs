@@ -22,7 +22,6 @@ pub(super) enum Level {
 }
 
 impl Logged {
-    /// A record is a level letter, a space and the text, ended by a newline.
     pub(super) fn message(record: &str) -> Self {
         let record = record.trim_end();
         let (level, text) = match record.split_once(' ') {

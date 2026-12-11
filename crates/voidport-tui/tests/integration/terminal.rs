@@ -20,8 +20,6 @@ const DELIBERATE: &str = "a deliberate panic inside the interface";
 
 const INJECTED: &str = "an injected daemon failure";
 
-/// Does nothing unless the scenario variable is set, so an ordinary
-/// `cargo test` run skips it.
 #[test]
 fn pty_child() {
     let Ok(scenario) = std::env::var(SCENARIO) else {
@@ -75,9 +73,6 @@ fn serving_failure_child() {
     std::process::exit(5);
 }
 
-/// Presents a real server and stops it while the interface has the terminal.
-/// A presented server that stops while the interface runs is a failure of the
-/// launch whether or not it stopped cleanly.
 fn real_serving_failure_child() {
     let state_file =
         PathBuf::from(std::env::var(STATE_FILE).expect("the parent names a state file"));
@@ -89,7 +84,6 @@ fn real_serving_failure_child() {
 
     let serving = Presentation::Serving(voidport_tui::Serving {
         notes: None,
-        // Never called: the daemon is gone before the interface asks for it.
         shutdown: Box::new(|| {}),
     });
     let mut reporting = None;
@@ -118,10 +112,6 @@ fn panic_child() {
     panic!("{DELIBERATE}");
 }
 
-/// Raw mode goes through the tty on stdin and succeeds. The alternate screen
-/// is written to stdout, which is `/dev/full` and fails with `ENOSPC` on every
-/// byte. The takeover fails after it changed the terminal, so only the
-/// rollback restores the terminal.
 fn takeover_failure_child() {
     let sink = rustix::fs::open(
         "/dev/full",
@@ -242,9 +232,6 @@ fn suspending_gives_the_terminal_back_and_resuming_redraws() {
     assert!(pty.wait_for("Overview"), "{}", pty.output());
     let before = pty.output().matches(ENTER_ALTERNATE).count();
 
-    // The child is a session leader, so its process group is orphaned and the
-    // kernel discards the job-control stop. What stays observable is that the
-    // terminal is given back and taken again, and that the interface is redrawn.
     pty.send(&[CTRL_Z]);
     assert!(
         pty.wait_until(|pty| pty.output().matches(ENTER_ALTERNATE).count() > before),
@@ -340,8 +327,6 @@ fn a_real_daemon_stopping_under_the_interface_restores_and_exits_nonzero() {
 
     let status = pty.wait();
     assert!(!status.success(), "a stopped daemon must exit nonzero");
-    // The wording of the report, not of the status line, which shows "the
-    // server stopped" too inside the alternate screen.
     let stopped = "while the interface was running";
     assert!(pty.wait_for(stopped), "{:?}", pty.output());
     let output = pty.output();

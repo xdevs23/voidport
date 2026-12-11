@@ -12,16 +12,6 @@ use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use rustix::io::{Errno, retry_on_intr};
 use voidport_inotify::EVENT_ROOM;
 
-/// `abort` ends the connection while the mountpoint is still mounted, because a
-/// successful unmount alone may not end it: a process that copied the mount
-/// namespace with private propagation, as a sandboxed build does, has a mount of
-/// the connection that the unmount does not affect. The file is opened while the
-/// mount goes up and kept open, because the directory is named after the device
-/// number of the mount, which the kernel assigns to the next mount once this
-/// connection is gone. A write through the descriptor affects this connection
-/// or none.
-///
-/// Where `fusectl` is not mounted, the file does not exist.
 #[derive(Debug)]
 pub(super) struct KernelConnection {
     abort: Option<Abort>,
@@ -29,7 +19,6 @@ pub(super) struct KernelConnection {
 
 #[derive(Debug)]
 struct Abort {
-    /// The directory of the connection in `fusectl`.
     directory: PathBuf,
     file: Arc<File>,
 }
@@ -40,12 +29,6 @@ pub struct AbortHandle {
 }
 
 impl AbortHandle {
-    /// A connection that the kernel already destroyed ignores the write.
-    ///
-    /// # Errors
-    ///
-    /// [`AbortError::Unavailable`] for a connection whose abort file could not
-    /// be opened, and [`AbortError::Write`] for a write to it that fails.
     pub fn abort(&self) -> Result<(), AbortError> {
         let file = self.file.as_deref().ok_or(AbortError::Unavailable)?;
         (&*file).write_all(b"1").map_err(AbortError::Write)
@@ -61,8 +44,6 @@ pub enum AbortError {
     Write(#[source] io::Error),
 }
 
-/// A connection without an abort file is not logged again, since that was
-/// reported when the mount went up.
 pub(super) fn report_unended(aborted: Result<(), AbortError>) {
     if let Err(AbortError::Write(error)) = aborted {
         tracing::warn!(
@@ -73,11 +54,6 @@ pub(super) fn report_unended(aborted: Result<(), AbortError>) {
 }
 
 impl KernelConnection {
-    /// The directory of each connection in `fusectl` is named after the device
-    /// number of the superblock, as `major << 20 | minor`. The `statx` requests
-    /// no attributes and passes `AT_STATX_DONT_SYNC`, so the kernel answers from
-    /// the superblock without a request through the session, which may be
-    /// waiting on a server that does not answer.
     pub(super) fn of(mountpoint: &Path) -> Self {
         let directory = match statx(
             CWD,
@@ -141,11 +117,6 @@ impl KernelConnection {
         }
     }
 
-    /// The kernel removes the directory of the connection from `fusectl` when
-    /// it destroys the connection (`fuse_conn_destroy`). The path of the `abort`
-    /// file then names no file, or the file of a later connection with the same
-    /// device number, which is another inode than the file opened while the
-    /// mount went up. Without `fusectl` the answer is `false`.
     pub(super) fn destroyed(&self) -> bool {
         let Some(abort) = &self.abort else {
             return false;
@@ -160,12 +131,6 @@ impl KernelConnection {
         }
     }
 
-    /// The kernel removes the directory of the connection only after a read of
-    /// the FUSE device has already failed (`fuse_conn_destroy`), so a session
-    /// that ended there waits here for the removal. The watch is set before
-    /// [`Self::destroyed`] is first asked, so a removal in between still wakes
-    /// the wait. A readable `stop` ends the wait as well. Without `fusectl` this
-    /// returns at once.
     pub(super) fn wait_until_destroyed(&self, stop: Option<BorrowedFd<'_>>) {
         let Some(abort) = &self.abort else {
             return;
@@ -201,7 +166,6 @@ impl KernelConnection {
             let mut ready: Vec<PollFd<'_>> = std::iter::once(PollFd::new(&removals, PollFlags::IN))
                 .chain(stop.as_ref().map(|stop| PollFd::new(stop, PollFlags::IN)))
                 .collect();
-            // The events of each descriptor are read below.
             let _ready = retry_on_intr(|| poll(&mut ready, None))?;
             if ready[1..].iter().any(|stop| !stop.revents().is_empty()) {
                 return Ok(());

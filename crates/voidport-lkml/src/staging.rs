@@ -12,8 +12,6 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
-/// The ID of an attempt, taken by the operations of a writer that change the
-/// attempt. A handle is valid for every later writer of the same corpus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AttemptHandle {
     id: u64,
@@ -71,8 +69,6 @@ impl Staging {
             .or_else(|| published(committed, handle.id))
             .ok_or(StorageError::UnknownAttempt { id: handle.id })
     }
-    /// Returns the staged copy of the attempt, recorded by the next
-    /// publication. A published attempt is copied into the staging first.
     fn staged_attempt(
         &mut self,
         committed: &CorpusState,
@@ -184,8 +180,6 @@ impl Staging {
             links: committed.records.links.changes(recomputed),
         }
     }
-    /// Drops the staged records once they are published. The thread index is
-    /// not cleared, as it covers the published artifacts too.
     pub(crate) fn clear(&mut self) {
         self.attempts.clear();
         self.artifacts.clear();

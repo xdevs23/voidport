@@ -20,11 +20,7 @@ acknowledged_operations!(
 );
 
 pub(crate) struct Xattr {
-    /// The full size of the value or of the list, which a request of size
-    /// zero asks for.
     pub(crate) size: u32,
-    /// The value, or the names each followed by a NUL; empty for a request of
-    /// size zero.
     pub(crate) bytes: KVVec<u8>,
 }
 
@@ -32,13 +28,10 @@ impl Operation for GetxattrRequest {
     type Response = GetxattrResponse;
     type Output = Xattr;
 
-    /// A value is at most the size the request asks for.
     fn reply_capacity(&self) -> usize {
         reply_capacity::<GetxattrResponse>(self.size.get() as usize)
     }
 
-    /// A size past the bound of the kernel's interface is treated as that
-    /// bound, so a read that asks for that many bytes fails with `E2BIG`.
     fn extract(
         &self,
         response: &GetxattrResponse,
@@ -56,17 +49,11 @@ impl Operation for ListxattrRequest {
     type Response = ListxattrResponse;
     type Output = Xattr;
 
-    /// The names of a list of the size the request asks for. Each name takes
-    /// at least two bytes of that size, one byte of name and its NUL, and on
-    /// the wire its header takes the place of the NUL.
     fn reply_capacity(&self) -> usize {
         let size = self.size.get() as usize;
         reply_capacity::<ListxattrResponse>(size + size / 2 * (size_of::<XattrNameHeader>() - 1))
     }
 
-    /// The names rebuilt into the kernel's list. A size past the bound of the
-    /// kernel's interface is treated as that bound, so a listing that asks
-    /// for that many bytes fails with `E2BIG`.
     fn extract(
         &self,
         response: &ListxattrResponse,
@@ -76,8 +63,6 @@ impl Operation for ListxattrRequest {
         let mut list = KVVec::new();
         for name in XattrNameIter::new(payload) {
             let name = name?.tail;
-            // The list read by the kernel ends each name at a NUL, so it
-            // cannot contain a name that is empty or has a NUL.
             if name.is_empty() || name.contains(&0) {
                 return Err(ExtractError::Local(EIO));
             }
@@ -107,8 +92,6 @@ fn setxattr_flags_of(flags: c_int) -> u32 {
 }
 
 impl Session {
-    /// Reads the extended attribute `name` of a node, or only its size when
-    /// `size` is zero.
     pub(crate) fn getxattr(
         &self,
         caller: Caller,
@@ -141,8 +124,6 @@ impl Session {
         self.call(Request::new(caller, node_id, body).payload(&payload))
     }
 
-    /// Lists the extended attribute names of a node, or only the size of the
-    /// list when `size` is zero.
     pub(crate) fn listxattr(&self, caller: Caller, node_id: u64, size: u32) -> Result<Xattr> {
         let body = ListxattrRequest {
             size: U32::new(size),

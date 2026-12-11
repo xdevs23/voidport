@@ -47,7 +47,6 @@ impl Session {
         action
     }
 
-    /// `Err` hands the pool back to be closed.
     fn install(&self, probe: u64, pool: Arc<Pool>) -> core::result::Result<(), Arc<Pool>> {
         let mut state = self.state.lock();
         let generation = pool.generation();
@@ -59,10 +58,6 @@ impl Session {
         Ok(())
     }
 
-    /// Installation either transfers ownership to the core or explicitly
-    /// closes the rejected session, and returns whether it installed. It
-    /// never changes the accepted generation's loss accounting when the probe
-    /// was superseded.
     fn install_or_bury(&self, probe: u64, pool: Arc<Pool>) -> bool {
         match self.install(probe, pool) {
             Ok(()) => {
@@ -76,8 +71,6 @@ impl Session {
         }
     }
 
-    /// A thread that cannot be started is tried again after the next pause of
-    /// the mount, until the probe is no longer wanted.
     pub(super) fn start_probe_thread(self: &Arc<Self>) {
         let Some(probe) = self.start_probe() else {
             return;
@@ -115,9 +108,6 @@ fn probe_thread(session: Arc<Session>, probe: u64) {
     }
 }
 
-/// A change of the network can end the pause after a dial that failed on its
-/// way to the server. Where nothing is watched, or the watch fails, the pause
-/// alone ends the wait.
 fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> {
     let watching = session.clone();
     let _network = session

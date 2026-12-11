@@ -161,15 +161,10 @@ impl<U: AsRef<Path>> Socket<U> {
 }
 
 impl BoundSocket {
-    /// # Errors
-    /// Returns [`ListenerError`] on the first endpoint that fails to bind,
-    /// dropping every socket bound before it.
     pub fn bind_all(listeners: &[Listener]) -> Result<Vec<Self>, ListenerError> {
         listeners.iter().map(Self::bind).collect()
     }
 
-    /// # Errors
-    /// Returns [`ListenerError`] if binding or configuring the socket fails.
     pub fn bind(listener: &Listener) -> Result<Self, ListenerError> {
         match listener {
             Listener::Tcp { addr } => {
@@ -212,8 +207,6 @@ impl<U: AsFd> AsFd for Socket<U> {
 }
 
 impl BoundListener {
-    /// # Errors
-    /// Returns [`ListenerError`] if querying the bound socket address fails.
     pub fn adopt(config: &Listener, socket: OwnedFd) -> Result<Self, ListenerError> {
         match config {
             Listener::Tcp { addr } => Self::tcp(socket.into(), *addr),
@@ -280,8 +273,6 @@ pub struct HeldListener {
 }
 
 impl HeldListener {
-    /// # Errors
-    /// Returns [`ListenerError`] if adopting the bound socket fails.
     pub fn adopt(id: HeldId, config: Listener, socket: OwnedFd) -> Result<Self, ListenerError> {
         let bound = BoundListener::adopt(&config, socket)?;
         Ok(Self { id, config, bound })
@@ -294,13 +285,8 @@ impl HeldListener {
 }
 
 pub trait ListenerSockets: fmt::Debug + Send + Sync {
-    /// # Errors
-    /// Returns [`SocketsError`] if binding fails, the holder is stopping, or
-    /// the IPC channel closes.
     fn bind(&self, config: &Listener) -> Result<HeldListener, SocketsError>;
 
-    /// # Errors
-    /// Returns [`SocketsError::Unanswered`] if the holder IPC closes.
     fn close(&self, id: HeldId) -> Result<(), SocketsError>;
 }
 
@@ -314,8 +300,6 @@ pub enum SocketsError {
     Unanswered(#[source] HolderError),
 }
 
-/// # Errors
-/// Returns the first [`SocketsError`] from closing or binding a listener.
 pub fn reconcile(
     sockets: &dyn ListenerSockets,
     handed: Vec<HeldListener>,

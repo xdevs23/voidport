@@ -1,7 +1,3 @@
-//! A thread inside a request without a reply returns only once its connection
-//! ends, and the run cannot reach into the thread, so every connection the run
-//! waits on is listed here and [`Connections::end_all`] ends them.
-
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io;
@@ -20,7 +16,6 @@ pub enum Connection {
         abort: AbortHandle,
     },
     Control(Closer),
-    /// A session that speaks the data plane directly; see `wire`.
     Wire(wire::Closer),
 }
 
@@ -69,8 +64,6 @@ struct Listed {
 }
 
 impl Connections {
-    /// A connection listed after [`Self::end_all`] is ended at once, so a worker
-    /// that opens one after the run ended the others cannot wait on it.
     #[must_use]
     pub fn register(self: &Arc<Self>, connection: Connection) -> Registration {
         let mut listed = self.lock();
@@ -94,11 +87,6 @@ impl Connections {
         }
     }
 
-    /// The connect itself waits for room in the backlog of the listener before
-    /// the connection is listed, so only the listener or a signal ends that wait.
-    /// # Errors
-    ///
-    /// Returns why the control socket does not accept the connection.
     pub fn connect_control(self: &Arc<Self>, socket: &Path) -> io::Result<Control> {
         let client = Client::connect(socket).map_err(io::Error::other)?;
         let listed = self.register(Connection::Control(client.closer()));
@@ -164,7 +152,6 @@ mod tests {
             .connect_control(&socket)
             .expect("the socket accepts");
         let caller = std::thread::spawn(move || {
-            // The whole value moves in, so its registration ends with the call.
             let mut control = control;
             control
                 .client

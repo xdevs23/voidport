@@ -52,7 +52,6 @@ pub(crate) fn run() -> io::Result<()> {
     let [hard, _] = both("hard");
     let [link, _] = both("link");
 
-    // The lookup before the name exists leaves an entry for an absent name.
     assert_eq!(errno(fs::metadata(CHANGED)), Some(libc::ENOENT));
     fs::create_dir(CHANGED)?;
     for path in [CHANGED, SERVER] {
@@ -139,7 +138,6 @@ pub(crate) fn run() -> io::Result<()> {
     }
     assert_eq!(errno(fs::remove_dir(CHANGED)), Some(libc::ENOTEMPTY));
 
-    // The wire defines no request that creates a file without a name.
     let unnamed = OpenOptions::new()
         .read(true)
         .write(true)

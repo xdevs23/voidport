@@ -1,8 +1,3 @@
-//! `Release` of a handle ends a lock request that waits through that handle
-//! with `EBADF` while the blocking lock stays in place, and the server never
-//! grants the lock to that request. Each test opens another handle on the file,
-//! so the lock set of the file outlives `Release`.
-
 #![forbid(unsafe_code)]
 
 use voidport_test_server as support;
@@ -29,9 +24,6 @@ fn blocking_lock(handle: u64, lock: FileLock, domain: LockDomain) -> SetlkReques
     }
 }
 
-/// The `Release` that the guest sends after the last descriptor of an open
-/// file description closes. `description_owner` owns the record locks of the
-/// description.
 fn last_close(handle: u64, description_owner: u64) -> ReleaseRequest {
     ReleaseRequest {
         handle: U64::new(handle),
@@ -41,8 +33,6 @@ fn last_close(handle: u64, description_owner: u64) -> ReleaseRequest {
     }
 }
 
-/// The `Release` that the guest sends without `release_flags::UNLOCK`, as
-/// when process lock owners own the record locks of the file.
 fn close_without_unlock(handle: u64) -> ReleaseRequest {
     ReleaseRequest {
         handle: U64::new(handle),
@@ -52,7 +42,6 @@ fn close_without_unlock(handle: u64) -> ReleaseRequest {
     }
 }
 
-/// Counts the lock requests that wait in every session of the server.
 fn parked_lock_requests(fixture: &Fixture) -> usize {
     let sessions = fixture.server.service().sessions();
     let mut total = 0;
@@ -60,9 +49,6 @@ fn parked_lock_requests(fixture: &Fixture) -> usize {
     total
 }
 
-/// Reads replies into `answered` until each of `requests` has one. The server
-/// replies to a waiting request when the request ends, before or after the
-/// replies to later requests.
 fn await_answers(client: &mut WireClient, answered: &mut HashMap<u64, i32>, requests: &[u64]) {
     while !requests.iter().all(|id| answered.contains_key(id)) {
         let received = client.receive_message().expect("the server replies");
@@ -72,12 +58,6 @@ fn await_answers(client: &mut WireClient, answered: &mut HashMap<u64, i32>, requ
     }
 }
 
-/// Sends the waiting `request`, waits until the server counts the request as
-/// waiting, and sends `released`. Returns the status of the waiting request
-/// after both requests have replies, while the blocking lock stays in place.
-/// Then runs `after_release`, which removes the blocking lock and returns the
-/// ids of the requests that `after_release` sent, and asserts status 0 for
-/// each of them.
 fn release_while_waiting(
     fixture: &Fixture,
     guest: &mut WireClient,
@@ -216,8 +196,6 @@ fn release_ends_a_description_lock_waiting_on_another_handle() {
         .expect("the range is free for another mount");
 }
 
-/// Another mount locks the file on the host, so the request of this mount
-/// waits in `F_OFD_SETLKW`.
 #[test]
 fn release_ends_a_description_lock_waiting_on_the_host() {
     let fixture = Fixture::start("released-record-host-wait");
@@ -262,11 +240,6 @@ fn release_ends_a_description_lock_waiting_on_the_host() {
     guest.release(kept_open).expect("releases");
 }
 
-/// A process lock owner waits through one handle and another process lock
-/// owner waits through a second handle. `Flush` of the first handle leaves
-/// both requests waiting. `Release` without `release_flags::UNLOCK` ends the
-/// request through the released handle with `EBADF`, and the server grants the
-/// lock to the request through the second handle once holder 1 unlocks.
 #[test]
 fn release_without_unlock_ends_only_the_process_lock_request_through_that_handle() {
     let fixture = Fixture::start("released-process-lock-wait");

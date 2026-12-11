@@ -1,17 +1,7 @@
-//! What a signal pending for a thread does to a system call in that thread,
-//! read from `/proc/<thread>/status`, as on a local filesystem. A signal that
-//! is neither blocked nor ignored ends a wait for a record lock when it runs a
-//! handler or its default action ends the process. Every other call ends only
-//! for a signal that ends the process.
-
 use procfs::ProcError;
 use procfs::process::{Process, Status};
 use rustix::process::{Pid, Signal};
 
-/// The signals whose default action is to ignore them or to stop the process:
-/// `SIG_KERNEL_IGNORE_MASK` and `SIG_KERNEL_STOP_MASK` in
-/// `include/linux/signal.h` (Linux 7.2), which match the table of default
-/// actions in signal(7).
 const DEFAULT_IGNORE_OR_STOP: SignalSet = SignalSet::of(&[
     Signal::CHILD,
     Signal::CONT,
@@ -23,10 +13,8 @@ const DEFAULT_IGNORE_OR_STOP: SignalSet = SignalSet::of(&[
     Signal::TTOU,
 ]);
 
-/// The signals pending for one thread, and what the thread does with each.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SignalState {
-    /// Pending for the thread itself or for the whole process.
     pending: SignalSet,
     blocked: SignalSet,
     ignored: SignalSet,
@@ -34,16 +22,11 @@ pub(crate) struct SignalState {
 }
 
 impl SignalState {
-    /// # Errors
-    ///
-    /// The [`ProcError`] of reading the status of `thread`.
     pub(crate) fn of(thread: Pid) -> Result<Self, ProcError> {
         let status = Process::new(thread.as_raw_pid())?.status()?;
         Ok(Self::from(&status))
     }
 
-    /// Whether a signal pending for the thread ends a system call in that
-    /// thread that waits as `wait`.
     pub(crate) fn ends_a_call(self, wait: Wait) -> bool {
         let delivered = self.pending.without(self.blocked).without(self.ignored);
         let left_running = match wait {
@@ -65,17 +48,12 @@ impl From<&Status> for SignalState {
     }
 }
 
-/// How a system call waits, as the sleep states of a task in the kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wait {
-    /// Ended also by a signal that runs a handler, as a wait for a record lock.
     Interruptible,
-    /// Ended only by a signal that ends the process.
     Killable,
 }
 
-/// A set of signals in the layout of `/proc/<pid>/status`: signal `n` at bit
-/// `n - 1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SignalSet(u64);
 
@@ -115,8 +93,6 @@ mod tests {
         let usr1 = SignalSet::of(&[Signal::USR1]);
         let stop = SignalSet::of(&[Signal::STOP]);
         let kill = SignalSet::of(&[Signal::KILL]);
-        // Signal 34, the first real-time signal that glibc leaves to programs,
-        // which rustix names only through an unsafe constructor.
         let real_time = SignalSet(1 << 33);
         let pending = |pending| SignalState {
             pending,
@@ -127,8 +103,6 @@ mod tests {
             caught,
             ..SignalState::default()
         };
-        // The case, the signal state, whether it ends a lock wait, and whether
-        // it ends any other call.
         let cases = [
             ("nothing pending", SignalState::default(), false, false),
             ("a SIGCHLD, default action", pending(child), false, false),

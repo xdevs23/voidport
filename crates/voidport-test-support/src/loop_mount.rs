@@ -16,8 +16,6 @@ pub enum ImageFilesystem {
 }
 
 impl ImageFilesystem {
-    /// Every filesystem a policy test runs on: ext4 and btrfs differ in
-    /// `O_DIRECT` alignment, extended attribute sizes and inode reuse.
     pub const ALL: [Self; 2] = [Self::Ext4, Self::Btrfs];
 
     #[must_use]
@@ -28,8 +26,6 @@ impl ImageFilesystem {
         }
     }
 
-    /// `mkfs.btrfs` refuses a device below the minimum of its default
-    /// profiles, 109 MiB in btrfs-progs 6, and ext4 formats a smaller image.
     fn image_mib(self) -> u64 {
         match self {
             Self::Ext4 => 64,
@@ -63,8 +59,6 @@ impl ImageFilesystem {
     }
 }
 
-/// Why this environment cannot loop-mount an image, as an unprivileged build
-/// sandbox cannot. Every other failure of [`LoopMount::create`] panics.
 #[derive(Debug)]
 pub enum LoopMountUnavailable {
     NotRoot,
@@ -94,27 +88,13 @@ impl Error for LoopMountUnavailable {
     }
 }
 
-/// The image lives in a scratch directory of its own, so removing the
-/// directory of a fixture never recurses into the mounted filesystem.
 #[derive(Debug)]
 pub struct LoopMount {
-    /// `None` after a failed unmount, where removing it would recurse into the
-    /// filesystem that is still mounted.
     directory: Option<TempDir>,
     mountpoint: PathBuf,
 }
 
 impl LoopMount {
-    /// # Errors
-    ///
-    /// Returns why this environment cannot loop-mount an image: the process is
-    /// not root, `/dev/loop-control` does not open, or the formatter of the
-    /// filesystem is not installed.
-    ///
-    /// # Panics
-    ///
-    /// Panics on every other failure, so a broken step is never reported as an
-    /// environment without loop devices.
     pub fn create(filesystem: ImageFilesystem, label: &str) -> Result<Self, LoopMountUnavailable> {
         if !rustix::process::geteuid().is_root() {
             return Err(LoopMountUnavailable::NotRoot);
@@ -133,9 +113,6 @@ impl LoopMount {
         let image = image.display().to_string();
         filesystem.format(&image)?;
         let mountpoint = directory.directory("mnt");
-        // Named, because mount would otherwise read the filesystem type from
-        // the udev database. The udev entry can still show the image attached
-        // before.
         run(
             "mount",
             &[
@@ -153,12 +130,6 @@ impl LoopMount {
         })
     }
 
-    /// `None` where this environment cannot loop-mount an image, after a line
-    /// on stderr that names the check `label` left undone on `filesystem`.
-    ///
-    /// # Panics
-    ///
-    /// Panics where [`LoopMount::create`] does.
     #[must_use]
     pub fn create_or_skip(filesystem: ImageFilesystem, label: &str) -> Option<Self> {
         let kind = filesystem.name();
@@ -179,8 +150,6 @@ impl LoopMount {
 }
 
 impl Drop for LoopMount {
-    /// Every user of the filesystem is dropped before it, so a mount that is
-    /// still busy fails the test.
     fn drop(&mut self) {
         let status = Program::new("umount")
             .arg(&self.mountpoint)
@@ -200,14 +169,6 @@ impl Drop for LoopMount {
     }
 }
 
-/// Runs `check` on a fresh image of every filesystem of
-/// [`ImageFilesystem::ALL`]. The image is unmounted after `check` returns, so
-/// everything `check` started on it, such as a server grafting it, ends inside
-/// `check`.
-///
-/// # Panics
-///
-/// Panics where [`LoopMount::create`] does, or where `check` does.
 pub fn for_each_filesystem(label: &str, mut check: impl FnMut(ImageFilesystem, &LoopMount)) {
     for filesystem in ImageFilesystem::ALL {
         if let Some(image) = LoopMount::create_or_skip(filesystem, label) {
@@ -224,9 +185,6 @@ fn output_of(program: &str, arguments: &[&str]) -> Result<Output, SpawnError> {
         .and_then(|child| child.wait_with_output().map_err(SpawnError::Wait))
 }
 
-/// # Panics
-///
-/// Panics where the program cannot be started or exits unsuccessfully.
 pub fn run(program: &str, arguments: &[&str]) {
     match output_of(program, arguments) {
         Ok(output) => check_success(program, arguments, &output),
@@ -234,11 +192,6 @@ pub fn run(program: &str, arguments: &[&str]) {
     }
 }
 
-/// Returns what the program wrote to its standard output.
-///
-/// # Panics
-///
-/// Panics where the program cannot be started or exits unsuccessfully.
 #[must_use]
 pub fn stdout_of(program: &str, arguments: &[&str]) -> String {
     let output = Program::new(program)

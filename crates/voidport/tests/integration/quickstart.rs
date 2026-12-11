@@ -1,9 +1,3 @@
-//! The quickstart through the real binaries: `voidportd share` against a state
-//! file that does not exist yet, then the `voidport mount` line printed by the
-//! server, then reads and writes through the mount, an unmount, and a clean
-//! shutdown. Nothing here builds a state file or a URL, so a wrong printed line
-//! fails the mount.
-
 use voidport_test_client as support;
 
 use std::fs;
@@ -24,8 +18,6 @@ use voidport_test_support::{ReadinessSocket, Startup, readable, until};
 use voidportd::launch::SECURITY_SECTION;
 
 struct Shared {
-    /// Declared before `printed`, whose drop waits for the end of the stdout
-    /// of the server.
     daemon: KilledOnDrop,
     printed: Lines,
     mounts: Vec<String>,
@@ -53,8 +45,6 @@ impl Shared {
             .expect("the daemon binary runs");
         let mut daemon = KilledOnDrop::with_children(child, directory);
 
-        // A launch that fails ends the output of the server, which fails this
-        // test instead of blocking it forever.
         let printed = Lines::read(daemon.child.stdout.take().expect("stdout is piped"));
         let mut server = Self {
             daemon,
@@ -70,7 +60,6 @@ impl Shared {
             if let Some(command) = trimmed.strip_prefix("voidport mount ") {
                 server.mounts.push(command.to_owned());
             }
-            // The plain-transport note closes the block for a tcp launch.
             if trimmed.contains(SECURITY_SECTION) {
                 assert!(
                     trimmed.contains("auth is \"none\""),
@@ -78,8 +67,6 @@ impl Shared {
                 );
                 break;
             }
-            // A launch with no tcp listener is not reachable off the machine
-            // and prints no such note, so its block ends with the control line.
             if trimmed.starts_with("voidport-ctl --socket")
                 && !server
                     .mounts
@@ -158,8 +145,6 @@ impl Guest {
         guest
     }
 
-    /// Closing a descriptor on a FUSE mount completes asynchronously, so an
-    /// unmount right after a write can transiently report `EBUSY`.
     fn unmount(&mut self) {
         let child = self.child.as_ref().expect("the mount is still running");
         let exited = pidfd_open(Pid::from_child(child), PidfdFlags::empty())
@@ -191,8 +176,6 @@ impl Guest {
 }
 
 impl Drop for Guest {
-    /// A mount the test failed to take down must not outlive it: a stale FUSE
-    /// mountpoint breaks every later run.
     fn drop(&mut self) {
         let Some(child) = self.child.as_mut() else {
             return;
@@ -252,16 +235,10 @@ fn the_quickstart_shares_a_directory_and_mounts_it() {
     assert!(socket.exists(), "the control plane is up");
     assert_eq!(server.suggested_mountpoint(), "/mnt/share");
 
-    // The URL names the namespace root, and the share is grafted at its own
-    // absolute host path, so the host hierarchy is replicated below the
-    // mountpoint: the guest reaches it at the same path, minus the leading `/`.
     let mountpoint = directory.directory("mnt");
     let graft = mountpoint.join(shared.strip_prefix("/").expect("an absolute host path"));
     let mut guest = Guest::mount(server.url(), &mountpoint, &graft.join("hello.txt"));
 
-    // The engine synthesizes every intermediate directory of a deep rule, so
-    // the walk down to the graft works one component at a time, starting with
-    // the first component of the host path at the mount root.
     let first = shared
         .components()
         .nth(1)
@@ -302,10 +279,6 @@ fn the_quickstart_shares_a_directory_and_mounts_it() {
     );
 }
 
-/// The cid in the printed line is the one a guest dials its host at. There is
-/// no guest here, so the host talks to itself over the vsock loopback, which
-/// reaches the same wildcard-bound listener at the loopback cid. That
-/// substitution is the one thing this test does to the printed line.
 #[test]
 fn the_quickstart_shares_a_directory_over_vsock() {
     preflight();
@@ -352,7 +325,6 @@ fn the_quickstart_shares_a_directory_over_vsock() {
 
 #[test]
 fn a_share_with_no_listener_is_refused() {
-    // There is no default bind: the refusal says which flags would have fixed it.
     let directory = temp_dir_for_mounts("quickstart-no-listener");
     let shared = directory.directory("shared");
     let output = Program::new(daemon_binary())

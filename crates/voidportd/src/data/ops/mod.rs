@@ -51,15 +51,11 @@ pub struct OpCtx<'a> {
 }
 
 impl OpCtx<'_> {
-    /// # Errors
-    /// Returns `Errno::IO` if encoding fails.
     pub fn reply<R: ResponseBody>(&self, body: &R) -> Result<FrameOutcome, Errno> {
         let frame = FixedFrame::response(self.request_id, body).map_err(|_| Errno::IO)?;
         Ok(FrameOutcome::Fixed(frame))
     }
 
-    /// # Errors
-    /// Returns `Errno::NOMEM` or `Errno::IO` if allocating or encoding fails.
     pub fn reply_with_payload<R: ResponseBody>(
         &self,
         body: &R,
@@ -81,8 +77,6 @@ pub(crate) fn expect_request<T: RequestBody>(frame: &Frame<'_>) -> Result<(), Er
     frame.request::<T>().map(|_| ()).map_err(|_| Errno::INVAL)
 }
 
-/// # Errors
-/// Returns `Errno::INVAL` if `raw` is not a valid single path component name.
 pub fn name_of(raw: &[u8]) -> Result<Name, Errno> {
     Name::new(raw).map_err(|_| Errno::INVAL)
 }

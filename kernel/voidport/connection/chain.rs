@@ -21,17 +21,10 @@ use crate::wire::{
     read_header, read_piece, read_rest, Caller, Piece, ReadError, ReadFrame, Source, LIMITS,
 };
 
-/// How many listen chains the device has of a subscribed connection: one into
-/// which the server writes the next notification while the connection reads
-/// the one returned before, which is replaced before it is handled.
 const LISTENING: usize = 2;
 
-/// The room of a listen chain: as long as the longest notification the mount
-/// reads, which the server sends only when it fits.
 const LISTEN_LEN: usize = NOTIFICATION_LEN;
 
-/// A request in a chain that the device has, and where the reply lands,
-/// which the reader has from the moment the chain is made available.
 struct Carrying {
     chain: ChainId,
     request_id: u64,
@@ -52,43 +45,26 @@ impl Carrying {
 }
 
 struct Flights {
-    /// The request whose chain the device has. The pool lends a connection to
-    /// one request at a time.
     request: Option<Carrying>,
-    /// The chain of the forget being sent, until the device returned it and
-    /// its sender confirmed the forget.
     forget: Option<ForgetChain>,
-    /// The chains of Cancel requests the device has not returned yet.
     cancels: KVec<ChainId>,
-    /// How many listen chains the device has.
     listening: usize,
-    /// Why the connection ended, once [`Link::end`] recorded it.
     ended: Option<Death>,
 }
 
-/// Why a listen chain was not made available.
 enum Unlistened {
-    /// The chain could not be built, and nothing of it reached the device.
     Built(Error),
-    /// The wait for room ended, the queue did not take the chain, or the
-    /// connection ended.
     Queued(Error),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ForgetChain {
-    /// The device has the chain, and the sender waits until it returns.
     Awaited(ChainId),
-    /// The device read the forget, and its sender has yet to confirm it.
     Returned,
-    /// The connection ended first, and the sender recorded the forget
-    /// without waiting for the chain.
     Abandoned(ChainId),
 }
 
 impl Flights {
-    /// What became of a chain the device has not returned is unknown, so the
-    /// loss settles its forget by asking.
     fn sender_at_loss(&self) -> SenderAtLoss {
         match self.forget {
             Some(ForgetChain::Returned) => SenderAtLoss::Recording,
@@ -97,43 +73,18 @@ impl Flights {
     }
 }
 
-/// A channel of a virtio device, and the chains of the connection on it.
-///
-/// Every chain is recorded in `flights` before it is made available, under
-/// the lock of `flights`, which the end of the connection acquires too, so a
-/// chain is recorded only on a connection that lives, and the reader finds
-/// the record of every chain the device returns. The chain is made available
-/// once the lock of `flights` is released, since the queue may wait for room
-/// for it, and the end of the connection acquires the lock of `flights`
-/// before the shut of the channel ends that wait. The queue takes no chain of
-/// a channel that is shut, and a chain it took between the end and the shut
-/// returns as any chain of a connection that ended does. A chain the queue
-/// did not take is removed from `flights` again. The lock of a queue is
-/// acquired before the lock of `flights`, and the lock of `flights` before
-/// the lock of the state of the connection. The shut of the channel ends
-/// every wait for room of a chain of the connection.
-///
-/// A subscribe makes [`LISTENING`] listen chains available first, in which
-/// the notifications of the subscription arrive, and each listen chain the
-/// device returns with a notification is replaced before the notification is
-/// read. The device returns them with nothing written once the channel ends.
 #[pin_data]
 pub(super) struct ChannelLink {
     channel: Channel,
     #[pin]
     flights: Mutex<Flights>,
-    /// Notified when the chain of a forget returns, when its sender
-    /// confirmed the forget, and when the connection ends.
     #[pin]
     returned: CondVar,
 }
 
 enum Carried {
     Available,
-    /// The connection is dead, and the claim of the request is retired.
     Refused,
-    /// The connection died with the reply of the request armed, which the
-    /// death path ends.
     Lost,
 }
 
@@ -152,9 +103,6 @@ impl ChannelLink {
         })
     }
 
-    /// The chain of `request`: its frame, the room for its reply, and the
-    /// parts of its data, which the device reads for a write and fills for a
-    /// read.
     fn chain_of(&self, request: &Outbound<'_>) -> Result<Chain> {
         let mut chain = self.channel.frame(request.frame, request.reply_len)?;
         match request.data {
@@ -165,14 +113,6 @@ impl ChannelLink {
         Ok(chain)
     }
 
-    /// Arms `reply` with `ticket` and hands its landing to the reader, under
-    /// the locks of the flights and of the state of `connection`, which the
-    /// death of the connection acquires too, and then makes `chain`
-    /// available in `room` with neither lock held. A chain the queue does not
-    /// take is removed from the flights again. When the connection ended
-    /// meanwhile, its death removed the request from the table and left the
-    /// reply to the holder of the chain, which settles it as the reader
-    /// settles a reply it took out of the table.
     fn carry(
         &self,
         connection: &Connection,
@@ -184,7 +124,6 @@ impl ChannelLink {
         let mut flights = self.flights.lock();
         let mut state = connection.state.lock();
         if state.death.is_some() {
-            // Connection burial has already retired the claim.
             return Carried::Refused;
         }
         let refusal = if flights.request.is_some() {
@@ -243,10 +182,6 @@ impl ChannelLink {
         Carried::Lost
     }
 
-    /// Makes listen chains available until the device has [`LISTENING`] of
-    /// them, with the wait for room given by `wait`. Each is counted under
-    /// the lock of the flights before it is made available, so none is
-    /// counted on a connection that ended, which is `EIO`.
     fn listen(&self, wait: Wait) -> core::result::Result<(), Unlistened> {
         loop {
             if self.flights.lock().listening >= LISTENING {
@@ -273,10 +208,6 @@ impl ChannelLink {
         }
     }
 
-    /// Reads the notification in `returned`, a listen chain, once another
-    /// listen chain took its place. `None` when it contains no message for
-    /// the reader to report: the chain of a connection that ended, or one
-    /// with nothing written, which shows that the channel is not open.
     fn take_notification(&self, connection: &Connection, returned: &Returned) -> Option<Received> {
         let ended = {
             let mut flights = self.flights.lock();
@@ -299,11 +230,6 @@ impl ChannelLink {
         received.inspect_err(|&death| connection.bury(death)).ok()
     }
 
-    /// Marks the chain of the forget returned, or removes the request that
-    /// `returned` was made available for from the flights and reads the reply
-    /// in it, or reads the notification in a listen chain. `None` when it
-    /// contains no message for the reader to report: the chain of a forget,
-    /// or one of a connection that ended.
     fn take_returned(&self, connection: &Connection, returned: Returned) -> Option<Received> {
         if returned.listens() {
             return self.take_notification(connection, &returned);
@@ -341,23 +267,17 @@ impl ChannelLink {
             return None;
         };
         if ended {
-            // The death removed the request from the table and left the
-            // reply to the reader.
             connection.settle_removed(carrying.into_removed());
             return None;
         }
         Self::answer_chain(connection, &returned, carrying)
     }
 
-    /// Reads the reply in `returned` for the request of `carrying`, and
-    /// hands it to the request. `None` when the connection ended over it.
     fn answer_chain(
         connection: &Connection,
         returned: &Returned,
         carrying: Carrying,
     ) -> Option<Received> {
-        // The device returns a chain with nothing written on a channel that
-        // is not open.
         if returned.written() == 0 {
             let death = Death::Transport(crate::errno::econnreset());
             return Self::end_unanswered(connection, death, carrying);
@@ -381,7 +301,6 @@ impl ChannelLink {
             ));
             return Self::end_unanswered(connection, death, carrying);
         }
-        // The table returns the reply that `carrying` has.
         if let Err((death, _)) = connection.route(carrying.request_id, head.opcode.get()) {
             connection.lose(death, carrying.into_removed());
             return None;
@@ -411,9 +330,6 @@ impl ChannelLink {
         Some(reply.end_fill(landing))
     }
 
-    /// Ends `connection` with `death` over the chain of `carrying`, whose
-    /// request is in the table unless a death removed it meanwhile, and ends
-    /// its reply the way it leaves the table.
     fn end_unanswered(
         connection: &Connection,
         death: Death,
@@ -425,7 +341,6 @@ impl ChannelLink {
             connection.settle_removed(carrying.into_removed());
             return None;
         }
-        // The burial of the table ends the reply, which waits again.
         carrying.reply.abort_fill(Some(carrying.landing));
         drop(state);
         connection.bury(death);
@@ -438,9 +353,6 @@ impl Link for ChannelLink {
         self.channel.data_room(frame_len, reply_len).map(Some)
     }
 
-    /// A signal ends the wait for room on the queue and cancels the request:
-    /// nothing of it reached the device. The chain is [`Transmit::Written`]
-    /// once the device has it.
     fn transmit(
         &self,
         connection: &Connection,
@@ -496,9 +408,6 @@ impl Link for ChannelLink {
                 return Err(error);
             }
         };
-        // The cleanup waits for room as it waits for a stream to accept a
-        // frame: no signal ends the wait, only the end of the connection or
-        // the removal of the device.
         let room = match self.channel.room(chain.descriptors(), Wait::Always) {
             Ok(room) => room,
             Err(error) => {
@@ -508,15 +417,11 @@ impl Link for ChannelLink {
             }
         };
         match self.carry(connection, room, &mut ticket, chain, &reply) {
-            // The table owns completion, also after a death.
             Carried::Available | Carried::Lost => Ok(()),
             Carried::Refused => Err(EIO),
         }
     }
 
-    /// Makes the chain of the forget available, and waits until the device
-    /// returned it or the connection ended, so a reply still shows that the
-    /// server read every forget sent before the request of that reply.
     fn forget(
         &self,
         connection: &Connection,
@@ -528,7 +433,6 @@ impl Link for ChannelLink {
         let mut frame = [0u8; FORGET_LEN];
         let (request_id, frame) =
             connection.record_forget(caller, node_id, nlookup, count, &mut frame)?;
-        // A forget has no reply.
         let chain = match self.channel.frame(frame, 0) {
             Ok(chain) => chain,
             Err(error) => return connection.withdraw_unsent_forget(request_id, error),
@@ -557,7 +461,6 @@ impl Link for ChannelLink {
             return connection.withdraw_forget_and_bury(request_id, Death::Transport(error));
         }
         let mut flights = self.flights.lock();
-        // A death leaves the forget to the settling of the loss.
         while flights.forget == Some(ForgetChain::Awaited(id)) && flights.ended.is_none() {
             self.returned.wait(&mut flights);
         }
@@ -609,10 +512,6 @@ impl Link for ChannelLink {
             warn_unsent("could not allocate cancel chain");
             return;
         };
-        // Send on the high-priority queue so blocked requests filling the
-        // request queues never block a cancel. Without `FatalSignalsOnly`, a
-        // full high-priority queue also returns `ERESTARTSYS` immediately for
-        // the pending signal instead of deadlocking.
         let Ok(room) = self
             .channel
             .listen_room(chain.descriptors(), Wait::Interruptible)
@@ -640,16 +539,12 @@ impl Link for ChannelLink {
         }
     }
 
-    /// No signal ends the wait: until the device returned a chain, it may
-    /// write into the pages of the landing, and it returns every chain.
     fn receive(&self, connection: &Connection) -> core::result::Result<Received, Death> {
         while let Ok(Some(returned)) = self.channel.next(Wait::Always) {
             if let Some(received) = self.take_returned(connection, returned) {
                 return Ok(received);
             }
         }
-        // The end of the connection shut the channel, and the device returned
-        // every chain of it.
         let mut flights = self.flights.lock();
         loop {
             if let Some(death) = flights.ended {
@@ -659,24 +554,13 @@ impl Link for ChannelLink {
         }
     }
 
-    /// Settles every chain the device returns after the connection ended,
-    /// until it returned all of them or a signal ends the wait.
     fn drain(&self, connection: &Connection) -> Result {
         while let Some(returned) = self.channel.next(Wait::Interruptible)? {
-            // A connection that ended reports no reply to anyone.
             drop(self.take_returned(connection, returned));
         }
         Ok(())
     }
 
-    /// Records the death and shuts the channel, either way the connection
-    /// ends: the server ends the channel once the device returned every
-    /// chain of it. A chain is made available only under the lock of the
-    /// flights on a connection whose death is not recorded, so none is made
-    /// available after the death. The channel is shut once the lock of the
-    /// flights is released, since a sender holds the lock of a queue while
-    /// it acquires the lock of the flights, and the shut waits for room on a
-    /// queue.
     fn end(&self, connection: &Connection, _ending: Ending, death: Death) -> bool {
         let mut flights = self.flights.lock();
         if flights.ended.is_some() {
@@ -706,8 +590,6 @@ impl Link for ChannelLink {
     }
 }
 
-/// Ends the request of `ticket`, whose chain did not reach the device, with
-/// `error`: a signal cancels it, and anything else ends the connection.
 fn unqueued(connection: &Connection, ticket: &mut Ticket, error: Error) -> Transmit {
     connection.abandon_claim(ticket);
     if error == ERESTARTSYS {
@@ -717,10 +599,6 @@ fn unqueued(connection: &Connection, ticket: &mut Ticket, error: Error) -> Trans
     Transmit::Dead
 }
 
-/// Reads the notification in `returned`, a listen chain: its frame, then the
-/// data or the pieces that follow it, which end where the device stopped
-/// writing. One longer than the buffer of a notification, or one the mount
-/// does not know, is dropped.
 fn notification_in(
     connection: &Connection,
     returned: &Returned,
@@ -763,8 +641,6 @@ fn notification_in(
     Ok(Received::Notification(notification))
 }
 
-/// Reads and drops what follows a notification in `source`: its data, or its
-/// pieces up to and including its closing piece.
 fn skip_follows(source: &ChainReply<'_>, follows: Follows) -> core::result::Result<(), ReadError> {
     match follows {
         Follows::Nothing => Ok(()),
@@ -784,10 +660,6 @@ fn skip_follows(source: &ChainReply<'_>, follows: Follows) -> core::result::Resu
     }
 }
 
-/// Reads the rest of the reply in `returned` from `source`, its reply area
-/// after the header read into `header`, into `landing`, the data of a read
-/// counted where the device put it, and checks that the reply accounts for
-/// every byte the device wrote.
 fn fill_chain(
     returned: &Returned,
     source: &ChainReply<'_>,

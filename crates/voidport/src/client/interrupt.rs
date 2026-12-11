@@ -2,8 +2,6 @@ use tokio::sync::watch;
 
 use super::Caller;
 
-/// Where a request comes from: the program it is sent for, and the interrupt
-/// of the kernel request it serves.
 #[derive(Clone, Copy, Debug)]
 pub struct Origin<'a> {
     pub caller: Caller,
@@ -11,7 +9,6 @@ pub struct Origin<'a> {
 }
 
 impl Origin<'static> {
-    /// For a request that no interrupt ends.
     #[must_use]
     pub fn detached(caller: Caller) -> Self {
         Self {
@@ -52,8 +49,6 @@ impl Interrupt {
         self.0.as_ref().is_some_and(|raised| *raised.borrow())
     }
 
-    /// Waits until it is raised. An interrupt whose raiser was dropped is
-    /// never raised.
     pub(crate) async fn wait(&mut self) {
         if let Some(raised) = &mut self.0
             && raised.wait_for(|raised| *raised).await.is_ok()

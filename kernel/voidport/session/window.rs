@@ -1,16 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! The requests of the DAX window of a mount. The server lends each range of
-//! the window to the channel that mapped it, and only that channel can unmap
-//! it, so the mount keeps one connection of its session out of the pool for
-//! these requests: the carrier. A channel carries one request at a time, so
-//! the requests on the carrier go one after the other, an unmap before any
-//! map that waits with it. Nothing waits for the carrier while it holds a lock
-//! of the window: a map that waits for a new carrier holds up no unmap, and an
-//! unmap whose carrier ended parks its range at once. A range whose carrier
-//! ended belongs to the server again once the channel of the carrier ended,
-//! which [`LentExtent::park`] waits for.
-
 use kernel::prelude::*;
 use kernel::sync::{new_mutex, Arc, Mutex};
 use voidport_proto::ops::dax::{MapWindowRequest, UnmapWindowRequest, WindowAccess};
@@ -24,8 +13,6 @@ use crate::task::{FatalSignalsOnly, NoFsScope};
 use crate::virtio::{ChannelWindow, ExtentSpan, LentExtent, WindowExtent};
 use crate::wire::Caller;
 
-/// The connection that carries the requests of the window, lent by its pool
-/// until it is given back.
 struct Carrier {
     pool: Arc<Pool>,
     member: Member,
@@ -37,34 +24,24 @@ impl Carrier {
     }
 }
 
-/// What learns that a carrier of the window ended, so that it gives up the
-/// extents the carrier mapped, which belong to the server again.
 pub(crate) trait WindowWatcher: Send + Sync {
     fn carrier_ended(&self);
 }
 
 struct State {
     carrier: Option<Carrier>,
-    /// Whether a request is in flight on the carrier. The end of that
-    /// request gives the carrier back if the carrier ended meanwhile.
     busy: bool,
-    /// How many unmaps wait for the request in flight on the carrier, which
-    /// go before any map.
     unmaps_waiting: usize,
-    /// The watcher of the window, until its [`WindowWatch`] is dropped.
     watcher: Option<Arc<dyn WindowWatcher>>,
 }
 
 impl State {
-    /// The watcher to tell, once the lock is released, that the carrier
-    /// `ended`, taken out, ended, when its connection did.
     fn watcher_of(&self, ended: Option<&Carrier>) -> Option<Arc<dyn WindowWatcher>> {
         ended
             .filter(|carrier| carrier.member.connection.death().is_some())
             .and_then(|_| self.watcher.clone())
     }
 
-    /// Takes the carrier out when `ended` holds for its connection.
     fn take_carrier_if(&mut self, ended: impl FnOnce(&Arc<Connection>) -> bool) -> Option<Carrier> {
         let connection = &self.carrier.as_ref()?.member.connection;
         if ended(connection) {
@@ -79,10 +56,6 @@ impl State {
 pub(crate) struct Window {
     #[pin]
     state: Mutex<State>,
-    /// Notified when the carrier is no longer busy, and when no unmap waits
-    /// for it any more. An unmap waits until then whatever signal comes, so
-    /// that it never gives up a range that the server could still unmap, and
-    /// a map waits until then or until a fatal signal.
     #[pin]
     idle: KillableCondVar,
 }
@@ -103,7 +76,6 @@ impl Window {
         })
     }
 
-    /// Gives the carrier back to its pool, for the end of the mount.
     pub(super) fn close(&self) {
         let mut state = self.state.lock();
         let idle = !state.busy;
@@ -115,11 +87,8 @@ impl Window {
     }
 }
 
-/// An extent of the window into which the server mapped a range of a file of
-/// the same length.
 pub(crate) struct Mapped {
     extent: LentExtent,
-    /// The connection that mapped it.
     identity: ConnectionIdentity,
 }
 
@@ -128,20 +97,13 @@ impl Mapped {
         self.extent.span()
     }
 
-    /// Gives the extent up without asking the server, since the connection
-    /// that mapped it ended: the extent is free once the channel of that
-    /// connection ended.
     pub(crate) fn abandon(self) {
         self.extent.park();
     }
 }
 
-/// Why the server did not map a range into an extent.
 pub(crate) enum MapFailed {
-    /// The server answered the request with this error.
     Refused(Error),
-    /// The request never reached the server, or what became of it is
-    /// unknown.
     Unanswered(Error),
 }
 
@@ -153,31 +115,22 @@ impl From<MapFailed> for Error {
     }
 }
 
-/// What came of a request of the window that reached the server.
 enum Outcome<O> {
-    /// The server answered it.
     Known(Result<O>),
-    /// Its connection ended before the answer.
     Lost,
-    /// A fatal signal ended the wait for the answer, which the thread of the
-    /// connection still reads.
     Left(Error),
 }
 
-/// What came of sending a request of the window on the carrier.
 enum Carried<O> {
-    /// The carrier ended before any of the request reached the server.
     Dead,
     Reached(Outcome<O>),
 }
 
-/// The carrier, marked busy, with the window of its channel.
 struct Carrying {
     connection: Arc<Connection>,
     channel: ChannelWindow,
 }
 
-/// The watch of `watcher` over the window of a session, until it is dropped.
 pub(crate) struct WindowWatch {
     session: Arc<Session>,
 }
@@ -190,9 +143,6 @@ impl Drop for WindowWatch {
 }
 
 impl Session {
-    /// Starts the carrier of the requests of the window, which goes back to
-    /// the pool once its connection ended, and tells `watcher` of each
-    /// carrier that ended until the returned watch is dropped.
     pub(crate) fn start_window(&self, watcher: Arc<dyn WindowWatcher>) -> Result<WindowWatch> {
         self.on_connection_ended(ended)?;
         self.window.state.lock().watcher = Some(watcher);
@@ -201,12 +151,6 @@ impl Session {
         })
     }
 
-    /// Maps as many bytes of the file of `handle`, the file `node_id`, from
-    /// `file_offset` on as `extent` has into `extent`, for reading, and for
-    /// writing as well when `access` grants it. The extent is freed when the
-    /// server did not map it, and parked when what became of the request is
-    /// unknown. `ENODEV` when the carrier is a channel of a device whose
-    /// window does not have `extent`.
     pub(crate) fn map_window(
         &self,
         node_id: u64,
@@ -265,9 +209,6 @@ impl Session {
         }
     }
 
-    /// Takes `mapped` back from the server on the connection that mapped it,
-    /// and frees its extent. An extent the server did not unmap is parked: it
-    /// is free once the channel of that connection ended.
     pub(crate) fn unmap_window(&self, mapped: Mapped) {
         let Mapped { extent, identity } = mapped;
         let span = extent.span();
@@ -288,9 +229,6 @@ impl Session {
         }
     }
 
-    /// Whether the connection that mapped `mapped` still carries the
-    /// requests of the window, so that the server still lends the range to
-    /// the mount.
     pub(crate) fn window_mapping_lives(&self, mapped: &Mapped) -> bool {
         let state = self.window.state.lock();
         state.carrier.as_ref().is_some_and(|carrier| {
@@ -299,8 +237,6 @@ impl Session {
         })
     }
 
-    /// Sends `request` on `connection`, the carrier, and ends the request
-    /// in flight on it.
     fn send_on<Q: Operation>(
         &self,
         connection: &Arc<Connection>,
@@ -320,9 +256,6 @@ impl Session {
         carried
     }
 
-    /// The carrier, marked busy, when it is the connection `identity` and
-    /// lives, once the request in flight on it ended, which no signal cuts
-    /// short. `None` for a carrier that ended or was replaced.
     fn carrier_of(&self, identity: ConnectionIdentity) -> Option<Arc<Connection>> {
         let mut state = self.window.state.lock();
         state.unmaps_waiting += 1;
@@ -352,12 +285,6 @@ impl Session {
         carrier
     }
 
-    /// The carrier, marked busy, with the window of its channel: the one the
-    /// mount has while it lives, once the request in flight on it ended and
-    /// no unmap waits for it, or else one the pool lends. A carrier that
-    /// ended goes back to its pool once no request is in flight on it.
-    /// `ENODEV` ends the wait for a reconnect once the device of `extent` is
-    /// being removed, and `ERESTARTSYS` a wait that a fatal signal ended.
     fn any_carrier(&self, extent: &ExtentSpan) -> Result<Carrying> {
         let since = self.refusals();
         loop {
@@ -408,10 +335,6 @@ impl Session {
         }
     }
 
-    /// The request in flight on `connection`, the carrier, ended. A carrier
-    /// that ended meanwhile goes back to its pool, and the watcher learns of
-    /// it. One whose caller `left` while its reply is owed is left to the
-    /// thread of the connection, which gives it back once the reply arrived.
     fn carried(&self, connection: &Arc<Connection>, left: bool) {
         let mut state = self.window.state.lock();
         state.busy = false;
@@ -430,8 +353,6 @@ impl Session {
     }
 }
 
-/// The carrier that ended goes back to its pool, and the watcher learns of
-/// it, unless a request in flight on it does both once that request ended.
 fn ended(session: &Session, connection: ConnectionIdentity) {
     let mut state = session.window.state.lock();
     let idle = !state.busy;

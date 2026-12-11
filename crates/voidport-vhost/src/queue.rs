@@ -16,11 +16,7 @@ pub struct Layout {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Features {
-    /// The driver and the device each give the position at which they want
-    /// to be signalled (`VIRTIO_RING_F_EVENT_IDX`).
     pub event_index: bool,
-    /// A queue handles no chain until the frontend enables it
-    /// (`VHOST_USER_F_PROTOCOL_FEATURES`).
     pub enables: bool,
 }
 
@@ -34,10 +30,6 @@ impl Features {
     }
 }
 
-/// # Errors
-///
-/// [`Error::Queue`] for a size or an alignment virtio does not allow, and
-/// [`Error::QueueOutsideMemory`] for a layout that does not lie in `memory`.
 pub fn split(
     memory: &GuestMemoryMmap,
     size: u16,

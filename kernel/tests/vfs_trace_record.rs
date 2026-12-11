@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! Reads no kernel object: the host tests compile this file on its own.
-
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::num::ParseIntError;
 
-/// A line of the trace of the kernel past its header.
 #[derive(Debug)]
 pub(crate) struct TraceRecord {
-    /// The pid of the task that made the record. The name in front of it
-    /// comes from a cache that may not contain the task yet, and then shows
-    /// `<...>`.
     pub(crate) task: i32,
     line: String,
 }
@@ -41,8 +35,6 @@ impl TraceRecord {
         &self.line
     }
 
-    /// The name of the event of the record, such as `sched_waking`, which
-    /// follows the time of the record.
     pub(crate) fn event(&self) -> Result<&str, RecordError> {
         self.line
             .split_once(" [")
@@ -52,7 +44,6 @@ impl TraceRecord {
             })
     }
 
-    /// The value of the field `name`, without its quotes.
     pub(crate) fn field(&self, name: &str) -> Result<&str, RecordError> {
         let (_, value) = self.line.split_once(&format!(" {name}=")).ok_or_else(|| {
             RecordError::WithoutField {
@@ -67,7 +58,6 @@ impl TraceRecord {
     }
 }
 
-/// The records of `trace`, the text of the trace file.
 pub(crate) fn records(trace: &str) -> Result<Vec<TraceRecord>, TraceError> {
     trace
         .lines()
@@ -80,7 +70,6 @@ pub(crate) fn records(trace: &str) -> Result<Vec<TraceRecord>, TraceError> {
         })
 }
 
-/// The one task in `tasks`, the tasks whose name starts with `prefix`.
 pub(crate) fn only_task(prefix: &str, tasks: Vec<i32>) -> Result<i32, TaskLookupError> {
     match tasks[..] {
         [task] => Ok(task),
@@ -94,9 +83,6 @@ pub(crate) fn only_task(prefix: &str, tasks: Vec<i32>) -> Result<i32, TaskLookup
     }
 }
 
-/// The one task whose name starts with `prefix` among the tasks that made
-/// `records`. `name_of` reads the name of a task, and `None` once the task
-/// has exited.
 pub(crate) fn find_task_named_in(
     records: Vec<TraceRecord>,
     prefix: &str,
@@ -127,7 +113,6 @@ pub(crate) fn find_task_named_in(
     })
 }
 
-/// A task that made a record, with its name, and `None` once it has exited.
 pub(crate) struct Examined {
     task: i32,
     name: Option<String>,
@@ -179,8 +164,6 @@ impl fmt::Display for RecordError {
     }
 }
 
-// The guest tests end with the error they return, which the test binary
-// prints with `Debug`.
 impl fmt::Debug for RecordError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, formatter)

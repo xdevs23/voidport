@@ -1,10 +1,3 @@
-//! A forget is bound to the session that was serving when it was queued, since
-//! only that session counted the lookups it gives back. The forgets wait in
-//! one table per session, one entry per node, so a node forgotten again before
-//! its forget went out adds its lookups to the entry, and the table grows with
-//! the nodes forgotten, never with the forgets. The table of a session that
-//! ended is dropped as soon as a forget of a later session comes.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -21,12 +14,10 @@ pub(super) struct PendingForgets {
     memory: Arc<Memory>,
 }
 
-/// The forgets of one session, in the order their nodes were first forgotten.
 #[derive(Debug, Default)]
 struct Table {
     generation: u64,
     forgets: Vec<Forget>,
-    /// Where the entry of each node is in `forgets`.
     at: HashMap<u64, usize>,
 }
 
@@ -38,7 +29,6 @@ impl Table {
         }
     }
 
-    /// `false` for a forget of another session, which is dropped.
     fn add(
         &mut self,
         attempt: &Attempt<'_>,
@@ -74,8 +64,6 @@ impl PendingForgets {
         }
     }
 
-    /// Parks the calling thread while the memory refuses room for a node that
-    /// has no entry yet, and holds no lock while it is parked.
     pub(super) fn queue(&self, generation: u64, forget: Forget) {
         let ended = {
             let mut table = self.lock();
@@ -94,8 +82,6 @@ impl PendingForgets {
         }
     }
 
-    /// Every forget queued so far, in a table of its own: the memory it holds
-    /// goes back once the caller drops it.
     fn take(&self) -> Option<Table> {
         let mut table = self.lock();
         if table.forgets.is_empty() {
@@ -111,9 +97,6 @@ impl PendingForgets {
 }
 
 impl Client {
-    /// A mount with no session installed drops the forget, since it names a
-    /// node that died with the session. Parks the calling thread as
-    /// [`PendingForgets::queue`] does.
     pub fn queue_forget(&self, caller: Caller, node_id: u64, nlookup: u64) {
         let Some(generation) = self.current().map(|pool| pool.generation()) else {
             return;
@@ -129,9 +112,6 @@ impl Client {
     }
 }
 
-/// Each pass sends every forget queued since the last one, so the rate grows
-/// with the backlog, and the forgets of one session go out in order over one
-/// connection at a time.
 pub(super) async fn send_queued(client: Weak<Client>, pending: Arc<PendingForgets>) {
     loop {
         pending.queued.notified().await;

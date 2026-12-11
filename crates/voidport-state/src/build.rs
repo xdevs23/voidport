@@ -21,9 +21,6 @@ use crate::names_file::{NamesFileError, read_child_names};
 use crate::namespace::{Namespace, PolicyModes};
 use crate::share::shared_paths;
 
-/// # Errors
-/// Returns [`NamespaceError`] if ownership, rules, xattr rules, names files,
-/// or graft targets are invalid.
 pub fn build_namespace(
     spec: &NamespaceSpec,
     environment: &Environment,
@@ -47,8 +44,6 @@ pub fn build_namespace(
     ))
 }
 
-/// # Errors
-/// Returns [`NamespaceError::XattrRules`] if any pattern is invalid or duplicated.
 pub fn build_xattr_rules(rules: &[XattrRule]) -> Result<XattrRules, NamespaceError> {
     XattrRules::build(rules.iter().map(|rule| XattrSpec {
         matches: rule.r#match.clone(),
@@ -65,8 +60,6 @@ fn verdict(verdict: XattrVerdict) -> voidport_rules::XattrVerdict {
     }
 }
 
-/// # Errors
-/// Returns [`NamespaceError::IdMap`] or [`NamespaceError::Ownership`] on invalid mappings.
 pub fn build_ownership(
     spec: &OwnershipSpec,
     environment: &Environment,
@@ -103,8 +96,6 @@ pub fn build_ownership(
     Ownership::new(mode, identity, squash).map_err(NamespaceError::Ownership)
 }
 
-/// # Errors
-/// Returns [`NamespaceError`] if any rule, names file, target, or shared path length is invalid.
 pub fn build_rules(rules: &[Rule], environment: &Environment) -> Result<RuleTable, NamespaceError> {
     let sole_allowlists = sole_allowlist_directories(rules);
     let specs = rules

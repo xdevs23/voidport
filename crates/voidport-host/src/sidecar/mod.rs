@@ -38,8 +38,6 @@ impl HostLocator {
         Self(path)
     }
 
-    /// # Errors
-    /// Returns [`MetadataError::InvalidLocator`] if `path` is empty.
     pub fn from_path(path: PathBuf) -> Result<Self, MetadataError> {
         if path.as_os_str().is_empty() {
             return Err(MetadataError::InvalidLocator);
@@ -70,8 +68,6 @@ pub struct RecordHome {
 }
 
 impl RecordHome {
-    /// # Errors
-    /// Returns [`MetadataError::InvalidStatePath`] if `state_file` lacks a file name component.
     pub fn for_state_file(state_file: &Path) -> Result<Self, MetadataError> {
         let name = state_file
             .file_name()
@@ -136,9 +132,6 @@ pub struct SidecarMetadataStore {
 }
 
 impl SidecarMetadataStore {
-    /// # Errors
-    /// Returns [`MetadataError`] if an existing sidecar cannot be read, parsed, revalidated, or
-    /// allocated.
     pub fn open(namespace: &str, home: &RecordHome) -> Result<Self, MetadataError> {
         let sidecar_path = home.sidecar(namespace);
         let records = load_sidecar(&sidecar_path)?;
@@ -180,9 +173,6 @@ impl SidecarMetadataStore {
         self.retired
     }
 
-    /// # Errors
-    /// Returns [`MetadataError`] if the store is retired, any locator is empty, non-empty bits
-    /// lack a locator, or allocation fails.
     pub fn set_privileged_bits(
         &mut self,
         identity: NodeIdentity,

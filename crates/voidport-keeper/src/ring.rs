@@ -1,10 +1,3 @@
-//! One queue of the device, as QEMU set it up, and as the keeper runs it while
-//! voidportd is away. The keeper puts every chain back with nothing written into
-//! it, which to the driver of the guest is a chain whose channel is not open, so
-//! the session on the channel has ended as over a lost connection. The chains
-//! voidportd had in flight are put back first, in the order in which it pulled
-//! them.
-
 use std::fs::File;
 use std::sync::Arc;
 
@@ -44,19 +37,11 @@ pub(crate) struct Ring {
     runner: Runner,
 }
 
-/// Which side runs the queue.
 #[derive(Debug)]
 enum Runner {
-    /// No side runs the queue, which goes on from `base` once it starts.
-    Nobody {
-        base: u16,
-    },
+    Nobody { base: u16 },
     Keeper(Queue),
-    /// voidportd went on from `base`. Only the used ring and the record show
-    /// how far it got.
-    Voidportd {
-        base: u16,
-    },
+    Voidportd { base: u16 },
 }
 
 impl Default for Runner {
@@ -66,7 +51,6 @@ impl Default for Runner {
 }
 
 impl Runner {
-    /// The position of the next chain to pull, as far as the keeper knows it.
     fn position(&self) -> u16 {
         match self {
             Self::Nobody { base } | Self::Voidportd { base } => *base,
@@ -105,7 +89,6 @@ impl Ring {
         })
     }
 
-    /// A queue the keeper runs goes on from its own position.
     pub(crate) fn set_base(&mut self, base: u16) {
         match &mut self.runner {
             Runner::Nobody { base: position } | Runner::Voidportd { base: position } => {
@@ -138,8 +121,6 @@ impl Ring {
         self.kick.is_some()
     }
 
-    /// Starts the queue with `kick`, in `memory`, for the keeper to run. A
-    /// queue the keeper runs already goes on from its own position.
     pub(crate) fn start(
         &mut self,
         kick: File,
@@ -153,7 +134,6 @@ impl Ring {
         Ok(())
     }
 
-    /// Starts the queue with `kick`, in `memory`, for voidportd to run.
     pub(crate) fn start_for_voidportd(
         &mut self,
         kick: File,
@@ -167,8 +147,6 @@ impl Ring {
         Ok(())
     }
 
-    /// Sets `kick` once the queue lies in `memory`, and returns the queue
-    /// from the current position.
     fn started_queue(
         &mut self,
         kick: File,
@@ -238,20 +216,6 @@ impl Ring {
         Ok(())
     }
 
-    /// Runs the queue at `index` in the keeper once voidportd, which ran it,
-    /// has gone. Every chain pulled by voidportd is on the used ring or in
-    /// flight, so the queue goes on from the used index plus the chains in
-    /// flight. Each chain shown in flight by the record is put back first,
-    /// with nothing written. A slot released by voidportd is empty, since
-    /// voidportd releases it only once every chain pulled by voidportd is
-    /// put back. A queue run by the keeper is left as it is, with its signal
-    /// state.
-    ///
-    /// # Errors
-    ///
-    /// [`Broken`] when the queue does not lie in `memory`, the driver broke
-    /// its rings, or the queue has no slot, so nothing shows the chains in
-    /// flight, which going on from the used index would pull again.
     pub(crate) fn take_over(
         &mut self,
         index: u8,
@@ -368,11 +332,8 @@ mod tests {
     const SIZE: u16 = 8;
     const MEMORY: u64 = 0x10_0000;
     const USED: u64 = 0x1000;
-    /// The length voidportd writes into a chain it puts back in these tests.
     const WRITTEN: u32 = 0x10;
 
-    /// `VRING_DESC_F_WRITE` in the 16 bits of the flags of a descriptor. A flag
-    /// past them stops the build.
     const DEVICE_WRITES: u16 = {
         let [low, high, ..] = VRING_DESC_F_WRITE.to_le_bytes();
         let flag = u16::from_le_bytes([low, high]);
@@ -427,8 +388,6 @@ mod tests {
         }
     }
 
-    /// Returns the keeper's ring over the rings laid out by `queue`, which
-    /// goes on from `base` once it starts.
     fn ring_at(memory: &Memory, queue: &MockSplitQueue<'_, GuestMemoryMmap>, base: u16) -> Ring {
         let mut ring = Ring::default();
         ring.set_size(SIZE);
@@ -437,8 +396,6 @@ mod tests {
         ring
     }
 
-    /// Returns the queue run by voidportd from `base` on the rings laid out
-    /// by `queue`.
     fn voidportd_at(
         memory: &Memory,
         queue: &MockSplitQueue<'_, GuestMemoryMmap>,
@@ -450,9 +407,6 @@ mod tests {
         queue::split(memory.mapped(), SIZE, layout, Features::default(), base).expect("a queue")
     }
 
-    /// Returns the keeper's ring over the rings laid out by `queue`, handed to
-    /// voidportd at `base` and tracked in `record`, and the queue run by
-    /// voidportd on those rings.
     fn handed_ring(
         memory: &Memory,
         queue: &MockSplitQueue<'_, GuestMemoryMmap>,
@@ -475,8 +429,6 @@ mod tests {
         }
     }
 
-    /// Returns the head and the length written for each chain on the used
-    /// ring from position `from` on.
     fn finished(used: &UsedRing<'_, GuestMemoryMmap>, from: u16) -> Vec<(u32, u32)> {
         (0..used.idx().load().wrapping_sub(from))
             .map(|after| {
@@ -498,7 +450,6 @@ mod tests {
         let record = Record::create(1, SIZE).expect("a record");
         let (mut ring, mut voidportd) = handed_ring(&memory, &queue, &record, 0);
 
-        // voidportd pulls 5, 2 and 7, and puts back 2.
         let mut slot = record.inflight().slot(0, SIZE).expect("a slot");
         slot.start(0);
         make_available(&queue, &[5, 2, 7]);
@@ -563,8 +514,6 @@ mod tests {
         ring.serve(memory.mapped(), Features::default())
             .expect("the queue is run");
 
-        // The messages of the hand-over wait for no reply, so nobody reads
-        // them.
         let (stream, _voidportd_end) = UnixStream::pair().expect("a socket pair");
         let mut frontend = Frontend::from_stream(stream, 1);
         ring.replay(0, &mut frontend, Some(record.inflight()))

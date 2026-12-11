@@ -18,8 +18,6 @@ fn memory_file(len: u64, sealed: bool) -> File {
     file
 }
 
-/// A character device, as the render node another device of the
-/// frontend maps, which reports a length of zero.
 fn character_device() -> File {
     File::open("/dev/null").expect("a character device")
 }
@@ -46,10 +44,6 @@ fn only_a_part_inside_a_regular_file_that_cannot_shrink_is_mappable() {
     ));
 }
 
-/// A region of a regular file that another device maps into a window, which
-/// any process with the file open for writing can shrink, is left unmapped.
-/// A file on a file system with seals has none against shrinking, and a file
-/// on a file system without seals has none at all.
 #[test]
 fn a_region_of_a_regular_file_another_opener_can_shrink_is_left_unmapped() {
     let scratch = voidport_test_host::TempDir::new("vhost-unsealed-region");
@@ -85,13 +79,10 @@ fn a_region_of_a_regular_file_another_opener_can_shrink_is_left_unmapped() {
 
 const PAGE: u64 = 0x1000;
 
-/// A region of one page at the guest address `guest` and the frontend
-/// address `frontend`.
 fn page_region(guest: u64, frontend: u64) -> VhostUserMemoryRegion {
     VhostUserMemoryRegion::new(guest, PAGE, frontend, 0)
 }
 
-/// The guest address and size of each region of `memory`, in order.
 fn spans(memory: &GuestMemoryMmap) -> Vec<(u64, u64)> {
     memory
         .iter()
@@ -106,10 +97,6 @@ fn mapped(change: MemoryChange) -> GuestMemoryMmap {
     }
 }
 
-/// Sixteen regions, twice the eight a `SET_MEM_TABLE` message of QEMU
-/// carries, added one at a time out of the order of their guest
-/// addresses, then one removed: the memory and the translations follow
-/// each step.
 #[test]
 fn regions_added_and_removed_one_at_a_time_change_the_memory_and_its_translations() {
     const REGIONS: u64 = 16;
@@ -219,8 +206,6 @@ fn a_region_that_overlaps_or_is_unknown_leaves_the_memory_and_its_table_alone() 
     assert_eq!(spans(&memory), [(0, PAGE)]);
 }
 
-/// The regions another device of the frontend maps: one from a character
-/// device and one from a memory file that can still shrink.
 fn foreign_regions() -> [(VhostUserMemoryRegion, File); 2] {
     [
         (
@@ -282,9 +267,6 @@ fn a_region_whose_file_cannot_be_mapped_is_left_unmapped_and_removed_again() {
     );
 }
 
-/// A memory file sealed against shrinking and against writes: it passes
-/// [`mappable`], and the kernel refuses the shared writable mapping of it, as
-/// it refuses the file of a device that reports a length.
 fn write_sealed_memory_file() -> File {
     let file = memory_file(PAGE, true);
     rustix::fs::fcntl_add_seals(&file, SealFlags::WRITE).expect("sealed against writes");
@@ -569,9 +551,6 @@ fn a_memory_table_of_only_unmappable_regions_leaves_the_guest_memory_empty() {
     assert_eq!(table.translations(), &Translations::default());
 }
 
-/// A new memory table replaces the old one whole, the regions it left
-/// unmapped too, so a region the old table left unmapped is unknown
-/// afterwards.
 #[test]
 fn a_new_memory_table_forgets_the_regions_the_old_one_left_unmapped() {
     let [(foreign, file), _] = foreign_regions();
@@ -643,7 +622,6 @@ fn a_frontend_address_is_translated_by_the_region_it_falls_in() {
     assert_eq!(regions.guest_address(0x7e00_0000_0000), None);
 }
 
-/// The windows of a backend that map ranges of `files`.
 struct MappedFiles(Vec<FileId>);
 
 impl WindowFiles for MappedFiles {
@@ -652,10 +630,6 @@ impl WindowFiles for MappedFiles {
     }
 }
 
-/// A frontend hands over a range it maps into a window as a region, whose
-/// file another opener may cut: it is left unmapped even where its file
-/// could be mapped, the guest RAM beside it is mapped, and the frontend
-/// removes it again.
 #[test]
 fn a_region_of_a_file_a_window_maps_is_left_unmapped_and_removed_again() {
     let window_file = memory_file(PAGE, true);

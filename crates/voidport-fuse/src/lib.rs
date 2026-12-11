@@ -1,9 +1,3 @@
-//! The FUSE layer of the voidport client: mounting, and the kernel protocol
-//! on `/dev/fuse`.
-//!
-//! This crate unmounts only a mount whose `FUSE_INIT` failed, and the caller
-//! unmounts every other.
-
 #![deny(unreachable_pub)]
 
 mod abi;

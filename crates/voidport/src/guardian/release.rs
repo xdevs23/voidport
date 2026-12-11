@@ -2,8 +2,6 @@ use voidport_fuse::AutoUnmountCopy;
 
 use super::GuardianError;
 
-/// A mountpoint whose connection has not ended is left alone, because a later
-/// mount there is not the mount of the client that died.
 pub(super) fn release(auto_unmount: &AutoUnmountCopy) -> Result<(), GuardianError> {
     auto_unmount
         .helper

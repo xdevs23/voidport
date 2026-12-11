@@ -1,14 +1,3 @@
-//! A pattern or a wildcard is the per-directory default for entries without a
-//! literal rule, so it beats subtree inheritance. A child allowlist sits
-//! between the two: it names its children like a literal rule, but only within
-//! one host directory, so a literal rule beats it and it beats the defaults. A
-//! deeper literal rule overrides the subtree it sits in. `hidden` terminates
-//! the walk, because a nonexistent directory has no context to resolve children
-//! against.
-//!
-//! Evaluation is live: nothing is precomputed per host entry, so a host
-//! directory created after a rule was written is covered at its next lookup.
-
 use super::children::{RuleChild, RuleChildId, resumed_after};
 use super::mode::EffectiveMode;
 use super::name::Name;
@@ -24,8 +13,6 @@ pub enum DirState {
     },
 }
 
-/// One host directory grafted at two namespace paths is two distinct
-/// directories, because their children may differ by policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirContext {
     path: NamespacePath,
@@ -67,8 +54,6 @@ impl DirContext {
         }
     }
 
-    /// Returns `None` when the entry does not exist, which is also how a hidden
-    /// entry terminates a walk.
     #[must_use]
     pub(crate) fn child(&self, name: &Name, resolution: &Resolution) -> Option<Self> {
         Some(Self {
@@ -85,8 +70,6 @@ pub enum Resolution {
         mode: EffectiveMode,
     },
     SynthesizedDir,
-    /// `hidden` is indistinguishable from absence: no resolve, no stat, no
-    /// listing.
     Nonexistent,
 }
 
@@ -113,7 +96,6 @@ impl Resolution {
 }
 
 impl RuleTable {
-    /// The name must be a single component, which [`Name`] enforces.
     #[must_use]
     pub fn resolve(&self, directory: &DirContext, name: &Name) -> Resolution {
         if let Some(rule) = self.literal_child(directory.path(), name) {
@@ -122,7 +104,6 @@ impl RuleTable {
                     backing: backing.clone(),
                     mode,
                 },
-                // Hidden is the only mode a validated table leaves without a backing.
                 _ => Resolution::Nonexistent,
             };
         }
@@ -143,8 +124,6 @@ impl RuleTable {
                         mode,
                     };
                 }
-                // A pattern on a directory with no backing has nothing to match against. The
-                // table build rejects that configuration.
                 (Some(_), None) => {}
             }
         }
@@ -158,8 +137,6 @@ impl RuleTable {
                         mode,
                     };
                 }
-                // A wildcard on a directory with no backing has nothing to enumerate. The
-                // table build rejects it.
                 (Some(_), None) => {}
             }
         }
@@ -178,12 +155,6 @@ impl RuleTable {
         Resolution::Nonexistent
     }
 
-    /// The children a listing of `directory` takes from the rules, in the
-    /// order of their ids, which a listing resumes after: every child of a
-    /// synthesized directory, or what a host-backed directory lists after
-    /// its host entries, where a literal rule or an allowlist pointing
-    /// somewhere else may have no host child and must still be listed. The
-    /// caller resolves each name, which filters hidden entries.
     #[must_use]
     pub(crate) fn rule_children(&self, directory: &DirContext) -> &[RuleChild] {
         match directory.state() {
@@ -192,10 +163,6 @@ impl RuleTable {
         }
     }
 
-    /// The rule children of `directory` after the one with the id `after`,
-    /// all of them where `after` is `None`. The child with that id may be
-    /// gone from the rules since: the ones after it are still the ones
-    /// after its id.
     #[must_use]
     pub fn rule_children_after(
         &self,
@@ -205,8 +172,6 @@ impl RuleTable {
         resumed_after(self.rule_children(directory), after)
     }
 
-    /// Whether a host-backed `directory` lists `name` from the rules, among
-    /// [`Self::rule_children`], and so not among its host entries.
     #[must_use]
     pub fn lists_from_rules(&self, directory: &DirContext, name: &Name) -> bool {
         match directory.state() {
@@ -225,8 +190,6 @@ impl RuleTable {
         Some(directory)
     }
 
-    /// Combines [`walk`](Self::walk) and [`resolve`](Self::resolve) over a whole
-    /// path: the root is the synthesized directory every walk starts from.
     #[must_use]
     pub fn resolve_path(&self, path: &NamespacePath) -> Resolution {
         let (Some(parent), Some(name)) = (path.parent(), path.last()) else {
@@ -291,9 +254,6 @@ mod tests {
         assert_eq!(resolve(&table, "/a", "secret"), "Nonexistent");
     }
 
-    /// The parent is grafted `rw`, its children are hidden by a bare `*`, and one
-    /// family is un-hidden by a pattern. The second directory has no wildcard, the
-    /// only place where the enclosing default is observable.
     fn family_table() -> RuleTable {
         table([
             RuleSpec::new("/a", ShareMode::Rw).with_target("/srv/a"),
@@ -623,9 +583,6 @@ mod tests {
         );
     }
 
-    /// `ro` is a host child a literal rule names, and `beta` and `zeta` exist
-    /// only because a rule does. Every one of them is listed after the host
-    /// entries, whatever the host directory has.
     #[test]
     fn a_listing_keeps_the_host_order_of_the_names_no_rule_gives_then_lists_every_rule_child() {
         let table = table([
@@ -689,8 +646,6 @@ mod tests {
             .with_names(names.iter().copied().map(name))
     }
 
-    /// Tables with literal, intermediate, allowlisted and hidden children, and
-    /// a listed directory of each.
     fn listed_directories() -> Vec<(RuleTable, &'static str)> {
         vec![
             (project_table(), "/project"),

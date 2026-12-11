@@ -30,8 +30,6 @@ fn a_source_tree_walk_far_past_the_budget_never_exhausts_the_server() {
     let seen = walk_tree(&guest.path("src")).expect("the walk completes");
     assert_eq!(seen, expected, "the walk saw a different tree than exists");
 
-    // What the server says it is holding, through the operator CLI: the one
-    // view that can tell a node's cache slot from a handle's descriptor.
     let info = fixture.expect_ctl(&["info"]);
     let cache = info
         .lines()

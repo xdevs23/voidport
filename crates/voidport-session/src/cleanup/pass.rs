@@ -1,37 +1,21 @@
-//! The order in which one pass of the cleanup worker attempts records.
-//! Records that give back a handle, a lock or the locks of a process go ahead
-//! of the forgets of lookups, so that any number of forgets delays them by at
-//! most one forget record. Once the pass arrives at the forgets, at least every
-//! other attempt is a forget record, so that records arriving to go ahead
-//! delay the forgets by at most one record each.
-
-/// The records of one pass, each kind in the order the pass attempts it.
 pub trait PassList {
     type Record;
-    /// The records that arrive to go ahead during a pass, in the order the
-    /// pass attempts them.
     type Ahead: Default + Iterator<Item = Self::Record>;
 
-    /// Takes the first record that goes ahead.
     fn next_ahead(&mut self) -> Option<Self::Record>;
 
-    /// Takes the first record that does not go ahead: a forget of lookups.
     fn next_forget(&mut self) -> Option<Self::Record>;
 }
 
-/// The kind of record that a pass attempted last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Attempted {
     Ahead,
     Forget,
 }
 
-/// One pass over the records that a step of the worker detached.
 #[derive(Debug)]
 pub struct Pass<P: PassList> {
     records: P,
-    /// The records that arrived to go ahead during the pass, taken from the
-    /// backlog together, and attempted one after each forget.
     arrived: P::Ahead,
     last: Attempted,
 }
@@ -46,18 +30,6 @@ impl<P: PassList> Pass<P> {
         }
     }
 
-    /// The next record to attempt, `None` once the pass ended.
-    ///
-    /// Every record of the pass that goes ahead comes first. Then the forgets
-    /// of the pass alternate with the records that arrived to go ahead since
-    /// the pass started: right after each forget, one of those, oldest first.
-    /// `take_arrived` moves them out of the backlog once the ones moved before
-    /// ran out. So a record arriving to go ahead waits for at most one forget
-    /// record beyond the arrivals before it, where the record of the forgets
-    /// of a directory listing counts as one, and at least every other attempt
-    /// is a forget record of the pass until none is left. Records taken that
-    /// are left once the forgets ran out end the pass, and the others wait in
-    /// the backlog for the next pass.
     pub fn next(&mut self, take_arrived: impl FnOnce() -> P::Ahead) -> Option<P::Record> {
         if let Some(record) = self.records.next_ahead() {
             self.last = Attempted::Ahead;
@@ -125,8 +97,6 @@ mod tests {
         }
     }
 
-    /// The backlog of the records that arrive to go ahead during a pass,
-    /// oldest first.
     #[derive(Default)]
     struct Arrivals(Vec<u32>);
 

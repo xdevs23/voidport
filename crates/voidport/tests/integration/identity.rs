@@ -1,7 +1,3 @@
-//! Runs at the client level, without a FUSE mount: the claim is about ids on
-//! the wire, and a mount would let the kernel's caching decide which of them
-//! were still in play.
-
 use voidport_test_client as support;
 
 use std::collections::HashSet;
@@ -13,10 +9,6 @@ use support::daemon::{Ground, reconnected_after, runtime};
 use voidport::client::{Caller, Lock, LockKind, MountState, Origin, ROOT_NODE_ID};
 use voidport_proto::ops::file::LockDomain;
 
-/// Session one resolves `alpha` first, session two (after a real restart)
-/// resolves `beta` first. With per-session counters both take the same first
-/// id, and the old id would return `beta`. With generation-disjoint ids the old
-/// id names nothing and the answer is a plain `ESTALE`.
 #[test]
 fn a_stale_node_id_never_aliases_another_file() {
     let mut ground = Ground::start("aliasing");
@@ -44,8 +36,6 @@ fn a_stale_node_id_never_aliases_another_file() {
         .block_on(client.lookup(origin, fresh_tree.node_id, b"beta"))
         .expect("beta resolves")
         .value;
-    // Distinguished by contents, not by inos: inos are not stable across server
-    // restarts, so the first file each lifetime resolves gets the same number.
     assert_ne!(
         alpha.attr.size.get(),
         beta.attr.size.get(),
@@ -161,7 +151,6 @@ fn no_id_from_the_old_session_is_accepted_by_the_new_one() {
         .expect("the mount root is the one id every session shares");
 }
 
-/// The handle died with its session, so the server answers `EBADF`.
 #[test]
 fn a_lock_lost_with_its_server_surfaces_as_ebadf_and_is_reacquirable() {
     let mut ground = Ground::start("locks");

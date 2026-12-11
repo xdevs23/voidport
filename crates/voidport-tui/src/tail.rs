@@ -1,21 +1,9 @@
-//! A log file is not a stream: `logrotate` renames it and the server writes to
-//! a new inode, `truncate` empties it in place, and a restart replaces it.
-//! Each read therefore checks the file it is about to continue and starts
-//! over when it is not the file it was reading: the inode, the length against
-//! the offset, and the first bytes. The first bytes catch
-//! `logrotate --copytruncate`, where the file is emptied and refilled past
-//! the old offset before the next tick, so neither the inode nor the length
-//! changes.
-
 use std::fs::{File, Metadata};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use crate::model::logs::RING;
 
-/// A server that logs faster than this per tick is read at this rate and
-/// catches up over the following ticks, because the ring evicts the surplus
-/// anyway.
 pub(crate) const CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,8 +24,6 @@ impl Tail {
         Self::default()
     }
 
-    /// Never fails: an unreadable file is a [`LogRead::trouble`] that the screen
-    /// states.
     pub fn read(&mut self, path: &Path) -> LogRead {
         let metadata = match std::fs::metadata(path) {
             Ok(metadata) => metadata,
@@ -55,7 +41,6 @@ impl Tail {
         };
         match following.read() {
             Ok(mut lines) => {
-                // The ring would evict everything beyond its bound anyway.
                 if lines.len() > RING {
                     lines = lines.split_off(lines.len() - RING);
                 }
@@ -70,8 +55,6 @@ impl Tail {
         }
     }
 
-    /// Forgets the file, so the next tick opens it again and a log file that
-    /// appears later is picked up.
     fn give_up(&mut self, path: &Path, error: &std::io::Error) -> LogRead {
         self.following = None;
         LogRead {
@@ -88,16 +71,11 @@ struct Following {
     file: File,
     inode: u64,
     offset: u64,
-    /// Whether the offset is known to sit on a line boundary. It does not when a
-    /// large file was entered near its end, and the partial line there is
-    /// dropped.
     aligned: bool,
     partial: Vec<u8>,
     head: Vec<u8>,
 }
 
-/// A timestamped log line is longer than this, so these bytes identify the
-/// file.
 const HEAD: usize = 64;
 
 impl Following {
@@ -153,7 +131,6 @@ impl Following {
     }
 }
 
-/// Positional, so it never disturbs the offset the reader follows from.
 fn head(file: &File) -> std::io::Result<Vec<u8>> {
     let mut buffer = [0_u8; HEAD];
     let mut filled = 0;
@@ -222,8 +199,6 @@ mod tests {
         let mut tail = Tail::new();
         assert_eq!(tail.read(&path).lines, vec!["before"]);
 
-        // `logrotate --copytruncate`: the inode is the same and the file is longer
-        // than the old offset.
         std::fs::write(&path, "after the truncation\n").expect("truncates");
         assert_eq!(tail.read(&path).lines, vec!["after the truncation"]);
 

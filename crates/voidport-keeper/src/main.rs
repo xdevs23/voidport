@@ -35,8 +35,6 @@ fn main() -> ExitCode {
 fn run(args: &Args) -> anyhow::Result<()> {
     let config = build_config(args)?;
     let socket = UnixSocket::bind_accepting(&args.vm, AcceptMode::Blocking)?;
-    // From here on QEMU can be started: its connection waits in the queue of
-    // the socket until the keeper accepts it.
     tracing::info!(socket = %args.vm.display(), "waiting for QEMU");
     let qemu = socket
         .accept()
@@ -45,8 +43,6 @@ fn run(args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Checked before QEMU can connect, so a device QEMU cannot use is never
-/// offered.
 fn build_config(args: &Args) -> anyhow::Result<Config> {
     let fs_config = args
         .tag

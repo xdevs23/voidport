@@ -1,21 +1,5 @@
-//! A host id is translated to a guest id through explicit tables (map), shown
-//! as it is (passthrough), or presented as one configured id (static). The uid
-//! and gid tables are separate, and each must be injective in both directions.
-//! `unmapped: hide` hides a file when either its uid or its gid is unmapped,
-//! `squash` replaces only the unmapped component, and `passthrough` passes it
-//! through.
-//!
-//! For a guest id with no reverse mapping, and for static in every case, a
-//! created file gets the ids of the server identity, while an explicit chown is
-//! denied ([`ChownDenied`]). Applying a reverse-mapped host id other than the
-//! server identity requires `CAP_CHOWN`: this module computes the intended host
-//! ids only.
-//!
-//! The module is pure: the server identity and the squash ids are injected.
-
 use alloc::collections::BTreeMap;
 
-/// Used numerically, never resolved through NSS.
 pub const DEFAULT_SQUASH_ID: u32 = 65534;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -44,8 +28,6 @@ impl GuestIds {
     }
 }
 
-/// The fallback identity for guest-created files whose guest ids have no reverse
-/// mapping, and the identity presented by synthesized directories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServerIdentity {
     pub uid: u32,
@@ -85,8 +67,6 @@ impl Default for SquashIds {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdMapping {
-    /// The id on the host. Configuration may write the enum value `uid`; that
-    /// resolves to a number at state load, before it reaches this engine.
     pub host_id: u32,
     pub guest_id: u32,
 }
@@ -105,9 +85,6 @@ pub struct IdMap {
 }
 
 impl IdMap {
-    /// # Errors
-    ///
-    /// Returns [`IdMapError`] if the mappings are not injective in both directions.
     pub fn new(mappings: impl IntoIterator<Item = IdMapping>) -> Result<Self, IdMapError> {
         let mut map = Self::default();
         for IdMapping { host_id, guest_id } in mappings {
@@ -143,9 +120,7 @@ pub enum IdMapError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnmappedPolicy {
-    /// Only the unmapped component is replaced.
     Squash,
-    /// Triggered by either component being unmapped.
     Hide,
     Passthrough,
 }
@@ -172,10 +147,6 @@ pub struct Ownership {
 }
 
 impl Ownership {
-    /// # Errors
-    ///
-    /// Returns [`OwnershipError`] if a mapped guest uid or gid equals the squash id
-    /// of that component.
     pub fn new(
         mode: OwnershipMode,
         identity: ServerIdentity,
@@ -227,8 +198,6 @@ impl Ownership {
         }
     }
 
-    /// Never fails: where no reverse mapping exists, and always under static
-    /// ownership, the file gets the ids of the server identity.
     #[must_use]
     pub fn reverse_for_create(&self, guest: GuestIds) -> HostIds {
         match &self.mode {
@@ -241,11 +210,6 @@ impl Ownership {
         }
     }
 
-    /// # Errors
-    ///
-    /// Returns [`ChownDenied`] under static ownership and for a guest id the
-    /// table does not map back. The server returns `EPERM`, because applying a
-    /// different id would lie to the guest.
     pub fn reverse_uid_for_chown(&self, guest_uid: u32) -> Result<u32, ChownDenied> {
         match &self.mode {
             OwnershipMode::Passthrough => Ok(guest_uid),
@@ -256,9 +220,6 @@ impl Ownership {
         }
     }
 
-    /// # Errors
-    ///
-    /// As [`Self::reverse_uid_for_chown`], for the gid table.
     pub fn reverse_gid_for_chown(&self, guest_gid: u32) -> Result<u32, ChownDenied> {
         match &self.mode {
             OwnershipMode::Passthrough => Ok(guest_gid),
@@ -294,7 +255,6 @@ pub enum ChownDenied {
     StaticOwnership,
 }
 
-/// `None` means the file must be hidden.
 fn forward_component(
     mapped: Option<u32>,
     raw: u32,
@@ -511,7 +471,6 @@ mod tests {
             SquashIds::default(),
         )
         .expect("valid ownership");
-        // Fallback applies per component, not to the whole identity.
         assert_eq!(
             ownership.reverse_for_create(GuestIds::new(0, 4242)),
             HostIds::new(2000, SERVER.gid)

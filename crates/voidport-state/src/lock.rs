@@ -18,10 +18,6 @@ pub struct InstanceLock {
 }
 
 impl InstanceLock {
-    /// # Errors
-    /// Returns [`LockError::InvalidPath`] if `state_file` does not end in a file name,
-    /// [`LockError::Held`] if another process owns the lock, [`LockError::NotRegularFile`]
-    /// if an existing state path is not a regular file, or [`LockError::Io`] on filesystem failure.
     pub fn acquire(state_file: &Path) -> Result<Self, LockError> {
         if state_file.file_name().is_none() {
             return Err(LockError::InvalidPath {

@@ -1,7 +1,3 @@
-//! Kernel interface structures of `include/uapi/linux/fuse.h`, in native byte order.
-//! The fields are `zerocopy` native-endian types with alignment 1, so a structure
-//! can be viewed at any offset of a read buffer.
-
 use zerocopy::byteorder::native_endian::{I32, I64, U16, U32, U64};
 
 macro_rules! layouts {
@@ -25,21 +21,14 @@ macro_rules! layouts {
 
 pub(crate) const MAJOR: u32 = 7;
 
-/// The minor version whose structures this crate writes: Linux 7.3.
 pub(crate) const MINOR: u32 = 46;
 
-/// The oldest minor version whose requests and replies have the layouts of
-/// this module. Older kernels send shorter `fuse_write_in`, `fuse_mknod_in`
-/// and `fuse_create_in`, and take shorter entry and attribute replies.
 pub(crate) const OLDEST_MINOR: u32 = 23;
 
-/// The minor version that added `FUSE_NOTIFY_INC_EPOCH`: Linux 6.16.
 pub(crate) const INC_EPOCH_MINOR: u32 = 44;
 
-/// The smallest buffer a read of the device may use, whatever was negotiated.
 pub(crate) const MIN_READ_BUFFER: usize = 8192;
 
-/// The size of the oldest `fuse_init_out`: the major and the minor version.
 pub(crate) const COMPAT_INIT_OUT_SIZE: usize = 8;
 
 pub(crate) mod opcode {
@@ -360,8 +349,6 @@ layouts! {
         padding: U32,
     }
 
-    /// The first 8 bytes of `struct fuse_setxattr_in`, which is all a kernel
-    /// sends unless `FUSE_SETXATTR_EXT` was negotiated.
     pub(crate) struct SetxattrIn {
         size: U32,
         flags: U32,
@@ -421,7 +408,6 @@ layouts! {
         padding: U32,
     }
 
-    /// `struct fuse_dirent`, without the name that follows it.
     pub(crate) struct Dirent {
         ino: U64,
         off: U64,
@@ -429,7 +415,6 @@ layouts! {
         file_type: U32,
     }
 
-    /// `struct fuse_direntplus`, without the name that follows it.
     pub(crate) struct Direntplus {
         entry_out: EntryOut,
         dirent: Dirent,
@@ -441,8 +426,6 @@ layouts! {
         len: I64,
     }
 
-    /// `struct fuse_notify_inval_entry_out`, without the name and the zero
-    /// byte that follow it.
     pub(crate) struct NotifyInvalEntryOut {
         parent: U64,
         namelen: U32,

@@ -1,11 +1,3 @@
-//! No node id, handle id or lock is rebuilt across a reconnect. The ids handed
-//! out by the server never repeat across sessions and restarts, so an id the
-//! kernel still has from before the reconnect refers to nothing in the new
-//! session, and the server returns `ESTALE` for it (a node) or `EBADF` (a
-//! handle). The kernel then heals the tree: entries expire, `ESTALE` makes the
-//! VFS walk the path again, and descriptors open across the reconnect fail
-//! until they are opened again.
-
 mod ahead;
 mod connection;
 mod connection_log;
@@ -63,8 +55,6 @@ pub use voidport_session::cache::Pages;
 pub use voidport_session::handshake::ROOT_NODE_ID;
 use wakeup::{Wakeup, WatchFailures};
 
-/// Whether the client reaches `endpoint` through a socket. A virtio device has
-/// none, and only the kernel module mounts it.
 #[must_use]
 pub fn can_dial(endpoint: &Endpoint) -> bool {
     !matches!(endpoint, Endpoint::Virtio { .. })
@@ -140,7 +130,6 @@ pub(crate) struct Target {
     pub endpoint: Endpoint,
     pub namespace: String,
     pub subpath: Buffer,
-    /// Asked again by every session that a reconnect opens.
     pub removed_names: RemovedNames,
 }
 
@@ -151,17 +140,8 @@ pub struct Client {
     state: Mutex<State>,
     changes: watch::Sender<u64>,
     memory: Arc<Memory>,
-    /// Named instead of taken from the ambient context, because not every caller
-    /// has one: [`Self::resume_recovery`] is reached from
-    /// [`Mount::unmount`](crate::mount::Mount::unmount) on an ordinary blocking
-    /// thread, and a bare `tokio::spawn` there panics for want of a reactor.
     runtime: tokio::runtime::Handle,
     me: OnceLock<Weak<Client>>,
-    /// It lives on the mount, not on a connection, because the stream outlives
-    /// its socket: when the connection it is subscribed on goes, the
-    /// subscription is re-established on another and keeps feeding the same
-    /// consumer. Unset until something subscribes, so a mount that never
-    /// subscribes is byte-identical on the wire.
     notifications: Mutex<Option<tokio::sync::mpsc::Sender<Notice>>>,
     forgets: Arc<forgets::PendingForgets>,
     sending_forgets: tokio::task::AbortHandle,
@@ -179,9 +159,6 @@ struct State {
 }
 
 impl State {
-    /// Cancelling is not synchronous, since an attempt already past its last
-    /// suspension runs to its end. That is why the machine retires the token as
-    /// well: the survivor can no longer transition the mount.
     fn cancel_probe(&mut self) {
         if let Some(probe) = self.probe.take() {
             probe.abort();
@@ -195,8 +172,6 @@ pub enum Death {
     Transport(String),
     Protocol(String),
     Local(String),
-    /// The server is reachable but refuses to serve this mount. The
-    /// configuration may come back, so the probe continues.
     Refused(String),
 }
 
@@ -213,9 +188,6 @@ impl fmt::Display for Death {
 }
 
 impl Client {
-    /// # Errors
-    ///
-    /// As [`Self::mount_with`].
     pub async fn mount(
         endpoint: &Endpoint,
         namespace: &str,
@@ -233,15 +205,6 @@ impl Client {
         .await
     }
 
-    /// The first handshake is not resilient: a mount that cannot be established
-    /// is a mount error, not a mount that silently starts out reconnecting.
-    /// Every buffer of the mount comes from `memory`, and a refusal parks the
-    /// request that asked for it until a buffer of `memory` is released.
-    ///
-    /// # Errors
-    ///
-    /// A [`ConnectError`] for a server that cannot be reached, refuses the
-    /// mount, or answers the handshake wrongly.
     pub(crate) async fn mount_with(
         endpoint: &Endpoint,
         namespace: &str,
@@ -301,9 +264,6 @@ impl Client {
             }
         });
         let _fresh_lock_is_empty = client.me.set(Arc::downgrade(&client));
-        // The loss of the first connection is reported through the reference of
-        // the pool to the mount, which leads nowhere until the mount exists, and
-        // the probe the report starts needs `me`.
         if let Some(first) = unwatched {
             first.watch();
         }
@@ -315,10 +275,6 @@ impl Client {
         MountState::of(self.lock().machine.phase())
     }
 
-    /// The phase word alone cannot tell "never left Connected" from "died and
-    /// came back": a watch receiver coalesces, so a session replaced inside one
-    /// scheduling gap of an observer wakes it once, reading `Connected`. The
-    /// generation is monotonic, so it makes that flap visible.
     #[must_use]
     pub fn connected_generation(&self) -> Option<u64> {
         self.lock().machine.connected_generation()
@@ -357,24 +313,15 @@ impl Client {
         }
     }
 
-    /// The FUSE library reuses its buffer when the callback returns, so the
-    /// names and the data of a request are copied out of it, and a lost
-    /// connection may require sending them again. Made on the thread of the
-    /// callback, which is not one of the runtime: a refusal parks that call until
-    /// a buffer of this mount is released.
     #[must_use]
     pub(crate) fn copy_of(&self, data: &[u8]) -> Buffer {
         self.memory.obtain_blocking(|attempt| attempt.copied(data))
     }
 
-    /// A refusal parks the asking request, as [`Self::buffer`] does.
     pub(crate) async fn copy(&self, data: &[u8]) -> Buffer {
         self.memory.copied(data).await
     }
 
-    /// A refusal parks the asking request, and never the reader task, until a
-    /// buffer of this mount is released, which a reply arriving for any request
-    /// in flight brings about.
     pub async fn buffer(&self, len: usize) -> Buffer {
         self.memory.buffer(len, 1).await
     }
@@ -383,20 +330,14 @@ impl Client {
         &self.memory
     }
 
-    /// For a lapse of the window: the server may have changed any leased file
-    /// meanwhile, so nothing read ahead before the returned value is dropped
-    /// is read from.
     pub(crate) fn lapse_window(&self) -> WindowLapse {
         WindowLapse::new(&self.streams)
     }
 
-    /// It never waits for a caller that is mid-write, which keeps teardown
-    /// bounded when the peer has stopped reading.
     pub fn close(&self) {
         let mut state = self.lock();
         let installed = state.machine.close();
         state.cancel_probe();
-        // The forgets still queued name nodes of the session that ends here.
         self.sending_forgets.abort();
         self.ending_streams.abort();
         if let Some(pool) = installed {
@@ -405,11 +346,6 @@ impl Client {
         self.announce(&mut state);
     }
 
-    /// Recovery ends from here on in every phase, so a server breaking away after
-    /// this call neither starts a probe behind the teardown nor leaves callbacks
-    /// waiting that the teardown is about to fail anyway. A mount that is
-    /// Connected keeps its connection, because the teardown order closes the
-    /// connection only after the kernel unmount, or at a second signal.
     pub fn stop_reconnecting(&self) {
         let mut state = self.lock();
         let closed = state.machine.stop_reconnecting();
@@ -419,21 +355,13 @@ impl Client {
         }
     }
 
-    /// The bar holds until the pause is lifted, so a connection dying
-    /// mid-unmount cannot start a probe either, and an attempt already past its
-    /// last await cannot install itself. The phase is left as it was, because the
-    /// kernel may yet refuse the unmount (see [`Self::resume_recovery`]).
     pub(crate) fn pause_recovery(&self) {
         let mut state = self.lock();
         state.machine.pause_recovery();
         state.cancel_probe();
     }
 
-    /// A recovery that ended is never resumed: only a pause is lifted here.
     pub(crate) fn resume_recovery(&self) {
-        // Taken before the core is asked for an attempt, so that a client that
-        // cannot spawn one never leaves the machine holding a token for a task
-        // nobody started.
         let Some(me) = self.weak() else { return };
         let mut state = self.lock();
         if let Some(token) = state.machine.resume_recovery() {
@@ -441,16 +369,10 @@ impl Client {
         }
     }
 
-    /// What a request takes when it starts, and hands to [`Self::connected`]
-    /// each time it asks for a session.
     fn refusals(&self) -> Refusals {
         self.lock().machine.refusals()
     }
 
-    /// # Errors
-    ///
-    /// `EIO` once the mount is closed, and once the server refused the session
-    /// or broke the protocol after `since` was taken.
     async fn connected(&self, since: Refusals) -> Result<Arc<Pool>, Errno> {
         loop {
             let mut changes = {
@@ -465,9 +387,6 @@ impl Client {
         }
     }
 
-    /// Waits until the requests of the mount fail, and returns the error they
-    /// fail with, as [`Self::connected`] decides it. Pending while a session
-    /// serves the mount.
     pub(crate) async fn fails_requests(&self) -> Errno {
         let since = self.refusals();
         loop {
@@ -478,10 +397,6 @@ impl Client {
         }
     }
 
-    /// The end of a session is reported to the mount just after the session ends.
-    /// A request that asked for a session in between would be handed the ended
-    /// one again, and again, without ever waiting. Subscribing under the lock the
-    /// report changes the phase under makes the wait race-free.
     async fn moved_on_from(&self, ended: &Pool) {
         let mut changes = {
             let state = self.lock();
@@ -493,18 +408,10 @@ impl Client {
         let _sender_gone_ends_the_wait_too = changes.changed().await;
     }
 
-    /// Never waits, for a request with nothing to wait for, such as a `forget`.
     fn current(&self) -> Option<Arc<Pool>> {
         self.lock().machine.installed().map(Arc::clone)
     }
 
-    /// # Errors
-    ///
-    /// The errno the server answered with, `EIO` for a mount that closed or
-    /// whose server refused the session while the request waited, and for a
-    /// non-idempotent request lost in flight, the errno the kernel
-    /// returns for a name or a value longer than the kernel interface accepts,
-    /// and `EINTR` for a request ended by the interrupt.
     async fn call<Q, R, T, C>(
         &self,
         origin: Origin<'_>,
@@ -532,13 +439,6 @@ impl Client {
             .map(|(value, _)| value)
     }
 
-    /// A replayed request is answered by the session whose connection carried its
-    /// last attempt, not necessarily the one it was first written to. The
-    /// generation of the mount read around the call cannot say which, so the
-    /// answering connection is the source.
-    ///
-    /// `C` names what a value counts on the server, which is given back for a
-    /// reply that comes after its caller left.
     async fn call_on<Q, R, T, C>(
         &self,
         origin: Origin<'_>,
@@ -570,9 +470,6 @@ impl Client {
                 }
             })
             .map_err(|Interrupted| Errno::INTR)?;
-        // Only a moot operation answers without a reply, and those take
-        // `call_moot`. A caller here that reaches this arm has lost its
-        // connection and gets what every lost request gets.
         let Reply::Answered(connection, answer) = answered? else {
             return Err(Errno::IO);
         };
@@ -588,11 +485,6 @@ impl Client {
         Ok((value, connection.generation()))
     }
 
-    /// An attempt lost with its session is not an error: the handle it names is
-    /// gone either way, so the guest is told the close succeeded. It never
-    /// waits: with no session installed, every handle of the mount belongs to
-    /// a session that ended, and the request is moot. The streams see a moot
-    /// request as they see a sent one, so a released handle leaves no record.
     async fn call_moot<Q, R>(
         &self,
         caller: Caller,
@@ -638,32 +530,22 @@ impl Client {
         }
     }
 
-    /// It never waits, and a mount with no session installed drops it, since a
-    /// `forget` whose session is gone names a node that died with the session.
     async fn forget_now(&self, forget: Forget) {
         if let Some(pool) = self.current() {
             pool.forget(&[forget]).await;
         }
     }
 
-    /// A mount with another session installed, or none, drops them: the
-    /// lookups they give back were counted by a session that is gone.
     async fn forget_within(&self, generation: u64, forgets: &[Forget]) {
         if let Some(pool) = self.serving(generation) {
             pool.forget(forgets).await;
         }
     }
 
-    /// `None` for a mount with another session installed, or none: a lookup
-    /// that session counted went with it.
     fn serving(&self, generation: u64) -> Option<Arc<Pool>> {
         self.lock().machine.serving(generation).map(Arc::clone)
     }
 
-    /// This is where session losses coalesce: the pool reports one when a join
-    /// is refused and when the last connection of the session, the subscribed one
-    /// included, is lost, and the core discards every report that names a
-    /// generation the mount has already replaced.
     fn session_lost(&self, generation: u64, reason: Death) {
         let mut state = self.lock();
         let cause = match reason {
@@ -723,11 +605,6 @@ impl Client {
         action
     }
 
-    /// The core says whether this attempt may install at all: a torn-down mount,
-    /// a paused recovery and a superseded attempt each answer no. It hands a
-    /// session it will not take straight back to be closed, which keeps a mount
-    /// from ever holding two live sessions and splitting its callbacks across
-    /// them.
     fn install(&self, opened: Opened, probe: u64) {
         let Opened {
             first,
@@ -749,24 +626,14 @@ impl Client {
             refused.close(&Death::Closed);
             return;
         }
-        // Read once the mount holds the session, the only session a report of
-        // its end is acted on for.
         first.watch();
         state.reason = None;
-        // The task that installed a session is done, so its handle is let go with
-        // the token the core just retired.
         state.probe = None;
         self.log.reconnected(&self.target.endpoint);
         self.announce(&mut state);
     }
 
-    /// Spawns an attempt under the token that the core returns, if it returns
-    /// one.
     fn start_probe(&self, state: &mut MutexGuard<'_, State>) {
-        // Taken before the core is asked for an attempt: a client that cannot
-        // spawn a task must not leave the machine holding a token for one nobody
-        // started. The reference is set the moment the client is built, before
-        // anything can lose a connection.
         let Some(me) = self.weak() else { return };
         if let Some(token) = state.machine.start_probe() {
             self.spawn_probe(state, me, token);
@@ -777,8 +644,6 @@ impl Client {
         state.probe = Some(self.runtime.spawn(reconnect(me, token)).abort_handle());
     }
 
-    /// Done under the state lock, so that a caller subscribing under that same
-    /// lock cannot miss the next one.
     fn announce(&self, state: &mut MutexGuard<'_, State>) {
         state.tick += 1;
         let _nobody_subscribed = self.changes.send(state.tick);
@@ -788,19 +653,11 @@ impl Client {
         self.me.get().cloned()
     }
 
-    /// Every transition bumps the tick under the state lock, so a consumer that
-    /// subscribes and then reads [`Self::state`] cannot miss one.
     #[must_use]
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
     }
 
-    /// `false` means one is already routed and the caller may not open a second.
-    /// There is exactly one notification stream on a connection, and the server
-    /// has no way to say which of two consumers a frame is for, so a second sink
-    /// could only replace the first and starve a consumer that believes it is
-    /// listening. A sink whose consumer has dropped its receiver does not stand
-    /// in the way of a new one.
     pub(crate) fn route_notifications(&self, sink: tokio::sync::mpsc::Sender<Notice>) -> bool {
         {
             let mut routed = self
@@ -826,9 +683,6 @@ impl Client {
             .filter(|sink| !sink.is_closed())
     }
 
-    /// The sink of the connection is left as it is: frames sent into a channel
-    /// nobody holds are dropped, and the next subscription installs its own on
-    /// the connection it subscribes on.
     pub(crate) fn release_notifications(&self) {
         *self
             .notifications
@@ -842,18 +696,11 @@ impl Client {
 }
 
 impl Drop for Client {
-    /// A safety net under the unmount path, which closes explicitly and in
-    /// order.
     fn drop(&mut self) {
         self.close();
     }
 }
 
-/// One per mount at a time, owned by the state machine and cancelled by
-/// teardown, so that a dial or a pause in flight never delays an unmount.
-/// `token` identifies this task to the mount. Every transition of the task
-/// first checks that `token` is still the current one, because an abort takes
-/// effect only at the next await and this task may already be past its last.
 async fn reconnect(client: Weak<Client>, token: u64) {
     let mut driver = Driver::new(token);
     let mut event = Event::Continue;
@@ -921,8 +768,6 @@ async fn reconnect(client: Weak<Client>, token: u64) {
     }
 }
 
-/// Drops the client first, so a pause does not extend the life of a dropped
-/// mount. A watch that fails leaves the rest of the pause to its timer.
 async fn wait_out(
     client: Arc<Client>,
     pause: Pause,
@@ -961,18 +806,12 @@ struct Outgoing<'a, Q> {
     overflow: connection::Overflow,
 }
 
-/// No request whose reply is kept carries a variable part in it but a listing,
-/// whose bound its caller states.
 const fn kept_bound<R: ResponseBody>() -> usize {
     let reply = voidport_proto::frame::FrameWriter::response_len::<R>(0);
     let error = voidport_proto::frame::FrameWriter::ERROR_RESPONSE_LEN;
     if reply > error { reply } else { error }
 }
 
-/// Nothing about it needs to be unpredictable, only uncorrelated between two
-/// mounts that lost the same server, so that they do not retry in lockstep. The
-/// hash builder the standard library seeds from the system is exactly that much
-/// randomness with no dependency behind it.
 fn seed() -> u64 {
     use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 
@@ -1013,9 +852,6 @@ const REFUSAL_ERRNOS: RefusalErrnos<Errno> = RefusalErrnos {
     nfile: Errno::NFILE,
 };
 
-/// A TCP connect and one to a stale unix socket file are refused where
-/// nothing listens, a vsock connect is reset, and nothing listens at a unix
-/// socket path that does not exist either.
 fn failure_of_connect(source: &io::Error) -> Failure {
     match source.kind() {
         io::ErrorKind::ConnectionRefused
@@ -1025,8 +861,6 @@ fn failure_of_connect(source: &io::Error) -> Failure {
     }
 }
 
-/// Every failure here poisons the connection exactly as a bad frame read off
-/// the socket would.
 fn interpret<R: ResponseBody, T>(
     connection: &Connection,
     bytes: &[u8],
@@ -1035,7 +869,6 @@ fn interpret<R: ResponseBody, T>(
     reply_value(bytes, extract).unwrap_or_else(|fault| Err(poison(connection, fault)))
 }
 
-/// The inner `Err` is the errno a well-formed reply reports.
 fn reply_value<R: ResponseBody, T, E: From<FramingError>>(
     bytes: &[u8],
     extract: impl FnOnce(&R, &[u8]) -> Result<T, E>,
@@ -1046,15 +879,11 @@ fn reply_value<R: ResponseBody, T, E: From<FramingError>>(
     }
 }
 
-/// The mount notices through the reader task, which watches the same connection
-/// and wakes as soon as its socket is shut down.
 fn poison(connection: &Connection, fault: FramingError) -> Errno {
     connection.poison(fault);
     Errno::IO
 }
 
-/// The only thing a well-formed request can get wrong here is a part longer
-/// than the interface of the kernel takes.
 fn unencodable(error: FramingError) -> Errno {
     match error {
         FramingError::RegionTooLong {
@@ -1103,10 +932,6 @@ pub enum ConnectError {
 }
 
 impl From<HandshakeError> for ConnectError {
-    /// Two classes have a mount error of their own, because an operator acting
-    /// on them acts differently: a refusal names the answer of the server, and
-    /// the root node id names what was announced. The rest are one thing to an
-    /// operator: the peer is not speaking this protocol.
     fn from(error: HandshakeError) -> Self {
         match error {
             HandshakeError::Refused { status } => Self::Refused { status },

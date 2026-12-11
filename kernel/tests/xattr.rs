@@ -11,8 +11,6 @@ const CHECKSUM: &[u8; 64] = b"9f2c4e7a1b6d3f8e0a5c2b7d4e9f1a6c3b8d5e2f7a4c1b9e6d
 const ACCESS_ACL: &CStr = c"system.posix_acl_access";
 const DEFAULT_ACL: &CStr = c"system.posix_acl_default";
 
-/// One entry of an ACL attribute value, in the layout of
-/// `struct posix_acl_xattr_entry` in the kernel.
 struct AclEntry {
     tag: u16,
     permissions: u16,
@@ -44,9 +42,6 @@ impl AclEntry {
     }
 }
 
-/// An access ACL that gives user 1000 read and write, as `setfacl -m u:1000:rw`
-/// writes one: the version of the attribute format, then the entries in the
-/// order the kernel requires.
 fn acl_value() -> Vec<u8> {
     const VERSION: u32 = 2;
     let entries = [

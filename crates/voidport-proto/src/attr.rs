@@ -4,17 +4,12 @@ use crate::macros::wire_struct;
 
 wire_struct! {
     pub struct Timespec {
-        /// Whole seconds since the Unix epoch; may be negative.
         pub sec: I64,
         pub nsec: U32,
     }
 }
 
 impl Timespec {
-    /// # Errors
-    ///
-    /// [`FramingError::InvalidNanoseconds`](crate::error::FramingError::InvalidNanoseconds)
-    /// when `nsec` is a whole second or more.
     pub fn validate(&self) -> Result<(), crate::error::FramingError> {
         let nsec = self.nsec.get();
         if nsec >= 1_000_000_000 {
@@ -33,26 +28,16 @@ impl Timespec {
 }
 
 wire_struct! {
-    /// `ino` is a synthetic number keyed by `(host_dev, host_ino)`, stable
-    /// across the sessions of one server, never handed out again by a later
-    /// lifetime of the server and equal for every hardlink of one host inode.
-    /// It is not the node id that identifies the file in wire operations.
-    ///
-    /// The `mode` bits are the bits of the host entry, whatever the share mode,
-    /// and the server enforces access.
     pub struct Attr {
         pub ino: U64,
         pub size: U64,
-        /// Size in 512-byte blocks.
         pub blocks: U64,
         pub atime: Timespec,
         pub mtime: Timespec,
         pub ctime: Timespec,
         pub mode: U32,
         pub nlink: U32,
-        /// Owning uid, already mapped into guest id space.
         pub uid: U32,
-        /// Owning gid, already mapped into guest id space.
         pub gid: U32,
         pub rdev: U32,
         pub blksize: U32,
@@ -60,11 +45,6 @@ wire_struct! {
 }
 
 wire_struct! {
-    /// A node id is session-scoped and keyed by
-    /// `(host_dev, host_ino, effective_share_mode)`. `generation` tells a
-    /// reused node id from its previous use. Every entry reply, each
-    /// readdirplus entry included, increments the lookup count of the node,
-    /// which `forget` decrements.
     pub struct EntryOut {
         pub node_id: U64,
         pub generation: U64,
@@ -72,7 +52,6 @@ wire_struct! {
     }
 }
 
-/// Directory entry types, matching the Linux `DT_*` values.
 pub mod file_type {
     pub const UNKNOWN: u32 = 0;
     pub const FIFO: u32 = 1;

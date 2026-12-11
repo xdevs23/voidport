@@ -1,20 +1,3 @@
-//! The record of the chains a backend has in flight, in memory shared by the
-//! frontend and the backend (`INFLIGHT_SHMFD`): one slot per queue, laid out for
-//! split queues as a header, then one entry per descriptor. The record is one
-//! memory file sealed against shrinking, and a slot whose header gives no
-//! descriptors is one no backend tracks.
-//!
-//! The backend marks the entry of the head of a chain when it pulls the chain
-//! off the available ring. To put a chain back it links the head into the last
-//! batch, publishes the chain on the used ring, unmarks the entry and stores the
-//! index of the used ring in the header. Whoever reads the slot after the
-//! backend is gone first unmarks the last batch when the used ring went further
-//! than the header shows. The entries still marked then are the chains the
-//! backend pulled and never put back, and their counters give the order in which
-//! it pulled them. A chain pulled without being marked yet is pulled again from
-//! the available ring, so the position of the reader is the used index plus the
-//! chains still marked.
-
 use std::fs::File;
 use std::mem::{offset_of, size_of};
 use std::sync::Arc;
@@ -45,15 +28,6 @@ pub struct Inflight {
 }
 
 impl Inflight {
-    /// The pages of the file are allocated where they are written, so a slot
-    /// costs memory only once a queue uses it.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InflightQueues`] for more queues than a frontend can set up
-    /// or a size no split queue can have, [`Error::CreateInflight`] when the
-    /// file cannot be made, and [`Error::MapInflight`] when it cannot be
-    /// mapped.
     pub fn create(queues: u16, queue_size: u16) -> Result<(Self, VhostUserInflight, File), Error> {
         if queues > QUEUES || Queue::new(queue_size).is_err() {
             return Err(Error::InflightQueues);
@@ -75,12 +49,6 @@ impl Inflight {
         Ok((Self::map(&description, mapped)?, description, file))
     }
 
-    /// # Errors
-    ///
-    /// [`Error::InflightTooShort`] when the description gives less memory
-    /// than its queues need, [`Error::InflightFile`] when that memory runs
-    /// past the end of the file or the file can still shrink, and
-    /// [`Error::MapInflight`] when the file cannot be mapped.
     pub fn map(description: &VhostUserInflight, file: File) -> Result<Self, Error> {
         let (queues, queue_size) = (description.num_queues, description.queue_size);
         let len = usize::from(queues) * slot_len(queue_size);
@@ -146,10 +114,6 @@ impl Slot {
         self.descriptors().store(0, Ordering::Release);
     }
 
-    /// # Panics
-    ///
-    /// When `head` is past the queue. The queue checks every head it lets
-    /// through.
     pub fn take(&mut self, head: u16) {
         self.check(head);
         self.counter += 1;
@@ -158,17 +122,6 @@ impl Slot {
         self.inflight(head).store(1, Ordering::Release);
     }
 
-    /// Puts the chain at `head` back on `queue` with `written` bytes written
-    /// into it, and unmarks it.
-    ///
-    /// # Errors
-    ///
-    /// The error returned by `queue` when the chain cannot be put on the used
-    /// ring.
-    ///
-    /// # Panics
-    ///
-    /// As [`Self::take`].
     pub fn put_back<M: GuestMemory>(
         &self,
         queue: &mut Queue,
@@ -182,8 +135,6 @@ impl Slot {
         Ok(())
     }
 
-    /// Links the chain at `head` into the batch about to be put back, before
-    /// the used ring shows the chain.
     fn finishing(&self, head: u16) {
         self.check(head);
         let last = self.last_batch_head().load(Ordering::Relaxed);
@@ -197,10 +148,6 @@ impl Slot {
         self.used_idx().store(used, Ordering::Release);
     }
 
-    /// The chains a backend pulled and did not put back, in the order in which
-    /// it pulled them, given that the index of the used ring is at `used`; or
-    /// `None` when no backend tracks the queue. A chain the used ring shows
-    /// is unmarked first.
     #[must_use]
     pub fn in_flight(&self, used: u16) -> Option<Vec<u16>> {
         let tracked = self.descriptors().load(Ordering::Acquire).min(self.size);

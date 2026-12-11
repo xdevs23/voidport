@@ -5,21 +5,16 @@ use voidport_test_host::TempDir;
 
 use super::*;
 
-/// The longest path `sun_path` holds, as the terminating zero byte takes
-/// the last of its 108 bytes.
 const LONGEST_ADDRESS: usize = 107;
 
-/// The longest file name Linux filesystems hold.
 const NAME_MAX: usize = 255;
 
-/// The bytes the sidecar adds to the file name: the dot and the extension.
 const LOCK_EXTENSION_BYTES: usize = 1 + lockfile::LOCK_EXTENSION.len();
 
 fn is_socket(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
 }
 
-/// A socket file nothing listens on, as a process that crashed leaves it.
 fn abandoned_socket(path: &Path) {
     drop(UnixListener::bind(path).expect("a socket"));
 }
@@ -34,14 +29,11 @@ fn connects(path: &Path, socket: &UnixSocket) {
     drop((connected, accepted));
 }
 
-/// The name of `path` in its directory under which [`UnixSocket::bind`]
-/// binds the socket before it publishes it.
 fn hidden_path(path: &Path) -> PathBuf {
     let claim = claim(path).expect("the path is claimable");
     path.with_file_name(hidden_name(&claim).expect("the sidecar has an inode"))
 }
 
-/// A path in `directory` of exactly `len` bytes.
 fn path_of_len(directory: &TempDir, len: usize) -> PathBuf {
     let prefix = directory.path().as_os_str().len() + 1;
     let path = directory.join(&"s".repeat(len - prefix));
@@ -185,8 +177,6 @@ fn a_path_longer_than_sun_path_is_refused_before_it_is_claimed() {
     assert_eq!(created, 0, "neither the sidecar nor a socket was created");
 }
 
-/// The sidecar lock adds `.lock` to the file name, so a file name within
-/// five bytes of the limit of a file name cannot be claimed directly.
 #[test]
 fn a_file_name_too_long_for_its_sidecar_is_refused_at_the_claim() {
     let directory = TempDir::new("socket-name-max");
@@ -278,8 +268,6 @@ fn a_listener_with_a_full_backlog_is_in_use_without_waiting() {
         &SocketAddrUnix::new(&path).expect("a short path"),
     )
     .expect("the socket binds");
-    // The queue of a unix listener holds one connection more than its
-    // backlog.
     rustix::net::listen(&listener, 0).expect("the socket listens");
     let queued = UnixStream::connect(&path).expect("the one queued connection");
 

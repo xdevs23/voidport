@@ -145,14 +145,10 @@ impl<M> fmt::Debug for ActorHandle<M> {
 }
 
 impl<M> ActorHandle<M> {
-    /// # Errors
-    /// Returns [`ActorError::Stopped`] if the actor mailbox is closed.
     pub fn send(&self, msg: M) -> Result<(), ActorError> {
         self.tx.send(msg).map_err(|_| ActorError::Stopped)
     }
 
-    /// # Errors
-    /// Returns [`ActorError::Stopped`] if the actor stops before sending a reply.
     pub async fn ask<R>(&self, build: impl FnOnce(Reply<R>) -> M) -> Result<R, ActorError> {
         let (tx, rx) = oneshot::channel();
         let msg = build(Reply::new(tx));
@@ -205,15 +201,11 @@ pub struct ActorRunner {
 }
 
 impl ActorRunner {
-    /// # Errors
-    /// Returns [`ActorJoinError`] if the actor task panicked or was cancelled.
     pub async fn stop(mut self) -> Result<(), ActorJoinError> {
         drop(self.stop_tx.take());
         map_join(self.join.await)
     }
 
-    /// # Errors
-    /// Returns [`ActorJoinError`] if the actor task panicked or was cancelled.
     pub async fn join(self) -> Result<(), ActorJoinError> {
         let keep_stop_open = self.stop_tx;
         let res = map_join(self.join.await);
@@ -360,8 +352,6 @@ async fn run_actor<A: Actor>(
 
     rx.close();
     drop(parked);
-    // UnboundedReceiver::drop in Tokio drains via try_recv, which stops on a
-    // concurrent mid-push slot and strands a Reply while senders remain open.
     while let Some(msg) = rx.recv().await {
         drop(msg);
     }

@@ -61,8 +61,6 @@ fn spec(name_: &str) -> NamespaceSpec {
         rules: vec![
             Rule::new("/project", ShareMode::Rw).with_target("/srv/project"),
             Rule::new("/project/*", ShareMode::Hidden),
-            // A pattern rule on the same directory is a different rule from the literal
-            // one above.
             Rule::new("/project", ShareMode::Ro).with_match("docs-*"),
         ],
         ..NamespaceSpec::new(name(name_))
@@ -552,8 +550,6 @@ fn help_opens_scrolls_and_closes() {
     assert_eq!(model.help_scroll, 0, "reopening starts at the top again");
 }
 
-/// Ctrl-C and Ctrl-Z are listed under "Anywhere", so they have to work in a
-/// form too.
 #[test]
 fn quit_and_suspend_win_inside_every_modal_state() {
     for open in [
@@ -1090,8 +1086,6 @@ fn the_mode_setters_move_cycle_and_apply() {
     assert_eq!(model.modes.row, 0);
 }
 
-/// The apply buffer follows the server until the operator touches it, and is
-/// theirs afterwards.
 #[test]
 fn an_untouched_mode_buffer_follows_the_server_and_a_touched_one_does_not() {
     let mut model = model();
@@ -1174,8 +1168,6 @@ fn an_operation_needing_a_selection_says_so() {
     assert_eq!(press_for_effects(&mut model, KeyCode::Enter), Vec::new());
 }
 
-/// [`exercise`] is an exhaustive match over [`Action`], so an action added to
-/// the table without an exercise fails to compile.
 #[test]
 fn every_help_listed_binding_is_driven_through_the_reducer() {
     for binding in BINDINGS {
@@ -1185,7 +1177,6 @@ fn every_help_listed_binding_is_driven_through_the_reducer() {
             binding.action
         );
         if binding.keys.is_empty() {
-            // Text entry: no chord of its own, every printable character.
             exercise(binding.context, KeyEvent::new(KeyCode::Char('x'), NONE));
             continue;
         }
@@ -1197,8 +1188,6 @@ fn every_help_listed_binding_is_driven_through_the_reducer() {
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 
-/// Puts a model into the state that `context` needs, sends it `key`, and
-/// returns the model and what the key made it ask for.
 fn apply_key(context: Context, key: KeyEvent) -> (Model, Vec<Effect>) {
     let mut model = model();
     let effects = match context {
@@ -1360,8 +1349,6 @@ fn exercise(context: Context, key: KeyEvent) {
     }
 }
 
-/// What a typed character or a deletion did to the text of the filter or of the
-/// first field of the form.
 fn assert_typed(action: Action, context: Context, model: &Model, what: &str) {
     let filtering = context == Context::Filter;
     let text = if filtering {
@@ -1382,8 +1369,6 @@ fn assert_typed(action: Action, context: Context, model: &Model, what: &str) {
     assert_eq!(text.as_deref(), Some(expected), "{what}");
 }
 
-/// What moving the selection, a page or the scroll did, in the context that
-/// owns the movement.
 fn assert_moved(action: Action, context: Context, model: &Model, what: &str) {
     match (context, action) {
         (Context::Help, Action::SelectNext) => assert_eq!(model.help_scroll, 4, "{what}"),

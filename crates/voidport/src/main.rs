@@ -29,8 +29,6 @@ fn main() -> ExitCode {
     if helper::invoked(std::env::args_os().next().as_deref()) {
         return helper::main();
     }
-    // A command line the parser refuses never reaches a log; clap reports it
-    // itself.
     let arguments = Cli::parse();
     diagnostics::install();
 
@@ -92,8 +90,6 @@ fn run(arguments: Cli) -> Result<()> {
                 return mount_device(&url, &mountpoint, &options)
                     .with_context(|| format!("cannot mount {url}"));
             }
-            // Of the sockets the module dials only TCP and unix ones, and a
-            // process that may not mount gets its mount from the FUSE client.
             if kernel::can_dial(&parsed.endpoint) {
                 match kernel::availability().with_context(|| format!("cannot mount {url}"))? {
                     Availability::Usable => {
@@ -112,10 +108,6 @@ fn run(arguments: Cli) -> Result<()> {
             let memory = PressuredMemory::host_wide();
             let mount = Mount::new(&parsed, &mountpoint, &options, &guardian, memory)
                 .with_context(|| format!("cannot mount {url}"))?;
-            // SIGINT and SIGTERM run the same ordered teardown as a clean
-            // unmount, so a Ctrl-C leaves no mountpoint behind. They are caught
-            // before readiness is reported, so a stop that follows the report
-            // finds the handlers installed.
             let signals = mount
                 .catch_signals()
                 .context("the mount cannot catch SIGINT and SIGTERM")?;
@@ -154,8 +146,6 @@ fn subscribe(url: &MountUrl) -> Result<()> {
         let mut shares = Subscription::open(client)
             .await
             .map_err(|errno| anyhow::anyhow!("the server refused the subscription: {errno}"))?;
-        // Line-buffered by hand: a shell pipeline that mounts from this must
-        // see each event as it happens, and not once a block fills.
         let mut out = std::io::stdout().lock();
         while let Some(event) = shares.next().await {
             writeln!(out, "{}", events::render(&event))?;
@@ -165,9 +155,6 @@ fn subscribe(url: &MountUrl) -> Result<()> {
     })
 }
 
-/// `--allow-other` and `--no-auto-unmount` match what a kernel mount does
-/// anyway. No readiness is reported, because no process remains for a service
-/// manager to wait on.
 fn mount_through_kernel(
     url: &str,
     mountpoint: &Path,
@@ -178,8 +165,6 @@ fn mount_through_kernel(
     Ok(())
 }
 
-/// The kernel module is the only way to a virtio device, so a module that is
-/// missing or may not be used fails the mount instead of sending it to FUSE.
 fn mount_device(
     url: &str,
     mountpoint: &Path,

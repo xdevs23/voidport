@@ -96,8 +96,6 @@ macro_rules! socket_family {
             }
 
             fn stop(&self) -> std::io::Result<()> {
-                // Linux wakes an accept on a listening socket that is shut
-                // down for reading, and fails it with EINVAL.
                 let fd = std::os::fd::AsRawFd::as_raw_fd(self);
                 if unsafe { libc::shutdown(fd, libc::SHUT_RD) } == 0 {
                     Ok(())
@@ -182,10 +180,6 @@ impl Supervision {
     }
 }
 
-/// Runs a peer on a thread of its own with `serve`. It gets the means to
-/// report a failure of the peer to the case as an event, which it reports
-/// before it closes a connection over that failure, so the case sees the
-/// failure before anything the closed connection causes.
 pub(super) fn spawn_peer(
     supervision: &Supervision,
     serve: impl FnOnce(&(dyn Fn(&str) + Sync)) -> Result + Send + 'static,
@@ -258,10 +252,6 @@ pub(super) fn take_queued<L: Listener>(
     Ok(())
 }
 
-/// Whether `stream` is the case's wakeup: it sends [`DECOY_WAKEUP`] first.
-/// Reading stops at the first byte that differs from it, at the end of the
-/// connection or at a failure, so any other connection is told apart by what
-/// it has sent, without waiting for more.
 fn is_wakeup(stream: &mut impl Read) -> bool {
     let mut byte = [0];
     DECOY_WAKEUP
@@ -328,10 +318,6 @@ fn decoy_at_shutdown(path: &str) -> Result {
     Ok(())
 }
 
-/// Runs `body` in a child process and answers with the child's process ID,
-/// which the case reaps. `body` answers with the child's exit status. It runs
-/// only system calls on memory prepared before the fork, so the other threads
-/// of this process cannot leave the child holding a lock.
 pub(super) fn fork_child(body: impl FnOnce() -> libc::c_int) -> libc::pid_t {
     let child = unsafe { libc::fork() };
     if child == 0 {

@@ -20,12 +20,8 @@ const TYPES: [(u32, u32); 3] = [
     (bindings::F_UNLCK, lock_type::UNLOCK),
 ];
 
-/// The last byte the kernel gives a lock that runs to the end of the file:
-/// `OFFSET_MAX`, the largest `loff_t`. The wire spells it `u64::MAX`.
 const END_OF_FILE: bindings::loff_t = bindings::loff_t::MAX;
 
-/// A holder that is not a process of this kernel, as the kernel reports a
-/// lock held on another machine.
 const REMOTE_HOLDER: bindings::pid_t = -1;
 
 pub(crate) unsafe extern "C" fn lock(
@@ -48,8 +44,6 @@ unsafe fn record_lock(
     cmd: c_int,
     fl: *mut bindings::file_lock,
 ) -> Result {
-    // No lock of this mount waits for a grant that arrives after the reply,
-    // so none is to be cancelled.
     if u32::try_from(cmd) == Ok(bindings::F_CANCELLK) {
         return Ok(());
     }
@@ -64,8 +58,6 @@ unsafe fn record_lock(
     };
     // SAFETY: as above.
     let (session, node_id) = unsafe { session_and_id(inode) };
-    // The kernel names the file as the owner of a lock of the open file
-    // description.
     let description = (asked.owner == file.cast()).then_some(handle);
     let owner = match description {
         Some(handle) => handle.lock_owner(),
@@ -84,7 +76,6 @@ unsafe fn record_lock(
         unsafe { conflict.report_conflict(fl) };
         return Ok(());
     }
-    // The wire has no grant that arrives after the reply, which lockd asks for.
     if asked.deferred_grant {
         return Err(crate::errno::enolck());
     }
@@ -92,7 +83,6 @@ unsafe fn record_lock(
     if let Some(handle) = description {
         return set_description_lock(session, handle, through, body);
     }
-    // The locks of a process end with the Flush of a close.
     if owed::setlk_leaves_lock(body.lock.lock_type.get()) {
         // SAFETY: the inode of a live file is live and initialised.
         unsafe { reserve_flush(inode, through.caller, body.lock.owner.get()) }?;
@@ -100,11 +90,6 @@ unsafe fn record_lock(
     session.setlk(through, body)
 }
 
-/// Sends `body`, a Setlk for the open file description of `handle`, which owns
-/// the locks of `body`. The release of the description ends them with the
-/// unlock reserved here for the lock domain of `body`, sent once a Setlk in
-/// that domain may have placed a lock: the server answered the Setlk without
-/// an error, or the answer is unknown.
 fn set_description_lock(
     session: &Session,
     handle: &Handle,
@@ -122,10 +107,6 @@ fn set_description_lock(
     placed.map_err(Error::from)
 }
 
-/// A `flock(2)` lock goes to the server through any open file of the mount,
-/// a directory too, whatever the file was opened for. The open file is its
-/// owner, so it needs no Flush: the release of the open file sends the unlock
-/// reserved before the lock was placed.
 pub(crate) unsafe extern "C" fn flock(
     file: *mut bindings::file,
     _: c_int,
@@ -193,8 +174,6 @@ fn wire_lock(asked: &RecordLock, owner: u64) -> Result<FileLock> {
     })
 }
 
-/// A reply with a lock type the wire does not define, or a range the kernel
-/// cannot represent, fails with `EIO`.
 fn conflict(asked: &RecordLock, found: FileLock) -> Result<RecordLock> {
     let kind = TYPES
         .iter()
@@ -202,7 +181,6 @@ fn conflict(asked: &RecordLock, found: FileLock) -> Result<RecordLock> {
         .and_then(|&(kernel, _)| u8::try_from(kernel).ok())
         .ok_or(EIO)?;
     let (start, end) = if u32::from(kind) == bindings::F_UNLCK {
-        // The kernel reads only the type of a range that is free.
         (asked.start, asked.end)
     } else {
         let start = bindings::loff_t::try_from(found.start.get()).map_err(|_| EIO)?;

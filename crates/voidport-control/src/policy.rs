@@ -1,31 +1,14 @@
-//! The source form of namespace policy: exactly what the operator wrote. A
-//! host id written as the sentinel `"uid"` stays the sentinel, and a host
-//! target written relative to the state file stays relative, so persisting
-//! re-emits the source and a mutation never freezes a sentinel into one
-//! machine's uid. Every struct denies unknown fields, so a misspelled key
-//! fails the load.
-
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// The default squash target: the conventional `nobody`/`nogroup` id, used
-/// numerically and never resolved through NSS. The rule engine has the same
-/// constant, and a test in `voidportd` checks that the two agree.
 pub const DEFAULT_SQUASH_ID: u32 = 65534;
 
-/// Nonempty UTF-8 free of `/`, NUL and control characters, which could be
-/// mistaken for a path separator or truncate a C string in a mount URL or the
-/// registry.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct NamespaceName(String);
 
 impl NamespaceName {
-    /// # Errors
-    ///
-    /// [`NamespaceNameError`] for an empty name, or one that contains a
-    /// separator, a NUL, or any other control character.
     pub fn new(name: impl Into<String>) -> Result<Self, NamespaceNameError> {
         let name = name.into();
         if name.is_empty() {
@@ -82,10 +65,7 @@ pub enum NamespaceNameError {
 pub enum ShareMode {
     Rw,
     Ro,
-    /// Hidden: the entry does not resolve, stat or list.
     Hidden,
-    /// Read-only, and the host never changes the entry or anything beneath
-    /// it, so a guest keeps what it read of it without a host lease.
     Immutable,
 }
 
@@ -122,8 +102,6 @@ impl std::str::FromStr for ShareMode {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum PermissionMode {
-    /// Host bits as-is, through a read-only graft too, where the server fails
-    /// every write with EROFS.
     #[default]
     Passthrough,
 }
@@ -148,14 +126,6 @@ impl std::str::FromStr for PermissionMode {
     }
 }
 
-/// By default backing I/O goes through the host page cache. This setting is the
-/// only thing that puts `O_DIRECT` on a backing description.
-///
-/// Uncached backing I/O needs buffers aligned to what the backing file asks
-/// for, so the server serves through such buffers under
-/// [`Passthrough`](Self::Passthrough) and [`Always`](Self::Always). A request
-/// that the backing filesystem calls misaligned is answered with the errno it
-/// gives locally.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
@@ -222,9 +192,6 @@ impl std::str::FromStr for AuthMode {
     }
 }
 
-/// Parsing through [`FromStr`](std::str::FromStr) makes the value an operator
-/// surface shows and the value it sends the same, once a second variant is
-/// added.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{value:?} is not a {kind} mode this version defines")]
 pub struct UnknownMode {
@@ -239,7 +206,6 @@ pub struct UnknownMode {
 pub enum UnmappedPolicy {
     #[default]
     Squash,
-    /// Hide the file entirely, triggered by either component being unmapped.
     Hide,
     Passthrough,
 }
@@ -254,8 +220,6 @@ impl fmt::Display for UnmappedPolicy {
     }
 }
 
-/// The stand-in for an id of the invoking user, unresolved in the source form
-/// so a configuration stays portable between users.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IdSentinel {
@@ -275,8 +239,6 @@ impl fmt::Display for IdSentinel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum HostId {
-    /// `"uid"` or `"gid"`, resolved against the invoking identity at build
-    /// time and never written back resolved.
     Sentinel(IdSentinel),
     Numeric(u32),
 }
@@ -337,8 +299,6 @@ impl fmt::Display for OwnershipMode {
     }
 }
 
-/// `map` requires its tables, `static` requires its ids, and a field of another
-/// mode is rejected.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
 pub enum OwnershipSpec {
@@ -384,20 +344,6 @@ fn enabled() -> bool {
     true
 }
 
-/// `path` is a rule path (`/a/b`, or `/a/*` for the per-directory fallback),
-/// `match` is a glob over the child names of `path`, `target` is a host path,
-/// and `names_file` is a file listing child names of `path`. Both files are
-/// absolute or relative to the directory of the state file. The rule engine
-/// validates the rule when it builds.
-///
-/// A rule with a `match` is a pattern rule keyed by `(path, match)`, and takes
-/// no target. A path component containing `*` stays the literal name.
-///
-/// A rule with a `names_file` is a child allowlist keyed by `(path,
-/// names_file)`: it admits the listed children of `path` from `target`, which
-/// it needs, and leaves every other child to the rest of the rules. The server
-/// reads the file whenever it builds the namespace, and the state file keeps
-/// only its path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
@@ -456,10 +402,6 @@ impl Rule {
     }
 }
 
-/// What tells the rules of one namespace apart: a directory can carry a
-/// literal rule, pattern rules and a child allowlist at once. It is spelled the
-/// way `rule remove` takes it, `path --match 'glob'` or `path --names-file
-/// 'file'`, by `voidport-ctl`, the terminal interface and the daemon alike.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RuleKey<'a> {
     pub path: &'a str,
@@ -468,8 +410,6 @@ pub struct RuleKey<'a> {
 }
 
 impl<'a> RuleKey<'a> {
-    /// The key of the rule at `path` that selects no children by a match or a
-    /// list: a literal or a wildcard rule.
     #[must_use]
     pub fn of_path(path: &'a str) -> Self {
         Self {
@@ -499,9 +439,6 @@ impl fmt::Debug for RuleKey<'_> {
     }
 }
 
-/// A rule may set one verdict, both, or neither: an unstated verdict falls
-/// through to the next-most-specific rule that sets it, and then to the
-/// defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum XattrVerdict {
@@ -518,10 +455,6 @@ impl fmt::Display for XattrVerdict {
     }
 }
 
-/// `match` is a glob over attribute names: `*` covers any run of bytes
-/// including none, and `/` is an ordinary byte. A rule is keyed by its match
-/// alone, so a second rule with the same match is refused. The engine validates
-/// the match when it builds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct XattrRule {
@@ -568,9 +501,6 @@ pub struct NamespaceSpec {
     pub auth: AuthMode,
     #[serde(default)]
     pub ownership: OwnershipSpec,
-    /// Enabled by default. Disabled, presentation masks the bits, recorded and
-    /// host-real alike, and a chmod attempting to set them is refused.
-    /// Enforcement of what the bits mean is the guest kernel's.
     #[serde(default = "enabled")]
     pub privileged_bits: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -594,8 +524,6 @@ impl NamespaceSpec {
         }
     }
 
-    /// A directory may carry several pattern rules at one path; use
-    /// [`Rule::keyed_by`] where the match matters.
     #[must_use]
     pub fn rule(&self, path: &str) -> Option<&Rule> {
         self.rules.iter().find(|rule| rule.path == path)
@@ -812,8 +740,6 @@ mod tests {
             parse::<Rule>(r#"{"path":"/a","mode":"rw","match":"project-*"}"#),
             pattern
         );
-        // The field is skipped without a match, so a re-emitted state file is
-        // unchanged.
         assert_eq!(
             json(&Rule::new("/a", ShareMode::Ro)),
             r#"{"path":"/a","mode":"ro"}"#
@@ -874,7 +800,6 @@ mod tests {
             both
         );
 
-        // An unstated verdict is absent from the wire.
         let one = XattrRule::new("*").with_write(XattrVerdict::Deny);
         assert_eq!(json(&one), r#"{"match":"*","write":"deny"}"#);
         assert_eq!(one.read, None);

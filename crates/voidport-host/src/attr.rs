@@ -210,8 +210,6 @@ pub struct HostAttr {
 }
 
 impl HostAttr {
-    /// # Errors
-    /// Returns the host errno from `statx`, or `EIO` if a filled timestamp has invalid nanoseconds.
     pub fn of(fd: BorrowedFd<'_>) -> Result<Self, Errno> {
         let stat = retry_eintr(|| {
             statx(
@@ -224,23 +222,17 @@ impl HostAttr {
         Self::from_statx(stat)
     }
 
-    /// # Errors
-    /// Returns the host errno from `statx`, or `EIO` if a filled timestamp has invalid nanoseconds.
     pub fn of_host_path(path: &Path) -> Result<Self, Errno> {
         let stat = retry_eintr(|| statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, WANTED))?;
         Self::from_statx(stat)
     }
 
-    /// # Errors
-    /// Returns the host errno from `statx`, or `EIO` if a filled timestamp has invalid nanoseconds.
     pub fn of_child(parent: BorrowedFd<'_>, name: &Name) -> Result<Self, Errno> {
         let stat =
             retry_eintr(|| statx(parent, name.as_bytes(), AtFlags::SYMLINK_NOFOLLOW, WANTED))?;
         Self::from_statx(stat)
     }
 
-    /// # Errors
-    /// Returns `EIO` if any filled `statx` timestamp has `tv_nsec >= 1_000_000_000`.
     pub fn from_statx(stat: Statx) -> Result<Self, Errno> {
         let filled = StatxFlags::from_bits_truncate(stat.stx_mask);
         if (filled.contains(StatxFlags::ATIME) && stat.stx_atime.tv_nsec >= NSEC_PER_SEC)

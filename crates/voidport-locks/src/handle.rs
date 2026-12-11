@@ -20,24 +20,18 @@ pub struct LockHandle {
 }
 
 impl LockHandle {
-    /// # Errors
-    /// Returns [`LockError`] if the actor is stopped or allocation fails.
     pub async fn join_file(&self, session: SessionId, file: FileKey) -> Result<(), LockError> {
         self.inner
             .ask(|reply| LockMsg::JoinFile(session, file, reply))
             .await?
     }
 
-    /// # Errors
-    /// Returns [`LockError::Os`] (`EBADF`) if `(session, file)` is not joined, or [`LockError::Stopped`].
     pub async fn leave_file(&self, session: SessionId, file: FileKey) -> Result<(), LockError> {
         self.inner
             .ask(|reply| LockMsg::LeaveFile(session, file, reply))
             .await?
     }
 
-    /// # Errors
-    /// Returns [`LockError`] on invalid range, unjoined file, host error, or actor stop.
     pub async fn test_record(
         &self,
         req: RecordTestRequest,
@@ -47,24 +41,18 @@ impl LockHandle {
             .await?
     }
 
-    /// # Errors
-    /// Returns [`LockError`] (`EBADF`, `EAGAIN`, `EDEADLK`, `EINVAL`, `Oom`, `Stopped`).
     pub async fn lock_record(&self, req: RecordLockRequest) -> Result<(), LockError> {
         self.inner
             .ask(|reply| LockMsg::LockRecord(req, reply))
             .await?
     }
 
-    /// # Errors
-    /// Returns [`LockError`] (`EBADF`, `EINVAL`, `Oom`, `Stopped`).
     pub async fn unlock_record(&self, req: RecordUnlockRequest) -> Result<(), LockError> {
         self.inner
             .ask(|reply| LockMsg::UnlockRecord(req, reply))
             .await?
     }
 
-    /// # Errors
-    /// Returns [`LockError`] if the actor is stopped or allocation fails.
     pub async fn release_record_owner(
         &self,
         session: SessionId,
@@ -76,24 +64,18 @@ impl LockHandle {
             .await?
     }
 
-    /// # Errors
-    /// Returns [`LockError`] (`EBADF`, `EAGAIN`, `Oom`, `Stopped`).
     pub async fn lock_flock(&self, req: FlockRequest) -> Result<(), LockError> {
         self.inner
             .ask(|reply| LockMsg::LockFlock(req, reply))
             .await?
     }
 
-    /// # Errors
-    /// Returns [`LockError`] (`EBADF`, `Oom`, `Stopped`).
     pub async fn unlock_flock(&self, req: FlockUnlockRequest) -> Result<(), LockError> {
         self.inner
             .ask(|reply| LockMsg::UnlockFlock(req, reply))
             .await?
     }
 
-    /// # Errors
-    /// Returns [`LockError`] if the actor is stopped or allocation fails.
     pub async fn release_flock_handle(
         &self,
         session: SessionId,
@@ -105,8 +87,6 @@ impl LockHandle {
             .await?
     }
 
-    /// # Errors
-    /// Returns [`LockError`] (`EBADF`, `EAGAIN`, `Oom`, `Stopped`).
     pub async fn lock_synthesized_flock(
         &self,
         req: SynthesizedFlockRequest,
@@ -116,8 +96,6 @@ impl LockHandle {
             .await?
     }
 
-    /// # Errors
-    /// Returns [`LockError`] (`EBADF`, `Stopped`).
     pub async fn unlock_synthesized_flock(
         &self,
         req: SynthesizedFlockUnlockRequest,
@@ -127,8 +105,6 @@ impl LockHandle {
             .await?
     }
 
-    /// # Errors
-    /// Returns [`LockError`] if the actor is stopped.
     pub async fn release_synthesized_flock(
         &self,
         ino: u64,
@@ -140,8 +116,6 @@ impl LockHandle {
             .await?
     }
 
-    /// # Errors
-    /// Returns [`LockError`] if the actor is stopped.
     pub async fn disconnect_session(&self, session: SessionId) -> Result<(), LockError> {
         self.inner
             .ask(|reply| LockMsg::DisconnectSession(session, reply))
@@ -165,21 +139,15 @@ pub struct LockRunner {
 }
 
 impl LockRunner {
-    /// # Errors
-    /// Returns [`ActorJoinError`] if the actor task panicked or was cancelled.
     pub async fn stop(self) -> Result<(), ActorJoinError> {
         self.inner.stop().await
     }
 
-    /// # Errors
-    /// Returns [`ActorJoinError`] if the actor task panicked or was cancelled.
     pub async fn join(self) -> Result<(), ActorJoinError> {
         self.inner.join().await
     }
 }
 
-/// # Errors
-/// Returns an `io::Error` if creating either dedicated [`IoPool`] fails.
 pub fn spawn_lock_actor<B: HostLockBackend>(
     backend: Arc<B>,
 ) -> io::Result<(LockHandle, LockRunner)> {
@@ -187,8 +155,6 @@ pub fn spawn_lock_actor<B: HostLockBackend>(
     spawn_lock_actor_inner(backend, op_pool, true)
 }
 
-/// # Errors
-/// Returns an `io::Error` if creating the private lock-waiter [`IoPool`] fails.
 pub fn spawn_lock_actor_with_op_pool<B: HostLockBackend>(
     backend: Arc<B>,
     op_pool: IoPool,

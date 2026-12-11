@@ -7,7 +7,6 @@ use crate::abi;
 pub enum LockType {
     Read,
     Write,
-    /// No lock, `F_UNLCK`: a release, or a test that found no conflict.
     Unlock,
 }
 
@@ -32,9 +31,7 @@ impl LockType {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileLock {
-    /// The first byte.
     pub start: u64,
-    /// The last byte.
     pub end: u64,
     pub lock_type: LockType,
     pub pid: u32,

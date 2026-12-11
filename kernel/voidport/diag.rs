@@ -22,16 +22,11 @@ macro_rules! info_limited {
 
 pub(crate) use {info_limited, warn_limited};
 
-/// The classes of diagnostic line, each rate limited on its own so that one
-/// noisy class cannot silence another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DiagClass {
-    /// Connection loss, recovery and refusal.
     Transport,
-    /// A frame the protocol does not allow.
     Protocol,
     Cleanup,
-    /// Cached pages that may show bytes the file does not have.
     Cache,
 }
 
@@ -49,19 +44,11 @@ pub(crate) fn ratelimited(class: DiagClass) -> bool {
     .allows()
 }
 
-/// The interval of the default rate limit of the kernel, in jiffies.
 const INTERVAL: c_ulong = bindings::DEFAULT_RATELIMIT_INTERVAL as c_ulong;
-/// How many lines the default rate limit of the kernel lets through in an
-/// interval.
 const BURST: u32 = bindings::DEFAULT_RATELIMIT_BURST;
 
-/// The default rate limit of the kernel, as `___ratelimit` applies it. Lines
-/// that arrive together at the end of an interval may start the next interval
-/// twice, which lets a few more lines through.
 struct RateLimit {
-    /// The jiffies at the start of the current interval.
     start: Atomic<c_ulong>,
-    /// The lines that arrived in the current interval.
     lines: Atomic<u32>,
 }
 
@@ -73,8 +60,6 @@ impl RateLimit {
         }
     }
 
-    /// Whether the limit lets another line through. The first line of an
-    /// interval reports how many lines the previous one held back.
     fn allows(&self) -> bool {
         let now = jiffies();
         let start = self.start.load(Relaxed);

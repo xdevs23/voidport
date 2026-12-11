@@ -45,7 +45,6 @@ pub(super) fn signalled_open(expected: Outcome, before: impl FnOnce() -> bool) -
     if !count_sigusr1() || !before() {
         return 1;
     }
-    // One system call, so EINTR cannot turn into a second request.
     let opened = unsafe { libc::open(c"/vfs-options/a".as_ptr(), libc::O_RDONLY) };
     let outcome = if opened >= 0 {
         Some(Outcome::Answered)
@@ -85,14 +84,10 @@ fn trace(request: libc::c_uint, child: libc::pid_t, address: usize, data: usize)
     Ok(result)
 }
 
-/// Stops the calling child until its parent traces it with
-/// [`signal_at_entry`].
 pub(super) fn stop_for_trace() -> bool {
     trace(libc::PTRACE_TRACEME, 0, 0, 0).is_ok() && unsafe { libc::raise(libc::SIGSTOP) } == 0
 }
 
-/// Sends SIGUSR1 to `child`, stopped by [`stop_for_trace`], as it enters the
-/// system call `syscall`, so the signal is pending while the call runs.
 pub(super) fn signal_at_entry(child: libc::pid_t, syscall: libc::c_long) -> Result {
     let mut status = 0;
     assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
@@ -159,8 +154,6 @@ pub(crate) fn run(case: Case) -> Result {
     let supervision = Supervision::new();
     match case {
         Case::Queued => {
-            // The signal is pending when the open enters the kernel, so the
-            // first request of its walk ends before it is sent.
             let child = fork_child(|| signalled_open(Outcome::Interrupted, stop_for_trace));
             signal_at_entry(child, libc::SYS_openat)?;
             assert_eq!(supervision.reap(child)?, 0, "the queued open");
@@ -209,8 +202,6 @@ pub(crate) fn run(case: Case) -> Result {
             handles_opened: 1,
             orphans: 1,
         },
-        // The handles opened depend on the operation, so they are not
-        // compared.
         Case::Killed(_) => Counters {
             cancelled: 0,
             interrupted: 1,

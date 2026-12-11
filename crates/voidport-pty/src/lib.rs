@@ -23,7 +23,6 @@ const ROWS: u16 = 40;
 pub struct Spawn<'a> {
     pub program: &'a OsStr,
     pub arguments: Vec<&'a OsStr>,
-    /// The working directory of the program, which outlives it.
     pub directory: &'a TempDir,
     pub environment: Vec<(&'a str, &'a str)>,
 }
@@ -73,10 +72,6 @@ struct Screen {
 }
 
 impl Pty {
-    /// # Panics
-    ///
-    /// If the pty cannot be created or the program cannot be started in the
-    /// working directory.
     #[must_use]
     pub fn spawn(spawn: &Spawn<'_>) -> Self {
         let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
@@ -110,8 +105,6 @@ impl Pty {
                     spawn.directory.path().display()
                 )
             });
-        // While a slave is open, the pty is alive after the child exits, and its
-        // EOF is hidden.
         drop(slave);
 
         let state = Arc::new((
@@ -154,21 +147,11 @@ impl Pty {
         }
     }
 
-    /// # Panics
-    ///
-    /// When a thread panicked while it held the screen.
     #[must_use]
     pub fn output(&self) -> String {
         self.state.0.lock().expect("the screen").raw.clone()
     }
 
-    /// A full-screen interface places every word with a separate cursor move,
-    /// so the raw output never contains a phrase contiguously. The emulator
-    /// does.
-    ///
-    /// # Panics
-    ///
-    /// When a thread panicked while it held the screen.
     #[must_use]
     pub fn text(&self) -> String {
         self.state
@@ -196,9 +179,6 @@ impl Pty {
         self.wait_until(|pty| pty.output().contains(needle))
     }
 
-    /// # Panics
-    ///
-    /// When a thread panicked while it held the screen.
     pub fn wait_until(&self, predicate: impl Fn(&Self) -> bool) -> bool {
         loop {
             let (revision, ended) = {
@@ -223,9 +203,6 @@ impl Pty {
         }
     }
 
-    /// # Panics
-    ///
-    /// When the pty does not take the input.
     pub fn send(&mut self, bytes: &[u8]) {
         self.writer.write_all(bytes).expect("the pty accepts input");
         self.writer.flush().expect("the pty accepts input");
@@ -242,7 +219,6 @@ impl Pty {
             .contains(LocalModes::ICANON | LocalModes::ECHO)
     }
 
-    /// On Linux the master end reports the termios of the line.
     fn local_modes(&self) -> LocalModes {
         tcgetattr(&self.master)
             .expect("the pty has line settings")
@@ -254,10 +230,6 @@ impl Pty {
         self.process.child.id()
     }
 
-    /// # Panics
-    ///
-    /// When the child cannot be waited for, or the thread that drains its
-    /// output panicked.
     pub fn wait(&mut self) -> ExitStatus {
         let status = self.process.child.wait().expect("the child exits");
         if let Some(reader) = self.reader.take() {

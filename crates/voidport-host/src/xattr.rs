@@ -67,9 +67,6 @@ pub(crate) fn list(fd: BorrowedFd<'_>) -> Result<Vec<u8>, Errno> {
     }
 }
 
-/// # Errors
-/// Returns `ENODATA` if `name` is an internal `user.voidport.*` attribute or not readable under
-/// `rules`, or the host errno from `getxattr`.
 pub fn size_xattr_checked(
     fd: BorrowedFd<'_>,
     rules: &XattrRules,
@@ -81,9 +78,6 @@ pub fn size_xattr_checked(
     size(fd, name)
 }
 
-/// # Errors
-/// Returns `ENODATA` if `name` is an internal `user.voidport.*` attribute or not readable under
-/// `rules`, or the host errno from `getxattr`.
 pub fn get_xattr_checked(
     fd: BorrowedFd<'_>,
     rules: &XattrRules,
@@ -96,9 +90,6 @@ pub fn get_xattr_checked(
     get_into(fd, name, into)
 }
 
-/// # Errors
-/// Returns `EPERM` if `name` is an internal `user.voidport.*` attribute or not writable under
-/// `rules`, or the host errno from `setxattr`.
 pub fn set_xattr_checked(
     fd: BorrowedFd<'_>,
     rules: &XattrRules,
@@ -112,10 +103,6 @@ pub fn set_xattr_checked(
     set(fd, name, value, flags)
 }
 
-/// # Errors
-/// Returns `ENODATA` for hidden internal `user.voidport.*` attributes and for absent POSIX ACL
-/// attributes (`system.posix_acl_{access,default}`) even on write-denied targets; `EPERM` for
-/// write-denied attributes; or the host errno from `removexattr`.
 pub fn remove_xattr_checked(
     fd: BorrowedFd<'_>,
     rules: &XattrRules,
@@ -144,8 +131,6 @@ pub fn filter_guest_xattr_list<'a>(
         .filter(|name| !name.is_empty() && !is_internal_xattr(name) && rules.readable(name))
 }
 
-/// # Errors
-/// Returns the host errno from `listxattr` or `ENOMEM` on allocation failure.
 pub fn list_xattr_checked(fd: BorrowedFd<'_>, rules: &XattrRules) -> Result<Vec<Vec<u8>>, Errno> {
     let raw = list(fd)?;
     let mut names = Vec::new();

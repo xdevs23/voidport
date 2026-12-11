@@ -1,6 +1,3 @@
-//! The kernel client reads its mount options under the names defined here, and
-//! the userspace client passes a mount on to it under the same names.
-
 #![forbid(unsafe_code)]
 #![no_std]
 
@@ -9,23 +6,15 @@ use core::ffi::CStr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum MountOption {
-    /// The mount source, which the mount table shows. It is the namespace
-    /// unless [`MountOption::Namespace`] is given.
     Source,
     Namespace,
     Addr,
     Port,
     Unix,
     Path,
-    /// Shows no setuid or setgid bits, and rejects a chmod that sets one.
     NoPrivilegedBits,
-    /// Reads and writes the data of every file past the page cache of the
-    /// guest, apart from mappings.
     DirectIo,
     Tag,
-    /// Asks the server to confirm that nothing beneath the mount changes
-    /// during a session, and keeps every name, absence and attribute the
-    /// session answered. The mount is read-only.
     Immutable,
 }
 
@@ -93,8 +82,6 @@ impl MountOption {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueKind {
-    /// Bytes of any length: a string, or a blob for a value longer than a
-    /// string can be.
     Bytes,
     String,
     U32,

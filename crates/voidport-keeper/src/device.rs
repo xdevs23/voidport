@@ -1,13 +1,3 @@
-//! The device as QEMU set it up, and which process runs its queues. While
-//! voidportd is connected, each message is handed on to it as well, and
-//! voidportd runs the queues. When voidportd goes away the keeper runs them
-//! itself ([`crate::ring`]).
-//!
-//! The record of chains in flight ([`crate::record`]) is sized for the queues
-//! QEMU gives when QEMU asks for one. The `vhost-user-fs-pci` device of QEMU does
-//! not ask, so the record is sized for the queues set up so far, and sized again
-//! whenever a queue starts that the record has no slot for.
-
 mod qemu;
 
 use std::collections::BTreeMap;
@@ -29,7 +19,6 @@ use crate::window::{Window, WindowCleanup};
 pub(crate) struct Device {
     owned: bool,
     features: Option<u64>,
-    /// The protocol features QEMU took.
     protocol: u64,
     memory: Option<Memory>,
     rings: BTreeMap<u8, Ring>,
@@ -78,13 +67,6 @@ impl Device {
             .collect()
     }
 
-    /// Hands the device to voidportd on a connection whose features are
-    /// agreed.
-    ///
-    /// # Errors
-    ///
-    /// [`HandOverError`] when voidportd fails a part of it. The keeper then
-    /// lets the connection go and runs the device itself.
     pub(crate) fn hand_over(&mut self, mut server: Server) -> Result<(), HandOverError> {
         let started: Vec<(u8, u16)> = self
             .rings
@@ -132,7 +114,6 @@ impl Device {
         }
     }
 
-    /// Lets voidportd go without taking the queues back, as QEMU has gone.
     pub(crate) fn end(&mut self) -> Option<WindowCleanup> {
         if let Some(server) = self.server.take() {
             self.let_go(server);
@@ -140,16 +121,10 @@ impl Device {
         self.take_cleanup()
     }
 
-    /// What is left of the relays voidportd let go of, for the caller to run
-    /// once it no longer holds the lock of the device: a relay may wait for
-    /// QEMU, and QEMU waits for the answer to a message it sends meanwhile.
     pub(crate) fn take_cleanup(&mut self) -> Option<WindowCleanup> {
         self.window.as_mut().map(Window::take_cleanup)
     }
 
-    /// Sends one message to voidportd while it runs the device. A message
-    /// voidportd does not confirm ends the connection, and the keeper takes
-    /// the device back.
     fn forward<T>(
         &mut self,
         message: impl FnOnce(&mut Frontend) -> vhost::Result<T>,
@@ -167,7 +142,6 @@ impl Device {
         }
     }
 
-    /// Takes the queues back once voidportd has let go of them.
     fn lose(&mut self) {
         if let Some(server) = self.server.take() {
             self.let_go(server);
@@ -175,16 +149,11 @@ impl Device {
         }
     }
 
-    /// Waits until voidportd has let go of the device on `server`. Its
-    /// backend channel is cut first, so no map of voidportd waits for QEMU
-    /// meanwhile, which may wait for the lock of the device.
     fn let_go(&mut self, server: Server) {
         self.retire_relay();
         server.release();
     }
 
-    /// voidportd lets go of the device, so its backend channel is to be
-    /// served no more, and the ranges it left mapped to be taken back.
     fn retire_relay(&mut self) {
         if let Some(window) = &mut self.window {
             window.retire_relay();
@@ -213,9 +182,6 @@ impl Device {
         if let Some(features) = self.features {
             frontend.set_features(features)?;
         }
-        // voidportd took `CONFIGURE_MEM_SLOTS` with the rest of the common
-        // parts, and adds any number of regions one at a time, past the
-        // regions a single `SET_MEM_TABLE` message carries.
         for region in self.memory.iter().flat_map(Memory::regions) {
             frontend.add_mem_region(&region)?;
         }
@@ -234,11 +200,6 @@ impl Device {
         self.rings.entry(index).or_default()
     }
 
-    /// Makes sure the record has a slot for queue `index` of `size` entries:
-    /// a record without one is replaced by one sized for every queue QEMU has
-    /// set up, which is handed to voidportd when it runs the device.
-    /// voidportd tracks the queues it started before in the record it had
-    /// then.
     fn cover(&mut self, index: u8, size: u16) -> Result<(), voidport_vhost::Error> {
         if self
             .record
@@ -279,8 +240,6 @@ impl Device {
     }
 }
 
-/// Hands voidportd a new backend channel for the window, where the device
-/// has one and voidportd took the channel.
 fn hand_window(window: Option<&mut Window>, server: &mut Server) -> Result<(), HandOverError> {
     let Some(window) = window.filter(|_| server.window_channel()) else {
         return Ok(());
@@ -290,8 +249,6 @@ fn hand_window(window: Option<&mut Window>, server: &mut Server) -> Result<(), H
     Ok(())
 }
 
-/// The files the window of the device maps, which the keeper maps no region
-/// of guest memory from.
 fn window_files(window: Option<&Window>) -> &dyn WindowFiles {
     match window {
         Some(window) => window,

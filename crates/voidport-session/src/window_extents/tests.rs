@@ -27,20 +27,16 @@ const MIB: u64 = 1 << 20;
 #[derive(Debug, PartialEq, Eq)]
 struct StorageFull;
 
-/// Free blocks keyed by length and then offset, so the lowest offset of a
-/// length is the first key of that length.
 #[derive(Debug, Default)]
 struct Record {
     blocks: RefCell<BTreeSet<(u64, u64)>>,
     inserts_left: Cell<Option<u64>>,
 }
 
-/// A record that the test reads while the allocator owns a handle to it.
 #[derive(Clone, Debug, Default)]
 struct SharedRecord(Rc<Record>);
 
 impl SharedRecord {
-    /// The free blocks, from the lowest offset.
     fn snapshot(&self) -> Vec<FreeBlock> {
         let mut blocks: Vec<FreeBlock> = self
             .0
@@ -395,7 +391,6 @@ fn a_free_records_at_most_one_block_per_natural_block_of_the_extent() {
     );
 }
 
-/// A xorshift sequence, so every run takes the same steps.
 struct Steps(u64);
 
 impl Steps {
@@ -407,8 +402,6 @@ impl Steps {
     }
 }
 
-/// Every free block is a natural block whose buddy is not free, and the free
-/// blocks and the live extents cover the window once each.
 fn assert_consistent(
     allocator: &BuddyAllocator<SharedRecord>,
     record: &SharedRecord,

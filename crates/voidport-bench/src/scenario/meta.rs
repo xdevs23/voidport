@@ -228,8 +228,6 @@ fn walk_tree(root: &Path) -> Result<u64> {
     Ok(seen)
 }
 
-/// FUSE sends every open and every release to the server, so neither is
-/// served from a cache of the guest.
 pub fn open_close_loop(common: &Common, files: usize, ops: usize) -> Result<Run> {
     anyhow::ensure!(files > 0 && ops > 0, "the scenario needs files and ops");
     let directory = fsutil::work_directory(&common.dir, "open-close-loop")?;

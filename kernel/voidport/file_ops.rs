@@ -19,9 +19,6 @@ use crate::vfs::{length, status};
 use crate::vtable::Table;
 use crate::wire::Caller;
 
-/// The operations of a regular file. They leave out `FOP_DONTCACHE`, so the
-/// VFS rejects an `RWF_DONTCACHE` write, whose writeback
-/// [`crate::vfs::write_sync`] does not start.
 const FILE_OPERATIONS: bindings::file_operations = bindings::file_operations {
     open: Some(open_file),
     release: Some(release),
@@ -53,11 +50,6 @@ pub(crate) static DIR_FILE_OPS: Table<bindings::file_operations> =
         ..pin_init::zeroed()
     });
 
-/// The server truncates the file at an open with `O_TRUNC`. That open
-/// acquires the inode lock and the invalidate lock of the file exclusively,
-/// from the writeback of its dirty folios until the page cache is cut, as a
-/// size change does, so no store that a writeback sends after the truncation
-/// brings back bytes of the file from before it.
 unsafe extern "C" fn open_file(inode: *mut bindings::inode, file: *mut bindings::file) -> c_int {
     // SAFETY: the VFS passes the file being opened, before it checks
     // `O_DIRECT` against the mode of the file.
@@ -96,9 +88,6 @@ unsafe fn open_truncating(inode: *mut bindings::inode, file: *mut bindings::file
     Ok(())
 }
 
-/// A read that does not go past the page cache reads through the DAX window
-/// of the mount, when it has one, as [`read_on_dax_mount`] does, and through
-/// the page cache otherwise.
 unsafe extern "C" fn read_iter(iocb: *mut bindings::kiocb, to: *mut bindings::iov_iter) -> isize {
     // SAFETY: the VFS passes a live request on a voidport file and its
     // destination.
@@ -114,13 +103,6 @@ unsafe extern "C" fn read_iter(iocb: *mut bindings::kiocb, to: *mut bindings::io
     }
 }
 
-/// Reads a file of a mount with a DAX window the way its shared mappings
-/// reach its bytes: through the page cache while they map it, and otherwise
-/// through the window, after the dirty folios went to
-/// the server, with the bytes the window does not map read from the server,
-/// so a read never fills the page cache with bytes a store through the window
-/// may change.
-///
 /// # Safety
 ///
 /// `iocb` is a live request on a voidport file of a mount with a DAX window,
@@ -150,8 +132,6 @@ unsafe fn read_on_dax_mount(
     through_window.finish(|| unsafe { crate::direct::read(iocb, to) })
 }
 
-/// A splice past the page cache, or through the DAX window of the mount,
-/// reads through [`read_iter`] into pages that it then adds to the pipe.
 unsafe extern "C" fn splice_read(
     file: *mut bindings::file,
     position: *mut bindings::loff_t,
@@ -175,8 +155,6 @@ unsafe extern "C" fn splice_read(
     }
 }
 
-/// A seek from the end, or to the data or a hole, uses the size of the file,
-/// which the host can change at any time while the server has no lease on it.
 unsafe extern "C" fn llseek(
     file: *mut bindings::file,
     offset: bindings::loff_t,
@@ -194,11 +172,6 @@ unsafe extern "C" fn llseek(
     unsafe { bindings::generic_file_llseek(file, offset, whence) }
 }
 
-/// Asks the server for the attributes of the file when `always` holds, or
-/// when a recall or a lapse let the host change its size, so that a read or a
-/// seek through the page cache, or an access through the DAX window, ends at
-/// the size the file has on the server.
-///
 /// # Safety
 ///
 /// `file` is a live voidport file.
@@ -215,8 +188,6 @@ pub(crate) unsafe fn refresh_size(file: *mut bindings::file, always: bool) -> Re
     unsafe { refresh(inode, Caller::of_file(file)) }
 }
 
-/// The reply to the open sets how long the handle caches the pages of the
-/// file.
 unsafe extern "C" fn open(inode: *mut bindings::inode, file: *mut bindings::file) -> c_int {
     let _scope = NoFsScope::enter();
     // SAFETY: the VFS passes a live, initialised inode of this filesystem and
@@ -224,8 +195,6 @@ unsafe extern "C" fn open(inode: *mut bindings::inode, file: *mut bindings::file
     status(unsafe { open_handle(inode, file, None, Ok) })
 }
 
-/// The handle of a directory has the table of the positions its listings
-/// hand out ([`crate::dir`]).
 unsafe extern "C" fn open_directory(
     inode: *mut bindings::inode,
     file: *mut bindings::file,
@@ -239,8 +208,6 @@ unsafe extern "C" fn open_directory(
     opened
 }
 
-/// `prepare` completes the handle before it is attached to the file.
-///
 /// # Safety
 ///
 /// `inode` is a live, initialised inode of this filesystem, `file` the file
@@ -254,7 +221,6 @@ unsafe fn open_handle(
     // SAFETY: the promises of the caller hold.
     let ((session, node_id), flags) = unsafe { (session_and_id(inode), (*file).f_flags) };
     let opened = session.open_handle(Caller::current(), node_id, flags)?;
-    // The handle goes back when it drops, also when the open fails.
     // SAFETY: as above.
     let handle =
         prepare(unsafe { ServerHandle::of_file(inode_mount(inode), file, flags, opened) })?;
@@ -265,14 +231,6 @@ unsafe fn open_handle(
     }
 }
 
-/// The pages cached before an open, and the size of the inode, may show the
-/// file as it was before the server took the lease for the open, when the
-/// handle caches pages only while it is open. They may also show the file as
-/// it was before another client changed it, when the server opened the file
-/// without a lease and so does not send recalls for it. In both cases the
-/// open drops the pages, as [`invalidate_pages`] drops them, and the next read
-/// asks the server for the size.
-///
 /// # Safety
 ///
 /// `inode` is a live, initialised inode of this filesystem. `invalidate` is
@@ -297,23 +255,12 @@ unsafe fn settle_cache(
     unsafe { invalidate_pages(inode) }
 }
 
-/// Closing the handle is not forgetting the node: the inode has its lookup
-/// count, which eviction gives back separately.
-///
-/// The stores through a shared mapping of the file since its last flush go to
-/// the server first, through the handles of the file that write in place, of
-/// which this one is still one.
 unsafe extern "C" fn release(inode: *mut bindings::inode, file: *mut bindings::file) -> c_int {
     // SAFETY: the VFS passes the file being released, of the live inode.
     unsafe { detach(inode, file) };
     0
 }
 
-/// An owner that never placed a record lock on the file through this mount
-/// sends nothing.
-///
-/// The stores through a shared mapping of the file go to the server first,
-/// and the first error of their writeback returns here.
 unsafe extern "C" fn flush(file: *mut bindings::file, owner: bindings::fl_owner_t) -> c_int {
     let _scope = NoFsScope::enter();
     // SAFETY: the VFS passes a live file this filesystem opened.
@@ -327,7 +274,6 @@ unsafe extern "C" fn flush(file: *mut bindings::file, owner: bindings::fl_owner_
     let (session, node_id) = unsafe { session_and_id(inode) };
     // SAFETY: as above.
     let lock_owner = unsafe { inode_mount(inode) }.lock_owner(owner);
-    // The server releases the record locks also after a failed writeback.
     // SAFETY: as above.
     let flushed = if unsafe { placed_locks(inode, lock_owner) } {
         let through = Through {
@@ -335,8 +281,6 @@ unsafe extern "C" fn flush(file: *mut bindings::file, owner: bindings::fl_owner_
             node_id,
             handle: handle.id(),
         };
-        // Only a fatal signal ends the Flush. When one does, or the process
-        // dies, the cleanup worker sends the Flush the owner reserved.
         let sent = {
             let _signals = FatalSignalsOnly::enter();
             session.flush(through, lock_owner)
@@ -357,9 +301,6 @@ unsafe extern "C" fn flush(file: *mut bindings::file, owner: bindings::fl_owner_
     status(written.and(flushed))
 }
 
-/// The stores through a shared mapping of the range go to the server first,
-/// and the first error of a writeback since the file last saw one returns
-/// instead.
 unsafe extern "C" fn fsync(
     file: *mut bindings::file,
     start: bindings::loff_t,
@@ -397,23 +338,12 @@ unsafe extern "C" fn iterate(file: *mut bindings::file, ctx: *mut bindings::dir_
     status(unsafe { enumerate(file, ctx) })
 }
 
-/// The position of the listing names the cursor it resumes at in the table
-/// of the handle ([`crate::dir`]). A position the table never handed out,
-/// which only a seek reaches, lists nothing, as a position past the end of
-/// the directory does.
-///
-/// The server picks its cursors, which follow no order, so an entry makes no
-/// progress only when it hands back the cursor before it, or the start: such
-/// a listing would never end, which `EIO` reports for the whole page before
-/// any entry of it is listed.
-///
 /// # Safety
 ///
 /// `file` is a live directory file this filesystem opened; `ctx` is live.
 unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) -> Result {
     // SAFETY: `file` and `ctx` are live for the call.
     let mut listing = unsafe { Listing::new(file, ctx) }?;
-    // The dots are emitted first, which moves the position past them.
     if !listing.emit_dots()? {
         return Ok(());
     }
@@ -434,12 +364,7 @@ unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) 
         if kernel::current!().signal_pending() {
             return Err(ERESTARTSYS);
         }
-        // The session retains the complete reply for deferred discharge;
-        // these copied display entries own no server references.
         let (batch, exhausted) = session.readdirplus(caller, node_id, handle.id(), cursor)?;
-        // An empty batch ends the listing only with the exhausted bit, below.
-        // Without it the reply made no progress, which EIO reports as it does
-        // for an entry that does not move the cursor.
         if batch.is_empty() && !exhausted {
             return Err(EIO);
         }
@@ -461,8 +386,6 @@ unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) 
             listing.set_position(position);
             cursor = item.next_cookie;
         }
-        // The closing piece says the directory has nothing past this page, so
-        // the enumeration ends here and not on a short batch.
         if exhausted {
             return Ok(());
         }

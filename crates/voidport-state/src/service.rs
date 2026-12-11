@@ -86,8 +86,6 @@ pub struct StateService {
 }
 
 impl StateService {
-    /// # Errors
-    /// Returns [`voidport_host::MetadataError`] if `config.state_file` does not end in a file name.
     pub fn spawn(
         config: StateConfig,
         loaded: LoadedState,
@@ -106,8 +104,6 @@ impl StateService {
         ))
     }
 
-    /// # Errors
-    /// Returns [`voidport_host::MetadataError`] if `config.state_file` does not end in a file name.
     pub fn spawn_with_memory(
         config: StateConfig,
         loaded: LoadedState,
@@ -156,14 +152,10 @@ impl StateService {
         }
     }
 
-    /// # Errors
-    /// Returns [`ActorError::Stopped`] if the state actor has stopped.
     pub async fn snapshot(&self) -> Result<Arc<Snapshot>, ActorError> {
         self.handle.ask(|reply| StateMsg::Snapshot { reply }).await
     }
 
-    /// # Errors
-    /// Returns [`ActorError::Stopped`] if the state actor has stopped.
     pub async fn namespace(
         &self,
         name: NamespaceName,
@@ -173,8 +165,6 @@ impl StateService {
             .await
     }
 
-    /// # Errors
-    /// Returns [`ActorError::Stopped`] if the state actor has stopped.
     pub async fn subscribe_shares(
         &self,
         session: u64,
@@ -191,20 +181,14 @@ impl StateService {
             .await
     }
 
-    /// # Errors
-    /// Returns [`ActorError::Stopped`] if the state actor has stopped.
     pub fn unsubscribe_shares(&self, session: u64) -> Result<(), ActorError> {
         self.handle.send(StateMsg::UnsubscribeShares { session })
     }
 
-    /// # Errors
-    /// Returns [`ActorError::Stopped`] if the state actor has stopped.
     pub fn attach_bridge(&self, bridge: Arc<dyn RuntimeBridge>) -> Result<(), ActorError> {
         self.handle.send(StateMsg::AttachBridge { bridge })
     }
 
-    /// # Errors
-    /// Returns [`ActorError::Stopped`] if the state actor has stopped.
     pub async fn apply_mirror(
         &self,
         document: StateDocument,
@@ -219,8 +203,6 @@ impl StateService {
             .await
     }
 
-    /// # Errors
-    /// Returns [`ActorError::Stopped`] if the state actor has stopped.
     pub async fn remove_mirror_namespace(&self, name: NamespaceName) -> Result<bool, ActorError> {
         self.handle
             .ask(|reply| StateMsg::RemoveMirrorNamespace { name, reply })

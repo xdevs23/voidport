@@ -11,10 +11,6 @@ use crate::part::{ended, step, Part};
 use crate::parts::within_pages;
 use crate::wire::{Behind, Source};
 
-/// The extraction holds the pages of a program, and the buffer owns the pages
-/// allocated for it, until the buffer is dropped, so any task can map them,
-/// such as the reader of the connection that receives the reply to a direct
-/// read.
 pub(crate) struct Buffer {
     runs: KVec<Run>,
     len: usize,
@@ -27,8 +23,6 @@ unsafe impl Send for Buffer {}
 // streams through.
 unsafe impl Sync for Buffer {}
 
-/// Pages of the buffer that follow each other: `len` bytes from `offset` in
-/// the first page, which are the bytes from `start` on in the buffer.
 struct Run {
     pages: Pages,
     offset: usize,
@@ -36,26 +30,17 @@ struct Run {
     start: usize,
 }
 
-/// The pages of a run, and what keeps them from being freed.
 enum Pages {
-    /// The `count` pages of a program that the extraction pinned.
     Pinned {
         extracted: Extracted,
         count: usize,
-        /// Whether the pages receive the bytes of a read, which marks them
-        /// dirty as they are released.
         dirty: bool,
     },
-    /// Pages of kernel memory that the extraction listed without taking a
-    /// reference, which may have no count of references.
     Listed(Extracted),
-    /// Pages allocated for the buffer.
     Allocated(KVec<Page>),
 }
 
 impl Pages {
-    /// The `len` bytes from `offset` on in the page `index` of the run.
-    ///
     /// # Safety
     ///
     /// The run has a page `index`, and `offset + len` is at most the size of
@@ -93,7 +78,6 @@ impl Drop for Pages {
     }
 }
 
-/// The page array that the extraction allocated, or null.
 struct Extracted(*mut *mut bindings::page);
 
 impl Extracted {
@@ -114,9 +98,6 @@ impl Drop for Extracted {
 }
 
 impl Buffer {
-    /// A fault after the first byte ends the buffer there, so the buffer is
-    /// shorter than `length`.
-    ///
     /// # Safety
     ///
     /// `iter` is the live iterator of a read or a write, and the caller holds
@@ -143,8 +124,6 @@ impl Buffer {
                     &mut offset,
                 )
             };
-            // The extraction may allocate the array even when it extracts
-            // nothing.
             let extracted = Extracted(pages);
             match usize::try_from(taken) {
                 Ok(0) => break,
@@ -174,10 +153,6 @@ impl Buffer {
         Ok(buffer)
     }
 
-    /// `length` bytes in zeroed pages allocated for the buffer, which the
-    /// reply to a read can fill after a fatal signal ended the caller of the
-    /// read, as it can fill the pages of a program, and which a chain holds
-    /// as it holds those.
     pub(crate) fn bounce(length: usize) -> Result<Self> {
         let count = length.div_ceil(PAGE_SIZE);
         let mut pages = KVec::with_capacity(count, GFP_KERNEL)?;
@@ -187,14 +162,6 @@ impl Buffer {
         Self::allocated(pages, length)
     }
 
-    /// The bytes of `from`, up to `length` and at most one page, the block
-    /// size of the mount, copied into a page allocated for the buffer, for a
-    /// source whose pages the extraction cannot take, such as a mapping of
-    /// device memory. The buffer is allocated whole before `from` advances,
-    /// so no allocation fails once bytes were taken from it. A fault after
-    /// the first byte ends the buffer there, so the buffer is shorter than
-    /// `length`.
-    ///
     /// # Safety
     ///
     /// `from` is the live iterator of a write, and the caller holds no lock
@@ -221,7 +188,6 @@ impl Buffer {
         Ok(buffer)
     }
 
-    /// The buffer of the first `len` bytes of `pages`, allocated for it.
     fn allocated(pages: KVec<Page>, len: usize) -> Result<Self> {
         let mut runs = KVec::with_capacity(1, GFP_KERNEL)?;
         runs.push(
@@ -240,8 +206,6 @@ impl Buffer {
         self.len
     }
 
-    /// Calls `visit` with each part of the bytes `at..at + len` that lies
-    /// in one page, in order, until it stops.
     pub(crate) fn parts<B>(
         &self,
         at: usize,
@@ -270,7 +234,6 @@ impl Buffer {
         ControlFlow::Continue(())
     }
 
-    /// `behind` follows the bytes in `source`.
     pub(crate) fn receive(
         &self,
         source: &impl Source,
@@ -290,8 +253,6 @@ impl Buffer {
         }))
     }
 
-    /// Copies the first `len` bytes into the start of `page`. The bytes fit a
-    /// page, and no reply streams into them.
     pub(crate) fn copy_to_page(&self, len: usize, page: &Page) -> Result {
         let mut at = 0;
         ended(self.parts(0, len, &mut |part| {
@@ -303,9 +264,6 @@ impl Buffer {
         }))
     }
 
-    /// Copies the bytes `at..at + len` into `to`, and returns how many it
-    /// copied.
-    ///
     /// # Safety
     ///
     /// `to` is a live iterator, and no reply streams into the bytes.
@@ -322,9 +280,6 @@ impl Buffer {
         })
     }
 
-    /// Calls `copy` with the page, offset and length of each part of the
-    /// bytes `at..at + len`, in order, until it copies less than the whole
-    /// part, and returns how many bytes it copied.
     fn copy_pages(
         &self,
         at: usize,
@@ -347,8 +302,6 @@ impl Buffer {
         }
     }
 
-    /// `destination` may lie in a page of the buffer itself.
-    ///
     /// # Safety
     ///
     /// `destination` is valid for writes of `len` bytes.

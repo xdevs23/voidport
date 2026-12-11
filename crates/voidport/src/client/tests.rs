@@ -99,9 +99,6 @@ fn a_reachable_server_that_says_no_refuses_and_an_unreachable_one_does_not() {
 #[test]
 fn a_transient_refusal_keeps_the_mount_retrying() {
     use voidport_session::handshake::Disposition;
-    // A handshake `EMFILE` is the host of the server out of descriptors. They
-    // may come back, so this is not the configuration refusal that fails
-    // the requests waiting for a session.
     assert_eq!(
         failure(&ConnectError::Refused {
             status: -Errno::MFILE.raw_os_error(),
@@ -120,9 +117,6 @@ fn a_transient_refusal_keeps_the_mount_retrying() {
     );
 }
 
-/// The paused clock reaches the end of each pause once the probe waits for
-/// nothing else, and stands still from the line of the last attempt counted
-/// until the mount closes, so no later attempt runs.
 #[tokio::test(start_paused = true)]
 async fn nothing_listening_is_reported_while_the_pause_grows_and_then_as_a_wait() {
     let (output, logging) = capture_log();
@@ -130,8 +124,6 @@ async fn nothing_listening_is_reported_while_the_pause_grows_and_then_as_a_wait(
     let endpoint = Endpoint::Unix { path: path.clone() };
     let listener = tokio::net::UnixListener::bind(&path).expect("a listener");
     let (client, mut accepted) = mounted(&endpoint, accept(&listener)).await;
-    // A session that replied ends the outage before it, so the pauses of the
-    // next one start over.
     refuse_a_statfs(&client, &mut accepted).await;
     drop(listener);
     std::fs::remove_file(&path).expect("the socket file goes");
@@ -170,10 +162,6 @@ async fn nothing_listening_is_reported_while_the_pause_grows_and_then_as_a_wait(
     drop(logging);
 }
 
-/// The stand-in server completes each handshake and ends the session at the
-/// first request, which every next session is sent again. The paused clock
-/// moves only to the end of a pause, so the time from one dial to the next is
-/// the pause between them.
 #[tokio::test(start_paused = true)]
 async fn a_session_that_replied_to_nothing_widens_the_pause_on_each_turn() {
     let path = endpoint_path("replied-to-nothing");
@@ -224,10 +212,6 @@ async fn a_session_that_replied_to_nothing_widens_the_pause_on_each_turn() {
     std::fs::remove_file(&path).expect("the socket file goes");
 }
 
-/// The stand-in server replies to the hello of the first session and ends
-/// it. It delays the reply to the hello of the next session until the test
-/// has seen the mount wait for it, as a held listener does while voidportd
-/// restarts.
 #[tokio::test(start_paused = true)]
 async fn a_dial_waits_for_its_reply_and_the_lines_name_the_endpoint_and_the_mountpoint() {
     let (output, logging) = capture_log();
@@ -273,12 +257,6 @@ async fn a_dial_waits_for_its_reply_and_the_lines_name_the_endpoint_and_the_moun
     drop(logging);
 }
 
-/// The socket file appears while the probe pauses after its first failed
-/// dial. The paused clock moves only while the runtime waits with nothing to
-/// run. The test lets the runtime take one turn that does not wait, in which
-/// its driver sees the watch fire and the probe leaves its pause and dials, so
-/// the dial is accepted before the clock has moved. Without the watch, the
-/// runtime waits for the end of the pause and the clock moves to it.
 #[tokio::test(start_paused = true)]
 async fn the_socket_file_appearing_ends_the_pause() {
     let (output, logging) = capture_log();
@@ -287,7 +265,6 @@ async fn the_socket_file_appearing_ends_the_pause() {
     let endpoint = Endpoint::Unix { path: path.clone() };
     let listener = tokio::net::UnixListener::bind(&path).expect("a listener");
     let (client, mut accepted) = mounted(&endpoint, accept(&listener)).await;
-    // Only a session that replied lets the next probe dial at once.
     refuse_a_statfs(&client, &mut accepted).await;
     drop(listener);
     std::fs::remove_file(&path).expect("the socket file goes");
@@ -321,13 +298,6 @@ async fn the_socket_file_appearing_ends_the_pause() {
     drop(logging);
 }
 
-/// Runs in a network namespace of its own, so the test can take away the
-/// address and the route of the server and add them again. The paused clock
-/// moves only while the runtime waits with nothing to run, so each change is
-/// made before the dial after it. After the last change, the test lets the
-/// runtime take one turn that does not wait, in which its driver sees the
-/// network change and the probe leaves its pause and dials, so the dial is
-/// accepted before the clock has moved.
 #[test]
 fn a_network_change_ends_the_pause_of_a_tcp_endpoint() {
     voidport_test_client::run_in_own_network_namespace(
@@ -359,18 +329,13 @@ async fn connect_once_the_route_comes_back() {
     };
     let accepting = async { listener.accept().await.expect("the mount dials").0 };
     let (client, mut accepted) = mounted(&endpoint, accepting).await;
-    // Only a session that replied lets the next probe dial at once.
     refuse_a_statfs(&client, &mut accepted).await;
     drop(accepted);
-    // A connection ended before its reply is a failure the network can
-    // end. A refused one is left to the pause.
     let (dropped, _) = listener.accept().await.expect("the probe dials");
     drop(dropped);
     drop(listener);
     output.until_attempt(1).await;
 
-    // Nothing else runs on this thread until `ip` has ended, so the probe
-    // dials once after the whole change.
     run("ip", &["address", "del", "127.0.0.1/8", "dev", "lo"]);
     output.until_attempt(2).await;
     let before = tokio::time::Instant::now();
@@ -424,7 +389,6 @@ fn only_the_first_watch_failure_of_a_probe_is_logged() {
 
 const MOUNTPOINT: &str = "/mnt/project";
 
-/// Mounts `endpoint` as the mount at [`MOUNTPOINT`].
 async fn mount(endpoint: &Endpoint) -> Arc<Client> {
     Client::mount_with(
         endpoint,
@@ -438,8 +402,6 @@ async fn mount(endpoint: &Endpoint) -> Arc<Client> {
     .expect("the mount")
 }
 
-/// Mounts `endpoint`, and replies to the hello of its first session on the
-/// stream that `accepting` returns.
 async fn mounted<S: AsyncWrite + Unpin>(
     endpoint: &Endpoint,
     accepting: impl Future<Output = S>,
@@ -470,8 +432,6 @@ async fn wait_until_connected(client: &Client) {
     }
 }
 
-/// Sends a refusal for the first request of the session on `accepted`, after
-/// its hello, so the session counts as one that replied.
 async fn refuse_a_statfs(client: &Client, accepted: &mut (impl AsyncRead + AsyncWrite + Unpin)) {
     use voidport_proto::frame::{FRAME_HEADER_LEN, FrameHeader, FrameWriter};
 
@@ -501,8 +461,6 @@ async fn refuse_a_statfs(client: &Client, accepted: &mut (impl AsyncRead + Async
     assert_eq!(answered.map(|_| ()), Err(Errno::NOENT));
 }
 
-/// Records every line logged on this thread until the returned handle is
-/// dropped.
 fn capture_log() -> (Output, tracing::subscriber::DefaultGuard) {
     let output = Output(Arc::new(watch::Sender::new(Vec::new())));
     let guard = tracing::subscriber::set_default(
@@ -519,7 +477,6 @@ fn capture_log() -> (Output, tracing::subscriber::DefaultGuard) {
     (output, guard)
 }
 
-/// The bytes logged so far, which wake a test that waits for a line.
 #[derive(Clone)]
 struct Output(Arc<watch::Sender<Vec<u8>>>);
 
@@ -528,8 +485,6 @@ impl Output {
         Logged(String::from_utf8(self.0.borrow().to_vec()).expect("text"))
     }
 
-    /// Returns once a line reported the failure of reconnect attempt
-    /// `attempt`.
     async fn until_attempt(&self, attempt: u32) {
         let mut logged = self.0.subscribe();
         let reported = logged
@@ -543,7 +498,6 @@ impl Output {
     }
 }
 
-/// The reconnect attempt whose failure `line` reports.
 fn attempt_of(line: &str) -> Option<u32> {
     line.split(' ')
         .find_map(|field| field.strip_prefix("attempts="))?
@@ -554,7 +508,6 @@ fn attempt_of(line: &str) -> Option<u32> {
 struct Logged(String);
 
 impl Logged {
-    /// Counts the lines whose text is `line`, with or without fields.
     fn count(&self, line: &str) -> usize {
         self.0
             .lines()

@@ -37,7 +37,6 @@ fn reads(received: &[Received]) -> Vec<(u64, u32)> {
         .collect()
 }
 
-/// The bytes `0..size` of `file`, copied by `sendfile(2)`, which splices them.
 fn sent(file: &File, size: u64) -> Result<Vec<u8>> {
     let copy_path = "/vfs-writable-copy";
     let copy = File::create(copy_path)?;
@@ -171,8 +170,6 @@ pub(crate) fn direct() -> Result {
     assert!(peer.content(FILE) == expected, "the peer has other bytes");
     peer.take();
 
-    // A read through the page cache would ask for pages, and would find them
-    // cached the second time.
     for _ in 0..2 {
         assert!(
             read_at(&file, 0, DIRECT as usize)? == expected[..DIRECT as usize],
@@ -181,10 +178,6 @@ pub(crate) fn direct() -> Result {
     }
     assert_eq!(reads(&peer.take()), [(0, DIRECT); 2]);
 
-    // The writes changed the modification time, so the refresh of the
-    // attributes drops the cached pages. It happens here, so that the read
-    // after the splice finds the pages that a splice through the page cache
-    // would leave.
     file.metadata()?;
     assert!(
         sent(&file, size)? == expected,
@@ -207,10 +200,6 @@ pub(crate) fn direct() -> Result {
     unload_module()
 }
 
-/// A mount with `direct_io` reads, splices and writes a file opened without
-/// `O_DIRECT` as `direct` does, with the inode lock taken exclusively for a
-/// write, and maps it through the page cache as a mount without the option
-/// does.
 pub(crate) fn direct_mount() -> Result {
     load_module()?;
     let page = u32::try_from(page()?)?;
@@ -230,8 +219,6 @@ pub(crate) fn direct_mount() -> Result {
     );
     peer.take();
 
-    // A read or a splice through the page cache would find the pages cached
-    // the second time.
     for _ in 0..2 {
         assert!(
             read_at(&file, 0, usize::try_from(DIRECT)?)? == pattern(0, 0..size),
@@ -250,15 +237,12 @@ pub(crate) fn direct_mount() -> Result {
         );
     }
 
-    // A write through the page cache would leave the whole page cached.
     let written = pattern(6, 0..page_end);
     assert_eq!(file.write_at(&written, 0)?, page_len);
     assert_eq!(writes(&peer.take()), [(0, page)]);
     assert!(read_at(&file, 0, page_len)? == written);
     assert_eq!(reads(&peer.take()), [(0, page)]);
 
-    // Without `O_DIRECT`, a write waits for the inode lock while another
-    // write waits for the reply to it.
     peer.withhold(&[Opcode::Write]);
     let first = {
         let file = file.clone();

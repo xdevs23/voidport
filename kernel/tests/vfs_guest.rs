@@ -23,9 +23,6 @@ pub(super) fn exit_of(task: libc::pid_t) -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(descriptor as i32) })
 }
 
-/// Lists `directory` from `start`, a position past the dots the module
-/// generates locally, so an error cannot hide behind a successful call that
-/// returns only those. A listing that fails must have published no entry.
 pub(super) fn list_past_dots(directory: &str, start: libc::off_t) -> std::io::Result<()> {
     let directory = File::open(directory)?;
     let position = unsafe { libc::lseek(directory.as_raw_fd(), start, libc::SEEK_SET) };
@@ -236,9 +233,6 @@ pub(super) fn require_balanced() -> Result {
     Ok(())
 }
 
-/// Requires each of the counters `names` to be zero. The teardown of a mount
-/// runs before the unmount, the last close or the exit that ends the mount
-/// returns, so the counters show it once that call has returned.
 pub(super) fn require_zero(names: &[&str]) -> Result {
     for name in names {
         assert_eq!(counter(name)?, 0, "{name} after the teardown");
@@ -246,11 +240,6 @@ pub(super) fn require_zero(names: &[&str]) -> Result {
     Ok(())
 }
 
-/// A child's body: closes every descriptor inherited past the standard
-/// streams, then unmounts `/vfs-options`. The fork copies the socket end of
-/// the peer thread into the child. An unmounting child that kept that copy
-/// would hold the connection open after the peer closes its end, and the
-/// unmount would wait for the child itself.
 pub(super) fn unmount_without_peer_end() -> libc::c_int {
     if unsafe { libc::close_range(3, libc::c_uint::MAX, 0) } != 0 {
         return 1;
@@ -268,8 +257,6 @@ pub(super) fn count_sigusr1() -> bool {
     count_sigusr1_with(0)
 }
 
-/// As [`count_sigusr1`], with the system call that the signal lands in
-/// restarted once the handler returns, as `SA_RESTART` asks.
 pub(super) fn count_sigusr1_restarting() -> bool {
     count_sigusr1_with(libc::SA_RESTART)
 }

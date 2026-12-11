@@ -1,8 +1,3 @@
-//! Recording is lock-free, because it is on the hot path of a run that tries
-//! to saturate the machine. Quantiles are bucket bounds and overstate a
-//! latency by less than a factor of two. No invariant reads latencies,
-//! because the duration of an operation depends on the load of the machine.
-
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,9 +65,6 @@ impl Class {
         }
     }
 
-    /// Every class scales with the intensity except the restart class. It is
-    /// always one worker and scales its cadence instead, because two restart
-    /// arms would signal the same server.
     #[must_use]
     pub fn workers(self, intensity: u64) -> u64 {
         match self {
@@ -93,7 +85,6 @@ impl FromStr for Class {
     }
 }
 
-/// A name that names no class.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnknownClass(pub String);
 
@@ -111,9 +102,6 @@ impl fmt::Display for UnknownClass {
 
 impl std::error::Error for UnknownClass {}
 
-/// Bucket `i` contains the samples whose microsecond count has `i` significant
-/// bits, so it covers `[2^(i-1), 2^i)` microseconds. Thirty-two buckets reach
-/// ~71 minutes.
 #[derive(Debug, Default)]
 pub struct Histogram {
     buckets: [AtomicU64; 32],
@@ -140,8 +128,6 @@ pub struct ClassSnapshot {
 }
 
 impl ClassSnapshot {
-    /// `None` when nothing was recorded, which must not be mistaken for a fast
-    /// class.
     #[must_use]
     pub fn percentile(&self, percent: u8) -> Option<Duration> {
         let total: u64 = self.buckets.iter().sum();
@@ -168,14 +154,11 @@ pub struct ClassMetrics {
     failed: AtomicU64,
     histogram: Histogram,
     last_completion_ms: AtomicU64,
-    /// Index 0 is "some errno past the table", which nothing on Linux reaches.
     errnos: [AtomicU64; 256],
-    /// Apart from `errnos`, which the transport check reads.
     excused_eio: AtomicU64,
 }
 
 impl Default for ClassMetrics {
-    /// An array of 256 atomics is past the arity `Default` is derived for.
     fn default() -> Self {
         Self {
             completed: AtomicU64::new(0),
@@ -198,7 +181,6 @@ impl ClassMetrics {
         self.complete(latency, errno.is_some(), elapsed);
     }
 
-    /// An `EIO` that the transport check excuses (see `invariant`).
     pub fn record_excused_eio(&self, latency: Duration, elapsed: Duration) {
         let _previous_excused = self.excused_eio.fetch_add(1, Ordering::Relaxed);
         self.complete(latency, true, elapsed);

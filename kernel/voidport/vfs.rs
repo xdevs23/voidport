@@ -9,7 +9,6 @@ pub(crate) use voidport_vfs_bindings as generated;
 
 use crate::inode::Inode;
 
-/// The fields of a record lock that the server sees.
 #[derive(Clone, Copy)]
 pub(crate) struct RecordLock {
     pub(crate) start: bindings::loff_t,
@@ -18,16 +17,10 @@ pub(crate) struct RecordLock {
     pub(crate) pid: bindings::pid_t,
     pub(crate) kind: u8,
     pub(crate) sleep: bool,
-    /// Whether the caller, lockd, asks for a grant that arrives after the
-    /// reply, through the `lm_grant` of its lock manager.
     pub(crate) deferred_grant: bool,
 }
 
-// A kernel with Rust randomizes no structure layout, so the generated
-// `file_lock` has the layout of the kernel's.
 impl RecordLock {
-    /// Whether the lock command `cmd` asks for the lock that conflicts with
-    /// the one it describes, as `IS_GETLK` tests.
     pub(crate) fn is_conflict_query(cmd: c_int) -> bool {
         u32::try_from(cmd) == Ok(bindings::F_GETLK)
     }
@@ -55,8 +48,6 @@ impl RecordLock {
         }
     }
 
-    /// Reports this lock as the one that conflicts with the test of `fl`.
-    ///
     /// # Safety
     ///
     /// `fl` is the live lock of a call of the lock operation that tests for a
@@ -74,12 +65,8 @@ impl RecordLock {
     }
 }
 
-/// The extended attribute handler record, which the upstream bindings do not
-/// define.
 pub(crate) use generated::xattr_handler;
 
-/// The setxattr flags and the names of the ACL attributes, which the upstream
-/// bindings do not define.
 pub(crate) use generated::{
     ACL_TYPE_ACCESS, ACL_TYPE_DEFAULT, XATTR_CREATE, XATTR_NAME_POSIX_ACL_ACCESS,
     XATTR_NAME_POSIX_ACL_DEFAULT, XATTR_REPLACE,
@@ -100,9 +87,6 @@ impl Parameter {
         Self::of(name, option, Some(generated::fs_param_is_string))
     }
 
-    /// An option whose value is bytes: a string, as `mount(2)` and
-    /// `fsconfig(2)` give one, or a blob, as `fsconfig(2)` gives a value
-    /// longer than its strings can be.
     pub(crate) const fn bytes(name: &'static core::ffi::CStr, option: u8) -> Self {
         Self::of(name, option, Some(param_is_bytes))
     }
@@ -129,10 +113,6 @@ impl Parameter {
     }
 }
 
-/// The parser's check of a [`Parameter::bytes`] value: a blob is accepted as
-/// it is, and anything else goes through the kernel's check of a string. The
-/// kernel has no check of its own for a blob.
-///
 /// # Safety
 /// The kernel's parser calls it with live arguments, as it calls its own
 /// checks.
@@ -153,8 +133,6 @@ unsafe extern "C" fn param_is_bytes(
     }
 }
 
-/// A filesystem's parameter table: its options, followed by the empty entry
-/// that ends the table for the kernel's parser.
 #[repr(C)]
 pub(crate) struct Parameters<const N: usize> {
     options: [Parameter; N],
@@ -173,14 +151,10 @@ impl<const N: usize> Parameters<N> {
         }
     }
 
-    /// The table as the kernel reads it. A C layout places `end` right after
-    /// the last option, and each option is the kernel's own descriptor.
     const fn as_ptr(&'static self) -> *const generated::fs_parameter_spec {
         core::ptr::from_ref(self).cast()
     }
 
-    /// The generated and upstream parameter pointers refer to the same kernel
-    /// layout.
     pub(crate) const fn as_kernel_ptr(&'static self) -> *const bindings::fs_parameter_spec {
         self.as_ptr().cast()
     }
@@ -232,7 +206,6 @@ pub(crate) unsafe fn init_context(fc: *mut bindings::fs_context) {
     unsafe { (*fc.cast::<generated::fs_context>()).ops = CONTEXT_OPS.0.get() };
 }
 
-///
 /// # Safety
 /// Context and parameter remain live for the parser callback. Outputs are writable.
 pub(crate) unsafe fn fs_parse<const N: usize>(
@@ -312,10 +285,6 @@ pub(crate) unsafe fn fc_source(fc: *const bindings::fs_context) -> *const c_char
     // SAFETY: the VFS owns the source string until the callback returns.
     unsafe { (*fc.cast::<generated::fs_context>()).source }
 }
-/// Makes the value of `param` the source of `fc`, as the VFS does with the
-/// string of its own `source` option. A blob is NUL-terminated as a string is,
-/// so either can be the source.
-///
 /// # Safety
 /// `fc` and `param` are live, `fc` has no source yet, and the parser accepted
 /// `param` as a [`Parameter::bytes`] value.
@@ -332,13 +301,8 @@ pub(crate) unsafe fn fc_take_source(
         param.__bindgen_anon_1.string = core::ptr::null_mut();
     }
 }
-/// The level of an error in the log of a filesystem context, which
-/// `errorfc` of `linux/fs_context.h` passes to `logfc`.
 const LOG_LEVEL_ERROR: c_char = b'e';
 
-/// Logs `message` as an error of `fc`, as `errorfc` does, for the task that
-/// configures the mount to read.
-///
 /// # Safety
 /// `fc` is live for this access.
 pub(crate) unsafe fn fc_error(fc: *mut bindings::fs_context, message: &core::ffi::CStr) {
@@ -355,9 +319,6 @@ pub(crate) unsafe fn fc_error(fc: *mut bindings::fs_context, message: &core::ffi
         );
     }
 }
-/// The network namespace of the task that made the context, which the context
-/// has a reference to for as long as it lives.
-///
 /// # Safety
 /// `fc` is live for this access.
 pub(crate) unsafe fn fc_net(fc: *const bindings::fs_context) -> *mut bindings::net {
@@ -371,10 +332,6 @@ pub(crate) unsafe fn fc_readonly(fc: *const bindings::fs_context) -> bool {
     let flags = unsafe { (*fc.cast::<generated::fs_context>()).sb_flags };
     flags & generated::SB_RDONLY != 0
 }
-/// Whether the reconfiguration `fc` makes a read-only superblock writable:
-/// it changes the read-only flag, and clears it. A remount that leaves the
-/// flag alone changes it in neither way.
-///
 /// # Safety
 /// `fc` is live for this access.
 pub(crate) unsafe fn fc_unsets_readonly(fc: *const bindings::fs_context) -> bool {
@@ -385,8 +342,6 @@ pub(crate) unsafe fn fc_unsets_readonly(fc: *const bindings::fs_context) -> bool
     };
     mask & generated::SB_RDONLY != 0 && flags & generated::SB_RDONLY == 0
 }
-/// Makes the superblock that `fc` creates read-only.
-///
 /// # Safety
 /// `fc` is live for this access, and creates a superblock.
 pub(crate) unsafe fn fc_force_readonly(fc: *mut bindings::fs_context) {
@@ -401,23 +356,16 @@ pub(crate) unsafe fn sb_readonly(sb: *const bindings::super_block) -> bool {
     flags & superblock_flag(generated::SB_RDONLY) != 0
 }
 
-/// The flag `flag` of a superblock in the type of `s_flags`, which has at
-/// least as many bits as the flags of the bindings.
 pub(crate) const fn superblock_flag(flag: u32) -> c_ulong {
     const { assert!(c_ulong::BITS >= u32::BITS) };
     flag as c_ulong
 }
-/// Marks a file as one its open created, which the VFS reads to skip the
-/// checks and the truncation that an open of an existing file has.
-///
 /// # Safety
 /// `file` is the file an atomic open is opening.
 pub(crate) unsafe fn set_created(file: *mut bindings::file) {
     // SAFETY: the open owns the file until it returns.
     unsafe { (*file).f_mode |= generated::FMODE_CREATED };
 }
-/// Whether a file opened, which makes its release run once it is closed.
-///
 /// # Safety
 /// `file` is live for this access.
 pub(crate) unsafe fn file_opened(file: *const bindings::file) -> bool {
@@ -430,8 +378,6 @@ pub(crate) unsafe fn sb_offer_acls(sb: *mut bindings::super_block) {
     // SAFETY: the caller owns the superblock while it is filled.
     unsafe { (*sb).s_flags |= superblock_flag(generated::SB_POSIXACL) };
 }
-/// The ACL that an ACL attribute value encodes, null for an empty ACL, or an
-/// error pointer for a value that encodes none.
 pub(crate) fn posix_acl_from_xattr(value: &[u8]) -> *mut bindings::posix_acl {
     // SAFETY: the initial user namespace, which the mount lives in, lives as
     // long as the kernel, and the value is readable for the whole call.
@@ -443,8 +389,6 @@ pub(crate) fn posix_acl_from_xattr(value: &[u8]) -> *mut bindings::posix_acl {
         )
     }
 }
-/// The ACL attribute value that encodes `acl`.
-///
 /// # Safety
 /// `acl` is live.
 pub(crate) unsafe fn posix_acl_to_xattr(acl: *const bindings::posix_acl) -> Result<KVec<u8>> {
@@ -466,15 +410,10 @@ pub(crate) unsafe fn posix_acl_to_xattr(acl: *const bindings::posix_acl) -> Resu
     // allocated with kmalloc, the allocator of `KVec`.
     Ok(unsafe { KVec::from_raw_parts(value.cast(), size, size) })
 }
-/// What storing an access ACL changes of an inode.
 pub(crate) struct AccessAclUpdate {
     pub(crate) mode: bindings::umode_t,
-    /// The ACL left to store, `None` where the mode expresses all of it.
     pub(crate) acl: Option<*mut bindings::posix_acl>,
 }
-/// The mode that storing the access ACL `acl` gives `inode`, without the
-/// setgid bit unless the caller may keep it, and the ACL left to store.
-///
 /// # Safety
 /// `idmap` is the idmap of the mount, `inode` a live inode whose inode lock
 /// the caller holds, and `acl` a live ACL that the caller keeps referenced.
@@ -564,18 +503,12 @@ pub(crate) fn status(result: Result) -> c_int {
 pub(crate) fn length(result: Result<isize>) -> isize {
     result.unwrap_or_else(|error| error.to_errno() as isize)
 }
-/// Whether `dentry` is in a lookup that runs in parallel with others of its
-/// directory, as `d_in_lookup` tests it.
-///
 /// # Safety
 /// `dentry` is live for this access.
 pub(crate) unsafe fn in_lookup(dentry: *const bindings::dentry) -> bool {
     // SAFETY: the caller keeps the dentry live.
     unsafe { (*dentry).d_flags & bindings::dentry_flags_DCACHE_PAR_LOOKUP != 0 }
 }
-/// The `d_time` of `dentry`, which belongs to the filesystem, and which every
-/// access of the mount reads and writes atomically.
-///
 /// # Safety
 /// `dentry` is live, and so is the returned reference only while it is.
 pub(crate) unsafe fn dentry_time<'a>(dentry: *mut bindings::dentry) -> &'a Atomic<c_ulong> {
@@ -599,9 +532,6 @@ pub(crate) unsafe fn qstr_bytes<'a>(name: *const bindings::qstr) -> &'a [u8] {
     }
 }
 
-/// Releases the lock that the fault `vmf` holds, as `release_fault_lock`
-/// does.
-///
 /// # Safety
 ///
 /// `vmf` is a live fault that holds the lock of its mapping, which this task
@@ -619,9 +549,6 @@ pub(crate) unsafe fn release_fault_lock(vmf: *mut bindings::vm_fault) {
     unsafe { bindings::mmap_read_unlock((*vma).vm_mm) };
 }
 
-/// Whether the mapping `vma` may share pages with the file. Core mm sets the
-/// flag when it creates the mapping and never changes it.
-///
 /// # Safety
 ///
 /// `vma` is a live mapping.
@@ -630,14 +557,6 @@ pub(crate) unsafe fn vma_maps_shared(vma: *const bindings::vm_area_struct) -> bo
     unsafe { vma_test_flag_bit::<{ bindings::VMA_MAYSHARE_BIT }>(vma) }
 }
 
-/// Whether the mapping `vma` may write, at once or after `mprotect`. Core mm
-/// sets the flag when it creates the mapping, and leaves it unset in a shared
-/// mapping of a descriptor opened without write access. Linux 7.4 warns and
-/// fails `mmap` with `EINVAL` when `f_op->mmap` clears the flag in a mapping
-/// that has neither `VM_PFNMAP` nor `VM_MIXEDMAP` (`mmap_validate` in
-/// `mm/vma.c`, which `mmap_file` calls), so a mapping whose faults return
-/// pages cannot clear the flag.
-///
 /// # Safety
 ///
 /// `vma` is a live mapping.
@@ -646,10 +565,6 @@ pub(crate) unsafe fn vma_may_write(vma: *const bindings::vm_area_struct) -> bool
     unsafe { vma_test_flag_bit::<{ bindings::VMA_MAYWRITE_BIT }>(vma) }
 }
 
-/// Whether bit `BIT` of the flags of `vma` is set. The bindings of the `VM_`
-/// flags do not have the right values (the binding of `VM_MAYSHARE` has the
-/// value of `VM_MAYEXEC`), so callers name a flag by the number of its bit.
-///
 /// # Safety
 ///
 /// `vma` is a live mapping.
@@ -661,10 +576,6 @@ unsafe fn vma_test_flag_bit<const BIT: u32>(vma: *const bindings::vm_area_struct
     flags >> BIT & 1 != 0
 }
 
-/// Marks a new mapping as a mapping of page frames without page structures,
-/// as `vmf_insert_pfn` requires: memory of a device, which a mapping never
-/// grows over and a core dump leaves out.
-///
 /// # Safety
 ///
 /// `vma` is a new mapping that `f_op->mmap` is setting up, which is not yet
@@ -682,10 +593,6 @@ pub(crate) unsafe fn vma_set_pfnmap_flags(vma: *mut bindings::vm_area_struct) {
     unsafe { vma_set_first_flag_word(vma, flags) };
 }
 
-/// Excludes a new mapping from transparent huge pages, as `MADV_NOHUGEPAGE`
-/// does: neither khugepaged nor `MADV_COLLAPSE` collapses a range of the
-/// mapping until `MADV_HUGEPAGE` allows it.
-///
 /// # Safety
 ///
 /// `vma` is a new mapping that `f_op->mmap` is setting up, which is not yet
@@ -696,8 +603,6 @@ pub(crate) unsafe fn vma_set_nohugepage(vma: *mut bindings::vm_area_struct) {
     unsafe { vma_set_first_flag_word(vma, flags) };
 }
 
-/// Sets the bits of `flags` in the first word of the flags of a new mapping.
-///
 /// # Safety
 ///
 /// `vma` is a new mapping that `f_op->mmap` is setting up, which is not yet
@@ -707,8 +612,6 @@ unsafe fn vma_set_first_flag_word(vma: *mut bindings::vm_area_struct, flags: c_u
     unsafe { (*vma).__bindgen_anon_2.flags.__vma_flags[0] |= flags };
 }
 
-/// The umask of the current task, which a server applies to the mode of an
-/// entry it creates.
 pub(crate) fn current_umask() -> u32 {
     // SAFETY: the current task is live while it runs.
     let fs = unsafe { (*Task::current_raw()).fs }.cast::<generated::fs_struct>();
@@ -718,10 +621,6 @@ pub(crate) fn current_umask() -> u32 {
     umask.cast_unsigned()
 }
 
-/// Whether `iter` covers the memory of a program, as `user_backed_iter`
-/// tests. An extraction from such an iterator returns pages that the caller
-/// gives back with `unpin_user_page`.
-///
 /// # Safety
 ///
 /// `iter` is live.
@@ -731,12 +630,6 @@ pub(crate) unsafe fn user_backed(iter: *const bindings::iov_iter) -> bool {
     kind == bindings::iter_type_ITER_UBUF || kind == bindings::iter_type_ITER_IOVEC
 }
 
-/// Waits until the `count` bytes that `iocb` wrote before its position are on
-/// stable storage, when the write, the file or its filesystem asks for that,
-/// as `generic_write_sync` does. The regular files of voidport leave out
-/// `FOP_DONTCACHE`, so the VFS rejects an `RWF_DONTCACHE` write, and the
-/// writeback that such a write starts is left out.
-///
 /// # Safety
 ///
 /// `iocb` is a live write on an open file that ends at its position.

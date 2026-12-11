@@ -21,10 +21,6 @@ use voidport_proto::ops::file::{
 use voidport_proto::ops::recall::RecalledRequest;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
-/// The guest derives the lock holder id of a `flock(2)` lock from the address
-/// of the open file description, and a description opened after a close
-/// reuses that address while the unlock and the Release of the closed one are
-/// still on their way to the server.
 const REUSED_OWNER: u64 = 7;
 
 fn flock_whole(client: &mut WireClient, handle: u64, owner: u64, kind: u32) -> Result<(), i32> {

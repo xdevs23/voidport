@@ -2,24 +2,14 @@ use core::ops::Range;
 
 use voidport_proto::ops::file::open_flags::{KEEP_CACHE, UNCACHED};
 
-/// How long a handle may cache the pages of its file, as the reply to its
-/// open sets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Pages {
-    /// The server has a lease showing that nobody else writes the file, so the
-    /// pages are cached across opens until the server recalls the lease.
     Kept,
-    /// The server has no lease on the file, so every read and write goes to
-    /// the server.
     Uncached,
-    /// The server has a lease for the lifetime of the handle, so the pages
-    /// cached before the open are dropped, and the pages read through the
-    /// handle are cached until it closes.
     UntilClose,
 }
 
 impl Pages {
-    /// A reply that sets both bits caches nothing.
     #[must_use]
     pub fn of(flags: u32) -> Self {
         if flags & UNCACHED != 0 {
@@ -31,7 +21,6 @@ impl Pages {
         }
     }
 
-    /// Whether a read or a write through the handle goes past the page cache.
     #[must_use]
     pub fn bypasses_page_cache(self) -> bool {
         match self {
@@ -40,7 +29,6 @@ impl Pages {
         }
     }
 
-    /// Whether the open drops the pages cached before it.
     #[must_use]
     pub fn drops_cached_pages_at_open(self) -> bool {
         match self {
@@ -52,20 +40,12 @@ impl Pages {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-    /// At `offset`. After the reply, the client copies the bytes the server
-    /// took into the cached pages of their range.
     At { offset: u64 },
-    /// At `offset`, sent from the buffer of the program past the cache. The
-    /// cached pages of the range may show the bytes from before the write.
     Direct { offset: u64 },
-    /// At the end of the file on the server, which the client does not know,
-    /// sent from the buffer of the program.
     End,
 }
 
 impl Placement {
-    /// Whether the write leaves the page cache out, and holds the invalidate
-    /// lock of its file shared.
     #[must_use]
     pub const fn is_direct(&self) -> bool {
         matches!(self, Self::Direct { .. })
@@ -75,14 +55,10 @@ impl Placement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct CacheChange {
-    /// The cached pages of this range show bytes the file does not have.
     pub drop: Range<u64>,
     pub size: u64,
 }
 
-/// Every write also makes the presented attributes expire: the server changed
-/// the modification time, and only its next reply with attributes shows it.
-/// A write that took no byte leaves the size as it is, wherever it was placed.
 pub fn after_write(placement: Placement, written: u64, size: u64) -> CacheChange {
     let grown = |end: u64| if written == 0 { size } else { size.max(end) };
     match placement {
@@ -100,10 +76,6 @@ pub fn after_write(placement: Placement, written: u64, size: u64) -> CacheChange
                 size: grown(end),
             }
         }
-        // The pages past the old end show zeros where the server put the bytes.
-        // The server appended at the end of the file on the server, which is
-        // the presented end or past it, so the file is at least as long as the
-        // presented size and the bytes written.
         Placement::End => CacheChange {
             drop: size..u64::MAX,
             size: size.saturating_add(written),
@@ -111,8 +83,6 @@ pub fn after_write(placement: Placement, written: u64, size: u64) -> CacheChange
     }
 }
 
-/// The size and the modification time of a file. Two different pairs show two
-/// different contents of the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Contents {
     pub size: u64,
@@ -120,14 +90,9 @@ pub struct Contents {
     pub mtime_nsec: u32,
 }
 
-/// The client counts the writes of the mount: it adds one to the count each
-/// time it applies the reply to a write with [`after_write`]. Every count here
-/// is a value of that count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Presented {
     pub contents: Contents,
-    /// The count after the client applied the reply to the latest write to the
-    /// file.
     pub written_at: u64,
     pub writing: bool,
 }
@@ -136,17 +101,10 @@ pub struct Presented {
 #[must_use]
 pub enum Attributes {
     Apply,
-    /// Present the attributes of the reply, and drop the cached pages of the
-    /// file: the file changed on the server.
     ApplyAndDrop,
-    /// Leave the presented attributes as they are: the reply may show the
-    /// file before a write of this client, or in the middle of one.
     Ignore,
 }
 
-/// Any change of the size or the modification time drops the cache, also the
-/// new modification time of a write made by this client: another client may
-/// have changed the file in the same window, and the two changes look alike.
 pub fn after_attributes(presented: Presented, reply: Contents, sent_at: u64) -> Attributes {
     if presented.writing || presented.written_at > sent_at {
         Attributes::Ignore

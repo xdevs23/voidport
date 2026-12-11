@@ -3,13 +3,8 @@ use std::os::fd::{AsRawFd as _, BorrowedFd};
 
 use rustix::ioctl::{Opcode, Setter, ioctl, opcode};
 
-/// `FUSE_DEV_IOC_CLONE`: `_IOR(229, 0, uint32_t)`. The argument is a pointer
-/// to the number of a descriptor that is attached to a connection already.
 const CLONE: Opcode = opcode::read::<u32>(229, 0);
 
-/// The error of the kernel: `EINVAL` when `existing` is not a descriptor of
-/// `/dev/fuse` or `new` is attached already, `EPERM` when `existing` is
-/// attached to no connection.
 pub(crate) fn attach(new: BorrowedFd<'_>, existing: BorrowedFd<'_>) -> io::Result<()> {
     let number = u32::try_from(existing.as_raw_fd())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;

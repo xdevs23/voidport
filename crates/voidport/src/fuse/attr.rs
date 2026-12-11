@@ -20,9 +20,6 @@ impl Privileged {
     }
 }
 
-/// `st_ino` is the `ino` sent by the server. A node id changes when the kernel
-/// forgets an inode and looks it up again, so the names of one inode could show
-/// different numbers.
 #[must_use]
 pub(crate) fn present_attributes(attr: &Attr, privileged: Privileged) -> Attributes {
     Attributes {
@@ -42,8 +39,6 @@ pub(crate) fn present_attributes(attr: &Attr, privileged: Privileged) -> Attribu
     }
 }
 
-/// An unknown type presents as a regular file, so that nothing is followed or
-/// enumerated by mistake.
 #[must_use]
 pub(crate) fn mode_kind(mode: u32) -> FileType {
     match FileType::from_raw_mode(mode) {
@@ -52,8 +47,6 @@ pub(crate) fn mode_kind(mode: u32) -> FileType {
     }
 }
 
-/// The attributes are the fallback for a host filesystem that reports
-/// `DT_UNKNOWN`.
 #[must_use]
 pub(crate) fn dirent_kind(entry_type: u32, mode: u32) -> FileType {
     match entry_type {

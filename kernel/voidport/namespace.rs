@@ -20,16 +20,12 @@ use crate::task::NoFsScope;
 use crate::vfs::{dentry_bytes, file_opened, in_lookup, set_created, status};
 use crate::wire::Caller;
 
-/// A directory whose entries the current task changes, under the reclaim
-/// scope of the change.
 struct Directory {
     _scope: NoFsScope,
     inode: *mut bindings::inode,
     session: &'static Session,
     node_id: u64,
     caller: Caller,
-    /// The write count of the mount before the request is sent, which places
-    /// the attributes its reply carries.
     sent_at: u64,
 }
 
@@ -51,11 +47,6 @@ impl Directory {
         }
     }
 
-    /// Attaches the inode of `entry`, which a reply created as the name of
-    /// `dentry` in this directory, and returns the dentry it is attached to in
-    /// place of `dentry`, which only a directory inode can have. A reply that
-    /// created another kind than `kind`, the kind of the request, is an error.
-    ///
     /// # Safety
     ///
     /// `dentry` is a negative dentry of this directory whose name is stable.
@@ -78,8 +69,6 @@ impl Directory {
         }
     }
 
-    /// As [`Self::instantiate`], for a caller that goes on using `dentry`.
-    ///
     /// # Safety
     ///
     /// As [`Self::instantiate`].
@@ -99,11 +88,6 @@ impl Directory {
     }
 }
 
-/// Opens `dentry` in `dir` for `open(2)`. When the open creates and the name
-/// is absent, one exclusive Create request creates the file and opens it. A
-/// name that another client created meanwhile is resolved again and opened as
-/// an existing file, through the checks of the VFS, unless the open is
-/// exclusive.
 pub(crate) unsafe extern "C" fn atomic_open(
     dir: *mut bindings::inode,
     dentry: *mut bindings::dentry,
@@ -111,8 +95,6 @@ pub(crate) unsafe extern "C" fn atomic_open(
     flags: c_uint,
     mode: bindings::umode_t,
 ) -> c_int {
-    // A name the walk has not resolved yet is resolved first, since only an
-    // absent name is created.
     // SAFETY: the VFS passes a live dentry.
     let mut resolve = unsafe { in_lookup(dentry) };
     loop {
@@ -125,7 +107,6 @@ pub(crate) unsafe extern "C" fn atomic_open(
                 return error.to_errno();
             }
         }
-        // An alias is the dentry of an existing directory.
         // SAFETY: the dentry is live.
         let positive = unsafe { !(*dentry).d_inode.is_null() };
         if flags & bindings::O_CREAT == 0 || !alias.is_null() || positive {
@@ -147,9 +128,6 @@ pub(crate) unsafe extern "C" fn atomic_open(
     }
 }
 
-/// Creates the file `dentry` names and opens it. The Create request is
-/// exclusive, so the file it opens is one it created.
-///
 /// # Safety
 ///
 /// As [`atomic_open`], with `dentry` negative.
@@ -171,7 +149,6 @@ unsafe fn create_open(
         flags | bindings::O_EXCL,
         mode.into(),
     )?;
-    // The handle goes back when it drops, also when no file uses it.
     // SAFETY: the open owns the file being opened.
     let handle =
         unsafe { ServerHandle::of_file(inode_mount(dir.inode), file, flags, created.opened) };
@@ -199,9 +176,6 @@ unsafe extern "C" fn opened(_inode: *mut bindings::inode, file: *mut bindings::f
     0
 }
 
-/// Creates a regular file for `mknod(2)`, which fails if the name exists.
-/// The Create request opens it, and the handle goes back at once.
-///
 /// # Safety
 ///
 /// The arguments are the ones the VFS passes to the create inode operation.
@@ -251,7 +225,6 @@ pub(crate) unsafe extern "C" fn mkdir(
         .unwrap_or_else(|error| error.to_ptr())
 }
 
-/// Creates a FIFO or a socket. A device node is rejected before any request.
 pub(crate) unsafe extern "C" fn mknod(
     _idmap: Idmap,
     dir: *mut bindings::inode,
@@ -387,9 +360,6 @@ pub(crate) unsafe extern "C" fn rename(
     }))
 }
 
-/// Counts one name fewer for an inode whose name a reply removed. A directory
-/// has no name left.
-///
 /// # Safety
 ///
 /// `inode` is a live, initialized voidport inode.

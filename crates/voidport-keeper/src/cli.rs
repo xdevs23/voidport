@@ -3,9 +3,6 @@ use std::path::PathBuf;
 
 /// Connects the voidport device of a virtual machine to voidportd across
 /// restarts of voidportd.
-//
-// The fields are public because the build script compiles this module too and
-// reads none of them.
 #[derive(Debug, clap::Parser)]
 #[command(name = "voidport-keeper", version, about)]
 pub struct Args {

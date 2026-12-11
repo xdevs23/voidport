@@ -160,8 +160,6 @@ pub struct WindowRange {
 }
 
 impl WindowRange {
-    /// # Errors
-    /// Returns `EINVAL` if the range is empty or overflows `u64`.
     pub fn checked_end(self) -> Result<u64, Errno> {
         (self.len != 0)
             .then(|| self.offset.checked_add(self.len))
@@ -289,8 +287,6 @@ impl PeerCoherence for NoopPeerCoherence {
 }
 
 pub trait DaxWindowBackend: Send + Sync + 'static {
-    /// # Errors
-    /// Returns a host errno if the frontend rejects or fails the mapping.
     fn map_region<'a>(
         &'a self,
         channel: ChannelId,
@@ -301,8 +297,6 @@ pub trait DaxWindowBackend: Send + Sync + 'static {
         writable: bool,
     ) -> Pin<Box<dyn Future<Output = Result<(), Errno>> + Send + 'a>>;
 
-    /// # Errors
-    /// Returns a host errno if the frontend fails to unmap the region.
     fn unmap_region(
         &self,
         channel: ChannelId,

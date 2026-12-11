@@ -1,15 +1,3 @@
-//! A task belongs to the object whose life it shares. That object keeps the
-//! task in a [`Tasks`], and joins or aborts it where its own life ends.
-//!
-//! A call that blocks its thread runs on a [`BlockingPool`], which starts a
-//! thread whenever every thread it has is held, and grants a thread given back
-//! to the next asker, in the order they asked, while the host refuses another
-//! one. The pool starts with one thread, so an asker always has a thread to
-//! wait for. The refusal of the host is the only limit on the number of
-//! threads.
-//! The pool has no queue of calls, only the list of waiting askers, so nothing
-//! waits there holding what a call works on.
-
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
@@ -23,12 +11,8 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinSet};
 
-/// The tasks of one owner. A task that ended is collected at the next spawn,
-/// and the owner waits for or aborts the rest where its own life ends. A task
-/// that panicked is logged at error level when it is collected.
 #[derive(Debug)]
 pub struct Tasks {
-    /// Names the owner in the log line of a task that panicked.
     owner: &'static str,
     set: Mutex<JoinSet<()>>,
 }
@@ -42,7 +26,6 @@ impl Tasks {
         }
     }
 
-    /// Spawns on the runtime of the calling task.
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         let mut set = self.collected();
         drop(set.spawn(task));
@@ -53,7 +36,6 @@ impl Tasks {
         drop(set.spawn_on(task, runtime));
     }
 
-    /// Returns once every task has ended, also those spawned while it waits.
     pub async fn join(&self) {
         loop {
             let mut set = std::mem::take(&mut *self.locked());
@@ -79,13 +61,10 @@ impl Tasks {
         }
     }
 
-    /// For an owner that ends where it cannot wait.
     pub fn abort_all(&self) {
         self.locked().abort_all();
     }
 
-    /// For an owner whose tasks hold it alive: kept where the owner is served,
-    /// it ends the tasks when that serving is dropped before it joined them.
     pub fn aborted_on_drop(&self) -> AbortedOnDrop<'_> {
         AbortedOnDrop(self)
     }
@@ -106,7 +85,6 @@ impl Tasks {
         }
     }
 
-    /// Ignores poisoning: a panicking holder leaves the set well-formed.
     fn locked(&self) -> MutexGuard<'_, JoinSet<()>> {
         self.set.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -122,7 +100,6 @@ impl Drop for AbortedOnDrop<'_> {
 
 type Call = Box<dyn FnOnce() + Send + 'static>;
 
-/// The pool has closed, so it grants no thread.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Closed;
 
@@ -134,7 +111,6 @@ impl fmt::Display for Closed {
 
 impl std::error::Error for Closed {}
 
-/// A call ended without an answer, because it panicked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Failed;
 
@@ -146,7 +122,6 @@ impl fmt::Display for Failed {
 
 impl std::error::Error for Failed {}
 
-/// Why [`BlockingPool::run`] returned no answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unanswered {
     Closed(Closed),
@@ -207,10 +182,6 @@ struct State {
     askers: VecDeque<Asker>,
     next_asker: u64,
     closed: bool,
-    /// A thread leaves once the pool is closed and its call in flight has
-    /// returned, and [`BlockingPool::close`] joins it. A thread is started
-    /// with the state locked, so the close takes every thread started before
-    /// it, and none is started after it.
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -224,9 +195,6 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// An asker whose future is gone hands the thread back through the drop of
-    /// the grant, which comes straight back here, so it goes to the next asker
-    /// instead.
     fn give_back(self: &Arc<Self>, worker: Arc<Worker>) {
         let mut state = self.lock();
         if state.closed {
@@ -240,8 +208,6 @@ impl Shared {
                 worker: Some(worker),
                 shared: Arc::clone(self),
             };
-            // A refused send drops the grant, whose drop gives the thread back
-            // to the next asker.
             let _asker_gone = asker.grant.send(thread);
             return;
         }
@@ -257,8 +223,6 @@ impl Shared {
             if let Some(call) = slot.call.take() {
                 slot.running = true;
                 drop(slot);
-                // A call that unwinds takes no thread down; its holder learns
-                // of it through the answer it never gets.
                 if panic::catch_unwind(AssertUnwindSafe(call)).is_err() {
                     tracing::error!("blocking pool task panicked");
                 }
@@ -280,12 +244,6 @@ impl Shared {
     }
 }
 
-/// A thread of a [`BlockingPool`] granted to one holder.
-///
-/// Dropping it gives the thread back: at once when it is between calls, and
-/// as soon as the call it runs returns otherwise, so a holder that stopped
-/// waiting for a call never lets a second call onto a thread that is still
-/// inside the first.
 pub struct PooledThread {
     worker: Option<Arc<Worker>>,
     shared: Arc<Shared>,
@@ -300,13 +258,6 @@ impl fmt::Debug for PooledThread {
 }
 
 impl PooledThread {
-    /// Dropping the future before the thread took the call withdraws the
-    /// call, so it never runs. Dropped later, the call runs to its end, and
-    /// the next call on this thread runs after it.
-    ///
-    /// # Errors
-    ///
-    /// [`Failed`] for a call that panicked.
     pub async fn run<R: Send + 'static>(
         &mut self,
         call: impl FnOnce() -> R + Send + 'static,
@@ -324,13 +275,9 @@ impl PooledThread {
     }
 }
 
-/// The call of a [`PooledThread::run`] whose future may be dropped before the
-/// thread took it.
 struct QueuedCall<'a>(&'a Worker);
 
 impl Drop for QueuedCall<'_> {
-    /// The thread takes the call before it runs it, so a call still in the
-    /// slot has not started.
     fn drop(&mut self) {
         let withdrawn = self.0.lock().call.take();
         drop(withdrawn);
@@ -352,13 +299,9 @@ impl Drop for PooledThread {
     }
 }
 
-/// Threads for calls that block, started on demand ([crate docs](crate)).
 pub struct BlockingPool {
-    /// The name of every thread of the pool.
     thread_name: &'static str,
     shared: Arc<Shared>,
-    /// Held by a close until it has joined the threads, so that a second close
-    /// returns only after that too, also when the first close is dropped.
     joining: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -376,11 +319,6 @@ impl fmt::Debug for BlockingPool {
 }
 
 impl BlockingPool {
-    /// A pool with its first thread started.
-    ///
-    /// # Errors
-    ///
-    /// The refusal of the host to start the first thread.
     pub fn new(thread_name: &'static str) -> io::Result<Self> {
         let pool = Self {
             thread_name,
@@ -395,12 +333,6 @@ impl BlockingPool {
         Ok(pool)
     }
 
-    /// Runs `call` on a thread of the pool and returns its answer.
-    ///
-    /// # Errors
-    ///
-    /// [`Unanswered::Closed`] once the pool has closed, and
-    /// [`Unanswered::Failed`] for a call that panicked.
     pub async fn run<R: Send + 'static>(
         &self,
         call: impl FnOnce() -> R + Send + 'static,
@@ -409,12 +341,6 @@ impl BlockingPool {
         thread.run(call).await.map_err(Unanswered::Failed)
     }
 
-    /// Dropping the future leaves the list of askers, and a thread granted to
-    /// it meanwhile goes back to the pool.
-    ///
-    /// # Errors
-    ///
-    /// [`Closed`] once the pool has closed.
     pub async fn acquire(&self) -> Result<PooledThread, Closed> {
         {
             let mut state = self.shared.lock();
@@ -424,8 +350,6 @@ impl BlockingPool {
             if let Some(worker) = state.idle.pop() {
                 return Ok(self.thread(worker));
             }
-            // A refusal of the host applies to this moment, and the asker then
-            // waits for a thread given back.
             match self.start_a_thread(&mut state) {
                 Ok(worker) => return Ok(self.thread(worker)),
                 Err(error) => tracing::debug!(
@@ -459,8 +383,6 @@ impl BlockingPool {
         granted.await.map_err(|_| Closed)
     }
 
-    /// Grants no thread from here on, and returns once every thread has left,
-    /// which a thread does once its call in flight has returned.
     pub async fn close(&self) {
         let joining = Arc::clone(&self.joining).lock_owned().await;
         let threads = {
@@ -488,8 +410,6 @@ impl BlockingPool {
         }
     }
 
-    /// Takes the locked `state`, so that a close cannot take the threads
-    /// between the start of a thread and its record ([`State::threads`]).
     fn start_a_thread(&self, state: &mut State) -> io::Result<Arc<Worker>> {
         let worker = Arc::new(Worker::default());
         let shared = Arc::clone(&self.shared);
@@ -503,16 +423,11 @@ impl BlockingPool {
 }
 
 impl Drop for BlockingPool {
-    /// Closes the pool without waiting: the last holder of the pool may be a
-    /// task on a runtime worker, which must not block on a call in flight.
-    /// [`BlockingPool::close`] is the place that waits.
     fn drop(&mut self) {
         stop_granting(&mut self.shared.lock());
     }
 }
 
-/// Every idle thread leaves at once, and every held one once it is given
-/// back.
 fn stop_granting(state: &mut State) {
     if state.closed {
         return;
@@ -524,7 +439,6 @@ fn stop_granting(state: &mut State) {
     }
 }
 
-/// Takes the asker off the list when its wait ends without a grant.
 struct Waiting {
     shared: Arc<Shared>,
     id: u64,
@@ -754,8 +668,6 @@ mod tests {
         assert_eq!(pool.run(|| ()).await, Err(Unanswered::Closed(Closed)));
     }
 
-    // Two workers: this test blocks one of them on a channel while the call
-    // it spawned has to be run by the other.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn closing_waits_for_the_call_in_flight() {
         let pool = new_pool();

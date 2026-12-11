@@ -15,10 +15,6 @@ pub const STATE_FILE_MODE: u32 = 0o600;
 
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// # Errors
-/// Returns [`PersistError::InvalidPath`] if `path` does not end in a file name,
-/// [`PersistError::Serialize`] if encoding fails, [`PersistError::NotCommitted`] before rename,
-/// or [`PersistError::Committed`] if only directory fsync fails after rename.
 pub fn persist(document: &StateDocument, path: &Path) -> Result<(), PersistError> {
     let name = file_name(path)?;
     let text = document.to_toml().map_err(PersistError::Serialize)?;
@@ -29,8 +25,6 @@ pub fn persist(document: &StateDocument, path: &Path) -> Result<(), PersistError
     write_and_rename(&temporary, path, &directory, text.as_bytes(), mode, false)
 }
 
-/// # Errors
-/// Returns [`PersistError`] if inspection, serialization, or atomic creation fails.
 pub fn create_if_missing(lock: &InstanceLock) -> Result<bool, PersistError> {
     let path = lock.resolved_path();
     match fs::symlink_metadata(path) {
@@ -104,8 +98,6 @@ fn temporary_name(name: &str) -> String {
     format!(".{name}.{}.{sequence}.tmp", std::process::id())
 }
 
-/// # Errors
-/// Returns [`PersistError`] if the path is invalid, directory cannot be read, or unlink fails.
 pub fn sweep_orphans(lock: &InstanceLock) -> Result<(), PersistError> {
     let path = lock.resolved_path();
     let directory = containing_directory(path);

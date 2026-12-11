@@ -26,7 +26,6 @@ use crate::client::connection::{Answer, Data, Destination, Forget, Forgotten, No
 use crate::client::ops::release_request;
 use crate::client::{Caller, interpret, reply_value};
 
-/// A forget has no reply.
 const NO_REPLY: usize = 0;
 
 enum Uncarried {
@@ -41,8 +40,6 @@ pub(crate) enum Acknowledged {
 }
 
 impl Pool {
-    /// `bound` is the most bytes the reply that the server kept for that request
-    /// can take.
     pub async fn ask(self: &Arc<Self>, question: OutcomeRequest, bound: usize) -> Fate<Data> {
         let destination = Data::new(self.memory.buffer(bound, 1).await);
         let (connection, reply, answer) = match self
@@ -77,8 +74,6 @@ impl Pool {
         }
     }
 
-    /// Forgets the lookups and releases the handle that a reply counted on the
-    /// server, for a reply the kernel never learned of.
     pub(crate) async fn undo_counted(self: &Arc<Self>, caller: Caller, counted: Counted) {
         self.forget_each(caller, &counted.lookups).await;
         if let Some(handle) = counted.handle {
@@ -86,7 +81,6 @@ impl Pool {
         }
     }
 
-    /// One lookup of each node.
     pub(crate) async fn forget_each(self: &Arc<Self>, caller: Caller, nodes: &[u64]) {
         let forgets: Vec<Forget> = nodes
             .iter()
@@ -99,8 +93,6 @@ impl Pool {
         self.forget(&forgets).await;
     }
 
-    /// Sent again after a loss, it closes nothing more: the server returns
-    /// `EBADF` for a handle it no longer has.
     async fn release(self: &Arc<Self>, handle: u64) {
         let body = release_request(handle, 0, None, false);
         let answer = match self.deliver(Opcode::Release, &body).await {
@@ -120,8 +112,6 @@ impl Pool {
         }
     }
 
-    /// `None` when the session ended first. A session that ends first ends what
-    /// the request refers to along with it.
     async fn deliver<Q: RequestBody>(
         self: &Arc<Self>,
         opcode: Opcode,
@@ -137,8 +127,6 @@ impl Pool {
         }
     }
 
-    /// Sends a bodyless request on one named connection and reports a loss of
-    /// that connection itself.
     pub(crate) async fn acknowledged<Q: RequestBody, R: ResponseBody>(
         self: &Arc<Self>,
         on: &Placed,
@@ -165,9 +153,6 @@ impl Pool {
         }
     }
 
-    /// Writes a ping on `subscribed` and reports its end to the core. The wait
-    /// for the answer runs until the connection ends. The kernel ends the
-    /// connection when it gives up retransmitting the ping.
     pub(super) fn spawn_ping(self: &Arc<Self>, subscribed: Placed) {
         let pool = Arc::clone(self);
         self.spawn(async move {
@@ -202,8 +187,6 @@ impl Pool {
         self.spawn(Arc::clone(self).retire(retire));
     }
 
-    /// `destination` is always [`Destination::restartable`], and is made ready
-    /// again before each resend.
     async fn call_until_answered<Q: RequestBody, D: Destination>(
         self: &Arc<Self>,
         opcode: Opcode,
@@ -249,13 +232,10 @@ impl Pool {
         }
     }
 
-    /// Sends `forgets` in order, back to back on one connection, and moves the
-    /// rest to another connection only when that one is lost.
     pub async fn forget(self: &Arc<Self>, forgets: &[Forget]) {
         let mut unsent = forgets;
         while !unsent.is_empty() {
             let Ok(connection) = self.take().await else {
-                // The session ended: its nodes went with it.
                 return;
             };
             unsent = write_forgets(&connection, unsent).await;
@@ -264,9 +244,6 @@ impl Pool {
     }
 }
 
-/// Each forget is recorded on `connection` before it is written, so the loss of
-/// that connection settles it. Returns the forgets that follow a loss. The
-/// frames are made in place, so giving lookups back needs no memory.
 async fn write_forgets<'f>(connection: &Checkout, forgets: &'f [Forget]) -> &'f [Forget] {
     for (at, &forget) in forgets.iter().enumerate() {
         let Ok(request_id) = connection.take_request_id() else {
@@ -296,8 +273,6 @@ async fn write_forgets<'f>(connection: &Checkout, forgets: &'f [Forget]) -> &'f 
     &[]
 }
 
-/// What a reply counted on the server, which the kernel learns of only
-/// through that reply.
 #[derive(Debug, Default)]
 pub(crate) struct Counted {
     pub(crate) lookups: Reserved<u64>,

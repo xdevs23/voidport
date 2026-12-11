@@ -1,13 +1,3 @@
-//! The names the server removed wait here, by directory, until the kernel is
-//! told to drop them. A name removed again while it waits is kept once, and
-//! each directory has at most one task that drops its names, one at a time,
-//! so a directory the kernel holds locked holds one task and one thread of the
-//! drops, however many of its names wait.
-//!
-//! The room of the names comes from the memory of the mount, and each room
-//! given back wakes the allocations parked on that memory, among them the
-//! subscription that waits to queue the next name.
-
 use std::collections::{HashMap, HashSet, hash_set};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -17,21 +7,14 @@ type Waiting = HashMap<u64, HashSet<Vec<u8>>>;
 
 #[derive(Debug)]
 pub(crate) struct RemovedNameQueue {
-    /// The names that wait, by directory. A directory is here exactly while
-    /// its [`DirectoryTask`] lives.
     waiting: Mutex<Waiting>,
     memory: Arc<Memory>,
 }
 
-/// Where a removed name went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Queued {
-    /// The first of a directory without a task: the caller starts the
-    /// [`RemovedNameQueue::task`] of the directory.
     FirstOfDirectory,
-    /// After the names that the task of its directory drops.
     BehindOthers,
-    /// It waits already.
     AlreadyWaiting,
 }
 
@@ -43,12 +26,6 @@ impl RemovedNameQueue {
         }
     }
 
-    /// Keeps `name` of directory `parent` in room that `attempt` reserves. A
-    /// refusal keeps nothing.
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] when the host refuses the room.
     pub(crate) fn queue(
         &self,
         parent: u64,
@@ -80,8 +57,6 @@ impl RemovedNameQueue {
         })
     }
 
-    /// The task of directory `parent`, for the name that was
-    /// [`Queued::FirstOfDirectory`].
     pub(crate) fn task(self: &Arc<Self>, parent: u64) -> DirectoryTask {
         DirectoryTask {
             queue: Some(Arc::clone(self)),
@@ -90,8 +65,6 @@ impl RemovedNameQueue {
         }
     }
 
-    /// The names of directory `parent` that wait, or `None` once none waits,
-    /// which ends the directory.
     fn take(&self, parent: u64) -> Option<HashSet<Vec<u8>>> {
         let mut waiting = self.lock();
         if let Some(names) = waiting.get_mut(&parent).filter(|names| !names.is_empty()) {
@@ -101,14 +74,11 @@ impl RemovedNameQueue {
         None
     }
 
-    /// Ignores poisoning: no change of the names can be left half done.
     fn lock(&self) -> MutexGuard<'_, Waiting> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// The room of the directories shrinks by half once a quarter of it is used,
-/// so it holds at most four times the room of the directories with a task.
 fn end_directory(waiting: &mut Waiting, parent: u64) {
     drop(waiting.remove(&parent));
     if waiting.len().saturating_mul(4) <= waiting.capacity() {
@@ -116,16 +86,10 @@ fn end_directory(waiting: &mut Waiting, parent: u64) {
     }
 }
 
-/// The one task of a directory that drops its names. A task dropped before it
-/// took the last of them, at the teardown of the mount even before it first
-/// ran, forgets the names left, so the next name of the directory starts a
-/// task again.
 #[derive(Debug)]
 pub(crate) struct DirectoryTask {
-    /// `None` once the task took the last name.
     queue: Option<Arc<RemovedNameQueue>>,
     parent: u64,
-    /// The names taken from the queue that the task has not handed out yet.
     taken: hash_set::IntoIter<Vec<u8>>,
 }
 
@@ -134,9 +98,6 @@ impl DirectoryTask {
         self.parent
     }
 
-    /// The next name of the directory that waits, or `None` once none waits,
-    /// which ends the task. The caller drops each name before it asks for the
-    /// next, whose call gives the room of the name back.
     pub(crate) fn next_name(&mut self) -> Option<Vec<u8>> {
         loop {
             let queue = self.queue.as_ref()?;
@@ -183,7 +144,6 @@ mod tests {
         Arc::new(RemovedNameQueue::new(Memory::host()))
     }
 
-    /// The names `task` hands out until it ends, sorted.
     fn every_name(task: &mut DirectoryTask) -> Vec<Vec<u8>> {
         let mut names: Vec<Vec<u8>> = std::iter::from_fn(|| task.next_name()).collect();
         names.sort();

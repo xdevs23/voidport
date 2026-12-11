@@ -74,16 +74,10 @@ fn a_subscription_opens_with_the_sessions_whole_share_set() {
     assert_eq!(
         entries,
         vec![
-            // The graft sets a target, so its kind was recorded when it was
-            // opened.
             ShareLine::new("/project", "rw", "directory"),
-            // Deeper literal rules with derived targets are never opened, so
-            // their kind is unknown.
             ShareLine::new("/project/bar", "ro", "unknown"),
             ShareLine::new("/project/file.txt", "rw", "unknown"),
             ShareLine::new("/project/foo", "rw", "unknown"),
-            // An admitted name that does not exist on the host is still a rule, and the
-            // set is a function of the table, not of the host.
             ShareLine::new("/project/new", "rw", "unknown"),
             ShareLine::new("/project/vendor", "ro", "directory"),
         ],
@@ -127,7 +121,6 @@ fn a_large_snapshot_arrives_as_one_streamed_part() {
     }
     assert_eq!(parts, 1, "the whole snapshot streams as one part");
     assert_eq!(carried, entries as usize);
-    // 500 added rules plus the two that the `plain` namespace of the fixture grafts.
     assert_eq!(carried, 502);
 }
 
@@ -151,7 +144,6 @@ fn rule_edits_reach_a_subscriber_as_deltas() {
         ShareNotification::Added(ShareLine::new("/tree/sub", "ro", "unknown"))
     );
 
-    // There is no modify operation: a re-mode is a remove followed by an add.
     remove_rule(&fixture, "plain", "/tree/sub");
     assert_eq!(
         listener.share_event(),
@@ -171,9 +163,6 @@ fn rule_edits_reach_a_subscriber_as_deltas() {
     assert!(silent.lookup(support::wire::ROOT, "tree").is_ok());
 }
 
-/// The rule edits of the control plane are one per publish, so the single-publish
-/// re-mode that a session observes is an ancestor edit that changes the
-/// effective mode of its root.
 #[test]
 fn a_single_publish_re_mode_arrives_as_changed() {
     let fixture = Fixture::start("subscribe-changed");
@@ -188,16 +177,11 @@ fn a_single_publish_re_mode_arrives_as_changed() {
     add_rule(&fixture, "plain", Rule::new("/tree/sub", ShareMode::Ro));
     assert_eq!(
         client.share_event(),
-        // The mount root was stat'ed at handshake time and a session over anything else
-        // was refused, so the kind of `/` is known without asking the host again.
         ShareNotification::Changed(ShareLine::new("/", "ro", "directory")),
         "the mount root's own resolution decides its effective mode"
     );
 }
 
-/// A wildcard is never an entry, but it sets the mode of the mount root over the
-/// mode of the graft, so the event fires exactly when that
-/// effective mode changes.
 #[test]
 fn a_wildcard_over_the_mount_root_decides_the_root_entrys_mode() {
     let fixture = Fixture::start("subscribe-wildcard-root");
@@ -271,8 +255,6 @@ fn pattern_churn_is_silent_at_the_share_and_moves_only_the_inner_root_entry() {
         "a session mounted inside a pattern-governed name reports its own root"
     );
 
-    // Over a hidden default a re-mode is `removed` then `added`, and the removal by
-    // itself hides the mount root.
     remove_pattern(&fixture, "plain", "/tree", "sub*");
     assert_eq!(
         inside.share_event(),
@@ -289,8 +271,6 @@ fn pattern_churn_is_silent_at_the_share_and_moves_only_the_inner_root_entry() {
         ShareNotification::Added(ShareLine::new("/", "ro", "directory"))
     );
 
-    // The pattern decides the mount root either way, so neither publish changes
-    // anything the inner session can see.
     remove_rule(&fixture, "plain", "/tree/*");
     add_rule(&fixture, "plain", Rule::new("/tree/*", ShareMode::Ro));
     assert_silent(
@@ -341,8 +321,6 @@ fn pattern_churn_is_silent_at_the_share_and_moves_only_the_inner_root_entry() {
     );
 }
 
-/// An allowlist of the fixture's `tree` whose names file lies beside the state
-/// file.
 fn tree_allowlist(fixture: &Fixture, path: &str, names: &str) -> Rule {
     drop(fixture.directory.write("closure", names));
     Rule::new(path, ShareMode::Ro)
@@ -535,10 +513,6 @@ fn a_subpath_mount_hears_only_its_own_subtree() {
     );
 }
 
-/// The stream diffs the entry set scoped to the session, not the rule table, and
-/// here the two disagree: the wildcard re-modes every name in the directory
-/// except the one claimed by a literal rule, the root of this session. Fanning
-/// rule-table changes out would send a spurious `changed`.
 #[test]
 fn an_ancestor_default_the_mount_roots_own_rule_overrides_is_silent() {
     let fixture = Fixture::start("subscribe-override");
@@ -561,8 +535,6 @@ fn an_ancestor_default_the_mount_roots_own_rule_overrides_is_silent() {
         "a default the mount root's own rule overrides is not a change to it",
     );
 
-    // The silence was the diff and not a dead stream: without the overriding rule
-    // the same wildcard decides the root, which the session does hear.
     remove_rule(&fixture, "plain", "/tree/sub");
     assert_eq!(
         client.share_event(),
@@ -606,9 +578,6 @@ fn deleting_the_namespace_ends_the_stream_and_the_session_serves_on() {
     );
 }
 
-/// A subscription is registered before its confirm is written. The test repeats
-/// because a registration made after the confirm shows only when the list is
-/// read late enough.
 #[test]
 fn a_subscribe_whose_confirm_has_arrived_is_already_in_the_session_list() {
     let fixture = Fixture::start("subscribe-confirm-listed");
@@ -720,12 +689,6 @@ fn registration_linearizes_against_publication() {
     }
 }
 
-/// The consumer stops reading its socket, so the notification task of the
-/// server blocks on it while the shares go on changing. The control plane and
-/// the file I/O of another session must keep working, and once the consumer
-/// reads again, the differences it receives turn its opening snapshot into the
-/// current set: no change is lost, none comes twice, and no snapshot is sent
-/// again.
 #[test]
 fn a_consumer_that_stops_reading_converges_on_the_current_set_and_costs_nobody_else() {
     let fixture = Fixture::start("subscribe-stall");
@@ -741,11 +704,6 @@ fn a_consumer_that_stops_reading_converges_on_the_current_set_and_costs_nobody_e
         .expect("the graft resolves");
 
     let long = "p".repeat(4000);
-    // The server writes into its end of the unix socket until the send buffer
-    // of that end is full, and that buffer starts at the size of the buffer of
-    // this end. Every notification is longer than the path it contains, so this
-    // many fill the socket, and as many again change the shares while the
-    // writer is blocked.
     let in_socket = laggard.send_buffer_size() / format!("/tree/0000{long}").len() + 1;
     let burst = 2 * in_socket + 2;
     for index in 0..burst {
@@ -770,8 +728,6 @@ fn a_consumer_that_stops_reading_converges_on_the_current_set_and_costs_nobody_e
         }
     }
 
-    // Each rule adds one path and removes none, so the differences add each
-    // path exactly once, however the writer groups them.
     for _ in 0..burst {
         match laggard.share_event() {
             ShareNotification::Added(entry) => reconstructed.push(entry),
@@ -800,7 +756,6 @@ fn path_bound() -> usize {
     LIMITS.bound(Part::Path).expect("a path is bounded") as usize
 }
 
-/// A path of `len` bytes under `parent`.
 fn path_of_len(parent: &str, len: usize) -> String {
     format!("{parent}/{}", "a".repeat(len - parent.len() - 1))
 }

@@ -5,9 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const FILE_SIZE: usize = 4096;
 
-/// It runs on the same machine and in the same process as the workers, so a
-/// busy machine slows it as much as it slows them. It reaches no mount and no
-/// server, so nothing the server does can stop it.
 #[derive(Debug)]
 pub(crate) struct Reference {
     file: PathBuf,
@@ -28,9 +25,6 @@ impl Reference {
         Ok(Self::new(file))
     }
 
-    /// A failed operation counts as one, as it does for the workers of the run.
-    /// `measured` is given the count after each operation, and the work goes on
-    /// while it returns `true`.
     pub(crate) fn work_while(&self, mut measured: impl FnMut(u64) -> bool) {
         let mut failed = false;
         loop {

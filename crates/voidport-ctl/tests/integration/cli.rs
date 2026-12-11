@@ -1,5 +1,3 @@
-//! The real CLI against a real server.
-
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -76,7 +74,6 @@ fn every_operation_is_reachable_from_the_command_line() {
     assert!(shown.contains("namespace:  scratch"), "{shown}");
     assert!(shown.contains("ownership:  map"), "{shown}");
     assert!(shown.contains("unmapped: hide"), "{shown}");
-    // The sentinel is shown as configured, not as a resolved id.
     assert!(shown.contains("uid -> 0"), "{shown}");
     assert!(shown.contains("ro     /data"), "{shown}");
     assert!(shown.contains("-> data"), "{shown}");
@@ -149,10 +146,6 @@ fn listener_add_list_and_remove_round_trip_through_the_cli() {
         "a listener the CLI added is in the file a restart reads"
     );
 
-    // The JSON envelope is the script interface, for this operation too. The
-    // address differs from the configured one because a listener is identified
-    // by the source form it was asked for: a second `127.0.0.1:0` would be
-    // refused as the duplicate it is.
     let line = server.expect_ok(&["--json", "listener", "add", "--addr", "127.0.0.2:0"]);
     let Response::Ok {
         result: Reply::Listener { listener },
@@ -177,8 +170,6 @@ fn listener_add_list_and_remove_round_trip_through_the_cli() {
         "a removed listener is out of the file too"
     );
 
-    // A refusal is a normal outcome: it prints the structured error and exits
-    // nonzero, which is what a script branches on.
     let refused = server.expect_failure(&["listener", "remove", &path]);
     assert!(refused.starts_with("error [not-found]:"), "{refused}");
     assert!(refused.contains(&path), "{refused}");
@@ -359,8 +350,6 @@ fn a_rejected_operation_exits_nonzero_in_both_modes() {
         Some(voidport_control::ErrorCode::NotFound)
     );
 
-    // An invalid configuration is rejected by the server, named, and changes
-    // nothing.
     server.require_ok(&[
         "rule",
         "add",
@@ -437,10 +426,6 @@ fn a_missing_server_is_reported_not_hung() {
 
 const SYSTEM_SOCKET: &str = "/run/voidport/control.sock";
 
-/// `HOME` is set alongside `XDG_STATE_HOME` so the case cannot reach the socket
-/// of whoever is running the suite: the lookup falls back to
-/// `$HOME/.local/state` and a developer's own `voidportd share` must not be
-/// what a test connects to.
 fn ctl_without_socket(state_home: &std::path::Path, arguments: &[&str]) -> std::process::Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_voidport-ctl"))
         .env("XDG_STATE_HOME", state_home)
@@ -452,7 +437,6 @@ fn ctl_without_socket(state_home: &std::path::Path, arguments: &[&str]) -> std::
 
 fn per_user_server(directory: &TempDir) -> RunningServer {
     let state_directory = directory.join("voidport");
-    // The graft target is relative to the state file's own directory.
     create_directory(&state_directory.join("project"));
     let state_file = state_directory.join("state.toml");
     std::fs::write(&state_file, STATE).expect("a writable state file");
@@ -472,8 +456,6 @@ fn the_per_user_socket_is_found_with_no_flags_at_all() {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // The server it reached is the per-user one, which is the whole point: a
-    // locally seeded instance is controllable by typing nothing but the command.
     assert!(
         stdout.contains(&server.socket().display().to_string()),
         "{stdout}"
@@ -491,9 +473,6 @@ fn a_named_socket_wins_over_the_lookup() {
     let _server = per_user_server(&directory);
     let absent = directory.join("named.sock");
 
-    // A running server sits on the path the lookup would find. `--socket` is
-    // absolute precedence, so the CLI must fail against the path it was given
-    // instead of quietly talking to the other one.
     let output = ctl_without_socket(
         directory.path(),
         &["--socket", absent.to_str().expect("a utf-8 path"), "info"],

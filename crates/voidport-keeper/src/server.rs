@@ -27,29 +27,20 @@ pub(crate) enum HandOverError {
     Record(#[source] voidport_vhost::Error),
 }
 
-/// The parts of vhost-user on which voidportd sends the window maps of its
-/// channels.
 const WINDOW_CHANNEL: VhostUserProtocolFeatures = VhostUserProtocolFeatures::BACKEND_REQ
     .union(VhostUserProtocolFeatures::BACKEND_SEND_FD)
     .union(VhostUserProtocolFeatures::SHMEM);
 
 pub(crate) struct Server {
     frontend: Frontend,
-    /// The socket of the connection, on which the keeper sees voidportd go
-    /// away and waits for it to let go of the device.
     socket: UnixStream,
     window_channel: bool,
 }
 
 impl Server {
-    /// Agrees on the features with voidportd without changing the state of
-    /// the device. A device with a window takes the backend channel too,
-    /// where voidportd offers it.
     pub(crate) fn negotiate(stream: UnixStream, window: bool) -> Result<Self, HandOverError> {
         let socket = stream.try_clone()?;
         let mut frontend = Frontend::from_stream(stream, u64::from(QUEUES));
-        // The library learns from the virtio features whether it may ask for
-        // the protocol features.
         let _features = frontend.get_features()?;
         let offered = frontend.get_protocol_features()?;
         if !offered.contains(PROTOCOL_FEATURES) {
@@ -76,7 +67,6 @@ impl Server {
         &mut self.frontend
     }
 
-    /// Whether voidportd took the backend channel of the window.
     pub(crate) fn window_channel(&self) -> bool {
         self.window_channel
     }
@@ -85,9 +75,6 @@ impl Server {
         self.socket.try_clone().map(OwnedFd::from)
     }
 
-    /// Whether voidportd has gone. voidportd sends nothing the keeper did
-    /// not ask for, and the keeper reads every reply while it has the lock
-    /// of the device, so a socket that is readable then is at its end.
     pub(crate) fn gone(&self) -> bool {
         let mut socket = [PollFd::new(&self.socket, PollFlags::IN)];
         let now = Timespec {
@@ -97,9 +84,6 @@ impl Server {
         poll(&mut socket, Some(&now)).map_or(true, |ready| ready > 0)
     }
 
-    /// Ends the connection and waits until voidportd has let go of the
-    /// device: voidportd stops every queue once it reads the end of the
-    /// connection, and closes its side after that.
     pub(crate) fn release(self) {
         let Self {
             frontend, socket, ..

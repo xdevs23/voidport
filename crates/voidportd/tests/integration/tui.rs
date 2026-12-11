@@ -9,8 +9,6 @@ use support::{ControlClient, RunningServer, TempDir, daemon_config};
 use voidport_control::Request;
 use voidport_pty::{ENTER_ALTERNATE, LEAVE_ALTERNATE, Pty, Spawn};
 
-/// The working directory is the temporary directory of the case, so nothing
-/// resolved relatively ends up in the source tree.
 fn voidportd(directory: &TempDir, arguments: &[&str]) -> Pty {
     Pty::spawn(&Spawn::new(env!("CARGO_BIN_EXE_voidportd"), directory).args(arguments))
 }
@@ -56,7 +54,6 @@ fn attaching_presents_a_running_server_and_leaves_it_serving() {
     );
     assert!(pty.wait_until(Pty::is_raw), "raw mode was never entered");
     assert!(pty.wait_for("Overview"), "{}", pty.output());
-    // The state file has port 0, so only the server knows the bound endpoint.
     let endpoint = server.data_tcp().to_string();
     assert!(pty.wait_for(&endpoint), "{}", pty.output());
 
@@ -80,8 +77,6 @@ fn attaching_presents_a_running_server_and_leaves_it_serving() {
         "the help overlay never listed a binding:\n{}",
         pty.text()
     );
-    // Closed with `?`, not Esc: a lone Esc immediately followed by `q` is `Alt-q`
-    // to any terminal parser, and this test types faster than a person can.
     pty.send(b"?");
     pty.send(b"q");
     let status = pty.wait();
@@ -127,7 +122,6 @@ fn a_sigterm_restores_the_terminal_and_stops_cleanly() {
 #[test]
 fn attaching_with_no_flags_finds_the_per_user_socket() {
     let directory = TempDir::new("tui-lookup");
-    // The control socket beside the state file is the first path the lookup tries.
     let state_directory = directory.directory("voidport");
     let state_file = state_directory.join("state.toml");
     fs::write(&state_file, state(&directory)).expect("a writable state file");
@@ -139,8 +133,6 @@ fn attaching_with_no_flags_finds_the_per_user_socket() {
         "the case has to bind the path the lookup looks for"
     );
 
-    // `HOME` is set with `XDG_STATE_HOME` so the case cannot reach the socket
-    // of the user running the suite through the `~/.local/state` fallback.
     let state_home = directory.path().display().to_string();
     let mut pty = Pty::spawn(
         &Spawn::new(env!("CARGO_BIN_EXE_voidportd"), &directory)
@@ -149,8 +141,6 @@ fn attaching_with_no_flags_finds_the_per_user_socket() {
             .env("HOME", &state_home),
     );
     assert!(pty.wait_for("Overview"), "{}", pty.output());
-    // Only the server knows the bound endpoint, so seeing it proves the interface
-    // reached this server.
     let endpoint = server.data_tcp().to_string();
     assert!(pty.wait_for(&endpoint), "{}", pty.output());
 
@@ -170,8 +160,6 @@ fn attaching_with_no_flags_and_no_server_names_every_path_tried() {
             .env("XDG_STATE_HOME", &state_home)
             .env("HOME", &state_home),
     );
-    // Waited for, not read after the exit: the last write of the child and this
-    // read are two events that a busy machine orders either way.
     let per_user = directory
         .join("voidport/control.sock")
         .display()
@@ -201,8 +189,6 @@ fn a_socket_that_is_not_there_prints_plainly_and_never_takes_the_terminal() {
     let directory = TempDir::new("tui-missing");
     let absent = directory.join("absent.sock").display().to_string();
     let mut pty = voidportd(&directory, &["--tui", "--control-socket", &absent]);
-    // Waited for, not read after the exit: the last write of the child and this
-    // read are two events that a busy machine orders either way.
     assert!(pty.wait_for("cannot connect"), "{:?}", pty.output());
     let status = pty.wait();
     assert!(!status.success(), "a refused launch must exit nonzero");
@@ -237,8 +223,6 @@ fn serving_and_presenting_a_state_file_shuts_it_down_on_quit() {
         pty.text()
     );
     assert!(pty.wait_until(Pty::is_raw));
-    // Startup logging is synchronous and precedes presentation, so the first frame
-    // shows the startup record is written.
     let log = directory.join("voidportd.log");
     assert!(
         fs::read_to_string(&log).is_ok_and(|written| written.contains("voidportd started")),
@@ -345,8 +329,6 @@ fn the_log_file_can_be_placed_by_hand() {
     assert!(pty.wait().success());
 }
 
-/// `EnvFilter::try_from_default_env` parses an empty `RUST_LOG` into a filter
-/// that enables nothing, and build sandboxes export exactly that.
 #[test]
 fn an_empty_rust_log_does_not_silence_the_daemon() {
     let directory = TempDir::new("tui-empty-rust-log");

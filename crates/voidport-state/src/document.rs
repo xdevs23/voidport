@@ -51,14 +51,10 @@ pub struct StateDocument {
 }
 
 impl StateDocument {
-    /// # Errors
-    /// Returns the TOML parse error if the document is malformed or contains unknown fields.
     pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)
     }
 
-    /// # Errors
-    /// Returns the TOML serialization error if encoding fails.
     pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
         toml::to_string_pretty(self)
     }
@@ -101,9 +97,6 @@ pub struct ServerSettings {
 }
 
 impl ServerSettings {
-    /// # Errors
-    /// Returns [`ServerSettingsError::VsockPort`] when a vsock listener specifies the
-    /// reserved kernel wildcard port (`u32::MAX`).
     pub fn validate(&self) -> Result<(), ServerSettingsError> {
         for listener in &self.listeners {
             if let Listener::Vsock { cid, port } = listener

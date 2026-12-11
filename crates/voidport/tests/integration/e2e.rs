@@ -1,5 +1,3 @@
-//! The suite runs as root, which is what a guest's `root` is in this model.
-
 use voidport_test_client as support;
 
 use std::fs;
@@ -142,8 +140,6 @@ fn the_syncs_and_releases_of_a_file_and_a_directory_reach_the_server() {
         syncs + 2,
         "both syncs of the file reach the server"
     );
-    // The kernel sends a release after the close returns, so each release is
-    // awaited before the next handle closes.
     let released = relay.arm(Opcode::Release, Cut::HoldReply(Latch::released()));
     drop(file);
     released
@@ -172,9 +168,6 @@ fn the_syncs_and_releases_of_a_file_and_a_directory_reach_the_server() {
 #[test]
 fn an_executable_maps_and_runs_from_the_mount() {
     support::preflight();
-    // Executing a binary is an mmap read of it: the kernel demand-pages the file
-    // through the page cache, which works under writethrough caching. The
-    // mapping is private, which a mount with `direct_io` also allows.
     let fixture = Fixture::start("mmap-exec");
     let direct_io = MountOptions {
         file_io: FileIo::Direct,
@@ -208,9 +201,6 @@ fn an_executable_maps_and_runs_from_the_mount() {
     }
 }
 
-/// This is the mechanism a SQLite WAL depends on: a shared mapping of `-shm`
-/// whose stores other processes must see. The guest kernel fails a shared
-/// mapping of a file it reads past the page cache with `ENODEV`.
 #[test]
 fn a_shared_mapping_of_a_written_file_reads_and_writes() {
     support::preflight();
@@ -343,7 +333,6 @@ fn a_copy_out_of_a_read_only_graft_can_be_copied_over_without_privilege() {
     let original = guest.path("readonly/data.bin");
     let copy = guest.path("tree/copy.bin");
     for step in ["creates the copy", "copies over the earlier copy"] {
-        // A fixed umask keeps the mode of the copy the one the source shows.
         let copied = Program::new("sh")
             .args(["-c", "umask 022 && cp \"$1\" \"$2\"", "sh"])
             .arg(&original)
@@ -480,8 +469,6 @@ fn user_xattrs_round_trip_and_reserved_namespaces_are_refused() {
     let read = rustix::fs::getxattr(&path, "user.one", &mut value[..]).expect("readable");
     assert_eq!(&value[..read], b"first");
 
-    // The size probe, then the list itself: the client rebuilds the kernel's
-    // NUL-separated form from the wire's name stream, and the two sizes agree.
     let size = rustix::fs::listxattr(&path, &mut [][..] as &mut [u8]).expect("a size probe");
     let mut list = vec![0u8; size];
     let listed = rustix::fs::listxattr(&path, &mut list[..]).expect("listable");
@@ -497,9 +484,6 @@ fn user_xattrs_round_trip_and_reserved_namespaces_are_refused() {
     let gone = rustix::fs::getxattr(&path, "user.one", &mut value[..]).expect_err("removed");
     assert_eq!(gone, rustix::io::Errno::NODATA);
 
-    // With no rules configured the defaults hold: a write outside `user.*` is
-    // denied `EPERM` without the host being touched, while a read reaches the
-    // host and comes back with the host's own answer.
     let reserved = rustix::fs::setxattr(&path, "trusted.thing", b"x", XattrFlags::empty())
         .expect_err("trusted.* is denied by default");
     assert_eq!(reserved, rustix::io::Errno::PERM);
@@ -575,8 +559,6 @@ fn posix_continuity_survives_the_proxy() {
         b"0123456789"
     );
 
-    // An absolute target resolves in the namespace of the guest, because the
-    // server never follows it, so it names a file outside the mount entirely.
     let outside = fixture.host("state.toml");
     std::os::unix::fs::symlink(&outside, guest.path("absolute-link")).expect("symlinkable");
     assert_eq!(
@@ -595,8 +577,6 @@ fn a_hard_link_of_a_symlink_names_the_symlink_itself() {
     support::preflight();
     let fixture = Fixture::start("link-symlink");
     let outside = fixture.directory.write("outside.txt", "outside the share");
-    // The namespace root holds `/tree` read-write and `/readonly`, the same host
-    // tree read-only, so one mount reaches both share modes.
     let guest = fixture.mount("link-symlink", "plain", "/");
     let link = |from: &str, to: &str| {
         rustix::fs::linkat(
@@ -654,11 +634,6 @@ fn a_hard_link_of_a_symlink_names_the_symlink_itself() {
     assert!(fs::symlink_metadata(fixture.host("tree/escaped")).is_err());
 }
 
-/// The server answers a lookup that follows a forget with a new node id, so the
-/// second name is looked up only after the kernel has given the node back. The
-/// wait is for the count before the lookups: the drop of a parallel test can
-/// give the nodes back before this test counts them, and the count then never
-/// falls below that.
 #[test]
 fn two_names_of_one_inode_show_one_number_across_a_forget() {
     support::preflight();
@@ -699,9 +674,6 @@ fn a_listing_shows_the_inode_number_a_stat_shows() {
     assert_eq!(listed[0].1, listed[1].1, "one inode, two names");
 }
 
-/// A host-backed mount root reports its backing filesystem. A mount whose root
-/// is a synthesized directory has no filesystem to report and returns zeroes:
-/// such a root holds nothing and nothing can be created in it.
 #[test]
 fn statfs_reports_the_backing_filesystem_and_zeroes_a_synthesized_root() {
     support::preflight();
@@ -783,8 +755,6 @@ fn two_mounts_and_the_host_stay_coherent() {
         b"one"
     );
 
-    // The overwrite leaves the size identical, so only a recall from the server
-    // changes what the open descriptor the reader holds sees as the data.
     let mut held = fs::File::open(&shared).expect("openable");
     let mut first = [0u8; 3];
     held.read_exact(&mut first).expect("readable");
@@ -834,11 +804,6 @@ fn the_next_stat_lookup_and_read_see_a_host_change() {
     assert_eq!(errno(&removed), libc_errno::NOENT, "{removed}");
 }
 
-/// A listing that included attributes taken before the write would make a
-/// following read of the grown file return the old length. The window is
-/// opened here deliberately:
-/// `read_dir` opens the directory, the file is written, and only then is the
-/// listing walked.
 #[test]
 fn a_listing_describes_its_entries_as_of_the_reply() {
     support::preflight();
@@ -861,10 +826,6 @@ fn a_listing_describes_its_entries_as_of_the_reply() {
     );
 }
 
-/// The second name, `kept`, makes the old file known to the guest kernel. This
-/// client gives a listing entry no validity, so the guest looks the name up
-/// again before it uses it, and the inode number in the listing is where an
-/// entry bound to the old file shows.
 #[test]
 fn a_listing_read_after_a_rename_over_gives_the_inode_number_of_the_new_file() {
     support::preflight();
@@ -888,13 +849,6 @@ fn a_listing_read_after_a_rename_over_gives_the_inode_number_of_the_new_file() {
     assert_eq!(listed.ino(), new_ino);
 }
 
-/// The compensating-FORGET accounting against the reply buffer of the kernel,
-/// not a test sink. Every entry the server sent counted a lookup: the walk must
-/// resume exactly where the kernel stopped (every name appears), only there (no
-/// name appears twice), and once the handle is released and the kernel has
-/// given its lookups back, the session holds no more nodes than before the
-/// walk. The kernel forgets when its dentry cache is pruned, so the prune is
-/// asked for explicitly.
 #[test]
 fn a_listing_larger_than_the_kernel_buffer_resumes_and_leaves_nothing_behind() {
     const ENTRIES: usize = 2400;
@@ -902,9 +856,6 @@ fn a_listing_larger_than_the_kernel_buffer_resumes_and_leaves_nothing_behind() {
     support::preflight();
     let fixture = Fixture::start("wide-listing");
     let wide = fixture.host("tree/wide");
-    // Through the mode-restating helper, not a bare create_dir: another
-    // test's socket-bind umask window can strike a concurrently created
-    // directory, and the sandbox uid then cannot write into it.
     voidport_test_support::create_directory(&wide);
     let expected: Vec<String> = (0..ENTRIES).map(|index| format!("f{index:05}")).collect();
     for name in &expected {
@@ -1068,7 +1019,6 @@ fn a_rule_added_while_mounted_reaches_the_guest() {
         b"added"
     );
 
-    // A downgrade applies to fresh opens.
     fs::write(guest.path("tree/downgrade-probe"), b"before").expect("writable");
     drop(fixture.expect_ctl(&["rule", "remove", "plain", "/tree"]));
     drop(fixture.expect_ctl(&[
@@ -1126,8 +1076,6 @@ fn a_busy_mountpoint_reports_ebusy_and_an_unmount_never_hangs() {
     let fixture = Fixture::start("busy");
     let mut guest = fixture.mount("busy", "plain", "/tree");
 
-    // A descriptor open on the mount makes it busy: the kernel says EBUSY and
-    // the mount stays.
     let held = fs::File::open(guest.path("data.bin")).expect("openable");
     let TeardownError::Unmount(busy) = guest
         .unmount()
@@ -1141,9 +1089,6 @@ fn a_busy_mountpoint_reports_ebusy_and_an_unmount_never_hangs() {
         b"0123456789"
     );
 
-    // The same with a blocking lock request parked on the server: the unmount
-    // call still returns promptly instead of wedging behind it. A parked lock
-    // holds a descriptor, so it returns EBUSY.
     let blocker = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1213,7 +1158,6 @@ fn a_parked_blocking_lock_does_not_stall_the_mount() {
 
     let mut waiter = parked_lock_waiter(&fixture, &guest.path("data.bin"));
 
-    // Unrelated I/O keeps flowing through the same mount.
     for round in 0..4 {
         let path = guest.path(&format!("while-parked-{round}"));
         fs::write(&path, b"unrelated").expect("writable");
@@ -1239,10 +1183,6 @@ fn a_parked_blocking_lock_does_not_stall_the_mount() {
 
 const LOCK_WAITER: &str = "VOIDPORT_TEST_LOCK_WAITER";
 
-/// A record lock belongs to its process, so a request that waits on a lock
-/// this process holds has to come from another one: this test binary, run
-/// again as [`a_blocking_lock_waiter_in_its_own_process`]. Returns once the
-/// server has parked the lock request sent by that process.
 fn parked_lock_waiter(fixture: &Fixture, path: &Path) -> KilledOnDrop {
     let waiter = KilledOnDrop::new(
         support::this_test_binary()
@@ -1275,7 +1215,6 @@ fn parked_lock_requests(fixture: &Fixture) -> usize {
     total
 }
 
-/// Run any other way, it does nothing.
 #[test]
 fn a_blocking_lock_waiter_in_its_own_process() {
     let Some(path) = std::env::var_os(LOCK_WAITER) else {
@@ -1299,9 +1238,6 @@ fn poll_and_the_terminal_ioctl_answer_like_the_host() {
         tv_nsec: 0,
     };
 
-    // A regular file is always ready: the guest asks for readability and
-    // writability and gets both back. A refused poll would surface as `POLLERR`,
-    // not as a failure of `poll(2)`, so the assertion is on the events.
     let file = fs::File::open(guest.path("data.bin")).expect("openable");
     let asked = PollFlags::IN | PollFlags::OUT;
     let mut fds = [PollFd::new(&file, asked)];
@@ -1324,14 +1260,6 @@ fn poll_and_the_terminal_ioctl_answer_like_the_host() {
     assert!(fds[0].revents().contains(PollFlags::IN));
     assert!(!fds[0].revents().contains(PollFlags::ERR));
 
-    // `TCGETS2` is the terminal-attribute query behind `isatty(3)`. A namespace
-    // node is never a terminal, and the guest gets what the host gives for a
-    // regular file: `ENOTTY`.
-    //
-    // That does not prove which errno the adapter replied: the kernel's fuse
-    // layer translates an `ENOSYS` ioctl reply to `ENOTTY` for the caller (and
-    // stops asking the filesystem afterwards). The test proves the guest-visible
-    // equivalence with the host.
     assert!(!file.is_terminal(), "a shared file is not a terminal");
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
@@ -1356,8 +1284,6 @@ fn names(directory: &Path) -> Vec<String> {
     names
 }
 
-/// `libc` is not a dependency of this crate, and these are ABI: the same on
-/// every Linux architecture.
 mod libc_errno {
     pub const NOENT: i32 = 2;
     pub const ACCES: i32 = 13;

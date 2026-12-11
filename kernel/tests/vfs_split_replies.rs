@@ -17,16 +17,10 @@ use voidport_proto::piece::PIECE_LEN_LEN;
 
 const SPLIT: u64 = FIRST_FILE;
 
-/// The pages of the read of the case.
 const READ_PAGES: u64 = 4;
 
-/// The bytes of file data in each piece of a reply. Pieces of this length
-/// end inside a page, span two pages, and end at the end of a page.
 const PIECE_LEN: usize = 1536;
 
-/// How the length word behind each piece arrives, by turns: how many of its
-/// bytes come with the last byte of the piece, and the parts its other bytes
-/// come in after that.
 const WORD_SPLITS: [(usize, &[usize]); 7] = [
     (0, &[4]),
     (1, &[3]),
@@ -37,17 +31,12 @@ const WORD_SPLITS: [(usize, &[usize]); 7] = [
     (1, &[2, 1]),
 ];
 
-/// The mount reads a reply whose bytes arrive in parts that end anywhere in
-/// a piece or in the length word behind it, and reads every byte where it
-/// belongs.
 pub(crate) fn run() -> Result {
     load_module()?;
     let size = (READ_PAGES + 1) * page()?;
     let peer = Peer::new(vec![
         Held::new("split", libc::S_IFREG | 0o644, pattern(0, 0..size)).in_pieces(PIECE_LEN),
     ]);
-    // Over a socket of the Unix domain each write of the peer arrives whole,
-    // so the mount takes in each part as it was cut.
     let session = mount_over(&peer, Transport::Unix, "")?;
     split_length_words(&peer)?;
     unmount(session)?;
@@ -57,10 +46,6 @@ pub(crate) fn run() -> Result {
     unload_module()
 }
 
-/// Where the peer cuts a reply to a read of `data` bytes, which follow a
-/// frame of `frame` bytes in pieces of [`PIECE_LEN`] bytes, each after its
-/// length word. Each piece is cut before its last byte, and the length word
-/// behind it as [`WORD_SPLITS`] sets, the closing piece included.
 fn cuts(frame: usize, data: usize) -> Vec<usize> {
     let mut cuts = Vec::new();
     let mut piece_end = frame;
@@ -78,12 +63,8 @@ fn cuts(frame: usize, data: usize) -> Vec<usize> {
     cuts
 }
 
-/// Starts a child that reads `len` bytes of `file` from its start. The child
-/// exits with 0 when it read the bytes of the file.
 fn read_in_child(file: &File, len: u64) -> Result<libc::pid_t> {
     let expected = pattern(0, 0..len);
-    // The child allocates nothing: another thread of the case may hold the
-    // lock of the allocator as the child is forked.
     let mut bytes = vec![0; expected.len()];
     let descriptor = file.as_raw_fd();
     Ok(fork_child(move || {
@@ -97,9 +78,6 @@ fn read_in_child(file: &File, len: u64) -> Result<libc::pid_t> {
     }))
 }
 
-/// The peer sends the reply to a read of several pages in parts, each once
-/// the thread of the connection took in every part before it and waits for
-/// more, so each receive of the mount ends where a part ends.
 fn split_length_words(peer: &Peer) -> Result {
     let len = READ_PAGES * page()?;
     let file = open_by_page("split")?;
@@ -115,19 +93,14 @@ fn split_length_words(peer: &Peer) -> Result {
         ahead: false,
     };
     assert_eq!(reads_of(SPLIT, &peer.take()), [read]);
-    // The length of the frame is the same for every request id.
     let frame = response(1, &ReadResponse, &[])?.len();
     let mut writer = PacedWriter::start()?;
     let mut sent = 0;
     for cut in cuts(frame, usize::try_from(len)?) {
-        // The thread of the connection took in every byte sent, and waits
-        // for the next part.
         writer.write(&mut *connection, &reply[sent..cut])?;
         sent = cut;
     }
     drop(writer);
-    // The last part is the body of the closing piece, after which the reader
-    // returns.
     connection.write_all(&reply[sent..])?;
     assert_eq!(
         Supervision::new().reap(reader)?,

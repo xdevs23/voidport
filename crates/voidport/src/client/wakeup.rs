@@ -4,14 +4,10 @@ use voidport_session::handshake::Failure;
 use super::transport::{Stream, Watch, WatchError};
 use crate::url::Endpoint;
 
-/// What ends the pause after a failed dial before its timer does. Where
-/// nothing can be watched, or the watch fails, the pause alone ends the wait.
 #[derive(Debug, Default)]
 pub(super) struct Wakeup(Option<AsyncFd<Watch>>);
 
 impl Wakeup {
-    /// Made before the dial, so an event between the failure and the pause
-    /// ends that pause at once.
     pub(super) fn before_dial(endpoint: &Endpoint) -> Result<Self, WatchError> {
         let watch = Stream::watch(endpoint)?;
         Ok(Self(
@@ -22,8 +18,6 @@ impl Wakeup {
         ))
     }
 
-    /// Keeps the watch only where its report can let the next dial succeed
-    /// after `failure`.
     pub(super) fn after(self, failure: Failure) -> Self {
         Self(
             self.0
@@ -31,8 +25,6 @@ impl Wakeup {
         )
     }
 
-    /// Returns once the watch reported, or with the error that ended it.
-    /// Without a watch it never returns.
     pub(super) async fn fired(self) -> Result<(), WatchError> {
         if let Some(watch) = self.0 {
             loop {
@@ -47,8 +39,6 @@ impl Wakeup {
     }
 }
 
-/// Logs the first watch of a probe that cannot be made or read. The ones
-/// after it fail for the same cause.
 #[derive(Debug, Default)]
 pub(super) struct WatchFailures {
     reported: bool,
@@ -76,7 +66,6 @@ mod tests {
 
     use super::*;
 
-    /// Whether `fired` returns at its first poll.
     async fn fires_at_once<F: Future>(mut fired: Pin<&mut F>) -> bool {
         std::future::poll_fn(|context| Poll::Ready(fired.as_mut().poll(context).is_ready())).await
     }
@@ -95,8 +84,6 @@ mod tests {
         drop(published);
     }
 
-    /// Runs in a network namespace of its own, so the test can take away the
-    /// address of the endpoint.
     #[test]
     fn a_network_change_fires_the_watch_of_a_tcp_endpoint() {
         voidport_test_client::run_in_own_network_namespace(

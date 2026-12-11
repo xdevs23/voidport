@@ -4,8 +4,6 @@ pub enum View<T> {
     Idle,
     Loading,
     Ready(T),
-    /// A failed re-fetch replaces the data, so a list never shows stale
-    /// entries.
     Failed(String),
 }
 
@@ -49,8 +47,6 @@ mod tests {
 
         view = View::Ready(7);
         assert_eq!(view.ready(), Some(&7));
-        // A refresh of a ready view leaves its data in place, so the screen
-        // does not blank between ticks.
         view.requested();
         assert_eq!(view.ready(), Some(&7));
 

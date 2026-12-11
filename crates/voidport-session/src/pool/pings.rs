@@ -45,13 +45,6 @@ where
     C::Target: Pooled,
     S: Cells<C>,
 {
-    /// The ping written at `place` ended, with an answer or without one. The
-    /// next failed dial may ping a subscribed connection again. A connection
-    /// whose subscription ended while the ping ran goes back to the pool.
-    ///
-    /// # Errors
-    ///
-    /// [`InvariantError`] when the record of the pool is damaged.
     pub fn pinged(&mut self, place: Place) -> Result<Option<Retire>, InvariantError> {
         if matches!(self.state, State::Ended { .. }) {
             return Ok(None);

@@ -81,9 +81,6 @@ impl Rng {
     }
 }
 
-/// Parses the request and the response of one opcode, and reads the named
-/// regions of a request that parses. Each parse runs for its panics alone, so
-/// what it returns is not checked, here and below.
 macro_rules! exercise_bodies {
     ($frame:expr, $request:ty { $($region:ident),+ }, $response:ty) => {{
         let _regions = $frame.request::<$request>().map(|request| ($(request.$region(),)+));
@@ -341,8 +338,6 @@ fn mutations_and_truncations_of_valid_frames_never_panic() {
 
 #[test]
 fn a_response_flagged_frame_at_the_server_is_detectable() {
-    // The server-side rule "a RESPONSE-flagged frame arriving at the server is
-    // a framing error" needs no body parsing: the class is in the header.
     let bytes = {
         let mut out = FrameHeader::new(Opcode::Lookup.as_u16(), FLAG_RESPONSE, 1)
             .as_bytes()

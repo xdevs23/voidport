@@ -38,8 +38,6 @@ pub enum Error {
     MapInflight(#[source] MmapRegionError),
 }
 
-/// Why a tag and a number of request queues make no configuration of a
-/// virtio-fs device.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum FsConfigError {
     #[error("the tag of a virtio-fs device is empty")]
@@ -55,9 +53,6 @@ pub enum FsConfigError {
     NoRequestQueue,
 }
 
-/// Why a file handed over by a frontend cannot be mapped safely. A mapping
-/// past the end of its file raises `SIGBUS` at the first access there, which
-/// ends the whole process.
 #[derive(Debug, thiserror::Error)]
 pub enum Unmappable {
     #[error("the size or the seals of the file could not be read")]
@@ -68,15 +63,11 @@ pub enum Unmappable {
     PastEnd,
     #[error("the memory file lacks the seal against shrinking")]
     Shrinkable,
-    /// A regular file on a file system without seals, such as a shared file
-    /// another device maps into a window.
     #[error(
         "the file is on a file system that does not support seals, so any process with the \
          file open for writing can shrink it"
     )]
     Unsealable,
-    /// The file passed the checks above, yet `mmap` failed on it, as it does
-    /// on the file of a device that reports a length.
     #[error("the mmap call on the file failed")]
     Map(#[source] MmapRegionError),
 }

@@ -22,8 +22,6 @@ use crate::seed::Seed;
 pub struct Held(voidport_transport::holder::Held);
 
 impl Held {
-    /// # Errors
-    /// Returns [`ListenerError`] on the first endpoint that fails to bind.
     pub fn bind(
         lock: LockDescriptors,
         control: UnixSocket,
@@ -73,8 +71,6 @@ pub async fn hold(
     voidport_transport::holder::hold(&mut held.0, launch, stop, ready).await
 }
 
-/// # Errors
-/// Returns [`PairError`] if `pair` cannot be registered with Tokio.
 pub async fn hold_in_process(
     held: &mut Held,
     pair: OwnedFd,

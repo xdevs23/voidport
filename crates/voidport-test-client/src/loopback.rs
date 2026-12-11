@@ -5,13 +5,9 @@ use std::thread::{self, JoinHandle};
 
 use crate::cleanup_failed;
 
-/// A TCP listener on a free port of the loopback interface that serves each
-/// connection on a thread of its own. Its drop ends the listener and every
-/// connection it accepted, and joins their threads.
 #[derive(Debug)]
 pub struct LoopbackListener {
     address: SocketAddr,
-    /// A second handle of the listener, whose shutdown ends the accept loop.
     listener: TcpListener,
     accepting: Option<JoinHandle<()>>,
     connections: Arc<Mutex<Vec<Connection>>>,
@@ -24,13 +20,6 @@ struct Connection {
 }
 
 impl LoopbackListener {
-    /// `accept` runs on the accepting thread, in the order the connections
-    /// arrive, and returns the work that serves a connection, or `None` for a
-    /// connection it ends at once.
-    ///
-    /// # Panics
-    ///
-    /// Panics where no port can be bound.
     #[must_use]
     pub fn start<Serve>(mut accept: impl FnMut(TcpStream) -> Option<Serve> + Send + 'static) -> Self
     where
@@ -70,7 +59,6 @@ impl LoopbackListener {
 
 impl Drop for LoopbackListener {
     fn drop(&mut self) {
-        // A shutdown of a listening socket wakes the accept that waits on it.
         if let Err(error) = rustix::net::shutdown(&self.listener, rustix::net::Shutdown::Read) {
             cleanup_failed(format_args!("the loopback listener does not stop: {error}"));
             return;

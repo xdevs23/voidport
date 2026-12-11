@@ -23,11 +23,8 @@ const SHORT: u64 = FIRST_FILE + 2;
 const LOST: u64 = FIRST_FILE + 3;
 const LOST_AFTER_SHORT: u64 = FIRST_FILE + 4;
 
-/// The folios of the readahead request of each case.
 const RUN: u64 = 8;
 
-/// The pages of each file, past the run, so that the run ends before the
-/// file does.
 const FILE_PAGES: u64 = 2 * RUN + 1;
 
 fn file(name: &str) -> Result<Held> {
@@ -46,17 +43,11 @@ fn plain(offset: u64, size: u64) -> Result<Read> {
     })
 }
 
-/// Closes `file`, of the node `node`, and waits until the peer received its
-/// release, so that no request of the case is left for the peer to receive
-/// once the next case starts.
 fn close(peer: &Peer, file: File, node: u64) -> Result {
     drop(file);
     peer.wait_for(&Received::Release { node })
 }
 
-/// Asks the kernel to read `len` bytes of `file` from its start into the
-/// page cache, which it does with one readahead request. The call returns
-/// once the request ended, whether its reads failed or not.
 fn read_ahead(file: &File, len: u64) -> Result {
     // SAFETY: the descriptor is open, and readahead reads no memory of the
     // process.
@@ -67,11 +58,6 @@ fn read_ahead(file: &File, len: u64) -> Result {
     Ok(())
 }
 
-/// The kernel reads a readahead request of several folios with one read, and
-/// ends the read of each folio of the request by the bytes that arrived for
-/// it, also when the reply ends early, fails, or is lost after the reader
-/// left it to the thread of the connection, whether it was the first reply
-/// to the request or one after a short reply.
 pub(crate) fn run() -> Result {
     load_module()?;
     let peer = Peer::new(vec![
@@ -81,8 +67,6 @@ pub(crate) fn run() -> Result {
         file("lost")?,
         file("lost-after-short")?,
     ]);
-    // Over a socket of the Unix domain each write of the peer arrives whole,
-    // so the case that stops a reply part way knows what the mount took in.
     let session = mount_over(&peer, Transport::Unix, "")?;
     a_run_is_one_request(&peer)?;
     an_error_fails_the_rest_of_the_run(&peer)?;
@@ -96,8 +80,6 @@ pub(crate) fn run() -> Result {
     unload_module()
 }
 
-/// A readahead request of several folios goes out as one read of all of
-/// them, and leaves each of them uptodate.
 fn a_run_is_one_request(peer: &Peer) -> Result {
     let run = RUN * page()?;
     let file = open_by_page("one-request")?;
@@ -113,9 +95,6 @@ fn a_run_is_one_request(peer: &Peer) -> Result {
     close(peer, file, ONE_REQUEST)
 }
 
-/// A reply that ends with an errno after the bytes of some folios of a run
-/// leaves those folios uptodate. The server refuses the read of the rest, so
-/// the other folios fail, and a later read of each of them reads it alone.
 fn an_error_fails_the_rest_of_the_run(peer: &Peer) -> Result {
     let page = page()?;
     let run = RUN * page;
@@ -162,13 +141,9 @@ fn an_error_fails_the_rest_of_the_run(peer: &Peer) -> Result {
     close(peer, file, FAILED_TAIL)
 }
 
-/// A reply that reports the end of the file inside a run leaves every folio
-/// of the run uptodate, with zeroes past the end.
 fn an_early_end_of_file_zeroes_the_rest_of_the_run(peer: &Peer) -> Result {
     let page = page()?;
     let run = RUN * page;
-    // The end lies inside a folio, as for a file that the host shortened
-    // after the mount saw its size.
     let end = 2 * page + page / 2;
     peer.answer_reads(
         SHORT,
@@ -192,9 +167,6 @@ fn an_early_end_of_file_zeroes_the_rest_of_the_run(peer: &Peer) -> Result {
     close(peer, file, SHORT)
 }
 
-/// Starts a child that reads `len` bytes of `file` ahead and counts SIGUSR1.
-/// The child exits with 0 when the call returned and the child handled one
-/// signal.
 fn signalled_read_ahead(file: &File, len: u64) -> Result<libc::pid_t> {
     let descriptor = file.as_raw_fd();
     let len = usize::try_from(len)?;
@@ -213,49 +185,28 @@ fn signalled_read_ahead(file: &File, len: u64) -> Result<libc::pid_t> {
     }))
 }
 
-/// Sends `reply`, the withheld reply to the read of a run, on `connection`,
-/// and ends the connection before the closing piece of the reply. The first
-/// part of the reply ends inside the bytes of the run, and a signal then
-/// makes `reader`, the child that waits for the reply, leave the run to the
-/// thread of the connection. The second part brings the rest of the bytes of
-/// the run.
 fn lose_after_hand_off(connection: &mut dyn Handle, reply: &[u8], reader: libc::pid_t) -> Result {
-    // The frame, the length of its one piece, and the bytes of two folios.
-    // The length of the frame is the same for every request id.
     let frame = response(1, &ReadResponse, &[])?.len();
     let start = frame + PIECE_LEN_LEN + usize::try_from(2 * page()?)?;
     let data_end = reply.len() - Closing::done(false).encode().len();
     let mut writer = PacedWriter::start()?;
-    // The thread of the connection took in the start of the reply, and waits
-    // for the rest of it.
     writer.write(connection, &reply[..start])?;
     // SAFETY: kill reads no memory of the process.
     assert_eq!(unsafe { libc::kill(reader, libc::SIGUSR1) }, 0);
-    // The child returns with the rest of the reply unsent, so it left the
-    // run to the thread of the connection.
     assert_eq!(
         Supervision::new().reap(reader)?,
         0,
         "the signalled readahead failed or did not handle exactly one SIGUSR1"
     );
-    // The thread of the connection took in every byte of the run, and waits
-    // for the closing piece.
     writer.write(connection, &reply[start..data_end])?;
     Ok(connection.shut()?)
 }
 
-/// A signal that arrives while the reply to a run streams in leaves the run
-/// to the thread of the connection. When the connection ends after every
-/// byte of the run but before the closing piece, that thread ends the read
-/// of each folio, and none of them is uptodate with the bytes of the lost
-/// reply: the next read of the run reads them again.
 fn a_lost_reply_leaves_its_handed_run_unread(peer: &Peer) -> Result {
     let page = page()?;
     let run = RUN * page;
     let size = FILE_PAGES * page;
     let file = open_by_page("lost")?;
-    // The reply carries other bytes than the file has once the reply is
-    // lost, so a folio left uptodate with them shows.
     peer.replace_content(LOST, pattern(1, 0..size))?;
     peer.take();
     peer.withhold(&[Opcode::Read]);
@@ -266,8 +217,6 @@ fn a_lost_reply_leaves_its_handed_run_unread(peer: &Peer) -> Result {
     peer.replace_content(LOST, pattern(0, 0..size))?;
     assert_eq!(reads_of(LOST, &peer.take()), [plain(0, run)?]);
     lose_after_hand_off(&mut *connection, &reply, reader)?;
-    // The thread of the connection holds the folios of the run until it
-    // ended their reads, so this read waits for that.
     assert!(
         read_at(&file, 0, usize::try_from(run)?)? == pattern(0, 0..run),
         "the read after the lost connection returned bytes of the lost reply: a folio was uptodate with them"
@@ -277,12 +226,6 @@ fn a_lost_reply_leaves_its_handed_run_unread(peer: &Peer) -> Result {
     close(peer, file, LOST)
 }
 
-/// A reply that ends without an error after the bytes of some folios of a
-/// run leaves the rest of the run to a read of its own. When a signal leaves
-/// that read to the thread of the connection and its reply is lost before
-/// its closing piece, the folios of the first reply stay uptodate with its
-/// bytes, and none of the others is uptodate with the bytes of the lost
-/// reply: the next read of the run reads the others again, and only them.
 fn a_lost_reply_after_a_short_one_keeps_the_short_one(peer: &Peer) -> Result {
     let page = page()?;
     let run = RUN * page;
@@ -296,10 +239,6 @@ fn a_lost_reply_after_a_short_one_keeps_the_short_one(peer: &Peer) -> Result {
         }],
     );
     let file = open_by_page("lost-after-short")?;
-    // Both replies carry other bytes than the file has once the second one
-    // is lost, so the folios that the first one filled show where their
-    // bytes came from, and a folio left uptodate with the bytes of the
-    // second one shows.
     peer.replace_content(LOST_AFTER_SHORT, pattern(1, 0..size))?;
     peer.take();
     peer.withhold(&[Opcode::Read]);

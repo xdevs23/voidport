@@ -1,9 +1,3 @@
-//! The vhost-user messages a voidport device handles, and the refusal of every
-//! other one. The server and the keeper are each the backend of the same
-//! device, and the [`Handler`] around either rejects the messages for parts of
-//! vhost-user the device does not offer and checks the numbers of a message
-//! before the [`Backend`] gets it.
-
 use std::fs::File;
 
 use vhost::vhost_user::message::{
@@ -23,14 +17,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Address {
-    /// The bits of the flags of the message, which the device has no use
-    /// for.
     pub flags: u32,
     pub descriptors: u64,
     pub used: u64,
     pub available: u64,
-    /// Where the frontend wants writes to guest memory logged, which the
-    /// device does not offer.
     pub log: u64,
 }
 
@@ -45,111 +35,35 @@ impl Address {
     }
 }
 
-/// The messages a voidport device handles. Every queue index is one a kick and
-/// a call can be given for, and every size and position fits a split queue.
 pub trait Backend {
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn set_owner(&mut self) -> Result<()>;
 
-    /// The frontend has let go of the device, which stops every queue.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn reset_owner(&mut self) -> Result<()>;
 
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn set_features(&mut self, features: u64) -> Result<()>;
 
-    /// The guest memory, as `regions` each mapped from the file at the same
-    /// position in `files`.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn set_mem_table(&mut self, regions: &[VhostUserMemoryRegion], files: Vec<File>) -> Result<()>;
 
-    /// Adds `region` to the guest memory, mapped from `file`.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn add_mem_region(&mut self, region: &VhostUserMemoryRegion, file: File) -> Result<()>;
 
-    /// Removes the region at the guest address and of the size of `region`
-    /// from the guest memory.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn remove_mem_region(&mut self, region: &VhostUserMemoryRegion) -> Result<()>;
 
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn set_vring_num(&mut self, index: u8, size: u16) -> Result<()>;
 
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn set_vring_addr(&mut self, index: u8, address: Address) -> Result<()>;
 
-    /// The next chain the driver makes available on queue `index` is at
-    /// position `base` of its available ring.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn set_vring_base(&mut self, index: u8, base: u16) -> Result<()>;
 
-    /// Stops queue `index`, and returns the position of the next chain the
-    /// driver makes available, which a later start goes on from.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn get_vring_base(&mut self, index: u8) -> Result<u16>;
 
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn set_vring_kick(&mut self, index: u8, kick: File) -> Result<()>;
 
-    /// The device signals the driver of queue `index` through `call`, or
-    /// through nothing.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn set_vring_call(&mut self, index: u8, call: Option<File>) -> Result<()>;
 
-    /// The device reports an error of queue `index` through `err`, or
-    /// through nothing.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn set_vring_err(&mut self, index: u8, err: Option<File>) -> Result<()>;
 
-    /// Queue `index` handles the chains of the driver, or stops handling
-    /// them without stopping.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn set_vring_enable(&mut self, index: u8, enable: bool) -> Result<()>;
 
-    /// A new record of chains in flight for the queues `description` gives,
-    /// with the description of it and its file. A backend that makes no
-    /// record rejects the message.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn get_inflight_fd(
         &mut self,
         _description: &VhostUserInflight,
@@ -157,51 +71,24 @@ pub trait Backend {
         not_offered()
     }
 
-    /// The record of chains in flight `description` gives, in `file`.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn set_inflight_fd(&mut self, description: &VhostUserInflight, file: File) -> Result<()>;
 
-    /// The parts of vhost-user the backend offers. A backend that offers more
-    /// than [`PROTOCOL_FEATURES`] handles the messages of what it adds.
     fn protocol_features(&self) -> VhostUserProtocolFeatures {
         PROTOCOL_FEATURES
     }
 
-    /// The parts the frontend takes of [`Self::protocol_features`].
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn set_protocol_features(&mut self, _features: u64) -> Result<()> {
         Ok(())
     }
 
-    /// Stops every queue and forgets the state the frontend set up, while
-    /// the frontend stays the owner.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn reset_device(&mut self) -> Result<()> {
         not_offered()
     }
 
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn get_queue_num(&mut self) -> Result<u64> {
         not_offered()
     }
 
-    /// The `size` bytes of the configuration space of the device from
-    /// `offset`.
-    ///
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn get_config(
         &mut self,
         _offset: u32,
@@ -211,39 +98,21 @@ pub trait Backend {
         not_offered()
     }
 
-    /// # Errors
-    ///
-    /// The error the frontend is sent.
     fn get_shmem_config(&mut self) -> Result<VhostUserShMemConfig> {
         not_offered()
     }
 
-    /// The channel on which the backend sends its own requests to the
-    /// frontend. A backend that sends none drops it.
     fn set_backend_req_fd(&mut self, _backend: vhost::vhost_user::Backend) {}
 }
 
-/// The reply to a message for a part of vhost-user the device does not
-/// offer.
-///
-/// # Errors
-///
-/// Always.
 pub fn not_offered<T>() -> Result<T> {
     Err(Error::InvalidOperation("not offered by the device"))
 }
 
-/// The error the frontend is sent for a message the backend failed with
-/// `error`, which keeps `error` with its causes for [`ConnectionEnd`].
 pub fn failed(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::ReqHandlerError(std::io::Error::other(error))
 }
 
-/// Why the connection of a frontend ended: the backend failed a message, with
-/// the error it failed with and its causes, a message was invalid or not
-/// supported by the device, or the connection itself ended. The vhost-user library keeps the error of a
-/// failed message without giving it as the source of its own error, so its
-/// causes are lost to a log of that error.
 #[derive(Debug, thiserror::Error)]
 pub enum ConnectionEnd {
     #[error("the device failed a vhost-user message")]
@@ -275,9 +144,6 @@ impl From<Error> for ConnectionEnd {
             | Error::OversizedMsg
             | Error::IncorrectFds
             | Error::FeatureMismatch
-            // The handling of a message from the frontend never returns these:
-            // they come from the frontend side of the library, the channel of
-            // the backend's own requests, and the making of memory files.
             | Error::BackendInternalError
             | Error::FrontendInternalError
             | Error::MemFdCreateError
@@ -306,7 +172,6 @@ impl<B> Handler<B> {
     }
 }
 
-/// The queue `index` of a message, which a kick and a call can be given for.
 fn queue(index: u32) -> Result<u8> {
     u8::try_from(index).map_err(|_| Error::InvalidParam)
 }
@@ -383,8 +248,6 @@ impl<B: Backend> VhostUserBackendReqHandlerMut for Handler<B> {
     }
 
     fn set_vring_kick(&mut self, index: u8, fd: Option<File>) -> Result<()> {
-        // Without a descriptor the frontend asks for kicks in messages, which
-        // the device does not offer.
         let kick = fd.ok_or(Error::InvalidParam)?;
         self.backend.set_vring_kick(index, kick)
     }
@@ -509,18 +372,13 @@ mod tests {
 
     type Offer = VhostUserProtocolFeatures;
 
-    /// A backend that offers only what every voidport device offers.
     struct Plain;
 
-    /// A backend that offers a configuration space, queues and a shared memory
-    /// region, and records what reaches it.
     #[derive(Default)]
     struct Offering {
         taken: Option<u64>,
         resets: usize,
         channel: Option<vhost::vhost_user::Backend>,
-        /// The guest address and size of each region added and not removed,
-        /// in the order they arrived.
         memory_regions: Vec<(u64, u64)>,
     }
 
@@ -707,9 +565,6 @@ mod tests {
         assert_eq!(offering.backend().resets, 1);
     }
 
-    /// Sixteen regions, twice the eight a `SET_MEM_TABLE` message of QEMU
-    /// carries, each added on its own by a frontend over the socket, and one
-    /// of them removed again.
     #[test]
     fn a_frontend_adds_and_removes_regions_one_at_a_time_past_a_memory_table() {
         const REGIONS: u64 = 16;
@@ -776,7 +631,6 @@ mod tests {
     #[error("the inner error")]
     struct Inner;
 
-    /// The message of `end` and of each of its causes, outermost first.
     fn causes(end: &ConnectionEnd) -> Vec<String> {
         std::iter::successors(Some(end as &(dyn std::error::Error + 'static)), |&error| {
             error.source()

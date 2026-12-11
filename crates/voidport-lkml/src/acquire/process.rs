@@ -8,7 +8,6 @@ use tokio::io::{Interest, unix::AsyncFd};
 
 pub(super) struct Process {
     child: Child,
-    /// Becomes readable once the child has exited.
     exited: AsyncFd<OwnedFd>,
 }
 impl Process {
@@ -32,7 +31,6 @@ impl Process {
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        // Both succeed without effect for a child that was already waited for.
         let _killed = self.child.kill();
         let _reaped = self.child.wait();
     }
