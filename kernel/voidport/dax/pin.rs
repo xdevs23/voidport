@@ -3,6 +3,7 @@
 use kernel::prelude::*;
 use kernel::sync::{Arc, MutexGuard};
 use voidport_proto::ops::dax::WindowAccess;
+use voidport_session::dax_admission::FileExtent;
 
 use super::admission::nanos_since;
 use super::extents::{Extent, ExtentId, Phase};
@@ -11,6 +12,14 @@ use crate::clock::now;
 use crate::session::window::MapFailed;
 use crate::stats::{self, Event};
 use crate::task::NoFsScope;
+
+pub(crate) struct PinRequest<'a> {
+    pub(crate) file: &'a DaxFile,
+    pub(crate) offset: u64,
+    pub(crate) file_end: u64,
+    pub(crate) access: WindowAccess,
+    pub(crate) truncations: u64,
+}
 
 impl DaxMount {
     pub(crate) fn pin_ready(
@@ -52,18 +61,24 @@ impl DaxMount {
 
     pub(crate) fn pin<'a>(
         self: &'a Arc<Self>,
-        file: &DaxFile,
-        offset: u64,
-        file_end: u64,
-        access: WindowAccess,
-        truncations: u64,
+        request: &PinRequest<'_>,
+        writes: impl Fn() -> u64,
+        mut drop_range: impl FnMut(u64, u64) -> Result,
     ) -> Result<Pinned<'a>> {
+        let &PinRequest {
+            file,
+            offset,
+            file_end,
+            access,
+            truncations,
+        } = request;
         let _scope = NoFsScope::enter();
         if !self.maps(offset, file_end) {
             return Err(EINVAL);
         }
         let probes_read_only_maps = access == WindowAccess::Read && !file.window_shared;
         let mut relieved_host_after_eio = false;
+        let mut dropped_range: Option<(FileExtent, u64)> = None;
         let mut state = self.state.lock();
         loop {
             if state.revoked {
@@ -108,6 +123,16 @@ impl DaxMount {
                 state = self.make_room(state, seen)?;
                 continue;
             };
+            let current_writes = writes();
+            if dropped_range.is_none_or(|(done, at)| {
+                at != current_writes || range.offset() < done.offset() || range.end() > done.end()
+            }) {
+                drop(state);
+                drop_range(range.offset(), range.end())?;
+                dropped_range = Some((range, current_writes));
+                state = self.state.lock();
+                continue;
+            }
             let Some(window_extent) = self.window.reserve(range.length())? else {
                 continue;
             };
@@ -133,6 +158,7 @@ impl DaxMount {
                 drop(state.extents.remove(id));
                 drop(window_extent);
                 self.changed.notify_all();
+                dropped_range = None;
                 state = self.wait_to_fill(state, file)?;
                 continue;
             }

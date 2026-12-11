@@ -5,8 +5,9 @@ use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
-use kernel::sync::{new_mutex, Mutex};
+use kernel::sync::{new_mutex, new_spinlock, Mutex, SpinLock};
 use voidport_proto::attr::{Attr, Timespec};
+use voidport_proto::ops::recall::Grants;
 use voidport_session::cache::{self, Attributes, Contents, Presented};
 use voidport_session::metadata;
 
@@ -34,6 +35,7 @@ pub(crate) struct Node {
     kind: SupportedKind,
     lookup: Atomic<u64>,
     written_at: Atomic<u64>,
+    pages_leased_epoch: Atomic<u64>,
     size_doubted_at: Atomic<u64>,
     size_confirmed_at: Atomic<u64>,
     #[pin]
@@ -41,6 +43,8 @@ pub(crate) struct Node {
     uncached_maps: Atomic<u64>,
     uncached_gen: Atomic<u64>,
     attributes: KeptAttributes,
+    #[pin]
+    attr_lock: SpinLock<()>,
     named: KeptName,
     #[pin]
     xattrs: KeptXattrs,
@@ -60,6 +64,7 @@ impl Node {
             kind,
             lookup: Atomic::new(0),
             written_at: Atomic::new(0),
+            pages_leased_epoch: Atomic::new(0),
             size_doubted_at: Atomic::new(0),
             size_confirmed_at: Atomic::new(0),
             shared_maps <- new_mutex!(
@@ -69,6 +74,7 @@ impl Node {
             uncached_maps: Atomic::new(0),
             uncached_gen: Atomic::new(0),
             attributes: KeptAttributes::new(),
+            attr_lock <- new_spinlock!((), "voidport::attr_lock"),
             named: KeptName::new(),
             xattrs <- KeptXattrs::new(),
             flushes <- new_mutex!(RBTree::new(), "voidport::flushes"),
@@ -155,6 +161,7 @@ pub(crate) fn drop_contents(inodes: &Inodes, scope: Scope, drop_pages: impl FnOn
     inodes.each(scope, |inode| {
         // SAFETY: `each` passes live inodes of the registry.
         unsafe {
+            clear_pages_leased(inode);
             doubt_size(inode);
             node_of(inode).streams.end();
         }
@@ -208,6 +215,15 @@ pub(crate) unsafe fn kind_of(inode: *mut bindings::inode) -> SupportedKind {
 pub(crate) unsafe fn kept_attributes(inode: *mut bindings::inode) -> &'static KeptAttributes {
     // SAFETY: the caller promises initialized private state.
     unsafe { &node_of(inode).attributes }
+}
+
+/// # Safety
+///
+/// `inode` must be a live, initialized voidport inode.
+pub(crate) unsafe fn drop_kept_attributes(inode: *mut bindings::inode) {
+    // SAFETY: the caller promises a live, initialized voidport inode.
+    let (mount, node) = unsafe { (inode_mount(inode), node_of(inode)) };
+    mount.grants.kept().drop_inode_attributes(&node.attributes);
 }
 
 /// # Safety
@@ -271,6 +287,7 @@ pub(crate) unsafe fn iget(
     generation: u64,
     attr: &Attr,
     sent_at: u64,
+    attr_grant: Option<(Grants, u64)>,
 ) -> Result<*mut bindings::inode> {
     let kind = SupportedKind::of_mode(attr.mode.get())
         .ok_or(Error::from_errno(-(bindings::EOPNOTSUPP as c_int)))?;
@@ -300,7 +317,7 @@ pub(crate) unsafe fn iget(
     }
     // SAFETY: `iget5_locked` returned a valid, referenced inode.
     if unsafe { Inode::from_raw(inode) }.is_new() {
-        match init_new(inode, attr, sent_at, kind) {
+        match init_new(inode, attr, sent_at, kind, attr_grant) {
             Ok(()) => {
                 // SAFETY: the inode is the fresh one this call is
                 // initialising, now fully set up.
@@ -325,31 +342,57 @@ pub(crate) unsafe fn iget(
         }
         // SAFETY: an initialized existing inode; count this reply's lookup.
         unsafe {
-            if let Err(error) = apply_attr(inode, attr, sent_at) {
-                bindings::iput(inode);
-                return Err(error);
-            }
+            let shown = match show_attr(inode, attr, sent_at) {
+                Ok(shown) => shown,
+                Err(error) => {
+                    bindings::iput(inode);
+                    return Err(error);
+                }
+            };
+            keep_attr(inode, shown, attr_grant);
             node_of(inode).admit();
         }
     }
     Ok(inode)
 }
 
-fn init_new(inode: *mut bindings::inode, attr: &Attr, sent_at: u64, kind: SupportedKind) -> Result {
+fn init_new(
+    inode: *mut bindings::inode,
+    attr: &Attr,
+    sent_at: u64,
+    kind: SupportedKind,
+    attr_grant: Option<(Grants, u64)>,
+) -> Result {
     // SAFETY: `set` installed private state; the inode remains exclusively
     // ours until unlock. The admission transfers only after setup succeeds.
     // The eviction of an inode that failed here forgets it in the registry.
     unsafe {
-        apply_attr(inode, attr, sent_at)?;
-        inode_mount(inode)
-            .inodes
-            .admit(node_of(inode).node_id, inode)?;
+        let shown = show_attr(inode, attr, sent_at)?;
+        let node = node_of(inode);
+        inode_mount(inode).inodes.admit(node.node_id, inode)?;
+        keep_attr(inode, shown, attr_grant);
         (*inode).i_flags |= bindings::S_NOATIME | bindings::S_NOCMTIME;
         Inode::from_raw(inode).uncache_acls();
         wire_type(inode, kind);
-        node_of(inode).admit();
+        node.admit();
     }
     Ok(())
+}
+
+/// # Safety
+///
+/// `inode` must be a live, admitted voidport inode.
+unsafe fn keep_attr(inode: *mut bindings::inode, shown: bool, attr_grant: Option<(Grants, u64)>) {
+    if let (true, Some((grants, epoch))) = (shown, attr_grant) {
+        // SAFETY: the caller promises a live, admitted voidport inode.
+        unsafe {
+            inode_mount(inode).grants.kept().keep_attributes(
+                &node_of(inode).attributes,
+                grants,
+                epoch,
+            );
+        }
+    }
 }
 
 /// # Safety
@@ -461,7 +504,11 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
 /// # Safety
 ///
 /// As [`apply_attr`].
-unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> Result<bool> {
+pub(crate) unsafe fn show_attr(
+    inode: *mut bindings::inode,
+    attr: &Attr,
+    sent_at: u64,
+) -> Result<bool> {
     // SAFETY: private state is initialized before either initial publication or
     // refresh. A live inode's operation tables cannot follow a changed kind.
     if SupportedKind::of_mode(attr.mode.get()) != Some(unsafe { node_of(inode).kind }) {
@@ -472,54 +519,103 @@ unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> R
         crate::session::ExtractError::Local(error) => error,
     })?;
     let new_size = bindings::loff_t::try_from(attr.size.get()).map_err(|_| EOVERFLOW)?;
+    let reply = Contents {
+        size: attr.size.get(),
+        mtime_sec: attr.mtime.sec.get(),
+        mtime_nsec: attr.mtime.nsec.get(),
+    };
     // SAFETY: the caller holds a live voidport inode whose `i_private` is set.
     unsafe {
         let presented_inode = Inode::from_raw(inode);
-        let _invalidate = Locked::invalidate(inode, Hold::Exclusive)?;
         let node = node_of(inode);
-        let presented = Presented {
-            contents: Contents {
-                size: u64::try_from(presented_inode.size()).map_err(|_| EOVERFLOW)?,
-                mtime_sec: (*inode).i_mtime_sec,
-                mtime_nsec: (*inode).i_mtime_nsec,
-            },
-            written_at: node.written_at.load(Relaxed),
-            writing: presented_inode.mapping().is_tagged(Tag::Writeback),
+        let read_presented = || -> Result<Presented> {
+            Ok(Presented {
+                contents: Contents {
+                    size: u64::try_from(presented_inode.size()).map_err(|_| EOVERFLOW)?,
+                    mtime_sec: (*inode).i_mtime_sec,
+                    mtime_nsec: (*inode).i_mtime_nsec,
+                },
+                written_at: node.written_at.load(Relaxed),
+                writing: presented_inode.mapping().is_tagged(Tag::Writeback),
+            })
         };
-        let reply = Contents {
-            size: attr.size.get(),
-            mtime_sec: attr.mtime.sec.get(),
-            mtime_nsec: attr.mtime.nsec.get(),
+        let write_fields = || {
+            (*inode).i_ino = attr.ino.get();
+            (*inode).i_mode = mode.presented(inode_mount(inode).mask_privileged());
+            (*inode).i_uid = uid;
+            (*inode).i_gid = gid;
+            (*inode).i_rdev = crate::device_number::decode(attr.rdev.get());
+            bindings::set_nlink(inode, attr.nlink.get());
+            (*inode).i_blocks = attr.blocks.get();
+            presented_inode.set_size(new_size);
+            presented_inode.set_times(
+                timestamp(&attr.atime),
+                timestamp(&attr.mtime),
+                timestamp(&attr.ctime),
+            );
+            raise(&node.size_confirmed_at, sent_at);
         };
+        {
+            let _shared = Locked::invalidate(inode, Hold::Shared)?;
+            let _attr = node.attr_lock.lock();
+            match cache::after_attributes(read_presented()?, reply, sent_at) {
+                Attributes::Ignore => return Ok(false),
+                Attributes::Apply => {
+                    write_fields();
+                    return Ok(true);
+                }
+                Attributes::ApplyAndDrop => {}
+            }
+        }
+        let _exclusive = Locked::invalidate(inode, Hold::Exclusive)?;
+        let presented = read_presented()?;
         match cache::after_attributes(presented, reply, sent_at) {
             Attributes::Ignore => return Ok(false),
             Attributes::Apply => {}
             Attributes::ApplyAndDrop => {
-                if has_uncached_mappings(inode) {
-                    bump_uncached_generation(inode);
-                    presented_inode
-                        .mapping()
-                        .unmap_all(presented.contents.size, reply.size);
+                let lease_epoch = node.pages_leased_epoch.load(Acquire);
+                let own_leased_mtime = lease_epoch != 0
+                    && reply.size == presented.contents.size
+                    && presented.written_at != 0
+                    && !has_uncached_mappings(inode)
+                    && inode_mount(inode)
+                        .grants
+                        .gate()
+                        .may_fill_since(node.node_id, lease_epoch);
+                if !own_leased_mtime {
+                    if has_uncached_mappings(inode) {
+                        bump_uncached_generation(inode);
+                        presented_inode
+                            .mapping()
+                            .unmap_all(presented.contents.size, reply.size);
+                    }
+                    invalidate_pages(inode)?;
                 }
-                invalidate_pages(inode)?;
             }
         }
-        (*inode).i_ino = attr.ino.get();
-        (*inode).i_mode = mode.presented(inode_mount(inode).mask_privileged());
-        (*inode).i_uid = uid;
-        (*inode).i_gid = gid;
-        (*inode).i_rdev = crate::device_number::decode(attr.rdev.get());
-        bindings::set_nlink(inode, attr.nlink.get());
-        (*inode).i_blocks = attr.blocks.get();
-        presented_inode.set_size(new_size);
-        presented_inode.set_times(
-            timestamp(&attr.atime),
-            timestamp(&attr.mtime),
-            timestamp(&attr.ctime),
-        );
-        raise(&node.size_confirmed_at, sent_at);
+        let _attr = node.attr_lock.lock();
+        write_fields();
         Ok(true)
     }
+}
+
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode.
+pub(crate) unsafe fn mark_pages_leased(inode: *mut bindings::inode, epoch: u64) {
+    // SAFETY: the caller promises a live, initialised inode.
+    let (mount, node) = unsafe { (inode_mount(inode), node_of(inode)) };
+    if mount.grants.gate().epoch() == epoch {
+        node.pages_leased_epoch.store(epoch, Release);
+    }
+}
+
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode.
+pub(crate) unsafe fn clear_pages_leased(inode: *mut bindings::inode) {
+    // SAFETY: the caller promises a live, initialised inode.
+    unsafe { node_of(inode) }.pages_leased_epoch.store(0, Release);
 }
 
 /// # Safety
@@ -795,6 +891,14 @@ pub(crate) unsafe fn write_back_all(inode: *mut bindings::inode) -> Result {
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
+pub(crate) unsafe fn written_at(inode: *mut bindings::inode) -> u64 {
+    // SAFETY: the caller promises a live, initialised inode.
+    unsafe { node_of(inode) }.written_at.load(Acquire)
+}
+
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode.
 unsafe fn record_write(inode: *mut bindings::inode, count: u64) {
     // SAFETY: the caller promises a live, initialised inode.
     raise(unsafe { &node_of(inode).written_at }, count);
@@ -803,7 +907,7 @@ unsafe fn record_write(inode: *mut bindings::inode, count: u64) {
 fn raise(counter: &Atomic<u64>, count: u64) {
     let mut latest = counter.load(Relaxed);
     while latest < count {
-        match counter.cmpxchg(latest, count, Relaxed) {
+        match counter.cmpxchg(latest, count, Release) {
             Ok(_) => break,
             Err(current) => latest = current,
         }
@@ -889,6 +993,8 @@ pub(crate) unsafe fn evict(inode: *mut bindings::inode) {
         let mount = inode_mount(inode);
         mount.inodes.forget(node.node_id, inode);
         node.writers.clear();
+        node.xattrs.clear();
+        drop(core::mem::take(&mut *node.flushes.lock()));
         let outstanding = node.lookup.load(Relaxed);
         if outstanding > 0 && node.node_id != ROOT_NODE_ID {
             mount
@@ -900,15 +1006,17 @@ pub(crate) unsafe fn evict(inode: *mut bindings::inode) {
 
 /// # Safety
 ///
-/// `inode` must be an unhashed inode being destroyed by the VFS.
-pub(crate) unsafe extern "C" fn destroy(inode: *mut bindings::inode) {
-    // SAFETY: hash removal excludes cache-match callbacks; no inode reference
-    // remains. Allocation failures can reach this callback without private data.
+/// `inode` must be an unhashed inode whose RCU grace period has elapsed.
+pub(crate) unsafe extern "C" fn free(inode: *mut bindings::inode) {
+    // SAFETY: the VFS invokes `free_inode` after an RCU grace period, so no
+    // lock-free RCU reader still accesses `i_private`. Allocation failures can
+    // reach this callback without private data.
     unsafe {
         let private = (*inode).i_private;
         if !private.is_null() {
             (*inode).i_private = core::ptr::null_mut();
             drop(KBox::from_raw(private.cast::<Node>()));
         }
+        bindings::free_inode_nonrcu(inode);
     }
 }

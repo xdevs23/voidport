@@ -117,7 +117,9 @@ unsafe fn resolve(dir: *mut bindings::inode, dentry: *mut bindings::dentry) -> R
     let caller = Caller::current();
     // SAFETY: as above.
     let mount = unsafe { inode_mount(dir) };
-    let epoch = mount.grants.kept().names_epoch();
+    let kept = mount.grants.kept();
+    let epoch = kept.names_epoch();
+    let attr_epoch = kept.attributes_epoch();
     let sent_at = mount.writes();
     // SAFETY: `dentry` is live, and its name is stable while it is resolved.
     match session.lookup(caller, parent, unsafe { dentry_bytes(dentry) }) {
@@ -126,7 +128,7 @@ unsafe fn resolve(dir: *mut bindings::inode, dentry: *mut bindings::dentry) -> R
             grants,
         }) => Ok(Resolved {
             // SAFETY: `dir` is a live inode of a live voidport superblock.
-            inode: unsafe { inode_of(dir, &entry, sent_at, caller) }?,
+            inode: unsafe { inode_of(dir, &entry, sent_at, caller, Some((grants, attr_epoch))) }?,
             grants,
             epoch,
         }),
@@ -155,15 +157,24 @@ pub(crate) unsafe fn inode_of(
     entry: &Entry,
     sent_at: u64,
     caller: Caller,
+    attr_grant: Option<(Grants, u64)>,
 ) -> Result<*mut bindings::inode> {
     let node_id = entry.node_id.get();
     // SAFETY: `dir->i_sb` is the live superblock the inode belongs to.
-    unsafe { iget((*dir).i_sb, node_id, entry.generation, &entry.attr, sent_at) }.inspect_err(
-        |_| {
-            // SAFETY: as above.
-            unsafe { session_of((*dir).i_sb) }.forget(caller, node_id, 1);
-        },
-    )
+    unsafe {
+        iget(
+            (*dir).i_sb,
+            node_id,
+            entry.generation,
+            &entry.attr,
+            sent_at,
+            attr_grant,
+        )
+    }
+    .inspect_err(|_| {
+        // SAFETY: as above.
+        unsafe { session_of((*dir).i_sb) }.forget(caller, node_id, 1);
+    })
 }
 
 unsafe extern "C" fn permission(idmap: Idmap, inode: *mut bindings::inode, mask: c_int) -> c_int {
@@ -173,7 +184,22 @@ unsafe extern "C" fn permission(idmap: Idmap, inode: *mut bindings::inode, mask:
         return 0;
     }
     if mask & bindings::MAY_NOT_BLOCK as c_int != 0 {
-        return ECHILD.to_errno();
+        // SAFETY: the VFS passes a live, initialised inode of this filesystem
+        // whose private state stays valid across RCU grace periods; checking
+        // the kept attributes does not sleep.
+        let kept = unsafe {
+            inode_mount(inode)
+                .grants
+                .kept()
+                .keeps_attributes(crate::node::kept_attributes(inode))
+        };
+        if !kept {
+            return ECHILD.to_errno();
+        }
+        // SAFETY: the inode's attributes are current and `mask` includes
+        // `MAY_NOT_BLOCK`, so `generic_permission` runs without blocking and
+        // returns `-ECHILD` if a blocking check is needed.
+        return unsafe { bindings::generic_permission(idmap, inode, mask) };
     }
     // SAFETY: the VFS passes a live, initialised inode of this filesystem, and
     // this context may sleep.

@@ -14,7 +14,7 @@ use voidport_session::handshake::{self, HandshakeError, Negotiated, RefusalErrno
 
 use crate::network::{NetworkWatch, WatchError};
 use crate::socket::{Endpoint, Network, Stream, Unconnected};
-use crate::virtio::{Channel, Device, ShmWindow, Tag, Wait};
+use crate::virtio::{Channel, Device, Next, ShmWindow, Tag, Wait};
 use crate::wire::{read_header, read_rest, ReadError, ReadFrame, Source, LIMITS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,10 +473,10 @@ fn dial_device<Kept>(
         .room(chain.descriptors(), Wait::Interruptible)
         .and_then(|room| room.make_available(chain))
         .map_err(Dial::Transport)?;
-    let returned = channel
-        .next(Wait::Interruptible)
-        .map_err(Dial::Transport)?
-        .ok_or(Dial::Transport(crate::errno::econnreset()))?;
+    let Next::Returned(returned) = channel.next(Wait::Interruptible).map_err(Dial::Transport)?
+    else {
+        return Err(Dial::Transport(crate::errno::econnreset()));
+    };
     let reply = returned.reply();
     let (negotiated, token) = accept(&reply, hello.mutability(), keep)?;
     let extra = returned.written() - reply.consumed();

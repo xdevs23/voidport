@@ -10,7 +10,7 @@ use voidport_proto::frame::{
 };
 use voidport_proto::message::{Follows, NotificationBody, RequestBody};
 use voidport_proto::opcode::{NotificationOpcode, Opcode};
-use voidport_proto::ops::connection::CancelRequest;
+use voidport_proto::ops::connection::{CancelRequest, OutcomeResponse};
 use voidport_proto::ops::dir::{listing_reply_bound, DirEntryHeader};
 use voidport_proto::ops::file::SetlkRequest;
 use voidport_proto::ops::handshake::Pings;
@@ -35,10 +35,10 @@ use crate::cleanup::{Callerless, Cleanup};
 use crate::handshake;
 use crate::part::{ended, for_first_bytes, Part, Step};
 use crate::stats::{self, Counted, Event, Gauge, Reference};
-use crate::virtio::ChannelWindow;
+use crate::virtio::{ChannelWindow, DirectOutcome, Returned};
 use crate::wire::{
-    encode, read_header, read_piece, read_rest, request_len, Behind, Caller, Kept, Piece,
-    ReadError, ReadFrame, Source, LIMITS,
+    encode, read_header, read_piece, read_rest, reply_capacity, request_len, Behind, Caller, Kept,
+    Piece, ReadError, ReadFrame, Source, LIMITS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,7 +298,7 @@ pub(crate) enum Pieces {
     Read(ReadRange),
     Entries {
         buffer: KVVec<u8>,
-        len: usize,
+        limit: usize,
     },
     Drained {
         room: u64,
@@ -306,19 +306,38 @@ pub(crate) enum Pieces {
     },
     Bytes {
         buffer: KVVec<u8>,
-        len: usize,
+        limit: usize,
+    },
+    Failed {
+        kind: PieceKind,
+        room: u64,
+        error: Error,
     },
 }
 
 pub(crate) fn reply_area(capacity: usize, pieces: &Pieces) -> usize {
     match pieces {
-        Pieces::None => capacity,
+        Pieces::None | Pieces::Failed { .. } => capacity,
         Pieces::Read(_) | Pieces::Drained { .. } => capacity + piece::stream_len(1, 0),
-        Pieces::Entries { buffer, .. } => {
-            listing_reply_bound(u32::try_from(buffer.len()).unwrap_or(u32::MAX))
+        Pieces::Entries { limit, .. } => {
+            listing_reply_bound(u32::try_from(*limit).unwrap_or(u32::MAX))
         }
-        Pieces::Bytes { buffer, .. } => capacity + piece::stream_len(1, buffer.len()),
+        Pieces::Bytes { limit, .. } => capacity + piece::stream_len(1, *limit),
     }
+}
+
+fn entries_budget(max_reply: usize) -> Result<u32> {
+    let overhead =
+        listing_reply_bound(0) + reply_capacity::<OutcomeResponse>(0) + piece::stream_len(1, 0);
+    let available = max_reply.checked_sub(overhead).ok_or(EIO)?;
+    let entry_header = size_of::<DirEntryHeader>();
+    let budget = (available as u128 * entry_header as u128)
+        / (entry_header as u128 + piece::PIECE_LEN_LEN as u128);
+    let budget = u32::try_from(budget).unwrap_or(u32::MAX);
+    if budget == 0 {
+        return Err(EIO);
+    }
+    Ok(budget)
 }
 
 impl Pieces {
@@ -328,8 +347,8 @@ impl Pieces {
                 room: range.remaining(),
                 handoff: range.handoff.clone(),
             }),
-            Self::Bytes { buffer, len } => Some(Self::Drained {
-                room: (buffer.len() - *len) as u64,
+            Self::Bytes { buffer, limit } => Some(Self::Drained {
+                room: (*limit - buffer.len()) as u64,
                 handoff: None,
             }),
             _ => None,
@@ -346,7 +365,7 @@ impl Pieces {
 
     pub(crate) fn entries(&self) -> &[u8] {
         match self {
-            Self::Entries { buffer, len } => &buffer[..*len],
+            Self::Entries { buffer, .. } => buffer.as_slice(),
             _ => &[],
         }
     }
@@ -418,14 +437,21 @@ impl Landing {
         &self.frame[..self.len]
     }
 
+    pub(crate) fn error(&self) -> Option<Error> {
+        match self.pieces {
+            Pieces::Failed { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+
     fn reply_area(&self) -> usize {
         reply_area(self.frame.len(), &self.pieces)
     }
 
     pub(crate) fn kept_bound(&self) -> usize {
         match &self.pieces {
-            Pieces::Entries { buffer, .. } => {
-                listing_reply_bound(u32::try_from(buffer.len()).unwrap_or(u32::MAX))
+            Pieces::Entries { limit, .. } => {
+                listing_reply_bound(u32::try_from(*limit).unwrap_or(u32::MAX))
             }
             _ => self.frame.len(),
         }
@@ -435,9 +461,9 @@ impl Landing {
         self.len = 0;
         self.tail = Tail::Unclosed;
         match &mut self.pieces {
-            Pieces::Entries { len, .. } | Pieces::Bytes { len, .. } => *len = 0,
+            Pieces::Entries { buffer, .. } | Pieces::Bytes { buffer, .. } => buffer.clear(),
             Pieces::Read(range) => range.handoff = None,
-            Pieces::None | Pieces::Drained { .. } => {}
+            Pieces::None | Pieces::Drained { .. } | Pieces::Failed { .. } => {}
         }
         let source = Kept::new(kept);
         let mut header = [0u8; FRAME_HEADER_LEN];
@@ -1033,6 +1059,8 @@ enum Ending {
 trait Link: Send + Sync {
     fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<Option<usize>>;
 
+    fn entries_budget(&self, frame_len: usize, max_reply: usize) -> Result<u32>;
+
     fn transmit(
         &self,
         connection: &Connection,
@@ -1060,7 +1088,11 @@ trait Link: Send + Sync {
 
     fn cancel(&self, connection: &Connection, request_id: u64);
 
-    fn receive(&self, connection: &Connection) -> core::result::Result<Received, Death>;
+    fn receive(&self, connection: &Arc<Connection>) -> core::result::Result<Received, Death>;
+
+    fn try_complete(&self, _connection: &Connection, returned: Returned) -> DirectOutcome {
+        DirectOutcome::Defer(returned)
+    }
 
     fn drain(&self, connection: &Connection) -> Result;
 
@@ -1161,6 +1193,10 @@ impl Connection {
 
     pub(crate) fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<Option<usize>> {
         self.link.data_room(frame_len, reply_len)
+    }
+
+    pub(crate) fn entries_budget(&self, frame_len: usize, max_reply: usize) -> Result<u32> {
+        self.link.entries_budget(frame_len, max_reply)
     }
 
     pub(crate) fn death(&self) -> Option<Death> {
@@ -1404,8 +1440,12 @@ impl Connection {
         state.stream.is_some()
     }
 
-    pub(crate) fn receive(&self) -> core::result::Result<Received, Death> {
+    pub(crate) fn receive(self: &Arc<Self>) -> core::result::Result<Received, Death> {
         self.link.receive(self)
+    }
+
+    fn try_complete(&self, returned: Returned) -> DirectOutcome {
+        self.link.try_complete(self, returned)
     }
 
     fn route(
@@ -1570,24 +1610,48 @@ fn stream_pieces(
                 range.advance(len as usize);
                 *placed += len as usize;
             }
-            (Pieces::Entries { buffer, len: have }, PieceKind::DirEntries, _) => {
-                let room = (buffer.len() - *have) as u64;
+            (Pieces::Entries { buffer, limit }, PieceKind::DirEntries, _) => {
+                let have = buffer.len();
+                let room = (*limit - have) as u64;
                 piece::check(len, room.min(bound)).map_err(framing)?;
-                let end = *have + len as usize;
+                let end = have + len as usize;
+                if buffer.resize(end, 0, GFP_KERNEL).is_err() {
+                    source.discard(len as usize).map_err(Death::Transport)?;
+                    *pieces = Pieces::Failed {
+                        kind,
+                        room: room - u64::from(len),
+                        error: ENOMEM,
+                    };
+                    continue;
+                }
                 source
-                    .receive_exact_before(&mut buffer[*have..end], Behind::LengthWord)
+                    .receive_exact_before(&mut buffer[have..end], Behind::LengthWord)
                     .map_err(Death::Transport)?;
-                piece::entry::<DirEntryHeader>(&buffer[*have..end], LIMITS.name_max)
+                piece::entry::<DirEntryHeader>(&buffer[have..end], LIMITS.name_max)
                     .map_err(framing)?;
-                *have = end;
             }
-            (Pieces::Bytes { buffer, len: have }, PieceKind::Data, _) => {
-                piece::check(len, (buffer.len() - *have) as u64).map_err(framing)?;
-                let end = *have + len as usize;
+            (Pieces::Bytes { buffer, limit }, PieceKind::Data, _) => {
+                let have = buffer.len();
+                let room = (*limit - have) as u64;
+                piece::check(len, room).map_err(framing)?;
+                let end = have + len as usize;
+                if buffer.resize(end, 0, GFP_KERNEL).is_err() {
+                    source.discard(len as usize).map_err(Death::Transport)?;
+                    *pieces = Pieces::Failed {
+                        kind,
+                        room: room - u64::from(len),
+                        error: ENOMEM,
+                    };
+                    continue;
+                }
                 source
-                    .receive_exact_before(&mut buffer[*have..end], Behind::LengthWord)
+                    .receive_exact_before(&mut buffer[have..end], Behind::LengthWord)
                     .map_err(Death::Transport)?;
-                *have = end;
+            }
+            (Pieces::Failed { kind: expected, room, .. }, kind, _) if *expected == kind => {
+                piece::check(len, (*room).min(bound)).map_err(framing)?;
+                source.discard(len as usize).map_err(Death::Transport)?;
+                *room -= u64::from(len);
             }
             (Pieces::Drained { room, .. }, PieceKind::Data, arrival) => {
                 match arrival {

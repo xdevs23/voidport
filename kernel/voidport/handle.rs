@@ -52,13 +52,20 @@ impl ServerHandle {
         }
     }
 
-    pub(crate) fn listing_directory(mut self) -> Result<Self> {
-        self.dir_cursors = Some(KBox::pin_init(DirCursors::new(), GFP_KERNEL_ACCOUNT)?);
+    pub(crate) fn listing_directory(mut self, budget_pages: usize) -> Result<Self> {
+        self.dir_cursors = Some(KBox::pin_init(
+            DirCursors::with_budget_pages(budget_pages),
+            GFP_KERNEL_ACCOUNT,
+        )?);
         Ok(self)
     }
 
     pub(crate) fn pages(&self) -> Pages {
         self.pages
+    }
+
+    pub(crate) fn leased(&self) -> bool {
+        !self.pages.bypasses_page_cache()
     }
 }
 
@@ -136,7 +143,7 @@ impl Handle {
     }
 
     pub(crate) fn leased(&self) -> bool {
-        !self.server.pages.bypasses_page_cache()
+        self.server.leased()
     }
 
     pub(crate) fn reserve_description_unlock(

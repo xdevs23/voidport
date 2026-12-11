@@ -653,11 +653,11 @@ impl Records {
         }
     }
 
-    pub(crate) fn insert(&mut self, mut cleanup: KBox<Cleanup>, disposition: Disposition) {
+    pub(crate) fn insert(&mut self, mut cleanup: KBox<Cleanup>, disposition: Disposition) -> bool {
         let retained = cleanup.key().filter(|_| self.backlog.retains(disposition));
         let (Some(key), Some(generation)) = (retained, cleanup.admission.generation()) else {
             self.backlog.arrive(cleanup);
-            return;
+            return true;
         };
         let id = key.1;
         let indexed = self
@@ -677,7 +677,7 @@ impl Records {
                 }) = cleanup.scalar_mut().and_then(|scalar| scalar.index.take())
                 else {
                     self.backlog.arrive(cleanup);
-                    return;
+                    return true;
                 };
                 if self.live.get(&key).is_none() {
                     self.live.insert(identity.into_node(key, BySession::new()));
@@ -708,6 +708,7 @@ impl Records {
                 }
             }
         }
+        false
     }
 
     pub(crate) fn release(&mut self, retiring: Retiring, caller: Caller) -> bool {

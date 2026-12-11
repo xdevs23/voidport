@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::bindings;
-use kernel::page::PAGE_SIZE;
+use kernel::error::to_result;
+use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
 use kernel::sync::Arc;
 use voidport_proto::ops::dax::WindowAccess;
 use voidport_session::dax_admission::AdmissionDecision;
 
 use super::admission::{nanos_since, RentedMiss};
+use super::pin::PinRequest;
 use super::{Cover, DaxFile, DaxMount, InodeMapping, Pinned};
 use crate::clock::now;
 use crate::fault::{offset_of_page, retry_with_lock_released, FaultWait};
@@ -16,8 +18,8 @@ use crate::handle::file_handle;
 use crate::inode::Inode;
 use crate::mapping::{Mapping, Tag};
 use crate::node::{
-    copy_shared, id_of, inode_mount, invalidate_pages, leave_shared, shared_map_mode, size_doubted,
-    write_back_all, DaxOffer, SharedMapMode,
+    copy_shared, id_of, inode_mount, invalidate_page_range, leave_shared, shared_map_mode,
+    size_doubted, written_at, DaxOffer, SharedMapMode,
 };
 use crate::rwsem::{Hold, Locked};
 use crate::task::{FatalSignalsOnly, NoFsScope, PagefaultDisabled};
@@ -138,9 +140,24 @@ unsafe fn reach(
         }
         let truncations = dax.truncations();
         drop(invalidate);
-        // SAFETY: as above, and this task holds no lock of the page cache.
-        unsafe { drop_page_cache(inode) }?;
-        let error = match dax.pin(dax_file, offset, end, access, truncations) {
+        let request = PinRequest {
+            file: dax_file,
+            offset,
+            file_end: end,
+            access,
+            truncations,
+        };
+        let error = match dax.pin(
+            &request,
+            || {
+                // SAFETY: as above.
+                unsafe { written_at(inode) }
+            },
+            |start, end| {
+                // SAFETY: as above, and this task holds no lock of the page cache.
+                unsafe { drop_page_cache_range(inode, start, end) }
+            },
+        ) {
             Ok(pinned) => return Ok(Reached::Extent(pinned)),
             Err(error) => error,
         };
@@ -175,21 +192,34 @@ unsafe fn size_of(inode: *mut bindings::inode) -> Result<u64> {
 ///
 /// `inode` is a live voidport inode, and the caller holds no lock of its
 /// page cache.
-unsafe fn drop_page_cache(inode: *mut bindings::inode) -> Result {
+unsafe fn drop_page_cache_range(inode: *mut bindings::inode, start: u64, end: u64) -> Result {
     // SAFETY: the caller promises a live inode, whose mapping lives as long.
     let mapping = unsafe { Mapping::from_raw((*inode).i_mapping) };
     if !mapping.has_pages() {
         return Ok(());
     }
+    let Some(last_byte) = end.checked_sub(1).filter(|&last| last >= start) else {
+        return Ok(());
+    };
+    let (lstart, lend) = (
+        bindings::loff_t::try_from(start).map_err(|_| EOVERFLOW)?,
+        bindings::loff_t::try_from(last_byte).map_err(|_| EOVERFLOW)?,
+    );
+    let (first, last) = (
+        c_ulong::try_from(start >> PAGE_SHIFT).map_err(|_| EOVERFLOW)?,
+        c_ulong::try_from(last_byte >> PAGE_SHIFT).map_err(|_| EOVERFLOW)?,
+    );
     // SAFETY: as above.
     let _invalidate = unsafe { Locked::invalidate(inode, Hold::Exclusive) }?;
     if mapping.is_tagged(Tag::Dirty) {
         // SAFETY: as above. No store dirties a folio while the invalidate
         // lock is held exclusively.
-        unsafe { write_back_all(inode) }?;
+        to_result(unsafe {
+            bindings::filemap_write_and_wait_range((*inode).i_mapping, lstart, lend)
+        })?;
     }
     // SAFETY: as above, with the invalidate lock held exclusively.
-    unsafe { invalidate_pages(inode) }
+    unsafe { invalidate_page_range(inode, first, last) }
 }
 
 /// # Safety
@@ -333,19 +363,29 @@ unsafe fn insert(
     }
 }
 
+pub(crate) enum DaxFallback {
+    Tail,
+    Direct,
+}
+
 pub(crate) enum DaxRead {
     Ended(usize),
+    Tail(usize),
     Stopped(usize),
     Rented { copied: usize, miss: RentedMiss },
 }
 
 impl DaxRead {
-    pub(crate) fn finish(self, read_rest: impl FnOnce() -> Result<isize>) -> Result<isize> {
+    pub(crate) fn finish(
+        self,
+        read_rest: impl FnOnce(DaxFallback) -> Result<isize>,
+    ) -> Result<isize> {
         let (copied, rest) = match self {
             Self::Ended(copied) => return isize::try_from(copied).map_err(|_| EOVERFLOW),
-            Self::Stopped(copied) => (copied, read_rest()),
+            Self::Tail(copied) => (copied, read_rest(DaxFallback::Tail)),
+            Self::Stopped(copied) => (copied, read_rest(DaxFallback::Direct)),
             Self::Rented { copied, miss } => {
-                let rest = read_rest();
+                let rest = read_rest(DaxFallback::Direct);
                 let served = rest
                     .as_ref()
                     .ok()
@@ -368,6 +408,7 @@ impl DaxRead {
 enum ExtentRead {
     Copied(usize),
     AtEnd,
+    Tail,
     Unmapped,
     Rented(RentedMiss),
     Retry,
@@ -404,6 +445,7 @@ pub(crate) unsafe fn read_iter(
             Ok(ExtentRead::Retry) if retried => return Ok(DaxRead::Stopped(done)),
             Ok(ExtentRead::Retry) => retried = true,
             Ok(ExtentRead::AtEnd) => return Ok(DaxRead::Ended(done)),
+            Ok(ExtentRead::Tail) => return Ok(DaxRead::Tail(done)),
             Ok(ExtentRead::Unmapped) => return Ok(DaxRead::Stopped(done)),
             Ok(ExtentRead::Rented(miss)) => {
                 return Ok(DaxRead::Rented { copied: done, miss });
@@ -446,7 +488,8 @@ unsafe fn read_extent(
     let mut pinned = match reached {
         Reached::Extent(pinned) => pinned,
         Reached::PastEnd => return Ok(ExtentRead::AtEnd),
-        Reached::Tail | Reached::NotReady => return Ok(ExtentRead::Unmapped),
+        Reached::Tail => return Ok(ExtentRead::Tail),
+        Reached::NotReady => return Ok(ExtentRead::Unmapped),
         Reached::MapFailed(error) if wire_reads_after_map_failure(error) => {
             target.dax.record_map_fallback(target.file.node_id);
             return Ok(ExtentRead::Unmapped);

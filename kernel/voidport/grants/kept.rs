@@ -56,8 +56,18 @@ impl Kept {
     ///
     /// `dentry` is a live dentry of the mount.
     pub(crate) unsafe fn keeps_name(&self, dentry: *mut bindings::dentry) -> bool {
-        // SAFETY: the caller promises a live dentry.
-        self.epoch_holds(unsafe { dentry_time(dentry) }.load(Relaxed))
+        // SAFETY: the caller promises a live dentry; `read_volatile` matches
+        // `READ_ONCE` during RCU walk, and `free_inode` frees `i_private` after RCU.
+        unsafe {
+            let epoch = dentry_time(dentry).load(Relaxed);
+            if !self.epoch_holds(epoch) {
+                return false;
+            }
+            let inode = core::ptr::read_volatile(&raw const (*dentry).d_inode);
+            inode.is_null()
+                || (!core::ptr::read_volatile(&raw const (*inode).i_private).is_null()
+                    && self.names_node_at(crate::node::kept_name(inode), epoch))
+        }
     }
 
     pub(crate) fn epoch_holds(&self, epoch: c_ulong) -> bool {
@@ -72,13 +82,16 @@ impl Kept {
         self.names.load(Acquire)
     }
 
+    pub(crate) fn drop_inode_attributes(&self, kept: &KeptAttributes) {
+        self.attributes.fetch_add(1, Full);
+        kept.clear();
+    }
+
     pub(super) fn drop_attributes(&self, inodes: &Inodes, scope: Scope) {
         self.attributes.fetch_add(1, Full);
         inodes.each(scope, |inode| {
             // SAFETY: `each` passes live inodes of the registry.
-            unsafe { crate::node::kept_attributes(inode) }
-                .0
-                .store(NOT_KEPT, Relaxed)
+            unsafe { crate::node::kept_attributes(inode) }.clear()
         });
     }
 
@@ -110,6 +123,10 @@ pub(crate) struct KeptAttributes(Atomic<u64>);
 impl KeptAttributes {
     pub(crate) fn new() -> Self {
         Self(Atomic::new(NOT_KEPT))
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.store(NOT_KEPT, Relaxed);
     }
 }
 
@@ -144,4 +161,14 @@ pub(crate) unsafe fn stamp_name(dentry: *mut bindings::dentry, grants: Grants, e
 pub(crate) unsafe fn keep_no_name(dentry: *mut bindings::dentry) {
     // SAFETY: the caller upholds the contract of this function.
     unsafe { dentry_time(dentry) }.store(UNSTAMPED, Relaxed);
+}
+
+/// # Safety
+///
+/// `inode` is a live, initialised voidport inode.
+pub(crate) unsafe fn keep_no_node_name(inode: *mut bindings::inode) {
+    // SAFETY: the caller upholds the contract of this function.
+    unsafe { crate::node::kept_name(inode) }
+        .0
+        .store(UNSTAMPED, Relaxed);
 }

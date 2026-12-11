@@ -323,6 +323,37 @@ impl Stream {
         self.shut(bindings::sock_shutdown_cmd_SHUT_WR);
     }
 
+    pub fn receive_buffer_size(&self) -> usize {
+        let mut rcvbuf: c_int = 0;
+        let mut len: c_int = size_of::<c_int>() as c_int;
+        let kernel_ptr = |ptr: *mut c_int| {
+            // SAFETY: `sockptr_t` is a C struct of a pointer union and a bool
+            // bitfield, for which all-zeroes is a valid representation.
+            let mut sockptr =
+                unsafe { MaybeUninit::<generated::sockptr_t>::zeroed().assume_init() };
+            sockptr.__bindgen_anon_1 = generated::sockptr_t__bindgen_ty_1 { kernel: ptr.cast() };
+            sockptr.set_is_kernel(true);
+            sockptr
+        };
+        // SAFETY: `self.sock` is a live kernel socket, and `optval` and
+        // `optlen` point to local kernel variables of `c_int` size.
+        let status = unsafe {
+            generated::do_sock_getsockopt(
+                self.sock.as_ptr(),
+                false,
+                generated::SOL_SOCKET as c_int,
+                generated::SO_RCVBUF as c_int,
+                kernel_ptr(&raw mut rcvbuf),
+                kernel_ptr(&raw mut len),
+            )
+        };
+        if status == 0 {
+            usize::try_from(rcvbuf).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
     fn shut(&self, how: bindings::sock_shutdown_cmd) {
         // SAFETY: shutdown is valid concurrently with transfers on this socket.
         let _disconnected = unsafe { bindings::kernel_sock_shutdown(self.sock.as_ptr(), how) };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::bindings;
+use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 use kernel::sync::atomic::{Acquire, Atomic, Relaxed, Release};
 use kernel::sync::Arc;
@@ -28,6 +29,7 @@ pub(crate) struct Mount {
     writes: Atomic<u64>,
     lock_key: bindings::siphash_key_t,
     description_lock_owners: Atomic<u64>,
+    dir_budget_pages: Atomic<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +56,7 @@ impl Mount {
             options,
             writes: Atomic::new(0),
             description_lock_owners: Atomic::new(0),
+            dir_budget_pages: Atomic::new(1),
             // SAFETY: calls into the kernel's random source, which needs no
             // context.
             lock_key: unsafe {
@@ -103,6 +106,19 @@ impl Mount {
     pub(crate) fn description_lock_owner(&self) -> u64 {
         let order = self.description_lock_owners.fetch_add(1, Relaxed);
         self.hash_lock_owner(LockOwnerKind::Description, order)
+    }
+
+    pub(crate) fn dir_budget_pages(&self) -> usize {
+        self.dir_budget_pages.load(Relaxed)
+    }
+
+    pub(crate) fn note_dir_budget(&self, pages: usize, grew: bool, reply_bytes: usize) {
+        let pages = pages.max(1);
+        if grew {
+            self.dir_budget_pages.store(pages, Relaxed);
+        } else if pages > 1 && reply_bytes < (pages / 2).saturating_mul(PAGE_SIZE) {
+            self.dir_budget_pages.store(pages / 2, Relaxed);
+        }
     }
 
     fn hash_lock_owner(&self, kind: LockOwnerKind, value: u64) -> u64 {

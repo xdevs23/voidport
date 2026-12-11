@@ -218,20 +218,29 @@ impl<'a, Q: Operation> RequestAttempt<'a, Q> {
                 .claim(Q::OPCODE, replay)
                 .map_err(AttemptBuildError::Claim)?,
         };
-        let pieces = match &request.expect {
-            Expect::Nothing => Pieces::None,
-            Expect::Read(range) => Pieces::Read(range.clone()),
-            Expect::Entries(size) => Pieces::Entries {
-                buffer: KVVec::from_elem(0u8, *size, GFP_KERNEL).map_err(|_| ENOMEM)?,
-                len: 0,
-            },
-            Expect::Bytes(size) => Pieces::Bytes {
-                buffer: KVVec::from_elem(0u8, *size, GFP_KERNEL).map_err(|_| ENOMEM)?,
-                len: 0,
-            },
-        };
-        let body = request.body.prepare();
         let request_len = request_len::<Q>(request.payload.len());
+        let (pieces, budget) = match &request.expect {
+            Expect::Nothing => (Pieces::None, 0),
+            Expect::Read(range) => (Pieces::Read(range.clone()), 0),
+            Expect::Entries(max_reply) => {
+                let limit = connection.entries_budget(request_len, *max_reply)?;
+                (
+                    Pieces::Entries {
+                        buffer: KVVec::new(),
+                        limit: limit as usize,
+                    },
+                    limit,
+                )
+            }
+            Expect::Bytes(limit) => (
+                Pieces::Bytes {
+                    buffer: KVVec::new(),
+                    limit: *limit,
+                },
+                0,
+            ),
+        };
+        let body = request.body.prepare(budget);
         let reply_len = reply_area(body.reply_capacity(), &pieces);
         let (body, data_len) = match connection.data_room(request_len, reply_len)? {
             Some(count) => cut(body, request, data, count)?,
@@ -472,7 +481,7 @@ impl Session {
         let paired = cleanup.take_paired();
         let state = self.state.lock();
         let mut records = self.records.lock();
-        records.insert(cleanup, disposition);
+        let queued = records.insert(cleanup, disposition);
         let ended = match state.machine.serving(source.generation()) {
             Some(_) => EndedSession::default(),
             None => records.session_ended(source.generation()),
@@ -480,7 +489,9 @@ impl Session {
         drop(records);
         drop(state);
         ended.complete();
-        self.cleanup_ready.notify_one();
+        if queued {
+            self.cleanup_ready.notify_one();
+        }
         if let Some(paired) = paired {
             self.record(source, paired, disposition);
         }
@@ -817,6 +828,9 @@ impl Session {
         owned: &Owned,
         body: &Q,
     ) -> core::result::Result<Q::Output, CallError> {
+        if let Some(error) = owned.landing.error() {
+            return Err(CallError::Unknown(error));
+        }
         let frame = voidport_proto::frame::Frame::parse(owned.bytes(), &LIMITS)
             .map_err(|_| CallError::Unknown(self.poison_source(owned)))?;
         let (read, failed): (_, fn(Error) -> CallError) = match frame.response::<Q::Response>() {

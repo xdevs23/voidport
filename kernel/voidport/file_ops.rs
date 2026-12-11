@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::bindings;
+use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
+use voidport_proto::ops::dir::DirEntryHeader;
 use voidport_session::cache::Pages;
 
+use crate::dax::DaxFallback;
+use crate::dir::LISTING_START;
 use crate::handle::{attach, detach, file_handle, handle_of, shared_handle, ServerHandle};
 use crate::listing::Listing;
 use crate::mapping::{Mapping, Tag};
 use crate::node::{
-    doubt_size, inode_mount, invalidate_pages, placed_locks, refresh, session_and_id,
-    shared_map_mode, size_doubted, take_flush, write_back_all, SessionWrite, SharedMapMode,
-    WriteExtent,
+    clear_pages_leased, doubt_size, id_of, inode_mount, invalidate_pages, mark_pages_leased,
+    placed_locks, refresh, session_and_id, shared_map_mode, size_doubted, take_flush,
+    write_back_all, SessionWrite, SharedMapMode, WriteExtent,
 };
 use crate::ops::{SyncScope, Through};
 use crate::rwsem::{Hold, Locked};
@@ -128,8 +132,20 @@ unsafe fn read_on_dax_mount(
     }
     // SAFETY: as above.
     let through_window = unsafe { crate::dax::read_iter(iocb, to) }?;
-    // SAFETY: as above.
-    through_window.finish(|| unsafe { crate::direct::read(iocb, to) })
+    through_window.finish(|fallback| match fallback {
+        DaxFallback::Tail => {
+            // SAFETY: this range is past any DAX-mappable extent and the
+            // handle is leased, so the page cache cannot overlap DAX.
+            let read = unsafe { bindings::generic_file_read_iter(iocb, to) };
+            if read < 0 {
+                Err(Error::from_errno(read as c_int))
+            } else {
+                Ok(read)
+            }
+        }
+        // SAFETY: as above.
+        DaxFallback::Direct => unsafe { crate::direct::read(iocb, to) },
+    })
 }
 
 unsafe extern "C" fn splice_read(
@@ -203,7 +219,13 @@ unsafe extern "C" fn open_directory(
     // SAFETY: the VFS passes a live, initialised directory inode of this
     // filesystem and the file being opened, and holds no lock of its page
     // cache.
-    let opened = status(unsafe { open_handle(inode, file, None, ServerHandle::listing_directory) });
+    let budget_pages = unsafe { inode_mount(inode) }.dir_budget_pages();
+    // SAFETY: as above.
+    let opened = status(unsafe {
+        open_handle(inode, file, None, |handle| {
+            handle.listing_directory(budget_pages)
+        })
+    });
     drop(scope);
     opened
 }
@@ -219,16 +241,21 @@ unsafe fn open_handle(
     prepare: impl FnOnce(ServerHandle) -> Result<ServerHandle>,
 ) -> Result {
     // SAFETY: the promises of the caller hold.
-    let ((session, node_id), flags) = unsafe { (session_and_id(inode), (*file).f_flags) };
-    let opened = session.open_handle(Caller::current(), node_id, flags)?;
+    let (mount, node_id, flags) = unsafe { (inode_mount(inode), id_of(inode), (*file).f_flags) };
+    let lease_epoch = mount.grants.gate().epoch();
+    let opened = mount.session.open_handle(Caller::current(), node_id, flags)?;
     // SAFETY: as above.
-    let handle =
-        prepare(unsafe { ServerHandle::of_file(inode_mount(inode), file, flags, opened) })?;
+    let handle = prepare(unsafe { ServerHandle::of_file(mount, file, flags, opened) })?;
+    let leased = handle.leased();
     // SAFETY: as above.
     unsafe {
         settle_cache(inode, handle.pages(), invalidate)?;
-        attach(inode, file, handle)
+        attach(inode, file, handle)?;
+        if leased {
+            mark_pages_leased(inode, lease_epoch);
+        }
     }
+    Ok(())
 }
 
 /// # Safety
@@ -250,9 +277,11 @@ unsafe fn settle_cache(
         None => Some(unsafe { Locked::invalidate(inode, Hold::Exclusive) }?),
     };
     // SAFETY: as above.
-    unsafe { doubt_size(inode) };
-    // SAFETY: as above, with the invalidate lock held exclusively.
-    unsafe { invalidate_pages(inode) }
+    unsafe {
+        clear_pages_leased(inode);
+        doubt_size(inode);
+        invalidate_pages(inode)
+    }
 }
 
 unsafe extern "C" fn release(inode: *mut bindings::inode, file: *mut bindings::file) -> c_int {
@@ -344,50 +373,79 @@ unsafe extern "C" fn iterate(file: *mut bindings::file, ctx: *mut bindings::dir_
 unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) -> Result {
     // SAFETY: `file` and `ctx` are live for the call.
     let mut listing = unsafe { Listing::new(file, ctx) }?;
+    let rewound = listing.position() < LISTING_START;
     if !listing.emit_dots()? {
         return Ok(());
     }
     // SAFETY: `file` is live for the call; its inode belongs to a live
     // superblock and its private data holds the handle of the directory.
-    let ((session, node_id), handle) = unsafe {
-        (
-            session_and_id((*file).f_inode),
-            file_handle(file).ok_or(EIO)?,
-        )
+    let (mount, node_id, handle) = unsafe {
+        let inode = (*file).f_inode;
+        (inode_mount(inode), id_of(inode), file_handle(file).ok_or(EIO)?)
     };
     let cursors = handle.dir_cursors().ok_or(EIO)?;
     let caller = Caller::current();
-    let Some(mut cursor) = cursors.cursor_at(listing.position()) else {
+    let Some(mut cursor) = cursors.cursor_at(listing.position(), rewound) else {
         return Ok(());
     };
+    let from_start = cursor.is_start();
+    let mut batches = 0usize;
+    let mut emitted_bytes = 0usize;
     loop {
         if kernel::current!().signal_pending() {
             return Err(ERESTARTSYS);
         }
-        let (batch, exhausted) = session.readdirplus(caller, node_id, handle.id(), cursor)?;
-        if batch.is_empty() && !exhausted {
+        let requested_pages = cursors.budget_pages();
+        let batch = mount.session.readdirplus(
+            caller,
+            node_id,
+            handle.id(),
+            cursor,
+            requested_pages.saturating_mul(PAGE_SIZE),
+        )?;
+        batches += 1;
+        if batch.items.is_empty() && !batch.exhausted {
             return Err(EIO);
         }
         let mut before = cursor;
-        for item in &batch {
+        for item in &batch.items {
             if item.next_cookie == before || item.next_cookie.is_start() {
                 return Err(EIO);
             }
             before = item.next_cookie;
         }
-        for item in &batch {
+        for item in &batch.items {
             if kernel::current!().signal_pending() {
                 return Err(ERESTARTSYS);
             }
             let position = cursors.position_of(item.next_cookie)?;
             if !listing.emit(&item.name, item.ino, item.entry_type)? {
+                let fit_pages = emitted_bytes.div_ceil(PAGE_SIZE).max(1);
+                cursors.shrink_budget(fit_pages);
+                mount.note_dir_budget(
+                    requested_pages.min(batch.limit_pages),
+                    false,
+                    emitted_bytes,
+                );
                 return Ok(());
             }
             listing.set_position(position);
             cursor = item.next_cookie;
+            emitted_bytes = emitted_bytes
+                .saturating_add(size_of::<DirEntryHeader>() + item.name.len());
         }
-        if exhausted {
+        if batch.exhausted {
+            cursors.mark_exhausted(listing.position());
+            if from_start && batches == 1 {
+                mount.note_dir_budget(
+                    requested_pages.min(batch.limit_pages),
+                    batch.limit_pages < requested_pages,
+                    batch.bytes,
+                );
+            }
             return Ok(());
         }
+        let next_pages = cursors.grow_budget(batch.limit_pages);
+        mount.note_dir_budget(next_pages, true, batch.bytes);
     }
 }

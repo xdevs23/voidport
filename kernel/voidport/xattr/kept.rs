@@ -100,6 +100,11 @@ impl KeptXattrs {
         }
     }
 
+    pub(crate) fn clear(&self) {
+        let dropped = self.listed.lock().take();
+        drop(dropped);
+    }
+
     pub(crate) fn keep_list(&self, kept: &Kept, named: &KeptName, listed: KBox<Listed>) {
         if !kept.names_node_at(named, listed.epoch) {
             return;

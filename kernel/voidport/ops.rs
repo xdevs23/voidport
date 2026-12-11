@@ -76,7 +76,7 @@ pub(crate) trait Operation: RequestBody + Copy {
         interrupt::of(Self::OPCODE, self.open_flags())
     }
 
-    fn prepare(self) -> Self {
+    fn prepare(self, _budget: u32) -> Self {
         self
     }
 
@@ -218,6 +218,13 @@ pub(crate) struct DirItem {
     pub(crate) ino: u64,
     pub(crate) next_cookie: DirCursor,
     pub(crate) entry_type: EntryType,
+}
+
+pub(crate) struct DirBatch {
+    pub(crate) items: KVVec<DirItem>,
+    pub(crate) exhausted: bool,
+    pub(crate) bytes: usize,
+    pub(crate) limit_pages: usize,
 }
 
 pub(crate) fn open_flags(flags: u32) -> OpenFlags {
@@ -517,7 +524,7 @@ impl Operation for ReadRequest {
 
 impl Operation for ReaddirplusRequest {
     type Response = ReaddirplusResponse;
-    type Output = (KVec<DirItem>, bool);
+    type Output = DirBatch;
     fn cleanup(&self, caller: Caller, _node_id: u64) -> Result<Option<KBox<Cleanup>>> {
         Cleanup::directory(caller, |frame, entries, reference| {
             if let ResponseOutcome::Success(_) = frame.response::<ReaddirplusResponse>()? {
@@ -530,8 +537,8 @@ impl Operation for ReaddirplusRequest {
         .map(Some)
     }
 
-    fn prepare(mut self) -> Self {
-        self.size = U32::new(PAGE_SIZE as u32);
+    fn prepare(mut self, budget: u32) -> Self {
+        self.size = U32::new(budget);
         self
     }
 
@@ -549,8 +556,9 @@ impl Operation for ReaddirplusRequest {
                 closing.status,
             )));
         }
-        let mut items = KVec::new();
-        for item in DirEntryIter::new(landing.pieces.entries()) {
+        let entries = landing.pieces.entries();
+        let mut items = KVVec::new();
+        for item in DirEntryIter::new(entries) {
             let item = item?;
             EntryNodeId::new(item.header.entry.node_id.get())?;
             crate::node::validate_listed_attr(&item.header.entry.attr)?;
@@ -585,7 +593,12 @@ impl Operation for ReaddirplusRequest {
                 )
                 .map_err(|_| ExtractError::Local(ENOMEM))?;
         }
-        Ok((items, closing.exhausted))
+        Ok(DirBatch {
+            items,
+            exhausted: closing.exhausted,
+            bytes: entries.len(),
+            limit_pages: landing.kept_bound().div_ceil(PAGE_SIZE).max(1),
+        })
     }
 }
 
@@ -675,14 +688,15 @@ impl Session {
         node_id: u64,
         handle: u64,
         cookie: DirCursor,
-    ) -> Result<(KVec<DirItem>, bool)> {
+        max_reply: usize,
+    ) -> Result<DirBatch> {
         let body = ReaddirplusRequest {
             handle: U64::new(handle),
             cookie,
             size: U32::ZERO,
             reserved: U32::ZERO,
         };
-        self.call(Request::new(caller, node_id, body).expecting(Expect::Entries(PAGE_SIZE)))
+        self.call(Request::new(caller, node_id, body).expecting(Expect::Entries(max_reply)))
     }
 
     pub(crate) fn release(&self, caller: Caller, handle: u64, closing: Closing) {

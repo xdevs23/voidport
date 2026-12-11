@@ -9,10 +9,12 @@ use voidport_session::metadata;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::compat::Idmap;
+use crate::grants::kept::keep_no_node_name;
 use crate::handle::handle_of;
 use crate::mount::Mount;
 use crate::node::{
-    apply_attr, inode_mount, session_and_id, write_back_all, SessionWrite, WriteExtent,
+    apply_attr, drop_kept_attributes, inode_mount, session_and_id, write_back_all, SessionWrite,
+    WriteExtent,
 };
 use crate::rwsem::{Hold, Locked};
 use crate::task::NoFsScope;
@@ -93,6 +95,15 @@ unsafe fn change(
         // SAFETY: the change has a live file of this inode.
         request.handle = U64::new(unsafe { handle_of(attr.ia_file) }.ok_or(EIO)?);
     }
+    let send = |request| {
+        let reply = session.setattr(caller, node_id, request);
+        // SAFETY: the inode is live and initialised.
+        unsafe {
+            drop_kept_attributes(inode);
+            keep_no_node_name(inode);
+        }
+        reply
+    };
     let (reply, placed_at) = if has(bindings::ATTR_SIZE) {
         request.size = U64::new(u64::try_from(attr.ia_size).map_err(|_| EINVAL)?);
         // SAFETY: the inode is live, and the caller holds its inode lock.
@@ -103,13 +114,13 @@ unsafe fn change(
         unsafe { crate::dax::truncating(inode, request.size.get()) }?;
         // SAFETY: as above.
         let session_write = unsafe { SessionWrite::start(inode, WriteExtent::WholeFile) };
-        let reply = session.setattr(caller, node_id, request)?;
+        let reply = send(request)?;
         // SAFETY: as above, with the invalidate lock held exclusively.
         (reply, unsafe { session_write.resized(attr.ia_size) })
     } else {
         // SAFETY: the inode is live and initialised.
         let sent_at = unsafe { inode_mount(inode) }.writes();
-        (session.setattr(caller, node_id, request)?, sent_at)
+        (send(request)?, sent_at)
     };
     // SAFETY: the inode is live and initialised.
     unsafe { apply_attr(inode, &reply, placed_at) }

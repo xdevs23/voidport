@@ -55,7 +55,7 @@ impl FillGate {
         pin_init!(Self {
             fills_until: Atomic::new(u64::MAX),
             recalls: Atomic::new(0),
-            epoch: Atomic::new(0),
+            epoch: Atomic::new(1),
             state <- new_mutex!(GateState {
                 validity: Validity::default(),
                 recalling: RBTree::new(),
@@ -195,6 +195,7 @@ impl FillGate {
         let mut state = self.state.lock();
         state.validity.session_ended(generation);
         state.sessions_ended = state.sessions_ended.wrapping_add(1);
+        self.epoch.fetch_add(1, Full);
         self.publish(&state);
         drop(state);
         self.changed.notify_all();
@@ -202,6 +203,7 @@ impl FillGate {
 
     fn wait_for_lapse(&self) -> bool {
         let mut state = self.state.lock();
+        let mut signalled = false;
         while !state.closed {
             let now = boottime_now();
             if state.validity.drop_due(now) {
@@ -210,12 +212,11 @@ impl FillGate {
                 return true;
             }
             match state.validity.deadline() {
-                Some(ends) => {
-                    let _verdict = wait_until(&self.changed, &mut state, ends, now);
-                }
-                None => {
-                    let _signalled = self.changed.wait_interruptible(&mut state);
-                }
+                Some(ends) => match wait_until(&self.changed, &mut state, ends, now) {
+                    DeadlineVerdict::Proceed | DeadlineVerdict::Wait(_) => {}
+                },
+                None if signalled => self.changed.wait(&mut state),
+                None => signalled = self.changed.wait_interruptible(&mut state),
             }
         }
         false
@@ -248,12 +249,26 @@ fn before(fills_until: u64, now: Instant) -> bool {
         || deadline_verdict(Instant::from_nanos(fills_until), now) != DeadlineVerdict::Proceed
 }
 
-#[derive(Clone)]
+enum PendingRecall {
+    Grant { recall: Recall, pages: bool },
+    Window(WindowRecall),
+}
+
+struct RecallQueue {
+    pending: KVec<PendingRecall>,
+    closed: bool,
+}
+
+#[pin_data]
 pub(crate) struct MountCache {
     gate: Arc<FillGate>,
     inodes: Arc<Inodes>,
     kept: Arc<Kept>,
     dax: Option<Arc<DaxMount>>,
+    #[pin]
+    recalls: Mutex<RecallQueue>,
+    #[pin]
+    recall_ready: CondVar,
 }
 
 impl MountCache {
@@ -264,15 +279,20 @@ impl MountCache {
         keeps_by_node_name: bool,
     ) -> Result<Arc<Self>> {
         let kept = Arc::new(Kept::new(gate.clone(), keeps_by_node_name), GFP_KERNEL)?;
-        Ok(Arc::new(
-            Self {
+        Arc::pin_init(
+            pin_init!(Self {
                 gate,
                 inodes,
                 kept,
                 dax,
-            },
+                recalls <- new_mutex!(RecallQueue {
+                    pending: KVec::new(),
+                    closed: false,
+                }, "voidport::recalls"),
+                recall_ready <- new_condvar!("voidport::recall_ready"),
+            }),
             GFP_KERNEL,
-        )?)
+        )
     }
 
     pub(crate) fn gate(&self) -> &FillGate {
@@ -283,11 +303,34 @@ impl MountCache {
         &self.kept
     }
 
+    fn enqueue_recall(&self, item: PendingRecall) -> Result {
+        let mut recalls = self.recalls.lock();
+        if recalls.closed {
+            return Err(EIO);
+        }
+        recalls.pending.push(item, GFP_KERNEL)?;
+        drop(recalls);
+        self.recall_ready.notify_one();
+        Ok(())
+    }
+
+    fn close_recalls(&self) {
+        self.recalls.lock().closed = true;
+        self.recall_ready.notify_all();
+    }
+
     pub(crate) fn start(self: &Arc<Self>, session: &Session) -> Result {
         if !session.start_lease(self.clone())? {
             return Ok(());
         }
-        let cache = MountCache::clone(self);
+        let cache_for_recalls = self.clone();
+        let cancel_recalls = self.clone();
+        session.spawn(
+            c"voidport-recall",
+            move |session| process_recalls(&session, &cache_for_recalls),
+            move || cancel_recalls.close_recalls(),
+        )?;
+        let cache = self.clone();
         let gate_for_cancel = self.gate.clone();
         session.spawn(
             c"voidport-lapse",
@@ -310,30 +353,51 @@ impl LeaseHolder for MountCache {
         }
     }
 
-    fn recalled(&self, session: &Session, recall: Recall) -> Result {
+    fn recalled(&self, _session: &Session, recall: Recall) -> Result {
         let pages = recall.covers.contains(Grants::PAGES);
         if pages {
             self.gate.recall_arrived(recall.node_id)?;
         }
-        let cache = MountCache::clone(self);
-        let started = session.spawn(
-            c"voidport-recall",
-            move |session| drop_for_recall(&session, &cache, recall, pages),
-            || {},
-        );
-        if started.is_err() && pages {
+        let queued = self.enqueue_recall(PendingRecall::Grant { recall, pages });
+        if queued.is_err() && pages {
             self.gate.recall_ended(recall.node_id);
         }
-        started
+        queued
     }
 
-    fn window_recalled(&self, session: &Session, recall: WindowRecall) -> Result {
-        let cache = MountCache::clone(self);
-        session.spawn(
-            c"voidport-recall",
-            move |session| take_back_for_window_recall(&session, &cache, recall),
-            || {},
-        )
+    fn window_recalled(&self, _session: &Session, recall: WindowRecall) -> Result {
+        self.enqueue_recall(PendingRecall::Window(recall))
+    }
+}
+
+fn process_recalls(session: &Session, cache: &MountCache) {
+    let _scope = crate::task::NoFsScope::enter();
+    let mut signalled = false;
+    loop {
+        let batch = {
+            let mut recalls = cache.recalls.lock();
+            while recalls.pending.is_empty() && !recalls.closed {
+                if signalled {
+                    cache.recall_ready.wait(&mut recalls);
+                } else {
+                    signalled = cache.recall_ready.wait_interruptible(&mut recalls);
+                }
+            }
+            if recalls.pending.is_empty() {
+                return;
+            }
+            core::mem::take(&mut recalls.pending)
+        };
+        for item in batch {
+            match item {
+                PendingRecall::Grant { recall, pages } => {
+                    drop_for_recall(session, cache, recall, pages);
+                }
+                PendingRecall::Window(recall) => {
+                    take_back_for_window_recall(session, cache, recall);
+                }
+            }
+        }
     }
 }
 
@@ -361,12 +425,15 @@ fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages:
         inodes,
         kept,
         dax,
+        ..
     } = cache;
     let scope = Scope::Node(recall.node_id);
     if recall.covers.contains(Grants::ATTRIBUTES) {
         kept.drop_attributes(inodes, scope);
     }
-    if recall.covers.contains(Grants::NAMES) || kept.keeps_by_node_name() {
+    if recall.covers.contains(Grants::NAMES)
+        || (kept.keeps_by_node_name() && recall.covers.contains(Grants::ATTRIBUTES))
+    {
         kept.expire_names();
     }
     if pages {
@@ -393,6 +460,7 @@ fn lapse(session: &Session, cache: &MountCache) {
         inodes,
         kept,
         dax,
+        ..
     } = cache;
     while gate.wait_for_lapse() {
         if let Some(dax) = dax {

@@ -14,13 +14,14 @@ use kernel::sync::{global_lock, Arc};
 use kernel::types::Opaque;
 use voidport_bindings as generated;
 use voidport_proto::chain::{ChainId, ChainKind, ChannelNumber};
+use voidport_proto::frame::FRAME_HEADER_LEN;
 
 mod chain;
 mod queue;
 mod shm;
 mod vdev;
 
-pub use chain::{Chain, Reply, Returned};
+pub use chain::{Chain, DirectOutcome, DirectReturn, Next, Reply, Returned};
 pub use queue::Room;
 pub use shm::{
     ChannelWindow, ExtentHolder, ExtentSpan, HolderRegistration, LentExtent, ShmWindow,
@@ -243,6 +244,7 @@ pub(crate) struct Device {
     tag: Tag,
     queues: KVec<Arc<Queue>>,
     request_queues: NonZeroUsize,
+    request_slots: usize,
     longest: usize,
     indirect: bool,
     channels: Atomic<u64>,
@@ -294,16 +296,27 @@ impl Device {
         Ok(channel)
     }
 
+    pub(crate) fn request_queue_slots(&self) -> usize {
+        self.request_slots
+    }
+
+    pub(crate) fn request_queue_capacity(&self) -> usize {
+        let per_frame = self.slots(Chain::fixed_descriptors(FRAME_HEADER_LEN, FRAME_HEADER_LEN));
+        let per_close = self.slots(Chain::fixed_descriptors(0, 0));
+        let reserve = self.request_queues.get().saturating_mul(per_close);
+        self.request_queue_slots()
+            .saturating_sub(reserve)
+            .checked_div(per_frame)
+            .unwrap_or(0)
+            .max(1)
+    }
+
     fn slots(&self, descriptors: usize) -> usize {
         if self.indirect {
             descriptors.min(1)
         } else {
             descriptors
         }
-    }
-
-    fn queue_here(&self) -> &Queue {
-        self.request_queues_from_here().0
     }
 
     fn request_queues_from_here(&self) -> (&Queue, impl Iterator<Item = &Queue>) {
@@ -364,12 +377,17 @@ impl Device {
             .and_then(NonZeroUsize::new)
             .or_else(|| NonZeroUsize::new(vqs.len()))
             .ok_or(EINVAL)?;
+        let first_request = vqs.len() - request_queues.get();
         let mut queues = KVec::with_capacity(vqs.len(), GFP_KERNEL)?;
         let mut longest = usize::MAX;
-        for &vq in vqs {
+        let mut request_slots = 0usize;
+        for (index, &vq) in vqs.iter().enumerate() {
             // SAFETY: the queue was found on the device.
             let size = unsafe { generated::virtqueue_get_vring_size(vq) } as usize;
             longest = longest.min(size);
+            if index >= first_request {
+                request_slots = request_slots.saturating_add(size);
+            }
             queues.push(Queue::new(vq)?, GFP_KERNEL)?;
         }
         let shm = vdev.shm_region(CACHE_SHMID).and_then(map_cache_window);
@@ -379,6 +397,7 @@ impl Device {
                 tag,
                 queues,
                 request_queues,
+                request_slots,
                 longest,
                 indirect: vdev.has_feature::<{ generated::VIRTIO_RING_F_INDIRECT_DESC }>(),
                 channels: Atomic::new(0),
@@ -387,7 +406,7 @@ impl Device {
             },
             GFP_KERNEL,
         )?;
-        let reset = Chain::new(ChainId(0), ChannelNumber(0), ChainKind::Reset, &[], 0)?;
+        let reset = Chain::new(ChainId(0), ChannelNumber(0), ChainKind::Reset, &[], 0, None)?;
         let mut devices = DEVICES.lock();
         devices.reserve(1, GFP_KERNEL)?;
         // SAFETY: the device is not ready, so no callback runs yet. From here
@@ -476,8 +495,12 @@ impl Channel {
     }
 
     fn new_chain(&self, kind: ChainKind, frame: &[u8], reply_len: usize) -> Result<Chain> {
-        let id = self.mailbox.next_id();
-        Chain::new(id, self.number, kind, frame, reply_len)
+        let (id, spare) = self.mailbox.next_chain(kind);
+        Chain::new(id, self.number, kind, frame, reply_len, spare)
+    }
+
+    pub fn set_direct(&self, direct: Arc<dyn DirectReturn>) {
+        self.mailbox.set_direct(direct);
     }
 
     pub fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<usize> {
@@ -521,11 +544,15 @@ impl Channel {
         queue.room(&self.mailbox, kind, self.device.slots(descriptors), wait)
     }
 
+    pub fn request_queue_capacity(&self) -> usize {
+        self.device.request_queue_capacity()
+    }
+
     pub fn window(&self) -> Option<ChannelWindow> {
         self.mailbox.window()
     }
 
-    pub fn next(&self, wait: Wait) -> Result<Option<Returned>> {
+    pub fn next(&self, wait: Wait) -> Result<Next> {
         self.mailbox.next(wait)
     }
 
@@ -534,14 +561,17 @@ impl Channel {
         for queue in &self.device.queues {
             queue.wake();
         }
-        let Some(close) = close else {
+        let Some(mut close) = close else {
             return;
         };
-        let queue = self.device.queue_here();
-        let room = self.room_on(queue, ChainKind::Close, close.descriptors(), Wait::Always);
-        if let Ok(room) = room {
-            room.add_close(close);
+        let (here, queues) = self.device.request_queues_from_here();
+        for queue in queues {
+            let Some(remaining) = queue.try_enqueue_close(&self.mailbox, close) else {
+                return;
+            };
+            close = remaining;
         }
+        here.enqueue_close(&self.mailbox, close);
     }
 }
 

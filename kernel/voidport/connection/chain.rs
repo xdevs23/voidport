@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::chain::ChainId;
@@ -16,7 +17,10 @@ use super::{
     NOTIFICATION_LEN,
 };
 use crate::diag::warn_limited;
-use crate::virtio::{Chain, Channel, ChannelWindow, Reply as ChainReply, Returned, Room, Wait};
+use crate::virtio::{
+    Chain, Channel, ChannelWindow, DirectOutcome, DirectReturn, Next, Reply as ChainReply,
+    Returned, Room, Wait,
+};
 use crate::wire::{
     read_header, read_piece, read_rest, Caller, Piece, ReadError, ReadFrame, Source, LIMITS,
 };
@@ -31,6 +35,7 @@ struct Carrying {
     opcode: Opcode,
     reply: Arc<Reply>,
     landing: Landing,
+    direct: bool,
 }
 
 impl Carrying {
@@ -49,6 +54,9 @@ struct Flights {
     forget: Option<ForgetChain>,
     cancels: KVec<ChainId>,
     listening: usize,
+    replied: bool,
+    direct_installed: bool,
+    pending: Option<Received>,
     ended: Option<Death>,
 }
 
@@ -97,6 +105,9 @@ impl ChannelLink {
                 forget: None,
                 cancels: KVec::new(),
                 listening: 0,
+                replied: false,
+                direct_installed: false,
+                pending: None,
                 ended: None,
             }, "voidport::flights"),
             returned <- new_condvar!("voidport::chain_returned"),
@@ -120,6 +131,7 @@ impl ChannelLink {
         ticket: &mut Ticket,
         chain: Chain,
         reply: &Arc<Reply>,
+        direct: bool,
     ) -> Carried {
         let mut flights = self.flights.lock();
         let mut state = connection.state.lock();
@@ -156,6 +168,7 @@ impl ChannelLink {
             opcode: ticket.opcode(),
             reply: reply.clone(),
             landing,
+            direct,
         });
         drop(flights);
         let Err(error) = room.make_available(chain) else {
@@ -235,22 +248,7 @@ impl ChannelLink {
             return self.take_notification(connection, &returned);
         }
         let mut flights = self.flights.lock();
-        match flights.forget {
-            Some(ForgetChain::Awaited(id)) if id == returned.id() => {
-                flights.forget = Some(ForgetChain::Returned);
-                drop(flights);
-                self.returned.notify_all();
-                return None;
-            }
-            Some(ForgetChain::Abandoned(id)) if id == returned.id() => {
-                flights.forget = None;
-                return None;
-            }
-            _ => {}
-        }
-        let before = flights.cancels.len();
-        flights.cancels.retain(|id| *id != returned.id());
-        if flights.cancels.len() != before {
+        if self.take_control(&mut flights, returned.id()) {
             return None;
         }
         let ours = flights
@@ -270,12 +268,51 @@ impl ChannelLink {
             connection.settle_removed(carrying.into_removed());
             return None;
         }
-        Self::answer_chain(connection, &returned, carrying)
+        let received = Self::answer_chain(connection, returned, carrying);
+        if matches!(received, Some(Received::Taken | Received::Callerless(_))) {
+            self.flights.lock().replied = true;
+        }
+        received
+    }
+
+    fn take_control(&self, flights: &mut Flights, id: ChainId) -> bool {
+        match flights.forget {
+            Some(ForgetChain::Awaited(awaited)) if awaited == id => {
+                flights.forget = Some(ForgetChain::Returned);
+                self.returned.notify_all();
+                return true;
+            }
+            Some(ForgetChain::Abandoned(abandoned)) if abandoned == id => {
+                flights.forget = None;
+                return true;
+            }
+            _ => {}
+        }
+        let before = flights.cancels.len();
+        flights.cancels.retain(|cancel| *cancel != id);
+        flights.cancels.len() != before
+    }
+
+    fn install_direct(&self, connection: &Arc<Connection>) -> Result {
+        {
+            let flights = self.flights.lock();
+            if flights.direct_installed || flights.ended.is_some() {
+                return Ok(());
+            }
+        }
+        let handler = Arc::new(ConnectionReturn(connection.clone()), GFP_KERNEL)?;
+        let mut flights = self.flights.lock();
+        if flights.direct_installed || flights.ended.is_some() {
+            return Ok(());
+        }
+        self.channel.set_direct(handler);
+        flights.direct_installed = true;
+        Ok(())
     }
 
     fn answer_chain(
         connection: &Connection,
-        returned: &Returned,
+        returned: Returned,
         carrying: Carrying,
     ) -> Option<Received> {
         if returned.written() == 0 {
@@ -312,7 +349,9 @@ impl ChannelLink {
             mut landing,
             ..
         } = carrying;
-        let filled = fill_chain(returned, &source, &header, &mut landing).and_then(|()| {
+        let filled = fill_chain(&returned, &source, &header, &mut landing);
+        drop(returned);
+        let filled = filled.and_then(|()| {
             reply
                 .validate(landing.bytes())
                 .map_err(|fault| Death::Protocol(Fault::Framing(fault)))
@@ -348,9 +387,22 @@ impl ChannelLink {
     }
 }
 
+struct ConnectionReturn(Arc<Connection>);
+
+impl DirectReturn for ConnectionReturn {
+    fn try_complete(&self, returned: Returned) -> DirectOutcome {
+        self.0.try_complete(returned)
+    }
+}
+
 impl Link for ChannelLink {
     fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<Option<usize>> {
         self.channel.data_room(frame_len, reply_len).map(Some)
+    }
+
+    fn entries_budget(&self, frame_len: usize, max_reply: usize) -> Result<u32> {
+        let pages = self.channel.data_room(frame_len, 0)?;
+        super::entries_budget(pages.saturating_mul(PAGE_SIZE).min(max_reply))
     }
 
     fn transmit(
@@ -385,7 +437,7 @@ impl Link for ChannelLink {
             Ok(room) => room,
             Err(error) => return unqueued(connection, ticket, error),
         };
-        match self.carry(connection, room, ticket, chain, &reply) {
+        match self.carry(connection, room, ticket, chain, &reply, true) {
             Carried::Available => Transmit::Written,
             Carried::Refused | Carried::Lost => Transmit::Dead,
         }
@@ -416,7 +468,7 @@ impl Link for ChannelLink {
                 return Err(EIO);
             }
         };
-        match self.carry(connection, room, &mut ticket, chain, &reply) {
+        match self.carry(connection, room, &mut ticket, chain, &reply, false) {
             Carried::Available | Carried::Lost => Ok(()),
             Carried::Refused => Err(EIO),
         }
@@ -539,13 +591,67 @@ impl Link for ChannelLink {
         }
     }
 
-    fn receive(&self, connection: &Connection) -> core::result::Result<Received, Death> {
-        while let Ok(Some(returned)) = self.channel.next(Wait::Always) {
-            if let Some(received) = self.take_returned(connection, returned) {
-                return Ok(received);
+    fn try_complete(&self, connection: &Connection, returned: Returned) -> DirectOutcome {
+        if returned.listens() {
+            return DirectOutcome::Defer(returned);
+        }
+        let carrying = {
+            let mut flights = self.flights.lock();
+            if flights.ended.is_some() {
+                return DirectOutcome::Defer(returned);
+            }
+            if self.take_control(&mut flights, returned.id()) {
+                return DirectOutcome::Handled;
+            }
+            if !flights.replied || flights.pending.is_some() {
+                return DirectOutcome::Defer(returned);
+            }
+            let direct_hit = flights
+                .request
+                .as_ref()
+                .is_some_and(|carrying| carrying.direct && carrying.chain == returned.id());
+            if !direct_hit {
+                return DirectOutcome::Defer(returned);
+            }
+            flights.request.take()
+        };
+        let Some(carrying) = carrying else {
+            return DirectOutcome::Defer(returned);
+        };
+        match Self::answer_chain(connection, returned, carrying) {
+            None | Some(Received::Taken | Received::Dropped) => DirectOutcome::Handled,
+            Some(received) => {
+                self.flights.lock().pending = Some(received);
+                DirectOutcome::Wake
+            }
+        }
+    }
+
+    fn receive(&self, connection: &Arc<Connection>) -> core::result::Result<Received, Death> {
+        if let Err(error) = self.install_direct(connection) {
+            warn_limited!(
+                Transport,
+                "direct completion handler was not installed: {error:?}"
+            );
+        }
+        loop {
+            if let Some(pending) = self.flights.lock().pending.take() {
+                return Ok(pending);
+            }
+            match self.channel.next(Wait::Always) {
+                Ok(Next::Returned(returned)) => {
+                    if let Some(received) = self.take_returned(connection, returned) {
+                        return Ok(received);
+                    }
+                }
+                Ok(Next::Woken) => {}
+                Ok(Next::Closed) | Err(_) => break,
             }
         }
         let mut flights = self.flights.lock();
+        if let Some(pending) = flights.pending.take() {
+            return Ok(pending);
+        }
         loop {
             if let Some(death) = flights.ended {
                 return Err(death);
@@ -555,10 +661,13 @@ impl Link for ChannelLink {
     }
 
     fn drain(&self, connection: &Connection) -> Result {
-        while let Some(returned) = self.channel.next(Wait::Interruptible)? {
-            drop(self.take_returned(connection, returned));
+        loop {
+            match self.channel.next(Wait::Interruptible)? {
+                Next::Returned(returned) => drop(self.take_returned(connection, returned)),
+                Next::Woken => {}
+                Next::Closed => return Ok(()),
+            }
         }
-        Ok(())
     }
 
     fn end(&self, connection: &Connection, _ending: Ending, death: Death) -> bool {

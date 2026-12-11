@@ -18,7 +18,7 @@ use voidport_session::time::{deadline_verdict, DeadlineVerdict};
 use crate::clock::{now, timeout_of};
 use crate::connection::{Connection, Death};
 use crate::diag::warn_limited;
-use crate::handshake::{Dial, Dialed, Token};
+use crate::handshake::{Dial, Dialed, Link, Token};
 use crate::thread::Thread;
 
 struct Cells(KVec<Cell<Arc<Connection>>>);
@@ -302,9 +302,15 @@ impl Dialing {
 
 impl Pool {
     pub(crate) fn open(generation: u64, dialed: Dialed) -> Result<(Arc<Self>, Member)> {
+        let max_connections = match &dialed.link {
+            Link::Stream(_) => None,
+            Link::Channel(channel) => Some(channel.request_queue_capacity()),
+        };
         let connection = Connection::new(dialed.link, dialed.negotiated, generation)?;
-        let (core, place) = Core::first(Cells(KVec::new()), connection.id(), connection.clone())
-            .map_err(|_| ENOMEM)?;
+        let (mut core, place) =
+            Core::first(Cells(KVec::new()), connection.id(), connection.clone())
+                .map_err(|_| ENOMEM)?;
+        core.set_max_connections(max_connections);
         let retires = KVec::with_capacity(1, GFP_KERNEL)?;
         let mut members = KVec::new();
         members.push(connection.clone(), GFP_KERNEL)?;
@@ -339,6 +345,11 @@ impl Pool {
 
     pub(crate) fn is_ended(&self) -> bool {
         self.shared.lock().core.is_ended()
+    }
+
+    pub(crate) fn keeps_lending(&self) -> bool {
+        let shared = self.shared.lock();
+        !shared.core.is_ended() && shared.reclaiming == 0
     }
 
     pub(crate) fn ended_by(&self, death: Death) -> Death {
@@ -399,7 +410,7 @@ impl Pool {
         }
     }
 
-    fn lend(&self, member: Member) -> Lent<'_> {
+    pub(crate) fn lend(&self, member: Member) -> Lent<'_> {
         Lent {
             pool: self,
             member,

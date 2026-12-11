@@ -6,7 +6,7 @@ mod io;
 mod pin;
 mod reclaim;
 
-pub(crate) use io::{attach_shared_mapping, read_iter, shared_offer};
+pub(crate) use io::{attach_shared_mapping, read_iter, shared_offer, DaxFallback};
 
 use core::ops::Range;
 use core::ptr::NonNull;

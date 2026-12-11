@@ -266,10 +266,9 @@ impl Session {
             return Ok(Fate::Ended);
         };
         let answer = self.interpret(&owned, &question);
-        let Pieces::Bytes { mut buffer, len } = owned.into_pieces() else {
-            return Err(EIO);
+        let Pieces::Bytes { buffer, .. } = owned.into_pieces() else {
+            return Err(answer.err().unwrap_or(EIO));
         };
-        buffer.truncate(len);
         Ok(match answer {
             Ok(answer) => read_outcome(answer, buffer),
             Err(_) => Fate::Unsettled(Unsettled::Unanswerable),

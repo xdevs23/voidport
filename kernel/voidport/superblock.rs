@@ -8,7 +8,9 @@ use voidport_proto::ops::recall::{Granted, Grants};
 
 use crate::grants::kept::{keep_no_name, stamp_name};
 use crate::mount::Mount;
-use crate::node::{apply_attr, evict as evict_node, iget, mount_of, session_of, ROOT_NODE_ID};
+use crate::node::{
+    evict as evict_node, iget, kept_attributes, mount_of, session_of, show_attr, ROOT_NODE_ID,
+};
 use crate::vfs::{lookup_rcu, qstr_bytes, statfs_fill, Statfs};
 use crate::vtable::Table;
 use crate::wire::Caller;
@@ -18,8 +20,7 @@ const VOIDPORT_MAGIC: c_ulong = 0x766f_6964;
 static SUPER_OPS: Table<bindings::super_operations> = Table::new(bindings::super_operations {
     statfs: Some(statfs),
     evict_inode: Some(evict_inode),
-    destroy_inode: Some(crate::node::destroy),
-    free_inode: Some(bindings::free_inode_nonrcu),
+    free_inode: Some(crate::node::free),
     put_super: Some(put_super),
     umount_begin: Some(umount_begin),
     ..pin_init::zeroed()
@@ -79,12 +80,20 @@ fn build(sb: *mut bindings::super_block, mount: KBox<Mount>) -> Result {
     session.start_cleanup()?;
     mount.grants.start(session)?;
 
+    let attr_epoch = mount.grants.kept().attributes_epoch();
     let sent_at = mount.writes();
-    let attr = session
-        .getattr(Caller::current(), ROOT_NODE_ID, None)?
-        .value;
+    let granted = session.getattr(Caller::current(), ROOT_NODE_ID, None)?;
     // SAFETY: `sb` is live with its `s_fs_info` set, so `iget` can refresh.
-    let root = unsafe { iget(sb, ROOT_NODE_ID, 0, &attr, sent_at)? };
+    let root = unsafe {
+        iget(
+            sb,
+            ROOT_NODE_ID,
+            0,
+            &granted.value,
+            sent_at,
+            Some((granted.grants, attr_epoch)),
+        )?
+    };
     // SAFETY: `root` is the referenced root inode; `d_make_root` consumes the
     // reference and returns the root dentry, or null on failure.
     let root_dentry = unsafe { bindings::d_make_root(root) };
@@ -220,6 +229,7 @@ unsafe extern "C" fn d_revalidate(
     let bytes = unsafe { qstr_bytes(name) };
     let caller = Caller::current();
     let epoch = kept.names_epoch();
+    let attr_epoch = kept.attributes_epoch();
     let sent_at = mount.writes();
     match session.lookup(caller, parent, bytes) {
         Ok(Granted {
@@ -232,11 +242,16 @@ unsafe extern "C" fn d_revalidate(
                 if !inode.is_null()
                     && crate::node::matches_entry(inode, entry.node_id.get(), entry.generation)
                 {
-                    if let Err(error) = apply_attr(inode, &entry.attr, sent_at) {
-                        return error.to_errno();
+                    match show_attr(inode, &entry.attr, sent_at) {
+                        Ok(shown) => {
+                            if shown {
+                                kept.keep_attributes(kept_attributes(inode), grants, attr_epoch);
+                            }
+                            stamp_name(dentry, grants, epoch);
+                            1
+                        }
+                        Err(error) => error.to_errno(),
                     }
-                    stamp_name(dentry, grants, epoch);
-                    1
                 } else {
                     0
                 }

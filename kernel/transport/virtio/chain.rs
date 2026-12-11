@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use core::cell::Cell;
+use core::mem::ManuallyDrop;
 
 use kernel::bindings;
 use kernel::page::{Page, PAGE_SIZE};
@@ -39,7 +40,7 @@ pub(super) struct Flight {
     writable: KVec<Named>,
     sg: KVec<bindings::scatterlist>,
     pub(super) written: u32,
-    next: Option<KBox<Flight>>,
+    pub(super) next: Option<KBox<Flight>>,
 }
 
 // SAFETY: the pages a flight lists are owned by it or referenced by it, and
@@ -148,30 +149,45 @@ impl Chain {
         kind: ChainKind,
         frame: &[u8],
         reply_len: usize,
+        spare: Option<KBox<Flight>>,
     ) -> Result<Self> {
         let room = u32::try_from(reply_len).map_err(|_| EOVERFLOW)?;
         let head = ChainHead::new(channel, kind, room);
         let sent_len = CHAIN_HEAD_LEN + frame.len();
         let sent = sent_pages(frame.len());
         let pages = Self::fixed_descriptors(frame.len(), reply_len);
-        let mut flight = KBox::new(
-            Flight {
-                mailbox: None,
-                id,
-                kind,
-                owned: KVec::with_capacity(pages, GFP_KERNEL)?,
-                sent,
-                reply_len,
-                held: KVec::new(),
-                readable: KVec::new(),
-                writable: KVec::new(),
-                sg: KVec::new(),
-                written: 0,
-                next: None,
-            },
-            GFP_KERNEL,
-        )?;
-        for _ in 0..pages {
+        let mut flight = match spare {
+            Some(flight) => flight,
+            None => KBox::new(
+                Flight {
+                    mailbox: None,
+                    id,
+                    kind,
+                    owned: KVec::with_capacity(pages, GFP_KERNEL)?,
+                    sent,
+                    reply_len,
+                    held: KVec::new(),
+                    readable: KVec::new(),
+                    writable: KVec::new(),
+                    sg: KVec::new(),
+                    written: 0,
+                    next: None,
+                },
+                GFP_KERNEL,
+            )?,
+        };
+        flight.mailbox = None;
+        flight.id = id;
+        flight.kind = kind;
+        flight.sent = sent;
+        flight.reply_len = reply_len;
+        flight.written = 0;
+        flight.next = None;
+        flight.held.clear();
+        flight.readable.clear();
+        flight.writable.clear();
+        flight.sg.clear();
+        while flight.owned.len() < pages {
             flight
                 .owned
                 .push(Page::alloc_page(GFP_KERNEL)?, GFP_KERNEL)?;
@@ -251,31 +267,88 @@ fn in_pages(len: usize) -> impl Iterator<Item = usize> {
     (0..len.div_ceil(PAGE_SIZE)).map(move |index| (len - index * PAGE_SIZE).min(PAGE_SIZE))
 }
 
-pub struct Returned(KBox<Flight>);
+pub enum DirectOutcome {
+    Handled,
+    Wake,
+    Defer(Returned),
+}
+
+pub trait DirectReturn: Send + Sync {
+    fn try_complete(&self, returned: Returned) -> DirectOutcome;
+}
+
+pub enum Next {
+    Returned(Returned),
+    Woken,
+    Closed,
+}
+
+pub struct Returned {
+    flight: ManuallyDrop<KBox<Flight>>,
+    mailbox: ManuallyDrop<Arc<Mailbox>>,
+}
 
 impl Returned {
+    fn new(flight: KBox<Flight>, mailbox: Arc<Mailbox>) -> Self {
+        Self {
+            flight: ManuallyDrop::new(flight),
+            mailbox: ManuallyDrop::new(mailbox),
+        }
+    }
+
+    fn into_flight(mut self) -> KBox<Flight> {
+        // SAFETY: `self` is forgotten immediately after taking both fields once.
+        let (flight, mailbox) = unsafe {
+            (
+                ManuallyDrop::take(&mut self.flight),
+                ManuallyDrop::take(&mut self.mailbox),
+            )
+        };
+        core::mem::forget(self);
+        drop(mailbox);
+        flight
+    }
+
     pub fn id(&self) -> ChainId {
-        self.0.id
+        self.flight.id
     }
 
     pub fn listens(&self) -> bool {
-        self.0.kind == ChainKind::Listen
+        self.flight.kind == ChainKind::Listen
     }
 
     pub fn written(&self) -> usize {
-        self.0.written as usize
+        self.flight.written as usize
     }
 
     pub fn data_area_len(&self) -> usize {
-        let writable: usize = self.0.writable.iter().map(|named| named.len).sum();
-        writable - self.0.reply_len
+        let writable: usize = self.flight.writable.iter().map(|named| named.len).sum();
+        writable - self.flight.reply_len
     }
 
     pub fn reply(&self) -> Reply<'_> {
         Reply {
-            flight: &self.0,
+            flight: &self.flight,
             at: Cell::new(0),
-            end: self.written().min(self.0.reply_len),
+            end: self.written().min(self.flight.reply_len),
+        }
+    }
+}
+
+impl Drop for Returned {
+    fn drop(&mut self) {
+        // SAFETY: `Drop` runs at most once, and `into_flight` forgets `self`.
+        let (mut flight, mailbox) = unsafe {
+            (
+                ManuallyDrop::take(&mut self.flight),
+                ManuallyDrop::take(&mut self.mailbox),
+            )
+        };
+        if flight.kind == ChainKind::Frame && flight.sent == 1 && flight.reply_len <= PAGE_SIZE {
+            let keep = flight.sent + usize::from(flight.reply_len > 0);
+            flight.held.clear();
+            flight.owned.truncate(keep);
+            mailbox.recycle(flight);
         }
     }
 }
@@ -331,6 +404,9 @@ pub(super) struct Mailbox {
 
 struct Post {
     returned: Option<KBox<Flight>>,
+    spare: Option<KBox<Flight>>,
+    direct: Option<Arc<dyn DirectReturn>>,
+    woken: bool,
     in_flight: usize,
     opened: bool,
     built: u64,
@@ -373,6 +449,9 @@ impl Mailbox {
                 window,
                 post <- new_mutex!(Post {
                     returned: None,
+                    spare: None,
+                    direct: None,
+                    woken: false,
                     in_flight: 0,
                     opened: false,
                     built: 0,
@@ -386,10 +465,37 @@ impl Mailbox {
         )
     }
 
-    pub(super) fn next_id(&self) -> ChainId {
+    pub(super) fn next_chain(&self, kind: ChainKind) -> (ChainId, Option<KBox<Flight>>) {
         let mut post = self.post.lock();
         post.built += 1;
-        ChainId(post.built)
+        let spare = (kind == ChainKind::Frame)
+            .then(|| post.spare.take())
+            .flatten();
+        (ChainId(post.built), spare)
+    }
+
+    fn recycle(&self, flight: KBox<Flight>) {
+        let dropped = {
+            let mut post = self.post.lock();
+            if post.shut || post.spare.is_some() {
+                Some(flight)
+            } else {
+                post.spare = Some(flight);
+                None
+            }
+        };
+        drop(dropped);
+    }
+
+    pub(super) fn set_direct(&self, direct: Arc<dyn DirectReturn>) {
+        let mut post = self.post.lock();
+        let replaced = if post.shut {
+            Some(direct)
+        } else {
+            post.direct.replace(direct)
+        };
+        drop(post);
+        drop(replaced);
     }
 
     pub(super) fn keep_close(&self, close: Chain) {
@@ -422,7 +528,7 @@ impl Mailbox {
         due
     }
 
-    pub(super) fn deliver(&self, mut flight: KBox<Flight>) -> Option<Chain> {
+    pub(super) fn deliver(self: &Arc<Self>, mut flight: KBox<Flight>) -> Option<Chain> {
         if flight.closes() {
             let mut post = self.post.lock();
             post.closed = true;
@@ -432,20 +538,50 @@ impl Mailbox {
             drop(post);
             return None;
         }
+        let direct = {
+            let mut post = self.post.lock();
+            post.opened = true;
+            match (flight.kind, post.direct.clone()) {
+                (ChainKind::Frame, Some(direct)) => direct,
+                _ => {
+                    post.in_flight -= 1;
+                    let unread = if flight.resets() {
+                        Some(flight)
+                    } else {
+                        flight.next = post.returned.take();
+                        post.returned = Some(flight);
+                        None
+                    };
+                    let due = post.due();
+                    drop(post);
+                    drop(unread);
+                    self.changed.notify_all();
+                    return due;
+                }
+            }
+        };
+        let outcome = direct.try_complete(Returned::new(flight, self.clone()));
         let mut post = self.post.lock();
         post.in_flight -= 1;
-        post.opened = true;
-        let unread = if flight.resets() {
-            Some(flight)
-        } else {
-            flight.next = post.returned.take();
-            post.returned = Some(flight);
-            None
-        };
+        let mut notify = post.shut && post.in_flight == 0;
+        match outcome {
+            DirectOutcome::Handled => {}
+            DirectOutcome::Wake => {
+                post.woken = true;
+                notify = true;
+            }
+            DirectOutcome::Defer(returned) => {
+                let mut flight = returned.into_flight();
+                flight.next = post.returned.take();
+                post.returned = Some(flight);
+                notify = true;
+            }
+        }
         let due = post.due();
         drop(post);
-        drop(unread);
-        self.changed.notify_all();
+        if notify {
+            self.changed.notify_all();
+        }
         due
     }
 
@@ -468,8 +604,12 @@ impl Mailbox {
     pub(super) fn shut(&self) -> Option<Chain> {
         let mut post = self.post.lock();
         post.shut = true;
+        let direct = post.direct.take();
+        let spare = post.spare.take();
         let due = post.due();
         drop(post);
+        drop(direct);
+        drop(spare);
         self.changed.notify_all();
         due
     }
@@ -484,16 +624,20 @@ impl Mailbox {
         Ok(())
     }
 
-    pub(super) fn next(&self, wait: Wait) -> Result<Option<Returned>> {
+    pub(super) fn next(self: &Arc<Self>, wait: Wait) -> Result<Next> {
         let mut post = self.post.lock();
         let mut signalled = false;
         loop {
             if let Some(mut flight) = post.returned.take() {
                 post.returned = flight.next.take();
-                return Ok(Some(Returned(flight)));
+                return Ok(Next::Returned(Returned::new(flight, self.clone())));
+            }
+            if post.woken {
+                post.woken = false;
+                return Ok(Next::Woken);
             }
             if post.shut && post.in_flight == 0 {
-                return Ok(None);
+                return Ok(Next::Closed);
             }
             match wait {
                 Wait::Interruptible => {

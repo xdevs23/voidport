@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use core::cell::RefCell;
 use core::time::Duration;
 
 use kernel::prelude::*;
@@ -12,6 +13,7 @@ use super::Session;
 use crate::cleanup::{Batch, Connections};
 use crate::clock::{now, timeout_of};
 use crate::connection::{Connection, Death};
+use crate::pool::{Member, Pool};
 use crate::thread::Thread;
 
 impl Session {
@@ -71,8 +73,9 @@ fn cleanup(session: &Session) {
             let arrived = session.records.lock().take_ahead();
             arrived.into_oldest_first()
         };
+        let connections = CleanupPass::new(session);
         while let Some(cleanup) = pass.next(take_arrived) {
-            if let Some(cleanup) = crate::cleanup::discharge(cleanup, session) {
+            if let Some(cleanup) = crate::cleanup::discharge(cleanup, &connections) {
                 session.records.lock().finish_cleanup(cleanup);
             }
         }
@@ -121,6 +124,96 @@ impl Sleeps {
     }
 }
 
+struct CleanupPass<'a> {
+    session: &'a Session,
+    held: RefCell<Option<(Arc<Pool>, Member)>>,
+}
+
+impl<'a> CleanupPass<'a> {
+    fn new(session: &'a Session) -> Self {
+        Self {
+            session,
+            held: RefCell::new(None),
+        }
+    }
+}
+
+impl Drop for CleanupPass<'_> {
+    fn drop(&mut self) {
+        if let Some((pool, member)) = self.held.get_mut().take() {
+            pool.give_back(&member);
+        }
+    }
+}
+
+impl Session {
+    fn write_cleanup_cached(
+        &self,
+        generation: u64,
+        mut held: Option<&mut Option<(Arc<Pool>, Member)>>,
+        write: &mut dyn FnMut(&Arc<Connection>) -> Result<bool>,
+    ) -> Written {
+        let Some(pool) = self.serving(generation) else {
+            return Written::Ended;
+        };
+        let mut cached = held.as_deref_mut().and_then(Option::take).and_then(
+            |(held_pool, member)| {
+                if Arc::ptr_eq(&held_pool, &pool)
+                    && member.connection.death().is_none()
+                    && pool.keeps_lending()
+                {
+                    Some(member)
+                } else {
+                    held_pool.give_back(&member);
+                    None
+                }
+            },
+        );
+        loop {
+            let lent = match cached.take() {
+                Some(member) => pool.lend(member),
+                None => match pool.take(self) {
+                    Ok(Some(lent)) => lent,
+                    Ok(None) => return Written::Ended,
+                    Err(error) if error == EIO => return Written::Ended,
+                    Err(_) => return Written::Later,
+                },
+            };
+            match write(lent.connection()) {
+                Ok(owed) => {
+                    if owed {
+                        lent.leave_to_thread();
+                    } else if let Some(slot) = held.as_deref_mut() {
+                        if pool.keeps_lending() {
+                            let member = lent.into_member();
+                            *slot = Some((pool, member));
+                        }
+                    }
+                    return Written::Sent;
+                }
+                Err(error) if error == EIO => {}
+                Err(error) if error == ERESTARTSYS || error == ENOMEM => return Written::Later,
+                Err(error) => lent.connection().bury(Death::Transport(error)),
+            }
+        }
+    }
+}
+
+impl Connections for CleanupPass<'_> {
+    fn lasts(&self, generation: u64) -> bool {
+        self.session.serving(generation).is_some()
+    }
+
+    fn write_cleanup(
+        &self,
+        generation: u64,
+        write: &mut dyn FnMut(&Arc<Connection>) -> Result<bool>,
+    ) -> Written {
+        self.session
+            .write_cleanup_cached(generation, Some(&mut *self.held.borrow_mut()), write)
+    }
+}
+
 impl Connections for Session {
     fn lasts(&self, generation: u64) -> bool {
         self.serving(generation).is_some()
@@ -131,27 +224,6 @@ impl Connections for Session {
         generation: u64,
         write: &mut dyn FnMut(&Arc<Connection>) -> Result<bool>,
     ) -> Written {
-        let Some(pool) = self.serving(generation) else {
-            return Written::Ended;
-        };
-        loop {
-            let lent = match pool.take(self) {
-                Ok(Some(lent)) => lent,
-                Ok(None) => return Written::Ended,
-                Err(error) if error == EIO => return Written::Ended,
-                Err(_) => return Written::Later,
-            };
-            match write(lent.connection()) {
-                Ok(owed) => {
-                    if owed {
-                        lent.leave_to_thread();
-                    }
-                    return Written::Sent;
-                }
-                Err(error) if error == EIO => {}
-                Err(error) if error == ERESTARTSYS || error == ENOMEM => return Written::Later,
-                Err(error) => lent.connection().bury(Death::Transport(error)),
-            }
-        }
+        self.write_cleanup_cached(generation, None, write)
     }
 }

@@ -9,10 +9,13 @@ use voidport_session::metadata;
 
 use crate::cleanup::Closing;
 use crate::compat::Idmap;
+use crate::grants::kept::{keep_no_name, keep_no_node_name};
 use crate::handle::{attach, detach, ServerHandle};
 use crate::inode_kind::SupportedKind;
 use crate::inode_ops::{inode_of, lookup};
-use crate::node::{id_of, inode_mount, kind_of, session_and_id};
+use crate::node::{
+    drop_kept_attributes, id_of, inode_mount, kind_of, mark_pages_leased, session_and_id,
+};
 use crate::ops::namespace::rename_flags;
 use crate::ops::Entry;
 use crate::session::Session;
@@ -56,6 +59,12 @@ impl Directory {
         entry: &Entry,
         kind: SupportedKind,
     ) -> Result<*mut bindings::dentry> {
+        // SAFETY: `self.inode` is a live, initialized directory inode, and
+        // `dentry` is a live dentry of it.
+        unsafe {
+            drop_kept_attributes(self.inode);
+            keep_no_name(dentry);
+        }
         if SupportedKind::of_mode(entry.attr.mode.get()) != Some(kind) {
             self.session.forget(self.caller, entry.node_id.get(), 1);
             return Err(EIO);
@@ -63,7 +72,7 @@ impl Directory {
         // SAFETY: the directory is live, and the dentry is negative until the
         // splice, which moves the reference of the inode to the dentry.
         unsafe {
-            let inode = inode_of(self.inode, entry, self.sent_at, self.caller)?;
+            let inode = inode_of(self.inode, entry, self.sent_at, self.caller, None)?;
             bindings::d_drop(dentry);
             from_err_ptr(bindings::d_splice_alias(inode, dentry))
         }
@@ -96,7 +105,9 @@ pub(crate) unsafe extern "C" fn atomic_open(
     mode: bindings::umode_t,
 ) -> c_int {
     // SAFETY: the VFS passes a live dentry.
-    let mut resolve = unsafe { in_lookup(dentry) };
+    let lookup_pending = unsafe { in_lookup(dentry) };
+    let mut skipped_lookup = lookup_pending && flags & bindings::O_CREAT != 0;
+    let mut resolve = lookup_pending && !skipped_lookup;
     loop {
         let mut alias = core::ptr::null_mut();
         if resolve {
@@ -122,6 +133,24 @@ pub(crate) unsafe extern "C" fn atomic_open(
                 // that follows hashes it again.
                 unsafe { bindings::d_drop(dentry) };
                 resolve = true;
+                skipped_lookup = false;
+            }
+            Err(error)
+                if skipped_lookup && (error == EROFS || error == EACCES || error == EXDEV) =>
+            {
+                // SAFETY: the dentry is still in lookup; resolve it so an
+                // existing name opens or reports EEXIST.
+                let alias = unsafe { lookup(dir, dentry, 0) };
+                if let Err(lookup_error) = from_err_ptr(alias) {
+                    return lookup_error.to_errno();
+                }
+                // SAFETY: the dentry is live.
+                if !alias.is_null() || unsafe { !(*dentry).d_inode.is_null() } {
+                    // SAFETY: the reference of the alias, if any, passes to
+                    // the open.
+                    return unsafe { bindings::finish_no_open(file, alias) };
+                }
+                return error.to_errno();
             }
             created => return status(created),
         }
@@ -139,7 +168,8 @@ unsafe fn create_open(
     mode: bindings::umode_t,
 ) -> Result {
     // SAFETY: the promises of the caller hold.
-    let dir = unsafe { Directory::new(dir) };
+    let (dir, mount) = unsafe { (Directory::new(dir), inode_mount(dir)) };
+    let lease_epoch = mount.grants.gate().epoch();
     // SAFETY: as above.
     let name = unsafe { dentry_bytes(dentry) };
     let created = dir.session.create(
@@ -150,8 +180,8 @@ unsafe fn create_open(
         mode.into(),
     )?;
     // SAFETY: the open owns the file being opened.
-    let handle =
-        unsafe { ServerHandle::of_file(inode_mount(dir.inode), file, flags, created.opened) };
+    let handle = unsafe { ServerHandle::of_file(mount, file, flags, created.opened) };
+    let leased = handle.leased();
     // SAFETY: as above.
     unsafe { dir.instantiate_name(dentry, &created.entry, SupportedKind::Regular) }?;
     // SAFETY: the open owns the file until it returns, and the dentry is
@@ -160,6 +190,9 @@ unsafe fn create_open(
     unsafe {
         let inode = (*dentry).d_inode;
         attach(inode, file, handle)?;
+        if leased {
+            mark_pages_leased(inode, lease_epoch);
+        }
         set_created(file);
         let result = to_result(bindings::finish_open(file, dentry, Some(opened)));
         if result.is_err() && !file_opened(file) {
@@ -289,7 +322,11 @@ pub(crate) unsafe extern "C" fn link(
             .link(dir.caller, dir.node_id, target, name)
             // SAFETY: as above. The reply shows the new count of names when it
             // describes the same node, and the server shows it otherwise.
-            .and_then(|entry| unsafe { dir.instantiate_name(new, &entry, kind) }),
+            .and_then(|entry| unsafe {
+                drop_kept_attributes(inode);
+                keep_no_node_name(inode);
+                dir.instantiate_name(new, &entry, kind)
+            }),
     )
 }
 
@@ -323,8 +360,11 @@ unsafe fn remove(
     let (dir, name) = unsafe { (Directory::new(dir), dentry_bytes(dentry)) };
     // SAFETY: as above.
     status(
-        request(dir.session, dir.caller, dir.node_id, name)
-            .map(|()| unsafe { unlinked((*dentry).d_inode) }),
+        request(dir.session, dir.caller, dir.node_id, name).map(|()| unsafe {
+            drop_kept_attributes(dir.inode);
+            keep_no_name(dentry);
+            unlinked((*dentry).d_inode);
+        }),
     )
 }
 
@@ -353,6 +393,18 @@ pub(crate) unsafe extern "C" fn rename(
     // SAFETY: as above. The dentry `old` is positive, and so is `new` when it
     // has an inode, which an exchange swaps and any other rename replaces.
     status(renamed.map(|()| unsafe {
+        drop_kept_attributes(old_dir);
+        if new_dir != old_dir {
+            drop_kept_attributes(new_dir);
+        }
+        keep_no_name(old);
+        keep_no_name(new);
+        for inode in [(*old).d_inode, (*new).d_inode] {
+            if !inode.is_null() {
+                drop_kept_attributes(inode);
+                keep_no_node_name(inode);
+            }
+        }
         let replaced = (*new).d_inode;
         if !replaced.is_null() && flags & bindings::RENAME_EXCHANGE == 0 {
             unlinked(replaced);
@@ -367,6 +419,8 @@ unsafe fn unlinked(inode: *mut bindings::inode) {
     // SAFETY: the caller promises a live inode. The count of names comes from
     // the server, and the kernel warns when it would drop below zero.
     unsafe {
+        drop_kept_attributes(inode);
+        keep_no_node_name(inode);
         if kind_of(inode) == SupportedKind::Directory {
             bindings::clear_nlink(inode);
         } else if (*inode).__bindgen_anon_1.i_nlink > 0 {
