@@ -7,7 +7,6 @@ use rustix::fs::OFlags;
 use rustix::io::{Errno, ReadWriteFlags};
 use voidport_coherence::{CoherenceError, DirectMode, IoGuard};
 use voidport_host::metadata::StripReason;
-use voidport_host::open::reopen;
 use voidport_host::{FileOffset, HostAttr, direct};
 use voidport_locks::LockKind;
 use voidport_proto::frame::Frame;
@@ -21,6 +20,7 @@ use voidport_proto::ops::recall::{
 use voidport_transport::{FrameOutcome, ReadPlan, SharedFd, TransferFd, WritePlan};
 use zerocopy::byteorder::little_endian::U32;
 
+use super::lock::reopen_pin;
 use super::{OpCtx, expect_request, strip_privileged_with};
 use crate::data::ResultTraceExt as _;
 use crate::data::descriptor_budget::DescriptorBudget;
@@ -54,10 +54,9 @@ pub async fn relinquish(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutco
 }
 
 pub async fn prepare_read(ctx: &OpCtx<'_>, req: ReadRequest) -> ReadPlan {
-    match prepare_read_inner(ctx, req).await {
-        Ok(plan) => plan,
-        Err(errno) => ReadPlan::Error(errno),
-    }
+    prepare_read_inner(ctx, req)
+        .await
+        .unwrap_or_else(ReadPlan::Error)
 }
 
 struct CancelGuard {
@@ -104,10 +103,9 @@ async fn prepare_read_inner(ctx: &OpCtx<'_>, req: ReadRequest) -> Result<ReadPla
 }
 
 pub async fn prepare_write(ctx: &OpCtx<'_>, node_id: u64, req: WriteRequest) -> WritePlan {
-    match prepare_write_inner(ctx, node_id, req).await {
-        Ok(plan) => plan,
-        Err(errno) => WritePlan::Error(errno),
-    }
+    prepare_write_inner(ctx, node_id, req)
+        .await
+        .unwrap_or_else(WritePlan::Error)
 }
 
 async fn strip_privileged_on_write(
@@ -209,7 +207,7 @@ fn defer_write_fd(
     let (target, mut cancel_rx, _) = CancelTarget::new(None);
     session.register_cancel(conn_id, request_id, target);
     Box::pin(async move {
-        let _cancel_guard = CancelGuard {
+        let cancel_guard = CancelGuard {
             session: session.clone(),
             conn_id,
             request_id,
@@ -221,6 +219,7 @@ fn defer_write_fd(
                 res.map_err(CoherenceError::to_errno)?
             }
         };
+        drop(cancel_guard);
         let fd: SharedFd = Arc::new(LeaseFd(guard));
         if strip_priv {
             strip_privileged_on_write(&io_pool, &budget, &metadata, &session, node_id, &fd).await?;
@@ -243,33 +242,10 @@ async fn prepare_write_inner(
     let rw_flags = write_rw_flags(file.flags);
     let transfer = file.transfer;
 
-    let immediate_fd: Option<SharedFd> = if let Some(own) = &file.own_fd {
-        Some(Arc::clone(own) as SharedFd)
-    } else {
-        ctx.plane
-            .coherence
-            .mark_open_used(
-                ctx.session.coherence_session(),
-                file.identity.host_identity(),
-                file.epoch,
-            )
-            .await
-            .or_trace("mark_open_used on write");
-        ctx.plane
-            .coherence
-            .try_acquire_io(
-                ctx.session.coherence_session(),
-                file.identity.host_identity(),
-                file.cached,
-                false,
-                DirectMode::of(transfer.is_direct()),
-            )
-            .await
-            .map_err(CoherenceError::to_errno)?
-            .map(|guard| Arc::new(LeaseFd(guard)) as SharedFd)
-    };
-
-    let Some(fd) = immediate_fd else {
+    let Some(fd) = try_immediate_fd(ctx, &file, false, DirectMode::of(transfer.is_direct()))
+        .await?
+        .map(ActiveFd::into_shared)
+    else {
         return Ok(WritePlan::Deferred {
             ready: defer_write_fd(ctx, &file, node_id, strip_priv),
             transfer,
@@ -306,25 +282,21 @@ async fn prepare_write_inner(
     }
 }
 
-async fn acquire_active_fd(
+async fn try_immediate_fd(
     ctx: &OpCtx<'_>,
     file: &FileHandleData,
     for_page_fill: bool,
     direct: DirectMode,
-) -> Result<ActiveFd, Errno> {
+) -> Result<Option<ActiveFd>, Errno> {
     if let Some(own) = &file.own_fd {
-        return Ok(ActiveFd::Owned(Arc::clone(own)));
+        return Ok(Some(ActiveFd::Owned(Arc::clone(own))));
     }
-    ctx.plane
-        .coherence
-        .mark_open_used(
-            ctx.session.coherence_session(),
-            file.identity.host_identity(),
-            file.epoch,
-        )
-        .await
-        .or_trace("mark_open_used on read");
-    if let Some(guard) = ctx
+    ctx.plane.coherence.mark_open_used(
+        ctx.session.coherence_session(),
+        file.identity.host_identity(),
+        file.epoch,
+    );
+    Ok(ctx
         .plane
         .coherence
         .try_acquire_io(
@@ -336,13 +308,22 @@ async fn acquire_active_fd(
         )
         .await
         .map_err(CoherenceError::to_errno)?
-    {
-        return Ok(ActiveFd::Lease(guard));
+        .map(ActiveFd::Lease))
+}
+
+async fn acquire_active_fd(
+    ctx: &OpCtx<'_>,
+    file: &FileHandleData,
+    for_page_fill: bool,
+    direct: DirectMode,
+) -> Result<ActiveFd, Errno> {
+    if let Some(active) = try_immediate_fd(ctx, file, for_page_fill, direct).await? {
+        return Ok(active);
     }
     let (target, mut cancel_rx, _) = CancelTarget::new(None);
     ctx.session
         .register_cancel(ctx.session_conn_id, ctx.request_id, target);
-    let _cancel_guard = CancelGuard {
+    let cancel_guard = CancelGuard {
         session: ctx.session.clone(),
         conn_id: ctx.session_conn_id,
         request_id: ctx.request_id,
@@ -358,6 +339,7 @@ async fn acquire_active_fd(
             direct,
         ) => res.map_err(CoherenceError::to_errno)?,
     };
+    drop(cancel_guard);
     Ok(ActiveFd::Lease(guard))
 }
 
@@ -373,20 +355,9 @@ pub async fn fsync(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, E
             if let Some(list_fd) = dir.list_fd {
                 Some(ActiveFd::Owned(list_fd))
             } else if let Some(pin) = dir.pin {
-                let pinned = ctx
-                    .plane
-                    .budget
-                    .descriptor(pin, ctx.session.namespace())
-                    .await?;
-                let fd = ctx
-                    .plane
-                    .budget
-                    .open_making_room(|| {
-                        let p = Arc::clone(&pinned);
-                        move || reopen(p.as_fd(), OFlags::RDONLY | OFlags::DIRECTORY)
-                    })
-                    .await?;
-                Some(ActiveFd::Owned(Arc::new(fd)))
+                Some(ActiveFd::Owned(
+                    reopen_pin(ctx, pin, OFlags::RDONLY | OFlags::DIRECTORY).await?,
+                ))
             } else {
                 None
             }

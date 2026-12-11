@@ -47,10 +47,7 @@ async fn two_session_ext4_lease_contention_and_pages_taken_to_kept() {
         "A open 1",
     );
     assert_eq!(open1.pages, Pages::Taken);
-    must(
-        handle.mark_open_used(sess_a, identity, open1.epoch).await,
-        "mark used",
-    );
+    handle.mark_open_used(sess_a, identity, open1.epoch);
     let open2 = must(
         handle
             .open_file(open_req(
@@ -728,10 +725,7 @@ async fn buffered_and_direct_handles_share_leased_fd_and_switch_o_direct() {
         (buffered.pages, buffered.transfer.is_direct()),
         (Pages::Taken, false)
     );
-    must(
-        handle.mark_open_used(sess, identity, buffered.epoch).await,
-        "mark buffered used",
-    );
+    handle.mark_open_used(sess, identity, buffered.epoch);
 
     let active_buffered = must(
         handle

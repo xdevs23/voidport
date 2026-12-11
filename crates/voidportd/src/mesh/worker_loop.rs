@@ -39,6 +39,16 @@ pub(super) struct HandedStreamHandler {
     pub(super) verified_join_session: Option<u64>,
 }
 
+macro_rules! forward_plane {
+    ($(fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
+        $(
+            fn $name(&self $(, $arg: $ty)*) -> impl Future<Output = $ret> + Send {
+                self.plane.$name($($arg),*)
+            }
+        )*
+    };
+}
+
 impl RequestHandler for HandedStreamHandler {
     fn hello_limits(&self) -> HelloLimits {
         self.plane.hello_limits()
@@ -61,70 +71,16 @@ impl RequestHandler for HandedStreamHandler {
         )
     }
 
-    fn on_frame(
-        &self,
-        connection_id: u64,
-        request_id: u64,
-        opcode: Opcode,
-        frame_bytes: Vec<u8>,
-    ) -> impl Future<Output = FrameOutcome> + Send {
-        self.plane
-            .on_frame(connection_id, request_id, opcode, frame_bytes)
-    }
-
-    fn on_prepare_read(
-        &self,
-        connection_id: u64,
-        request_id: u64,
-        request: ReadRequest,
-    ) -> impl Future<Output = ReadPlan> + Send {
-        self.plane
-            .on_prepare_read(connection_id, request_id, request)
-    }
-
-    fn on_prepare_write(
-        &self,
-        connection_id: u64,
-        request_id: u64,
-        node_id: u64,
-        request: WriteRequest,
-    ) -> impl Future<Output = WritePlan> + Send {
-        self.plane
-            .on_prepare_write(connection_id, request_id, node_id, request)
-    }
-
-    fn on_store_write_reply(
-        &self,
-        connection_id: u64,
-        request_id: u64,
-        reply_bytes: Vec<u8>,
-    ) -> impl Future<Output = ()> + Send {
-        self.plane
-            .on_store_write_reply(connection_id, request_id, reply_bytes)
-    }
-
-    fn on_cancel(
-        &self,
-        connection_id: u64,
-        target_request_id: u64,
-    ) -> impl Future<Output = ()> + Send {
-        self.plane.on_cancel(connection_id, target_request_id)
-    }
-
-    fn on_connection_closing(&self, connection_id: u64) -> impl Future<Output = ()> + Send {
-        self.plane.on_connection_closing(connection_id)
-    }
-
-    fn on_unmap_dax(&self, connection_id: u64) -> impl Future<Output = ()> + Send {
-        self.plane.on_unmap_dax(connection_id)
-    }
-
-    fn on_disconnect(&self, connection_id: u64) -> impl Future<Output = ()> + Send {
-        self.plane.on_disconnect(connection_id)
-    }
-
-    fn on_pre_drain(&self) -> impl Future<Output = ()> + Send {
-        self.plane.on_pre_drain()
+    forward_plane! {
+        fn on_frame(&self, connection_id: u64, request_id: u64, opcode: Opcode, frame_bytes: Vec<u8>) -> FrameOutcome;
+        fn on_prepare_read(&self, connection_id: u64, request_id: u64, request: ReadRequest) -> ReadPlan;
+        fn on_prepare_write(&self, connection_id: u64, request_id: u64, node_id: u64, request: WriteRequest) -> WritePlan;
+        fn on_store_write_reply(&self, connection_id: u64, request_id: u64, reply_bytes: Vec<u8>) -> ();
+        fn on_cancel(&self, connection_id: u64, target_request_id: u64) -> ();
+        fn on_connection_closing(&self, connection_id: u64) -> ();
+        fn on_unmap_dax(&self, connection_id: u64) -> ();
+        fn on_disconnect(&self, connection_id: u64) -> ();
+        fn on_pre_drain(&self) -> ();
     }
 }
 
@@ -184,31 +140,32 @@ impl WorkerLoopState {
         self.vhost_conversations.retain(|conv| !conv.is_finished());
     }
 
+    fn send_cut_ready(&self, cut_id: u64, result: Result<(), Errno>) {
+        self.client.send_raw(&FromWorker::MeshCutReady {
+            cut_id,
+            result: result.map_err(errno_to_i32),
+        });
+    }
+
+    fn send_ns_sync(&self, op: NamespaceSyncOp) {
+        if self.ns_sync_tx.send(op).is_err() {
+            tracing::trace!("worker namespace sync channel closed");
+        }
+    }
+
     pub(super) fn finish_peer_cut(&mut self, cut_id: u64, res: Result<CutGuard, Errno>) {
         if self.cancelled_peer_cuts.remove(&cut_id) {
             return;
         }
         if self.draining {
-            self.client.send_raw(&FromWorker::MeshCutReady {
-                cut_id,
-                result: Err(errno_to_i32(Errno::NODEV)),
-            });
-            return;
+            return self.send_cut_ready(cut_id, Err(Errno::NODEV));
         }
         match res {
             Ok(guard) => {
                 drop(self.active_peer_cuts.insert(cut_id, guard));
-                self.client.send_raw(&FromWorker::MeshCutReady {
-                    cut_id,
-                    result: Ok(()),
-                });
+                self.send_cut_ready(cut_id, Ok(()));
             }
-            Err(errno) => {
-                self.client.send_raw(&FromWorker::MeshCutReady {
-                    cut_id,
-                    result: Err(errno_to_i32(errno)),
-                });
-            }
+            Err(errno) => self.send_cut_ready(cut_id, Err(errno)),
         }
     }
 
@@ -228,7 +185,7 @@ impl WorkerLoopState {
                 hello_bytes,
                 assigned_session,
                 verified_join_session,
-            } => self.handle_handoff_stream(HandedStreamSpec {
+            } => self.start_handed_stream(HandedStreamSpec {
                 transport: Transport::from(transport),
                 address,
                 request_id,
@@ -237,26 +194,12 @@ impl WorkerLoopState {
                 verified_join_session,
                 fd: fds.next(),
             }),
-            ToWorker::HandOffVhostUser { address } => {
-                self.handle_handoff_vhost(address, fds.next());
-            }
+            ToWorker::HandOffVhostUser { address } => self.start_vhost_user(address, fds.next()),
             ToWorker::NamespacesChanged { version, document } => {
-                if self
-                    .ns_sync_tx
-                    .send(NamespaceSyncOp::Changed { version, document })
-                    .is_err()
-                {
-                    tracing::trace!("worker namespace sync channel closed");
-                }
+                self.send_ns_sync(NamespaceSyncOp::Changed { version, document });
             }
             ToWorker::NamespaceDeleted { version, name } => {
-                if self
-                    .ns_sync_tx
-                    .send(NamespaceSyncOp::Deleted { version, name })
-                    .is_err()
-                {
-                    tracing::trace!("worker namespace sync channel closed");
-                }
+                self.send_ns_sync(NamespaceSyncOp::Deleted { version, name });
             }
             ToWorker::PrivilegedUpdated {
                 namespace,
@@ -293,7 +236,7 @@ impl WorkerLoopState {
                 device,
                 inode,
                 new_size,
-            } => self.handle_peer_cut_begin(cut_id, device, inode, new_size, cut_done_tx),
+            } => self.spawn_peer_cut(cut_id, device, inode, new_size, cut_done_tx),
             ToWorker::MeshCutEnd { cut_id } => {
                 if self.active_peer_cuts.remove(&cut_id).is_none() {
                     put_set(&mut self.cancelled_peer_cuts, cut_id);
@@ -313,46 +256,9 @@ impl WorkerLoopState {
         }
     }
 
-    fn handle_handoff_stream(&mut self, spec: HandedStreamSpec) {
-        if self.draining {
-            if let Some((sid, _)) = spec.assigned_session {
-                self.client.session_ended(sid);
-            }
-            return;
-        }
-        self.start_handed_stream(spec);
-    }
-
-    fn handle_handoff_vhost(&mut self, address: String, fd: Option<OwnedFd>) {
-        if self.draining {
-            self.client.vhost_conversation_ended();
-            return;
-        }
-        self.start_vhost_user(address, fd);
-    }
-
-    fn handle_peer_cut_begin(
-        &mut self,
-        cut_id: u64,
-        device: u64,
-        inode: u64,
-        new_size: u64,
-        cut_done_tx: &mpsc::UnboundedSender<(u64, Result<CutGuard, Errno>)>,
-    ) {
-        if self.draining {
-            self.client.send_raw(&FromWorker::MeshCutReady {
-                cut_id,
-                result: Err(errno_to_i32(Errno::NODEV)),
-            });
-            return;
-        }
-        self.spawn_peer_cut(cut_id, device, inode, new_size, cut_done_tx);
-    }
-
     fn deliver_metadata_bool(&mut self, req_id: u64, result: Result<bool, MetadataErrorWire>) {
         if matches!(result, Ok(true)) {
-            let metadata = self.metadata.clone();
-            let client = self.client.clone();
+            let (metadata, client) = (self.metadata.clone(), self.client.clone());
             drop(self.aux_tasks.spawn(async move {
                 metadata.flush_all().await;
                 client.deliver(WorkerReply::MetadataBool { req_id, result });
@@ -380,21 +286,21 @@ impl WorkerLoopState {
     }
 
     fn start_handed_stream(&mut self, spec: HandedStreamSpec) {
-        let Some(fd) = spec.fd else {
+        let stream = (!self.draining)
+            .then_some(spec.fd)
+            .flatten()
+            .and_then(|fd| match handed_stream_from_fd(spec.transport, fd) {
+                Ok(stream) => Some(stream),
+                Err(error) => {
+                    tracing::warn!(%error, "worker failed to adopt handed stream");
+                    None
+                }
+            });
+        let Some(stream) = stream else {
             if let Some((sid, _)) = spec.assigned_session {
                 self.client.session_ended(sid);
             }
             return;
-        };
-        let stream = match handed_stream_from_fd(spec.transport, fd) {
-            Ok(stream) => stream,
-            Err(error) => {
-                tracing::warn!(%error, "worker failed to adopt handed stream");
-                if let Some((sid, _)) = spec.assigned_session {
-                    self.client.session_ended(sid);
-                }
-                return;
-            }
         };
         let handler = Arc::new(HandedStreamHandler {
             plane: Arc::clone(&self.plane),
@@ -436,6 +342,9 @@ impl WorkerLoopState {
         new_size: u64,
         cut_done_tx: &mpsc::UnboundedSender<(u64, Result<CutGuard, Errno>)>,
     ) {
+        if self.draining {
+            return self.send_cut_ready(cut_id, Err(Errno::NODEV));
+        }
         let coherence = self.coherence.clone();
         let done_tx = cut_done_tx.clone();
         let file = HostIdentity {
@@ -481,7 +390,7 @@ impl WorkerLoopState {
     }
 
     fn start_vhost_user(&mut self, address: String, fd: Option<OwnedFd>) {
-        let Some(fd) = fd else {
+        let Some(fd) = (!self.draining).then_some(fd).flatten() else {
             self.client.vhost_conversation_ended();
             return;
         };
@@ -636,16 +545,18 @@ pub(super) async fn run_pressure_reporter(
             .saturating_add(counts.unnamed)
             .saturating_add(active_conns);
         let need_scan = pressure.emfile
+            || pressure.lowered
             || counts.resident.saturating_add(counts.unnamed) >= counts.budget / 2
             || tracked >= scan_threshold;
         let (open_fds, hit_emfile) = if need_scan {
             match io_pool.spawn(count_open_fds).await {
                 Ok(Ok(fds)) => {
-                    if pressure.emfile
+                    if (pressure.emfile || pressure.lowered)
                         && fds < half_soft
-                        && counts.resident.saturating_add(counts.unnamed) < counts.budget
+                        && (pressure.lowered
+                            || counts.resident.saturating_add(counts.unnamed) < counts.budget)
                     {
-                        budget.clear_emfile();
+                        budget.clear_emfile(fds, soft_nofile);
                         (fds, false)
                     } else {
                         (fds, pressure.emfile)

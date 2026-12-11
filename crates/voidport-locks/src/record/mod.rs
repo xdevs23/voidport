@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use voidport_actor::{OomError, Reply, try_vec_with_capacity};
 
 use crate::release::Released;
-use crate::runtime::{LockServices, WaitTarget};
+use crate::runtime::{LockServices, ReleaseReply, WaitTarget, unlock_record_on_host};
 use crate::types::{
     FileKey, HostLockBackend, HostLockFd, LockConflict, LockError, LockInterrupt, LockKind,
     LockRange, OwnerId, SessionId, WaitMode, lock_kind_rank, ranges_overlap, uncovered,
@@ -147,7 +147,7 @@ pub(crate) enum RecordOp {
     },
     ReleaseOwner {
         owner: OwnerId,
-        reply: Reply<Result<(), LockError>>,
+        reply: ReleaseReply,
     },
     Test {
         owner: OwnerId,
@@ -172,7 +172,7 @@ pub(super) enum InFlightRecordOp {
     },
     ReleaseOwner {
         owner: OwnerId,
-        reply: Reply<Result<(), LockError>>,
+        reply: ReleaseReply,
     },
     Test {
         reply: Reply<Result<Option<LockConflict>, LockError>>,
@@ -244,12 +244,45 @@ impl<I: LockInterrupt> RecordState<I> {
         }
     }
 
+    pub(crate) fn is_idle(&self) -> bool {
+        self.holders.is_empty()
+            && self.parked_server.is_empty()
+            && self.active_sleepers.is_empty()
+            && self.pending_ops.is_empty()
+            && self.in_flight.is_none()
+            && self.fd.is_none()
+    }
+
+    pub(crate) fn needs_release(&self, owner: OwnerId) -> bool {
+        self.holders.contains_key(&owner)
+            || self.in_flight.is_some()
+            || !self.pending_ops.is_empty()
+    }
+
     pub(crate) fn reserve_op(&mut self) -> Result<(), OomError> {
         self.pending_ops.try_reserve(1).map_err(OomError::from)
     }
 
     pub(crate) fn push_op(&mut self, op: RecordOp) {
         self.pending_ops.push_back(op);
+    }
+
+    pub(crate) fn drop_owner_on_oom<B: HostLockBackend<Interrupt = I>>(
+        &mut self,
+        owner: OwnerId,
+        svc: &mut LockServices<'_, B>,
+    ) {
+        if self.holders.remove(&owner).is_some()
+            && self.holders.is_empty()
+            && self.in_flight.is_none()
+        {
+            self.preempt_all_sleepers();
+            if let Some(fd) = self.fd.take() {
+                svc.spawn_fire_and_forget(move |b| {
+                    unlock_record_on_host(b, &fd, LockRange::whole_file());
+                });
+            }
+        }
     }
 
     pub(crate) fn blockers_of(

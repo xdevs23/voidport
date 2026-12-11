@@ -78,7 +78,7 @@ impl<I: LockInterrupt> FlockState<I> {
             (InFlightFlockOp::Unlock { handle, reply }, Ok(FlockOpResult::Unlock)) => {
                 remove_entry(&mut self.holders, &handle);
                 self.requeue_parked();
-                reply.send(Ok(()));
+                reply.send(Ok(()), svc);
             }
             (InFlightFlockOp::GiveBack { action }, Ok(FlockOpResult::GiveBack)) => {
                 match action {
@@ -242,9 +242,8 @@ impl<I: LockInterrupt> FlockState<I> {
                     drop(w.done_tx);
                     pending.push(w.reply);
                 }
-                FlockOp::Unlock { reply, .. } | FlockOp::ReleaseHandle { reply, .. } => {
-                    pending.push(reply);
-                }
+                FlockOp::Unlock { reply, .. } => pending.push(reply),
+                FlockOp::ReleaseHandle { reply, .. } => reply.push_into_stop(pending),
                 FlockOp::GiveBack { grant_fd, action } => {
                     fds_to_unlock.push(grant_fd);
                     push_give_back_reply(action, pending);
@@ -260,7 +259,7 @@ impl<I: LockInterrupt> FlockState<I> {
                     drop(waiter.done_tx);
                     pending.push(waiter.reply);
                 }
-                InFlightFlockOp::Unlock { reply, .. } => pending.push(reply),
+                InFlightFlockOp::Unlock { reply, .. } => reply.push_into_stop(pending),
                 InFlightFlockOp::GiveBack { action } => push_give_back_reply(action, pending),
             }
         }
@@ -273,9 +272,8 @@ impl<I: LockInterrupt> FlockState<I> {
     ) {
         match op {
             FlockOp::Place(w) => w.finish(Err(err), svc),
-            FlockOp::Unlock { reply, .. } | FlockOp::ReleaseHandle { reply, .. } => {
-                reply.send(Err(err));
-            }
+            FlockOp::Unlock { reply, .. } => reply.send(Err(err)),
+            FlockOp::ReleaseHandle { reply, .. } => reply.send(Err(err), svc),
             FlockOp::GiveBack { action, .. } => finish_give_back_err(action, err, svc),
         }
     }
@@ -287,7 +285,7 @@ impl<I: LockInterrupt> FlockState<I> {
     ) {
         match op {
             InFlightFlockOp::Place { waiter, .. } => waiter.finish(Err(err), svc),
-            InFlightFlockOp::Unlock { reply, .. } => reply.send(Err(err)),
+            InFlightFlockOp::Unlock { reply, .. } => reply.send(Err(err), svc),
             InFlightFlockOp::GiveBack { action } => finish_give_back_err(action, err, svc),
         }
     }

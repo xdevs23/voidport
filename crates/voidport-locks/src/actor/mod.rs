@@ -11,9 +11,9 @@ use rustix::io::Errno;
 use tokio::sync::watch;
 use voidport_actor::{Actor, ActorContext, Control, IoPool, IoPoolError, Reply, try_reserve_map};
 
-use crate::flock::FlockState;
-use crate::record::RecordState;
-use crate::runtime::{ActorRuntime, FileCtx, put_entry};
+use crate::flock::{FlockOp, FlockState};
+use crate::record::{RecordOp, RecordState};
+use crate::runtime::{ActorRuntime, FileCtx, ReleaseReply, put_entry};
 use crate::synthesized::SynthesizedFlocks;
 use crate::types::{
     FileKey, FlockRequest, FlockUnlockRequest, HandleId, HostLockBackend, HostLockFd, LockConflict,
@@ -61,6 +61,13 @@ impl<I> FileEntry<I> {
 pub(crate) enum LockMsg {
     JoinFile(SessionId, FileKey, Reply<Result<(), LockError>>),
     LeaveFile(SessionId, FileKey, Reply<Result<(), LockError>>),
+    ReleaseHandle(
+        SessionId,
+        FileKey,
+        HandleId,
+        Option<OwnerId>,
+        Reply<Result<(), LockError>>,
+    ),
     TestRecord(
         RecordTestRequest,
         Reply<Result<Option<LockConflict>, LockError>>,
@@ -70,39 +77,17 @@ pub(crate) enum LockMsg {
     ReleaseRecordOwner(SessionId, FileKey, OwnerId, Reply<Result<(), LockError>>),
     LockFlock(FlockRequest, Reply<Result<(), LockError>>),
     UnlockFlock(FlockUnlockRequest, Reply<Result<(), LockError>>),
-    ReleaseFlockHandle(SessionId, FileKey, HandleId, Reply<Result<(), LockError>>),
     LockSynthesizedFlock(SynthesizedFlockRequest, Reply<Result<(), LockError>>),
     UnlockSynthesizedFlock(SynthesizedFlockUnlockRequest, Reply<Result<(), LockError>>),
     ReleaseSynthesizedFlock(u64, SessionId, HandleId, Reply<Result<(), LockError>>),
     DisconnectSession(SessionId, Reply<Result<(), LockError>>),
-    WaiterReleased {
-        wait_id: u64,
-    },
-    RecordOpFinished {
-        session: SessionId,
-        file: FileKey,
-        entry_id: u64,
-        result: Result<RecordOpResult, IoPoolError>,
-    },
-    FlockOpFinished {
-        session: SessionId,
-        file: FileKey,
-        entry_id: u64,
-        result: Result<FlockOpResult, IoPoolError>,
-    },
-    HostRecordWaitFinished {
-        wait_id: u64,
-        fd: HostLockFd,
-        result: Result<Result<(), Errno>, IoPoolError>,
-    },
-    HostFlockWaitFinished {
-        wait_id: u64,
-        fd: HostLockFd,
-        result: Result<Result<(), Errno>, IoPoolError>,
-    },
-    DrainingUnlockFinished {
-        drain_id: u64,
-    },
+    WaiterReleased(u64),
+    RecordOpFinished(FileCtx, Result<RecordOpResult, IoPoolError>),
+    FlockOpFinished(FileCtx, Result<FlockOpResult, IoPoolError>),
+    HostRecordWaitFinished(u64, HostLockFd, Result<Result<(), Errno>, IoPoolError>),
+    HostFlockWaitFinished(u64, HostLockFd, Result<Result<(), Errno>, IoPoolError>),
+    DrainingUnlockFinished(u64),
+    BarrierStep(u64, Result<(), LockError>),
 }
 
 pub(crate) struct LockActor<B: HostLockBackend> {
@@ -133,6 +118,20 @@ impl<B: HostLockBackend> LockActor<B> {
             waiting_tx,
             next_id: 1,
         }
+    }
+
+    fn open_barrier(&mut self, remaining: usize, reply: Reply<Result<(), LockError>>) -> u64 {
+        let id = self.alloc_id();
+        put_entry(
+            &mut self.barriers,
+            id,
+            DrainBarrier {
+                remaining,
+                error: None,
+                reply,
+            },
+        );
+        id
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -209,33 +208,10 @@ impl<B: HostLockBackend> LockActor<B> {
                 reply.send(Ok(()));
             }
             LockMsg::LeaveFile(session, file, reply) => {
-                let Some(entry) = self.files.get_mut(&(session, file)) else {
-                    reply.send(Err(LockError::Os(Errno::BADF)));
-                    return;
-                };
-                if entry.handles == 0 {
-                    reply.send(Err(LockError::Os(Errno::BADF)));
-                    return;
-                }
-                entry.handles -= 1;
-                if entry.handles > 0 {
-                    reply.send(Ok(()));
-                    return;
-                }
-                let Some(removed) = self.files.remove(&(session, file)) else {
-                    reply.send(Err(LockError::Os(Errno::BADF)));
-                    return;
-                };
-                let barrier_id = self.alloc_id();
-                put_entry(
-                    &mut self.barriers,
-                    barrier_id,
-                    DrainBarrier {
-                        remaining: 1,
-                        reply,
-                    },
-                );
-                self.begin_drain_entry(removed, barrier_id, ctx);
+                self.leave_entry(session, file, reply, ctx);
+            }
+            LockMsg::ReleaseHandle(session, file, handle, owner, reply) => {
+                self.handle_release_handle(session, file, handle, owner, reply, ctx);
             }
             LockMsg::DisconnectSession(session, reply) => {
                 let keys: Vec<(SessionId, FileKey)> = self
@@ -250,15 +226,7 @@ impl<B: HostLockBackend> LockActor<B> {
                     reply.send(Ok(()));
                     return;
                 }
-                let barrier_id = self.alloc_id();
-                put_entry(
-                    &mut self.barriers,
-                    barrier_id,
-                    DrainBarrier {
-                        remaining: keys.len(),
-                        reply,
-                    },
-                );
+                let barrier_id = self.open_barrier(keys.len(), reply);
                 for key in keys {
                     if let Some(entry) = self.files.remove(&key) {
                         self.begin_drain_entry(entry, barrier_id, ctx);
@@ -267,6 +235,106 @@ impl<B: HostLockBackend> LockActor<B> {
             }
             _ => {}
         }
+    }
+
+    fn leave_entry(
+        &mut self,
+        session: SessionId,
+        file: FileKey,
+        reply: Reply<Result<(), LockError>>,
+        ctx: &mut ActorContext<LockMsg>,
+    ) {
+        let Some(entry) = self
+            .files
+            .get_mut(&(session, file))
+            .filter(|e| e.handles > 0)
+        else {
+            return reply.send(Err(LockError::Os(Errno::BADF)));
+        };
+        entry.handles -= 1;
+        if entry.handles > 0 {
+            return reply.send(Ok(()));
+        }
+        if let Some(removed) = self.files.remove(&(session, file))
+            && (!removed.records.is_idle() || !removed.flocks.is_idle())
+        {
+            let barrier_id = self.open_barrier(1, reply);
+            self.begin_drain_entry(removed, barrier_id, ctx);
+        } else {
+            reply.send(Ok(()));
+        }
+    }
+
+    fn handle_release_handle(
+        &mut self,
+        session: SessionId,
+        file: FileKey,
+        handle: HandleId,
+        owner: Option<OwnerId>,
+        reply: Reply<Result<(), LockError>>,
+        ctx: &mut ActorContext<LockMsg>,
+    ) {
+        let Some(entry) = self.files.get_mut(&(session, file)) else {
+            return reply.send(Err(LockError::Os(Errno::BADF)));
+        };
+        if entry.handles <= 1 {
+            return self.leave_entry(session, file, reply, ctx);
+        }
+        entry.handles -= 1;
+        entry
+            .flocks
+            .cancel_handle_waiters(handle, &mut self.runtime.services(ctx));
+        let need_flock = entry.flocks.needs_release(handle);
+        let need_record = owner.filter(|&o| entry.records.needs_release(o));
+        if !need_flock && need_record.is_none() {
+            return reply.send(Ok(()));
+        }
+        let reserve = (|| {
+            if need_flock {
+                entry.flocks.reserve_op()?;
+            }
+            if need_record.is_some() {
+                entry.records.reserve_op()?;
+            }
+            if need_flock && need_record.is_some() {
+                try_reserve_map(&mut self.barriers, 1)?;
+            }
+            Ok(())
+        })();
+        if let Err(oom) = reserve {
+            if let Some(entry) = self.files.get_mut(&(session, file)) {
+                let mut svc = self.runtime.services(ctx);
+                entry.flocks.drop_handle_on_oom(handle, &mut svc);
+                if let Some(owner) = need_record {
+                    entry.records.drop_owner_on_oom(owner, &mut svc);
+                }
+            }
+            return reply.send(Err(LockError::Oom(oom)));
+        }
+        let (flock_reply, record_reply) = match (need_flock, need_record.is_some()) {
+            (true, true) => {
+                let bid = self.open_barrier(2, reply);
+                (
+                    Some(ReleaseReply::Barrier(bid)),
+                    Some(ReleaseReply::Barrier(bid)),
+                )
+            }
+            (true, false) => (Some(ReleaseReply::Direct(reply)), None),
+            _ => (None, Some(ReleaseReply::Direct(reply))),
+        };
+        if let Some(entry) = self.files.get_mut(&(session, file)) {
+            if let Some(reply) = flock_reply {
+                entry
+                    .flocks
+                    .push_op(FlockOp::ReleaseHandle { handle, reply });
+            }
+            if let (Some(owner), Some(reply)) = (need_record, record_reply) {
+                entry
+                    .records
+                    .push_op(RecordOp::ReleaseOwner { owner, reply });
+            }
+        }
+        self.drive_file(session, file, ctx);
     }
 }
 
@@ -279,7 +347,10 @@ impl<B: HostLockBackend> Actor for LockActor<B> {
         ctx: &mut ActorContext<Self::Message>,
     ) -> impl Future<Output = Control<Self::Message>> + Send {
         match msg {
-            LockMsg::JoinFile(..) | LockMsg::LeaveFile(..) | LockMsg::DisconnectSession(..) => {
+            LockMsg::JoinFile(..)
+            | LockMsg::LeaveFile(..)
+            | LockMsg::ReleaseHandle(..)
+            | LockMsg::DisconnectSession(..) => {
                 self.handle_lifecycle(msg, ctx);
             }
             LockMsg::TestRecord(..)
@@ -288,7 +359,6 @@ impl<B: HostLockBackend> Actor for LockActor<B> {
             | LockMsg::ReleaseRecordOwner(..) => self.handle_record(msg, ctx),
             LockMsg::LockFlock(..)
             | LockMsg::UnlockFlock(..)
-            | LockMsg::ReleaseFlockHandle(..)
             | LockMsg::LockSynthesizedFlock(..)
             | LockMsg::UnlockSynthesizedFlock(..)
             | LockMsg::ReleaseSynthesizedFlock(..) => self.handle_flock(msg, ctx),

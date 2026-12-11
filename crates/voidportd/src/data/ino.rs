@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use voidport_actor::{
     Actor, ActorContext, ActorHandle, ActorRunner, Control, MemoryHandle, PressureLevel, Reply,
     WeakActorHandle, spawn_actor_with_memory, try_reserve_map, try_reserve_vec,
+    try_vec_with_capacity,
 };
 use voidport_control::NamespaceName;
 use voidport_host::{HostIdentity, getrandom_bytes};
@@ -116,42 +117,56 @@ struct NumberEntry {
 }
 
 enum DeviceWaiter {
-    Hold {
-        numbered: Numbered,
-        reply: Reply<Result<InoHold, Errno>>,
-    },
-    Slot {
-        reply: Reply<Result<u64, Errno>>,
-    },
+    Hold(Numbered, Reply<Result<InoHold, Errno>>),
+    Slot(Reply<Result<u64, Errno>>),
+}
+
+impl DeviceWaiter {
+    fn fail(self, err: Errno) {
+        match self {
+            Self::Hold(_, reply) => reply.send(Err(err)),
+            Self::Slot(reply) => reply.send(Err(err)),
+        }
+    }
 }
 
 enum InoMsg {
-    Hold {
-        numbered: Numbered,
-        reply: Reply<Result<InoHold, Errno>>,
-    },
-    HoldCountedRemote {
-        numbered: Numbered,
-        reply: Reply<Result<u64, Errno>>,
-    },
-    ReleaseCountedRemote {
-        numbered: Vec<Numbered>,
-    },
-    DeviceSlot {
-        device: u64,
-        reply: Reply<Result<u64, Errno>>,
-    },
-    DeviceSlotResolved {
-        device: u64,
-        result: Result<u64, Errno>,
-    },
-    CountedInoResolved {
-        numbered: Numbered,
-        result: Result<u64, Errno>,
-    },
-    Release {
-        numbered: Numbered,
-    },
+    Hold(Numbered, Reply<Result<InoHold, Errno>>),
+    HoldCountedRemote(Numbered, Reply<Result<u64, Errno>>),
+    ReleaseCountedRemote(Vec<Numbered>),
+    DeviceSlot(u64, Reply<Result<u64, Errno>>),
+    DeviceSlotResolved(u64, Result<u64, Errno>),
+    CountedInoResolved(Numbered, Result<u64, Errno>),
+    Release(Numbered),
+}
+
+fn park_in_map<K: Eq + std::hash::Hash, W>(
+    map: &mut HashMap<K, Vec<W>>,
+    key: K,
+    waiter: W,
+) -> Result<bool, (W, Errno)> {
+    if let Some(waiters) = map.get_mut(&key) {
+        if try_reserve_vec(waiters, 1).is_err() {
+            return Err((waiter, Errno::NOMEM));
+        }
+        waiters.push(waiter);
+        return Ok(false);
+    }
+    let mut waiters = Vec::new();
+    if try_reserve_map(map, 1).is_err() || try_reserve_vec(&mut waiters, 1).is_err() {
+        return Err((waiter, Errno::NOMEM));
+    }
+    waiters.push(waiter);
+    put_map(map, key, waiters);
+    Ok(true)
+}
+
+fn make_kept(actor: WeakActorHandle<InoMsg>, numbered: Numbered, ino: u64) -> InoHold {
+    InoHold::Kept(Box::new(KeptNumber {
+        actor,
+        numbered,
+        ino,
+    }))
 }
 
 struct InoActor {
@@ -180,6 +195,16 @@ impl InoActor {
         Ok(self.scramble.number(next))
     }
 
+    fn reserve_numbers(&mut self) -> Result<(), Errno> {
+        if try_reserve_map(&mut self.numbers, 1).is_ok() {
+            return Ok(());
+        }
+        if self.reclaim_unheld() {
+            tracing::trace!("reclaimed unheld inode entries on numbers nomem");
+        }
+        try_reserve_map(&mut self.numbers, 1).map_err(|_| Errno::NOMEM)
+    }
+
     fn record_device_slot(&mut self, device: u64, slot: u64) -> Result<(), Errno> {
         if self.devices.contains_key(&device) {
             return Ok(());
@@ -190,8 +215,7 @@ impl InoActor {
             }
             try_reserve_map(&mut self.devices, 1).map_err(|_| Errno::NOMEM)?;
         }
-        let previous = self.devices.insert(device, slot);
-        debug_assert!(previous.is_none());
+        put_map(&mut self.devices, device, slot);
         drop(self.devices_tx.send_replace(Arc::new(self.devices.clone())));
         Ok(())
     }
@@ -213,61 +237,33 @@ impl InoActor {
         device: u64,
         waiter: DeviceWaiter,
         ctx: &mut ActorContext<InoMsg>,
-    ) -> Result<(), (DeviceWaiter, Errno)> {
-        if let Some(waiters) = self.pending_devices.get_mut(&device) {
-            if try_reserve_vec(waiters, 1).is_err() {
-                return Err((waiter, Errno::NOMEM));
-            }
-            waiters.push(waiter);
-            return Ok(());
-        }
-        let Some(resolver) = self.resolver.as_ref().map(Arc::clone) else {
-            return Err((waiter, Errno::NODEV));
-        };
-        if try_reserve_map(&mut self.pending_devices, 1).is_err() {
-            return Err((waiter, Errno::NOMEM));
-        }
-        let mut waiters = Vec::new();
-        if try_reserve_vec(&mut waiters, 1).is_err() {
-            return Err((waiter, Errno::NOMEM));
-        }
-        waiters.push(waiter);
-        put_map(&mut self.pending_devices, device, waiters);
-        let weak = ctx.weak_self();
-        ctx.spawn(async move {
-            let result = resolver.resolve_device_slot(device).await;
-            if let Some(actor) = weak.upgrade() {
-                actor
-                    .send(InoMsg::DeviceSlotResolved { device, result })
-                    .or_trace("ino actor stopped before device slot resolved");
-            }
-        });
-        Ok(())
-    }
-
-    fn park_device_waiter_with_reclaim(
-        &mut self,
-        device: u64,
-        waiter: DeviceWaiter,
-        ctx: &mut ActorContext<InoMsg>,
     ) {
-        let Err((waiter, err)) = self.park_device_waiter(device, waiter, ctx) else {
-            return;
+        let Some(resolver) = self.resolver.as_ref().map(Arc::clone) else {
+            return waiter.fail(Errno::NODEV);
         };
-        let (waiter, final_err) = if err == Errno::NOMEM {
-            if self.reclaim_unheld() {
-                tracing::trace!("reclaimed unheld inode entries on pending device nomem");
+        let spawned = match park_in_map(&mut self.pending_devices, device, waiter) {
+            Ok(first) => first,
+            Err((waiter, Errno::NOMEM)) => {
+                if self.reclaim_unheld() {
+                    tracing::trace!("reclaimed unheld inode entries on pending device nomem");
+                }
+                match park_in_map(&mut self.pending_devices, device, waiter) {
+                    Ok(first) => first,
+                    Err((waiter, err)) => return waiter.fail(err),
+                }
             }
-            match self.park_device_waiter(device, waiter, ctx) {
-                Ok(()) => return,
-                Err(failed) => failed,
-            }
-        } else {
-            (waiter, err)
+            Err((waiter, err)) => return waiter.fail(err),
         };
-        match waiter {
-            DeviceWaiter::Hold { reply, .. } => reply.send(Err(final_err)),
-            DeviceWaiter::Slot { reply } => reply.send(Err(final_err)),
+        if spawned {
+            let weak = ctx.weak_self();
+            ctx.spawn(async move {
+                let result = resolver.resolve_device_slot(device).await;
+                if let Some(actor) = weak.upgrade() {
+                    actor
+                        .send(InoMsg::DeviceSlotResolved(device, result))
+                        .or_trace("ino actor stopped before device slot resolved");
+                }
+            });
         }
     }
 
@@ -280,9 +276,10 @@ impl InoActor {
             entry.holders = entry.holders.saturating_add(1);
             entry.ino
         } else {
-            try_reserve_map(&mut self.numbers, 1).map_err(|_| Errno::NOMEM)?;
+            self.reserve_numbers()?;
             let ino = self.allocate_counted()?;
-            let previous = self.numbers.insert(
+            put_map(
+                &mut self.numbers,
                 numbered.clone(),
                 NumberEntry {
                     ino,
@@ -290,14 +287,9 @@ impl InoActor {
                     remote_holders: 0,
                 },
             );
-            debug_assert!(previous.is_none());
             ino
         };
-        Ok(InoHold::Kept(Box::new(KeptNumber {
-            actor: weak,
-            numbered,
-            ino,
-        })))
+        Ok(make_kept(weak, numbered, ino))
     }
 
     fn hold_counted_remote_entry(&mut self, numbered: Numbered) -> Result<u64, Errno> {
@@ -305,14 +297,10 @@ impl InoActor {
             entry.remote_holders = entry.remote_holders.saturating_add(1);
             return Ok(entry.ino);
         }
-        if try_reserve_map(&mut self.numbers, 1).is_err() {
-            if self.reclaim_unheld() {
-                tracing::trace!("reclaimed unheld inode entries on remote counted nomem");
-            }
-            try_reserve_map(&mut self.numbers, 1).map_err(|_| Errno::NOMEM)?;
-        }
+        self.reserve_numbers()?;
         let ino = self.allocate_counted()?;
-        let previous = self.numbers.insert(
+        put_map(
+            &mut self.numbers,
             numbered,
             NumberEntry {
                 ino,
@@ -320,7 +308,6 @@ impl InoActor {
                 remote_holders: 1,
             },
         );
-        debug_assert!(previous.is_none());
         Ok(ino)
     }
 
@@ -333,56 +320,17 @@ impl InoActor {
     }
 
     fn handle_release(&mut self, numbered: Numbered) {
-        let should_release_remote = if let Some(entry) = self.numbers.get_mut(&numbered) {
-            entry.holders = entry.holders.saturating_sub(1);
-            entry.holders == 0 && self.resolver.is_some()
-        } else {
-            false
-        };
-        if should_release_remote {
+        let release_remote = self.numbers.get_mut(&numbered).is_some_and(|e| {
+            e.holders = e.holders.saturating_sub(1);
+            e.holders == 0 && self.resolver.is_some()
+        });
+        if release_remote {
             del_map(&mut self.numbers, &numbered);
             shrink_map_if_sparse(&mut self.numbers);
             if let Some(resolver) = &self.resolver {
                 resolver.release_counted_ino(numbered);
             }
         }
-    }
-
-    fn park_counted_waiter(
-        &mut self,
-        numbered: Numbered,
-        reply: Reply<Result<InoHold, Errno>>,
-        ctx: &mut ActorContext<InoMsg>,
-    ) -> Result<(), (Reply<Result<InoHold, Errno>>, Errno)> {
-        if let Some(waiters) = self.pending_counted.get_mut(&numbered) {
-            if try_reserve_vec(waiters, 1).is_err() {
-                return Err((reply, Errno::NOMEM));
-            }
-            waiters.push(reply);
-            return Ok(());
-        }
-        let Some(resolver) = self.resolver.as_ref().map(Arc::clone) else {
-            return Err((reply, Errno::NODEV));
-        };
-        if try_reserve_map(&mut self.pending_counted, 1).is_err() {
-            return Err((reply, Errno::NOMEM));
-        }
-        let mut waiters = Vec::new();
-        if try_reserve_vec(&mut waiters, 1).is_err() {
-            return Err((reply, Errno::NOMEM));
-        }
-        waiters.push(reply);
-        put_map(&mut self.pending_counted, numbered.clone(), waiters);
-        let weak = ctx.weak_self();
-        ctx.spawn(async move {
-            let result = resolver.resolve_counted_ino(numbered.clone()).await;
-            if let Some(actor) = weak.upgrade() {
-                actor
-                    .send(InoMsg::CountedInoResolved { numbered, result })
-                    .or_trace("ino actor stopped before counted ino resolved");
-            }
-        });
-        Ok(())
     }
 
     fn resolve_or_hold_counted(
@@ -393,31 +341,37 @@ impl InoActor {
     ) {
         if let Some(entry) = self.numbers.get_mut(&numbered) {
             entry.holders = entry.holders.saturating_add(1);
-            let ino = entry.ino;
-            return reply.send(Ok(InoHold::Kept(Box::new(KeptNumber {
-                actor: ctx.weak_self(),
-                numbered,
-                ino,
-            }))));
+            return reply.send(Ok(make_kept(ctx.weak_self(), numbered, entry.ino)));
         }
-        if self.resolver.is_some() {
-            let Err((reply, err)) = self.park_counted_waiter(numbered.clone(), reply, ctx) else {
-                return;
+        if let Some(resolver) = self.resolver.as_ref().map(Arc::clone) {
+            let spawned = match park_in_map(&mut self.pending_counted, numbered.clone(), reply) {
+                Ok(first) => first,
+                Err((reply, Errno::NOMEM)) => {
+                    if self.reclaim_unheld() {
+                        tracing::trace!("reclaimed unheld inode entries on pending counted nomem");
+                    }
+                    match park_in_map(&mut self.pending_counted, numbered.clone(), reply) {
+                        Ok(first) => first,
+                        Err((reply, err)) => return reply.send(Err(err)),
+                    }
+                }
+                Err((reply, err)) => return reply.send(Err(err)),
             };
-            if err == Errno::NOMEM {
-                if self.reclaim_unheld() {
-                    tracing::trace!("reclaimed unheld inode entries on pending counted nomem");
-                }
-                if let Err((reply, err2)) = self.park_counted_waiter(numbered, reply, ctx) {
-                    reply.send(Err(err2));
-                }
-            } else {
-                reply.send(Err(err));
+            if spawned {
+                let weak = ctx.weak_self();
+                ctx.spawn(async move {
+                    let result = resolver.resolve_counted_ino(numbered.clone()).await;
+                    if let Some(actor) = weak.upgrade() {
+                        actor
+                            .send(InoMsg::CountedInoResolved(numbered, result))
+                            .or_trace("ino actor stopped before counted ino resolved");
+                    }
+                });
             }
             return;
         }
         let weak = ctx.weak_self();
-        reply.send(self.hold_counted_with_reclaim(numbered, weak));
+        reply.send(self.hold_counted(numbered, weak));
     }
 
     fn handle_counted_ino_resolved(
@@ -443,19 +397,14 @@ impl InoActor {
         if let Some(entry) = self.numbers.get_mut(numbered) {
             entry.holders = entry.holders.saturating_add(waiters.len());
         } else {
-            if try_reserve_map(&mut self.numbers, 1).is_err() {
-                if self.reclaim_unheld() {
-                    tracing::trace!("reclaimed unheld inode entries on counted resolve nomem");
+            if self.reserve_numbers().is_err() {
+                for waiter in waiters {
+                    waiter.send(Err(Errno::NOMEM));
                 }
-                if try_reserve_map(&mut self.numbers, 1).is_err() {
-                    for waiter in waiters {
-                        waiter.send(Err(Errno::NOMEM));
-                    }
-                    if let Some(resolver) = &self.resolver {
-                        resolver.release_counted_ino(numbered.clone());
-                    }
-                    return;
+                if let Some(resolver) = &self.resolver {
+                    resolver.release_counted_ino(numbered.clone());
                 }
+                return;
             }
             put_map(
                 &mut self.numbers,
@@ -469,28 +418,7 @@ impl InoActor {
         }
         let weak = ctx.weak_self();
         for waiter in waiters {
-            waiter.send(Ok(InoHold::Kept(Box::new(KeptNumber {
-                actor: weak.clone(),
-                numbered: numbered.clone(),
-                ino,
-            }))));
-        }
-    }
-
-    fn hold_counted_with_reclaim(
-        &mut self,
-        numbered: Numbered,
-        weak: WeakActorHandle<InoMsg>,
-    ) -> Result<InoHold, Errno> {
-        match self.hold_counted(numbered.clone(), weak.clone()) {
-            Ok(hold) => Ok(hold),
-            Err(Errno::NOMEM) => {
-                if self.reclaim_unheld() {
-                    tracing::trace!("reclaimed unheld inode entries on nomem");
-                }
-                self.hold_counted(numbered, weak)
-            }
-            Err(err) => Err(err),
+            waiter.send(Ok(make_kept(weak.clone(), numbered.clone(), ino)));
         }
     }
 
@@ -507,12 +435,7 @@ impl InoActor {
                 return reply.send(Ok(InoHold::Host(self.slotted_ino(slot, inode))));
             }
             if self.resolver.is_some() {
-                self.park_device_waiter_with_reclaim(
-                    device,
-                    DeviceWaiter::Hold { numbered, reply },
-                    ctx,
-                );
-                return;
+                return self.park_device_waiter(device, DeviceWaiter::Hold(numbered, reply), ctx);
             }
             match self.allocate_local_device_slot(device) {
                 Ok(Some(slot)) => {
@@ -535,15 +458,13 @@ impl InoActor {
             return reply.send(Ok(slot));
         }
         if self.resolver.is_some() {
-            self.park_device_waiter_with_reclaim(device, DeviceWaiter::Slot { reply }, ctx);
-            return;
+            return self.park_device_waiter(device, DeviceWaiter::Slot(reply), ctx);
         }
-        let res = match self.allocate_local_device_slot(device) {
+        reply.send(match self.allocate_local_device_slot(device) {
             Ok(Some(slot)) => Ok(slot),
             Ok(None) => Err(Errno::NOSPC),
             Err(err) => Err(err),
-        };
-        reply.send(res);
+        });
     }
 
     fn handle_device_slot_resolved(
@@ -563,18 +484,14 @@ impl InoActor {
         };
         for waiter in waiters {
             match (waiter, outcome) {
-                (
-                    DeviceWaiter::Hold {
-                        numbered: Numbered::Host { inode, .. },
-                        reply,
-                    },
-                    Ok(slot),
-                ) => reply.send(Ok(InoHold::Host(self.slotted_ino(slot, inode)))),
-                (DeviceWaiter::Hold { numbered, reply }, Ok(_) | Err(Errno::NOSPC)) => {
+                (DeviceWaiter::Hold(Numbered::Host { inode, .. }, reply), Ok(slot)) => {
+                    reply.send(Ok(InoHold::Host(self.slotted_ino(slot, inode))));
+                }
+                (DeviceWaiter::Hold(numbered, reply), Ok(_) | Err(Errno::NOSPC)) => {
                     self.resolve_or_hold_counted(numbered, reply, ctx);
                 }
-                (DeviceWaiter::Hold { reply, .. }, Err(err)) => reply.send(Err(err)),
-                (DeviceWaiter::Slot { reply }, res) => reply.send(res),
+                (DeviceWaiter::Hold(_, reply), Err(err)) => reply.send(Err(err)),
+                (DeviceWaiter::Slot(reply), res) => reply.send(res),
             }
         }
     }
@@ -604,21 +521,19 @@ impl Actor for InoActor {
         ctx: &mut ActorContext<Self::Message>,
     ) -> impl std::future::Future<Output = Control<Self::Message>> + Send {
         match msg {
-            InoMsg::Hold { numbered, reply } => self.handle_hold(numbered, reply, ctx),
-            InoMsg::HoldCountedRemote { numbered, reply } => {
+            InoMsg::Hold(numbered, reply) => self.handle_hold(numbered, reply, ctx),
+            InoMsg::HoldCountedRemote(numbered, reply) => {
                 reply.send(self.hold_counted_remote_entry(numbered));
             }
-            InoMsg::ReleaseCountedRemote { numbered } => {
-                self.handle_release_counted_remote(numbered);
-            }
-            InoMsg::DeviceSlot { device, reply } => self.handle_device_slot(device, reply, ctx),
-            InoMsg::DeviceSlotResolved { device, result } => {
+            InoMsg::ReleaseCountedRemote(numbered) => self.handle_release_counted_remote(numbered),
+            InoMsg::DeviceSlot(device, reply) => self.handle_device_slot(device, reply, ctx),
+            InoMsg::DeviceSlotResolved(device, result) => {
                 self.handle_device_slot_resolved(device, result, ctx);
             }
-            InoMsg::CountedInoResolved { numbered, result } => {
+            InoMsg::CountedInoResolved(numbered, result) => {
                 self.handle_counted_ino_resolved(&numbered, result, ctx);
             }
-            InoMsg::Release { numbered } => self.handle_release(numbered),
+            InoMsg::Release(numbered) => self.handle_release(numbered),
         }
         std::future::ready(Control::Continue)
     }
@@ -689,38 +604,61 @@ impl InoHandle {
             return Ok(slot);
         }
         self.inner
-            .ask(|reply| InoMsg::DeviceSlot { device, reply })
+            .ask(|reply| InoMsg::DeviceSlot(device, reply))
             .await
             .map_err(|_| Errno::NODEV)?
     }
 
     pub async fn hold_counted_remote(&self, numbered: Numbered) -> Result<u64, Errno> {
         self.inner
-            .ask(|reply| InoMsg::HoldCountedRemote { numbered, reply })
+            .ask(|reply| InoMsg::HoldCountedRemote(numbered, reply))
             .await
             .map_err(|_| Errno::NODEV)?
     }
 
     pub fn release_counted_remote(&self, numbered: Vec<Numbered>) {
-        if numbered.is_empty() {
-            return;
+        if !numbered.is_empty() {
+            self.inner
+                .send(InoMsg::ReleaseCountedRemote(numbered))
+                .or_trace("ino allocator stopped before releasing remote counted inos");
         }
-        self.inner
-            .send(InoMsg::ReleaseCountedRemote { numbered })
-            .or_trace("ino allocator stopped before releasing remote counted inos");
+    }
+
+    fn fast_hold(&self, key: &Numbered, devices: &HashMap<u64, u64>) -> Option<InoHold> {
+        let Numbered::Host { device, inode } = *key else {
+            return None;
+        };
+        let slot = (inode < COUNTED).then(|| devices.get(&device)).flatten()?;
+        Some(InoHold::Host(
+            self.scramble.number((*slot << INODE_BITS) | inode),
+        ))
+    }
+
+    pub async fn hold_batch(&self, keys: Vec<Numbered>) -> Result<Vec<InoHold>, Errno> {
+        let mut holds = try_vec_with_capacity(keys.len()).map_err(|_| Errno::NOMEM)?;
+        let mut iter = keys.into_iter();
+        while let Some(miss) = {
+            let devices = self.devices.borrow();
+            iter.by_ref()
+                .find(|key| match self.fast_hold(key, &devices) {
+                    Some(hold) => {
+                        holds.push(hold);
+                        false
+                    }
+                    None => true,
+                })
+        } {
+            holds.push(self.hold(miss).await?);
+        }
+        Ok(holds)
     }
 
     pub async fn hold(&self, numbered: Numbered) -> Result<InoHold, Errno> {
-        if let Numbered::Host { device, inode } = numbered
-            && inode < COUNTED
-            && let Some(&slot) = self.devices.borrow().get(&device)
-        {
-            return Ok(InoHold::Host(
-                self.scramble.number((slot << INODE_BITS) | inode),
-            ));
+        if let Some(hold) = self.fast_hold(&numbered, &self.devices.borrow()) {
+            return Ok(hold);
         }
         self.inner
-            .ask(|reply| InoMsg::Hold { numbered, reply })
+            .ask(|reply| InoMsg::Hold(numbered, reply))
             .await
             .map_err(|_| Errno::NODEV)?
     }
@@ -736,9 +674,7 @@ impl Drop for KeptNumber {
     fn drop(&mut self) {
         if let Some(actor) = self.actor.upgrade() {
             actor
-                .send(InoMsg::Release {
-                    numbered: self.numbered.clone(),
-                })
+                .send(InoMsg::Release(self.numbered.clone()))
                 .or_trace("ino allocator stopped before releasing kept number");
         }
     }

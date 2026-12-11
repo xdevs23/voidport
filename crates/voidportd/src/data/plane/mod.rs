@@ -11,7 +11,7 @@ use voidport_actor::{IoPool, try_vec_with_capacity};
 use voidport_coherence::{ChannelId, CoherenceError, CoherenceHandle};
 use voidport_control::{ListenerInfo, NamespaceName};
 use voidport_host::open::pin_relative_no_symlinks;
-use voidport_host::{HostAttr, HostIdentity, SynthesizedTimes};
+use voidport_host::{ChildXattrProbe, HostAttr, HostIdentity, SynthesizedTimes};
 use voidport_linux_limits::LIMITS;
 use voidport_locks::LockHandle;
 use voidport_proto::PROTOCOL_VERSION;
@@ -48,6 +48,7 @@ pub struct DataPlane {
     pub signer: Option<Arc<Signer>>,
     pub max_token_len: usize,
     pub synthesized_times: SynthesizedTimes,
+    pub child_xattr: ChildXattrProbe,
     pub accept_gate: AcceptGate,
     pub releases: ReleaseSignal,
     pub mesh: MeshBridge,

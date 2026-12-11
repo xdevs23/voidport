@@ -56,19 +56,27 @@ struct WorkerActors {
 
 impl WorkerActors {
     async fn stop(self) {
-        stop_runner("worker-client", self.client_runner).await;
-        stop_runner("sessions", self.sessions_runner).await;
+        for (name, runner) in [
+            ("worker-client", self.client_runner),
+            ("sessions", self.sessions_runner),
+        ] {
+            stop_runner(name, runner).await;
+        }
         if let Err(err) = self.locks_runner.stop().await {
             tracing::debug!(%err, "worker locks actor stopped with error");
         }
         if let Err(err) = self.coherence_runner.stop().await {
             tracing::debug!(%err, "worker coherence actor stopped with error");
         }
-        stop_runner("state", self.state_runner).await;
-        stop_runner("budget", self.budget_runner).await;
-        stop_runner("ino", self.ino_runner).await;
-        stop_runner("dax", self.dax_runner).await;
-        stop_runner("metadata", self.metadata_runner).await;
+        for (name, runner) in [
+            ("state", self.state_runner),
+            ("budget", self.budget_runner),
+            ("ino", self.ino_runner),
+            ("dax", self.dax_runner),
+            ("metadata", self.metadata_runner),
+        ] {
+            stop_runner(name, runner).await;
+        }
         self.memory_coordinator.stop().await;
         self.io_pool.close().await;
     }
@@ -165,38 +173,31 @@ async fn receive_init(pair: &PairEnd) -> io::Result<InitPayload> {
     })
 }
 
-struct SpawnedWorkerCore {
-    memory: voidport_actor::MemoryHandle,
-    client: WorkerMeshClient,
-    out_rx: mpsc::UnboundedReceiver<Outgoing>,
-    releases: ReleaseSignal,
-    released_rx: watch::Receiver<u64>,
-    sessions: SessionsHandle,
-    session_ended_rx: mpsc::UnboundedReceiver<u64>,
-    dax: DaxRouter,
-    coherence: voidport_coherence::CoherenceHandle,
-    locks: voidport_locks::LockHandle,
-    ino: InoHandle,
-    budget: DescriptorBudget,
-    metadata: MetadataHandle,
-    state: StateService,
-    actors: WorkerActors,
-}
+type WorkerChannels = (
+    watch::Receiver<u64>,
+    mpsc::UnboundedReceiver<u64>,
+    mpsc::UnboundedReceiver<Outgoing>,
+);
 
-fn spawn_worker_core(
+fn spawn_worker_plane(
     state_file: &PathBuf,
     environment: &Environment,
     init: &InitPayload,
     registry: Registry,
-    io_pool: IoPool,
+    io_pool: &IoPool,
     soft_nofile: u64,
-) -> io::Result<SpawnedWorkerCore> {
+) -> io::Result<(
+    Arc<DataPlane>,
+    WorkerActors,
+    WorkerMeshClient,
+    voidport_actor::MemoryHandle,
+    WorkerChannels,
+)> {
     let (memory, memory_coordinator) =
         MemoryCoordinator::start(PsiPressureSource::system_default());
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Outgoing>();
     let (client, client_runner) = WorkerMeshClient::spawn(out_tx);
     let (releases, released_rx) = ReleaseSignal::new();
-
     let (sessions, sessions_runner) = SessionsHandle::spawn(&memory);
     let (session_ended_tx, session_ended_rx) = mpsc::unbounded_channel::<u64>();
     sessions.attach_session_ended(session_ended_tx);
@@ -227,15 +228,14 @@ fn spawn_worker_core(
     budget.attach_coherence(coherence.clone());
     let (metadata, metadata_runner) =
         MetadataHandle::spawn_remote(Arc::new(client.clone()), &memory);
-    let state_config = StateConfig::new(
-        state_file,
-        PathBuf::new(),
-        environment.clone(),
-        None,
-        SERVER_VERSION,
-    );
     let (state, state_runner) = StateService::spawn_with_memory(
-        state_config,
+        StateConfig::new(
+            state_file,
+            PathBuf::new(),
+            environment.clone(),
+            None,
+            SERVER_VERSION,
+        ),
         LoadedState {
             document: init.document.clone(),
             registry,
@@ -262,25 +262,35 @@ fn spawn_worker_core(
         metadata_runner,
         client_runner,
         memory_coordinator,
-        io_pool,
+        io_pool: io_pool.clone(),
     };
-    Ok(SpawnedWorkerCore {
-        memory,
-        client,
-        out_rx,
-        releases,
-        released_rx,
+    let plane = Arc::new(DataPlane {
+        state,
         sessions,
-        session_ended_rx,
-        dax,
         coherence,
         locks,
         ino,
+        accept_gate: AcceptGate::new(Arc::new(budget.clone())),
         budget,
         metadata,
-        state,
+        dax,
+        io_pool: io_pool.clone(),
+        signer: None,
+        max_token_len: init.max_token_len,
+        synthesized_times: init.synthesized_times,
+        child_xattr: voidport_host::ChildXattrProbe::detect(),
+        releases,
+        mesh: MeshBridge::Worker(client.clone()),
+        listeners_slot: watch::channel(None).0,
+        listeners_info_tx: watch::channel(Vec::new()).0,
+    });
+    Ok((
+        plane,
         actors,
-    })
+        client,
+        memory,
+        (released_rx, session_ended_rx, out_rx),
+    ))
 }
 
 fn spawn_worker_runtime(
@@ -293,79 +303,56 @@ fn spawn_worker_runtime(
 ) -> io::Result<WorkerRuntime> {
     let dax_window_len = u64::try_from(rustix::param::page_size())
         .map_err(|_| io::Error::other("invalid page size"))?;
-    let mut core = spawn_worker_core(
-        state_file,
-        &environment,
-        init,
-        registry,
-        io_pool.clone(),
-        soft_nofile,
-    )?;
-    let accept_gate = AcceptGate::new(Arc::new(core.budget.clone()));
-    let (listeners_slot, _) = watch::channel(None);
-    let (listeners_info_tx, _) = watch::channel(Vec::new());
-    let plane = Arc::new(DataPlane {
-        state: core.state.clone(),
-        sessions: core.sessions.clone(),
-        coherence: core.coherence.clone(),
-        locks: core.locks,
-        ino: core.ino,
-        budget: core.budget.clone(),
-        metadata: core.metadata.clone(),
-        dax: core.dax,
-        io_pool: io_pool.clone(),
-        signer: None,
-        max_token_len: init.max_token_len,
-        synthesized_times: init.synthesized_times,
-        accept_gate,
-        releases: core.releases,
-        mesh: MeshBridge::Worker(core.client.clone()),
-        listeners_slot,
-        listeners_info_tx,
-    });
-
+    let (plane, actors, client, memory, (released_rx, mut session_ended_rx, out_rx)) =
+        spawn_worker_plane(
+            state_file,
+            &environment,
+            init,
+            registry,
+            &io_pool,
+            soft_nofile,
+        )?;
     let (draining_tx, draining_rx) = watch::channel(false);
     let (reclaim_stop, reclaim_stop_rx) = watch::channel(false);
     let reclaim_task = tokio::spawn(run_reclaim(
-        core.memory.clone(),
+        memory.clone(),
         io_pool.clone(),
-        core.released_rx,
+        released_rx,
         reclaim_stop_rx,
     ));
     let (ns_sync_tx, ns_sync_rx) = mpsc::unbounded_channel::<NamespaceSyncOp>();
     let ns_sync_task = tokio::spawn(run_namespace_sync(
         ns_sync_rx,
-        core.state,
-        core.sessions.clone(),
-        core.metadata.clone(),
+        plane.state.clone(),
+        plane.sessions.clone(),
+        plane.metadata.clone(),
         io_pool.clone(),
         environment,
         init.doc_version,
     ));
     let pressure_task = tokio::spawn(run_pressure_reporter(
-        core.budget.clone(),
-        core.sessions.clone(),
+        plane.budget.clone(),
+        plane.sessions.clone(),
         io_pool.clone(),
-        core.client.clone(),
+        client.clone(),
         soft_nofile,
         draining_rx.clone(),
     ));
-    let ended_client = core.client.clone();
+    let ended_client = client.clone();
     let ended_task = tokio::spawn(async move {
-        while let Some(sid) = core.session_ended_rx.recv().await {
+        while let Some(sid) = session_ended_rx.recv().await {
             ended_client.session_ended(sid);
         }
     });
-
     let loop_state = WorkerLoopState {
+        coherence: plane.coherence.clone(),
+        sessions: plane.sessions.clone(),
+        budget: plane.budget.clone(),
+        metadata: plane.metadata.clone(),
         plane: Arc::clone(&plane),
-        coherence: core.coherence,
-        sessions: core.sessions.clone(),
-        budget: core.budget,
-        metadata: core.metadata,
-        client: core.client.clone(),
+        client: client.clone(),
         io_pool,
-        memory: core.memory,
+        memory,
         dax_window_len,
         draining: false,
         draining_rx,
@@ -378,18 +365,18 @@ fn spawn_worker_runtime(
     };
     Ok(WorkerRuntime {
         worker_id: init.worker_id,
+        sessions: plane.sessions.clone(),
         plane,
-        sessions: core.sessions,
-        client: core.client,
+        client,
         draining_tx,
         reclaim_stop,
         reclaim_task,
         ns_sync_task,
         pressure_task,
         ended_task,
-        out_rx: core.out_rx,
+        out_rx,
         loop_state,
-        actors: core.actors,
+        actors,
     })
 }
 
@@ -532,47 +519,43 @@ async fn pump_worker_ipc(
     drain
 }
 
+async fn join_task(worker_id: WorkerId, label: &'static str, handle: JoinHandle<()>) {
+    if let Err(err) = handle.await {
+        tracing::debug!(worker = worker_id.0, task = label, %err, "worker task ended with error");
+    }
+}
+
+async fn drain_join_set(worker_id: WorkerId, label: &'static str, tasks: &mut JoinSet<()>) {
+    while let Some(res) = tasks.join_next().await {
+        if let Err(err) = res {
+            tracing::error!(worker = worker_id.0, task = label, %err, "worker task panicked on shutdown");
+        }
+    }
+}
+
 async fn shutdown_worker(mut rt: WorkerRuntime, mut drain: DrainHandles) {
     let worker_id = rt.worker_id;
     rt.client.primary_disconnected();
     drain.start(&mut rt);
-    if let Some(pre_drain) = drain.pre_drain.take()
-        && let Err(err) = pre_drain.await
-    {
-        tracing::error!(worker = worker_id.0, %err, "worker pre-drain task failed");
-    }
-    if let Some(vhost_end) = drain.vhost_end.take()
-        && let Err(err) = vhost_end.await
-    {
-        tracing::error!(worker = worker_id.0, %err, "worker vhost-user join task failed");
-    }
-    while let Some(res) = rt.loop_state.stream_tasks.join_next().await {
-        if let Err(err) = res {
-            tracing::error!(worker = worker_id.0, %err, "worker stream task panicked on shutdown");
+    for (label, handle) in [
+        ("pre-drain", drain.pre_drain.take()),
+        ("vhost-user join", drain.vhost_end.take()),
+    ] {
+        if let Some(handle) = handle {
+            join_task(worker_id, label, handle).await;
         }
     }
-    while let Some(res) = rt.loop_state.aux_tasks.join_next().await {
-        if let Err(err) = res {
-            tracing::error!(worker = worker_id.0, %err, "worker helper task panicked on shutdown");
-        }
-    }
+    drain_join_set(worker_id, "stream", &mut rt.loop_state.stream_tasks).await;
+    drain_join_set(worker_id, "helper", &mut rt.loop_state.aux_tasks).await;
     drop(rt.loop_state);
-    if let Err(err) = rt.ns_sync_task.await {
-        tracing::debug!(worker = worker_id.0, %err, "worker namespace sync task ended with error");
-    }
-    if let Err(err) = rt.pressure_task.await {
-        tracing::debug!(worker = worker_id.0, %err, "worker pressure task ended with error");
-    }
+    join_task(worker_id, "namespace sync", rt.ns_sync_task).await;
+    join_task(worker_id, "pressure", rt.pressure_task).await;
     rt.reclaim_stop.send_modify(|flag| *flag = true);
-    if let Err(err) = rt.reclaim_task.await {
-        tracing::debug!(worker = worker_id.0, %err, "worker reclaim task ended with error");
-    }
+    join_task(worker_id, "reclaim", rt.reclaim_task).await;
     rt.sessions.stop_all().await;
     drop(rt.plane);
     rt.actors.stop().await;
-    if let Err(err) = rt.ended_task.await {
-        tracing::debug!(worker = worker_id.0, %err, "worker session ended forwarder ended with error");
-    }
+    join_task(worker_id, "session ended forwarder", rt.ended_task).await;
     tracing::info!(worker = worker_id.0, "spillover worker stopped");
 }
 

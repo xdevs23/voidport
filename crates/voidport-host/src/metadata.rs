@@ -11,13 +11,14 @@ use voidport_actor::OomError;
 
 use crate::attr::{FileKind, HostAttr, NodeIdentity};
 use crate::sidecar::{HostLocator, RecordMove};
-use crate::xattr::{self, USER_VOIDPORT_MODE};
+use crate::xattr::{self, ChildXattrProbe, USER_VOIDPORT_MODE};
 
 const SETUID: u32 = libc::S_ISUID;
 const SETGID: u32 = libc::S_ISGID;
 const GROUP_EXECUTE: u32 = libc::S_IXGRP;
 pub const PRIVILEGED_BITS: u32 = SETUID | SETGID;
-const MODE_PERM_MASK: u32 = 0o7777;
+pub const MODE_PERM_MASK: u32 =
+    libc::S_ISUID | libc::S_ISGID | libc::S_ISVTX | libc::S_IRWXU | libc::S_IRWXG | libc::S_IRWXO;
 const DIR_OWNER_FLOOR: u32 = libc::S_IRWXU;
 const FILE_OWNER_FLOOR: u32 = libc::S_IRUSR | libc::S_IWUSR;
 
@@ -244,22 +245,39 @@ pub struct XattrMetadataStore;
 impl XattrMetadataStore {
     pub fn read_virtual_mode(fd: BorrowedFd<'_>) -> Result<Option<u32>, Errno> {
         let mut buf = [0u8; 4];
-        match xattr::get_into(fd, USER_VOIDPORT_MODE, &mut buf) {
-            Ok(len) => Ok(decode_mode(&buf[..len])),
-            Err(Errno::NODATA | Errno::OPNOTSUPP | Errno::PERM | Errno::RANGE) => Ok(None),
-            Err(err) => Err(err),
-        }
+        decode_virtual_mode(xattr::get_into(fd, USER_VOIDPORT_MODE, &mut buf), buf)
+    }
+
+    #[must_use]
+    pub fn needs_virtual_mode(attr: &HostAttr) -> bool {
+        let floor = owner_floor(attr.kind());
+        floor != 0 && (attr.host_mode() & floor) == floor
     }
 
     pub fn read_virtual_mode_for(
         fd: BorrowedFd<'_>,
         attr: &HostAttr,
     ) -> Result<Option<u32>, Errno> {
-        let floor = owner_floor(attr.kind());
-        if floor == 0 || (attr.host_mode() & floor) != floor {
+        if !Self::needs_virtual_mode(attr) {
             return Ok(None);
         }
         Self::read_virtual_mode(fd)
+    }
+
+    pub fn read_virtual_mode_of_child(
+        parent_fd: BorrowedFd<'_>,
+        name: &[u8],
+        attr: &HostAttr,
+        probe: ChildXattrProbe,
+    ) -> Result<Option<u32>, Errno> {
+        if !Self::needs_virtual_mode(attr) {
+            return Ok(None);
+        }
+        let mut buf = [0u8; 4];
+        match xattr::get_child_into(parent_fd, name, USER_VOIDPORT_MODE, &mut buf, probe) {
+            Err(Errno::NOENT) => Ok(None),
+            res => decode_virtual_mode(res, buf),
+        }
     }
 
     pub fn write_virtual_mode(fd: BorrowedFd<'_>, virtual_mode: Option<u32>) -> Result<(), Errno> {
@@ -319,6 +337,14 @@ fn encode_mode(mode: u32) -> [u8; 4] {
         out[idx] = b'0' + digit;
     }
     out
+}
+
+fn decode_virtual_mode(res: Result<usize, Errno>, buf: [u8; 4]) -> Result<Option<u32>, Errno> {
+    match res {
+        Ok(len) => Ok(decode_mode(&buf[..len])),
+        Err(Errno::NODATA | Errno::OPNOTSUPP | Errno::PERM | Errno::RANGE) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn decode_mode(bytes: &[u8]) -> Option<u32> {
@@ -402,6 +428,86 @@ mod tests {
             XattrMetadataStore::read_virtual_mode_for(link_fd.as_fd(), &link_attr)?,
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn read_virtual_mode_of_child_handles_floored_unfloored_and_missing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let parent_fd = openat(CWD, dir.path(), PIN_FLAGS, Mode::empty())?;
+
+        let probes = [ChildXattrProbe::detect(), ChildXattrProbe::fallback()];
+        let with_xattr = dir.path().join("with_xattr");
+        fs::write(&with_xattr, b"x")?;
+        fs::set_permissions(&with_xattr, fs::Permissions::from_mode(0o600))?;
+        let with_fd = openat(CWD, &with_xattr, PIN_FLAGS, Mode::empty())?;
+        XattrMetadataStore::write_virtual_mode(with_fd.as_fd(), Some(0o444))?;
+        let floored_with = HostAttr::of(with_fd.as_fd())?;
+        for probe in probes {
+            assert_eq!(
+                XattrMetadataStore::read_virtual_mode_of_child(
+                    parent_fd.as_fd(),
+                    b"with_xattr",
+                    &floored_with,
+                    probe,
+                )?,
+                Some(0o444)
+            );
+        }
+
+        let without_xattr = dir.path().join("without_xattr");
+        fs::write(&without_xattr, b"y")?;
+        fs::set_permissions(&without_xattr, fs::Permissions::from_mode(0o600))?;
+        let without_fd = openat(CWD, &without_xattr, PIN_FLAGS, Mode::empty())?;
+        let floored_without = HostAttr::of(without_fd.as_fd())?;
+        for probe in probes {
+            assert_eq!(
+                XattrMetadataStore::read_virtual_mode_of_child(
+                    parent_fd.as_fd(),
+                    b"without_xattr",
+                    &floored_without,
+                    probe,
+                )?,
+                None
+            );
+        }
+
+        fs::set_permissions(&with_xattr, fs::Permissions::from_mode(0o444))?;
+        let non_floored = HostAttr::of(with_fd.as_fd())?;
+        assert_eq!(
+            XattrMetadataStore::read_virtual_mode(with_fd.as_fd())?,
+            Some(0o444)
+        );
+        for probe in probes {
+            assert_eq!(
+                XattrMetadataStore::read_virtual_mode_of_child(
+                    parent_fd.as_fd(),
+                    b"with_xattr",
+                    &non_floored,
+                    probe,
+                )?,
+                None
+            );
+            assert_eq!(
+                XattrMetadataStore::read_virtual_mode_of_child(
+                    parent_fd.as_fd(),
+                    b"missing",
+                    &floored_with,
+                    probe,
+                )?,
+                None
+            );
+            assert_eq!(
+                XattrMetadataStore::read_virtual_mode_of_child(
+                    parent_fd.as_fd(),
+                    b"",
+                    &floored_with,
+                    probe,
+                )?,
+                None
+            );
+        }
         Ok(())
     }
 }

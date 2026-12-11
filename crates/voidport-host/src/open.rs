@@ -14,12 +14,11 @@ use voidport_rules::{
 };
 
 use crate::attr::{FileKind, HostAttr, NodeIdentity};
-use crate::metadata::host_mode;
+use crate::metadata::{MODE_PERM_MASK, host_mode};
 use crate::retry_eintr;
 
 pub const CONTAINMENT: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_MAGICLINKS);
 pub const PIN_FLAGS: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
-const MODE_PERM_MASK: u32 = 0o7777;
 
 #[derive(Debug, Default)]
 pub struct Grafts {
@@ -159,7 +158,13 @@ fn join_components(components: &[Name]) -> Result<Vec<u8>, Errno> {
 }
 
 pub fn dup(fd: BorrowedFd<'_>) -> Result<OwnedFd, Errno> {
-    retry_eintr(|| fcntl_dupfd_cloexec(fd, 0))
+    retry_eintr(|| fcntl_dupfd_cloexec(fd, 0)).map_err(|err| {
+        if err == Errno::INVAL {
+            Errno::MFILE
+        } else {
+            err
+        }
+    })
 }
 
 pub fn reopen(pinned: BorrowedFd<'_>, flags: OFlags) -> Result<OwnedFd, Errno> {

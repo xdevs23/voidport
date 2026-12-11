@@ -148,6 +148,7 @@ impl DescriptorBudgetActor {
                     budget: self.budget,
                 },
                 emfile: self.emfile,
+                lowered: self.configured.is_none() && self.budget < self.ceiling,
             };
         });
     }
@@ -201,21 +202,11 @@ impl DescriptorBudgetActor {
     }
 
     fn enforce_budget(&mut self) {
-        let mut evicted = Vec::new();
-        while self.resident_count > self.budget {
-            let Some(owned) = self.evict_one_lru() else {
-                break;
-            };
-            evicted.push(owned);
+        let evicted = self.evict_count(self.resident_count.saturating_sub(self.budget), false);
+        if evicted > 0 && self.configured.is_none() && self.budget < self.ceiling {
+            self.budget = self.budget.saturating_add(evicted).min(self.ceiling);
+            self.publish_counts();
         }
-        let evicted_count = evicted.len();
-        if !evicted.is_empty() {
-            self.io_pool.defer_close_batch(evicted);
-        }
-        if evicted_count > 0 && self.configured.is_none() && self.budget < self.ceiling {
-            self.budget = self.budget.saturating_add(evicted_count).min(self.ceiling);
-        }
-        self.publish_counts();
     }
 
     fn default_evict_batch(&self) -> usize {
@@ -319,10 +310,6 @@ impl DescriptorBudgetActor {
         Ok(installed)
     }
 
-    fn handle_install(&mut self, spec: PinSpec, reply: Reply<Result<PinId, Errno>>) {
-        reply.send(self.try_install_pin(spec).map(|(id, _)| id));
-    }
-
     fn handle_install_with_fd(
         &mut self,
         spec: PinSpec,
@@ -410,10 +397,7 @@ impl DescriptorBudgetActor {
                 .unwrap_or(Err(Errno::IO));
             if let Some(handle) = weak_self.upgrade() {
                 handle
-                    .send(BudgetMsg::ReopenFinished {
-                        pin,
-                        result: outcome,
-                    })
+                    .send(BudgetMsg::ReopenFinished(pin, outcome))
                     .or_trace("descriptor budget stopped before ReopenFinished");
             }
         });
@@ -502,11 +486,7 @@ impl DescriptorBudgetActor {
         true
     }
 
-    fn handle_drop_pin(&mut self, pin: PinId) {
-        let io_pool = self.io_pool.clone();
-        if !self.remove_pin_slot(pin, |fd| io_pool.defer_close(fd)) {
-            return;
-        }
+    fn finish_drop_pins(&mut self) {
         if self.resident_count.saturating_add(self.unnamed_count) < self.budget {
             self.emfile = false;
         }
@@ -514,6 +494,13 @@ impl DescriptorBudgetActor {
             self.releases.notify();
         }
         self.publish_counts();
+    }
+
+    fn handle_drop_pin(&mut self, pin: PinId) {
+        let io_pool = self.io_pool.clone();
+        if self.remove_pin_slot(pin, |fd| io_pool.defer_close(fd)) {
+            self.finish_drop_pins();
+        }
     }
 
     fn handle_drop_pins(&mut self, pins: Vec<PinId>) {
@@ -531,13 +518,7 @@ impl DescriptorBudgetActor {
         if !to_close.is_empty() {
             self.io_pool.defer_close_batch(to_close);
         }
-        if self.resident_count.saturating_add(self.unnamed_count) < self.budget {
-            self.emfile = false;
-        }
-        if self.shrink_if_sparse() {
-            self.releases.notify();
-        }
-        self.publish_counts();
+        self.finish_drop_pins();
     }
 
     fn handle_adopt_unnamed(&mut self, identity: NodeIdentity, fd: &Arc<OwnedFd>) {
@@ -627,47 +608,35 @@ impl Actor for DescriptorBudgetActor {
         ctx: &mut ActorContext<Self::Message>,
     ) -> impl Future<Output = Control<Self::Message>> + Send {
         match msg {
-            BudgetMsg::Install { spec, reply } => self.handle_install(spec, reply),
-            BudgetMsg::InstallWithFd { spec, reply } => self.handle_install_with_fd(spec, reply),
-            BudgetMsg::InstallBatch { specs, reply } => self.handle_install_batch(specs, reply),
-            BudgetMsg::Descriptor {
-                pin,
-                namespace,
-                reply,
-            } => {
-                self.dispatch_descriptor(pin, namespace, DescriptorWaiter::Fd(reply), ctx);
+            BudgetMsg::InstallWithFd(spec, reply) => self.handle_install_with_fd(spec, reply),
+            BudgetMsg::InstallBatch(specs, reply) => self.handle_install_batch(specs, reply),
+            BudgetMsg::Descriptor(pin, ns, reply) => {
+                self.dispatch_descriptor(pin, ns, DescriptorWaiter::Fd(reply), ctx);
             }
-            BudgetMsg::DescriptorForGraft {
-                pin,
-                graft,
-                namespace,
-                reply,
-            } => {
-                self.handle_descriptor_for_graft(pin, &graft, namespace, reply, ctx);
+            BudgetMsg::DescriptorForGraft(pin, graft, ns, reply) => {
+                self.handle_descriptor_for_graft(pin, &graft, ns, reply, ctx);
             }
-            BudgetMsg::ReopenFinished { pin, result } => self.handle_reopen_finished(pin, result),
-            BudgetMsg::DropPin { pin } => self.handle_drop_pin(pin),
-            BudgetMsg::DropPins { pins } => self.handle_drop_pins(pins),
-            BudgetMsg::AdoptUnnamed { identity, fd } => self.handle_adopt_unnamed(identity, &fd),
-            BudgetMsg::UpdatePaths { updates } => self.handle_update_paths(updates),
-            BudgetMsg::RewriteHostPaths { swaps } => self.handle_rewrite_host_paths(&swaps),
-            BudgetMsg::AddHostPath { pin, host_path } => {
+            BudgetMsg::ReopenFinished(pin, result) => self.handle_reopen_finished(pin, result),
+            BudgetMsg::DropPin(pin) => self.handle_drop_pin(pin),
+            BudgetMsg::DropPins(pins) => self.handle_drop_pins(pins),
+            BudgetMsg::AdoptUnnamed(id, fd) => self.handle_adopt_unnamed(id, &fd),
+            BudgetMsg::UpdatePaths(updates) => self.handle_update_paths(updates),
+            BudgetMsg::RewriteHostPaths(swaps) => self.handle_rewrite_host_paths(&swaps),
+            BudgetMsg::AddHostPath(pin, hp) => {
                 if let Some(slot) = self.pins.get_mut(&pin) {
-                    slot.push_host_path(host_path);
+                    slot.push_host_path(hp);
                 }
             }
-            BudgetMsg::EvictForRoom { count, reply } => {
+            BudgetMsg::EvictForRoom(count, reply) => {
                 let want = count.unwrap_or_else(|| self.default_evict_batch()).max(1);
                 reply.send(self.evict_count(want, true));
             }
-            BudgetMsg::SnapshotPaths { pin, reply } => {
-                reply.send(
-                    self.pins
-                        .get(&pin)
-                        .map(|s| (s.placement.clone(), s.host_paths_vec())),
-                );
-            }
-            BudgetMsg::Counts { reply } => reply.send(DescriptorCounts {
+            BudgetMsg::SnapshotPaths(pin, reply) => reply.send(
+                self.pins
+                    .get(&pin)
+                    .map(|s| (s.placement.clone(), s.host_paths_vec())),
+            ),
+            BudgetMsg::Counts(reply) => reply.send(DescriptorCounts {
                 resident: self.resident_count,
                 unnamed: self.unnamed_count,
                 budget: self.budget,
@@ -676,11 +645,22 @@ impl Actor for DescriptorBudgetActor {
                 self.emfile = true;
                 self.publish_counts();
             }
-            BudgetMsg::ClearEmfile => {
-                if self.emfile
-                    && self.resident_count.saturating_add(self.unnamed_count) < self.budget
-                {
+            BudgetMsg::ClearEmfile(open_fds, soft_nofile) => {
+                let lowered = self.configured.is_none() && self.budget < self.ceiling;
+                let headroom = usize::try_from(soft_nofile)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(open_fds);
+                let used = self.resident_count.saturating_add(self.unnamed_count);
+                let target = used.saturating_add(headroom / 2).min(self.ceiling);
+                let raised = lowered && target > self.budget;
+                if raised {
+                    self.budget = target;
+                }
+                let cleared = self.emfile && used < self.budget;
+                if cleared {
                     self.emfile = false;
+                }
+                if raised || cleared {
                     self.publish_counts();
                 }
             }
@@ -694,7 +674,7 @@ impl Actor for DescriptorBudgetActor {
         _ctx: &mut ActorContext<Self::Message>,
     ) -> impl Future<Output = bool> + Send {
         let freed = level > PressureLevel::Normal && self.resident_count > 0 && {
-            let evicted = self.evict_count((self.resident_count / 2).max(1), true) > 0;
+            let evicted = self.evict_count((self.resident_count / 2).max(1), false) > 0;
             if self.shrink_if_sparse() {
                 self.releases.notify();
             }
@@ -712,7 +692,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use voidport_actor::{IoPool, ManualPressure, MemoryCoordinator};
+    use voidport_actor::{IoPool, ManualPressure, MemoryCoordinator, PressureLevel};
     use voidport_host::HostAttr;
     use voidport_rules::{NamespacePath, Resolution};
     use voidport_state::{Environment, Namespace, StateDocument, build_namespace};
@@ -915,6 +895,86 @@ mod tests {
 
         drop((installed_fd, fetched_first, fetched_second));
         budget.drop_pin(pin);
+        budget.flush_drops().await;
+        runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn psi_reclaim_evicts_resident_without_lowering_budget_and_clear_emfile_restores()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("descriptor-budget-psi");
+        let mut files = Vec::new();
+        for idx in 0..8 {
+            let p = dir.path().join(format!("p{idx}.txt"));
+            drop(File::create(&p)?);
+            files.push(p);
+        }
+
+        let ns = test_namespace(dir.path())?;
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (releases, _rx) = ReleaseSignal::new();
+        let (budget, runner) = DescriptorBudget::spawn(
+            None,
+            DescriptorLimit::reached(64),
+            io_pool.clone(),
+            &memory,
+            releases,
+        );
+        let mut pressure_rx = budget.subscribe_pressure();
+
+        let specs: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| spec_for_file(&ns, &format!("/share/p{idx}.txt"), p))
+            .collect::<Result<_, _>>()?;
+        let pins = budget.install_batch(specs).await?;
+        let initial = budget.counts().await;
+        assert_eq!(initial.resident, 8);
+        assert_eq!(initial.budget, 32);
+        assert!(!budget.pressure_snapshot().lowered);
+        assert_eq!(pressure_rx.borrow_and_update().counts, initial);
+
+        pressure.set(PressureLevel::Elevated)?;
+        pressure_rx.changed().await?;
+        let after_elevated = *pressure_rx.borrow_and_update();
+        assert_eq!(after_elevated.counts.resident, 4);
+        assert_eq!(after_elevated.counts.budget, 32);
+        assert!(!after_elevated.lowered);
+
+        pressure.set(PressureLevel::Critical)?;
+        pressure_rx.changed().await?;
+        let after_critical = *pressure_rx.borrow_and_update();
+        assert_eq!(after_critical.counts.resident, 2);
+        assert_eq!(after_critical.counts.budget, 32);
+        assert!(!after_critical.lowered);
+
+        budget.note_emfile();
+        assert_eq!(budget.evict_for_room(Some(1)).await, 1);
+        let after_emfile = budget.pressure_snapshot();
+        assert_eq!(after_emfile.counts.resident, 1);
+        assert_eq!(after_emfile.counts.budget, 1);
+        assert!(after_emfile.emfile);
+        assert!(after_emfile.lowered);
+
+        budget.clear_emfile(54, 64);
+        let partial = budget.counts().await;
+        assert_eq!(partial.budget, 6);
+        assert!(!budget.pressure_snapshot().emfile);
+        assert!(budget.pressure_snapshot().lowered);
+
+        budget.clear_emfile(2, 64);
+        let recovered = budget.counts().await;
+        let recovered_pressure = budget.pressure_snapshot();
+        assert_eq!(recovered.budget, 32);
+        assert!(!recovered_pressure.emfile);
+        assert!(!recovered_pressure.lowered);
+
+        budget.drop_pins(pins);
         budget.flush_drops().await;
         runner.stop().await?;
         coord.stop().await;

@@ -33,73 +33,29 @@ pub(super) struct DisconnectDone {
 }
 
 pub(super) enum SessionsMsg {
-    AttachServices {
-        coherence: CoherenceHandle,
-        locks: LockHandle,
-        state: StateService,
-        metadata: MetadataHandle,
-    },
-    AttachSessionEnded {
-        tx: mpsc::UnboundedSender<u64>,
-    },
-    AllocateId {
-        reply: Reply<Result<u64, Errno>>,
-    },
-    RegisterAndAttach {
-        init: Box<SessionInit>,
-        dax_window: Option<ChannelId>,
-        reply: AttachReply,
-    },
-    JoinAndAttach {
-        session_id: u64,
-        dax_window: Option<ChannelId>,
-        reply: AttachReply,
-    },
-    CompleteJoin {
-        session_id: u64,
-        handle: SessionHandle,
-        dax_window: Option<ChannelId>,
-        attached: Result<AttachedConnection, Errno>,
-        reply: AttachReply,
-    },
-    Disconnect {
-        global_conn_id: u64,
-        reply: Reply<()>,
-    },
+    AttachServices(CoherenceHandle, LockHandle, StateService, MetadataHandle),
+    AttachSessionEnded(mpsc::UnboundedSender<u64>),
+    AllocateId(Reply<Result<u64, Errno>>),
+    RegisterAndAttach(Box<SessionInit>, Option<ChannelId>, AttachReply),
+    JoinAndAttach(u64, Option<ChannelId>, AttachReply),
+    CompleteJoin(
+        u64,
+        SessionHandle,
+        Option<ChannelId>,
+        Result<AttachedConnection, Errno>,
+        AttachReply,
+    ),
+    Disconnect(u64, Reply<()>),
     CompleteDisconnect(DisconnectDone),
     DisconnectDrained,
-    List {
-        reply: Reply<Vec<SessionSummary>>,
-    },
-    ListOnceDisconnected {
-        reply: Reply<Option<Vec<SessionSummary>>>,
-    },
-    NamespacesChanged {
-        changes: Vec<NamespaceChange>,
-    },
-    RebindAll {
-        moves: Vec<NodeMove>,
-        reply: Reply<()>,
-    },
-    NotifyRemovedName {
-        remover: u64,
-        parent_host: HostIdentity,
-        name: Name,
-        identity: Option<HostIdentity>,
-    },
-    NotifyUnnamed {
-        remover: u64,
-        identity: HostIdentity,
-        exclude_parent: Option<HostIdentity>,
-        exclude_name: Option<Name>,
-    },
-    PushRecall {
-        session_id: u64,
-        notice: RecallNotice,
-    },
-    StopAll {
-        reply: Reply<()>,
-    },
+    List(Reply<Vec<SessionSummary>>),
+    ListOnceDisconnected(Reply<Option<Vec<SessionSummary>>>),
+    NamespacesChanged(Vec<NamespaceChange>),
+    RebindAll(Vec<NodeMove>, Reply<()>),
+    NotifyRemovedName(u64, HostIdentity, Name, Option<HostIdentity>),
+    NotifyUnnamed(u64, HostIdentity, Option<HostIdentity>, Option<Name>),
+    PushRecall(u64, RecallNotice),
+    StopAll(Reply<()>),
 }
 
 #[derive(Clone, Debug)]
@@ -120,7 +76,7 @@ macro_rules! sessions_fire {
     ($(pub fn $name:ident(&self $(, $arg:ident : $ty:ty)*) => $variant:ident;)*) => {
         $(
             pub fn $name(&self $(, $arg: $ty)*) {
-                self.inner.send(SessionsMsg::$variant { $($arg),* }).or_trace(stringify!($name));
+                self.inner.send(SessionsMsg::$variant($($arg),*)).or_trace(stringify!($name));
             }
         )*
     };
@@ -173,7 +129,7 @@ impl SessionsHandle {
 
     pub async fn allocate_id(&self) -> Result<u64, Errno> {
         self.inner
-            .ask(|reply| SessionsMsg::AllocateId { reply })
+            .ask(SessionsMsg::AllocateId)
             .await
             .map_err(|_| Errno::NODEV)?
     }
@@ -184,11 +140,7 @@ impl SessionsHandle {
         dax_window: Option<ChannelId>,
     ) -> Result<(SessionHandle, u64, AttachedConnection), Errno> {
         self.inner
-            .ask(|reply| SessionsMsg::RegisterAndAttach {
-                init: Box::new(init),
-                dax_window,
-                reply,
-            })
+            .ask(|r| SessionsMsg::RegisterAndAttach(Box::new(init), dax_window, r))
             .await
             .map_err(|_| Errno::NODEV)?
     }
@@ -199,35 +151,25 @@ impl SessionsHandle {
         dax_window: Option<ChannelId>,
     ) -> Result<(SessionHandle, u64, AttachedConnection), Errno> {
         self.inner
-            .ask(|reply| SessionsMsg::JoinAndAttach {
-                session_id,
-                dax_window,
-                reply,
-            })
+            .ask(|r| SessionsMsg::JoinAndAttach(session_id, dax_window, r))
             .await
             .map_err(|_| Errno::NODEV)?
     }
 
     pub async fn disconnect(&self, global_conn_id: u64) {
         self.inner
-            .ask(|reply| SessionsMsg::Disconnect {
-                global_conn_id,
-                reply,
-            })
+            .ask(|r| SessionsMsg::Disconnect(global_conn_id, r))
             .await
             .or_trace("disconnect");
     }
 
     pub async fn list(&self) -> Vec<SessionSummary> {
-        self.inner
-            .ask(|reply| SessionsMsg::List { reply })
-            .await
-            .unwrap_or_default()
+        self.inner.ask(SessionsMsg::List).await.unwrap_or_default()
     }
 
     pub async fn list_once_disconnected(&self) -> Option<Vec<SessionSummary>> {
         self.inner
-            .ask(|reply| SessionsMsg::ListOnceDisconnected { reply })
+            .ask(SessionsMsg::ListOnceDisconnected)
             .await
             .ok()
             .flatten()
@@ -236,7 +178,7 @@ impl SessionsHandle {
     pub async fn rebind_all(&self, moves: Vec<NodeMove>) {
         if !moves.is_empty() {
             self.inner
-                .ask(|reply| SessionsMsg::RebindAll { moves, reply })
+                .ask(|r| SessionsMsg::RebindAll(moves, r))
                 .await
                 .or_trace("rebind_all");
         }
@@ -250,24 +192,34 @@ impl SessionsHandle {
 
     pub async fn stop_all(&self) {
         self.inner
-            .ask(|reply| SessionsMsg::StopAll { reply })
+            .ask(SessionsMsg::StopAll)
             .await
             .or_trace("stop_all");
+    }
+
+    fn push_recall(
+        &self,
+        session_id: CohSessionId,
+        node_id: u64,
+        recall: u64,
+        covers: RecallCovers,
+    ) {
+        self.inner
+            .send(SessionsMsg::PushRecall(
+                session_id.0,
+                RecallNotice {
+                    node_id,
+                    recall,
+                    covers,
+                },
+            ))
+            .or_trace("send_recall");
     }
 }
 
 impl NoticeSink for SessionsHandle {
     fn send_recall(&self, session_id: CohSessionId, recall_id: u64, node_id: u64, covers: Grants) {
-        self.inner
-            .send(SessionsMsg::PushRecall {
-                session_id: session_id.0,
-                notice: RecallNotice {
-                    node_id,
-                    recall: recall_id,
-                    covers: RecallCovers::Grants(covers),
-                },
-            })
-            .or_trace("send_recall");
+        self.push_recall(session_id, node_id, recall_id, RecallCovers::Grants(covers));
     }
 
     fn send_window_recall(
@@ -277,15 +229,11 @@ impl NoticeSink for SessionsHandle {
         node_id: u64,
         from_offset: u64,
     ) {
-        self.inner
-            .send(SessionsMsg::PushRecall {
-                session_id: session_id.0,
-                notice: RecallNotice {
-                    node_id,
-                    recall: recall_id,
-                    covers: RecallCovers::WindowFrom(from_offset),
-                },
-            })
-            .or_trace("send_window_recall");
+        self.push_recall(
+            session_id,
+            node_id,
+            recall_id,
+            RecallCovers::WindowFrom(from_offset),
+        );
     }
 }

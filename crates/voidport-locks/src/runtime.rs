@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 use tokio::sync::oneshot;
-use voidport_actor::{ActorContext, IoPool, IoPoolError, OomError, try_reserve_map};
+use voidport_actor::{ActorContext, IoPool, IoPoolError, OomError, Reply, try_reserve_map};
 
 use crate::actor::LockMsg;
 use crate::release::Released;
@@ -27,6 +27,40 @@ pub(crate) enum WaitTarget {
     Flock(SessionId, FileKey),
     Synthesized(u64),
     Draining(u64),
+}
+
+pub(crate) enum ReleaseReply {
+    Direct(Reply<Result<(), LockError>>),
+    Barrier(u64),
+}
+
+impl ReleaseReply {
+    pub(crate) fn send<B: HostLockBackend>(
+        self,
+        outcome: Result<(), LockError>,
+        svc: &LockServices<'_, B>,
+    ) {
+        match self {
+            Self::Direct(reply) => reply.send(outcome),
+            Self::Barrier(barrier_id) => {
+                let msg = LockMsg::BarrierStep(barrier_id, outcome);
+                if svc
+                    .ctx
+                    .weak_self()
+                    .upgrade()
+                    .is_some_and(|a| a.send(msg).is_err())
+                {
+                    tracing::trace!("lock actor stopped before release barrier step");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn push_into_stop(self, pending: &mut Vec<Reply<Result<(), LockError>>>) {
+        if let Self::Direct(reply) = self {
+            pending.push(reply);
+        }
+    }
 }
 
 pub(crate) struct ActorRuntime<B> {
@@ -106,7 +140,7 @@ impl<B: HostLockBackend> LockServices<'_, B> {
                 }
                 () = released.cancelled() => {
                     if let Some(actor) = weak_self.upgrade()
-                        && actor.send(LockMsg::WaiterReleased { wait_id }).is_err()
+                        && actor.send(LockMsg::WaiterReleased(wait_id)).is_err()
                     {
                         tracing::trace!(wait_id, "actor stopped before waiter release delivered");
                     }
@@ -145,6 +179,44 @@ impl<B: HostLockBackend> LockServices<'_, B> {
         });
     }
 
+    pub(crate) fn spawn_fire_and_forget<F>(&mut self, work: F)
+    where
+        F: FnOnce(&B) + Send + 'static,
+    {
+        let pool = self.op_pool.clone();
+        let backend = Arc::clone(self.backend);
+        self.ctx.spawn(async move {
+            if let Err(err) = pool.spawn(move || work(backend.as_ref())).await {
+                tracing::warn!(%err, "failed to run OOM fallback host unlock");
+            }
+        });
+    }
+
+    fn spawn_host_wait<W, M, U>(&mut self, fd: HostLockFd, wait: W, build_msg: M, on_undelivered: U)
+    where
+        W: FnOnce(&B, &HostLockFd) -> Result<(), Errno> + Send + 'static,
+        M: FnOnce(HostLockFd, Result<Result<(), Errno>, IoPoolError>) -> LockMsg + Send + 'static,
+        U: FnOnce(&B, &HostLockFd) + Send + 'static,
+    {
+        let (pool, backend, weak_self) = (
+            self.waiter_pool.clone(),
+            Arc::clone(self.backend),
+            self.ctx.weak_self(),
+        );
+        let (fd_work, backend_work) = (fd.clone(), Arc::clone(&backend));
+        self.ctx.spawn(async move {
+            let result = pool
+                .spawn(move || wait(backend_work.as_ref(), &fd_work))
+                .await;
+            let delivered = weak_self
+                .upgrade()
+                .is_some_and(|actor| actor.send(build_msg(fd.clone(), result)).is_ok());
+            if !delivered && matches!(result, Ok(Ok(()))) {
+                on_undelivered(backend.as_ref(), &fd);
+            }
+        });
+    }
+
     pub(crate) fn spawn_host_record_wait(
         &mut self,
         wait_id: u64,
@@ -153,29 +225,12 @@ impl<B: HostLockBackend> LockServices<'_, B> {
         range: LockRange,
         interrupt: Arc<B::Interrupt>,
     ) {
-        let pool = self.waiter_pool.clone();
-        let backend = Arc::clone(self.backend);
-        let weak_self = self.ctx.weak_self();
-        let (fd_work, backend_work) = (fd.clone(), Arc::clone(&backend));
-        self.ctx.spawn(async move {
-            let result = pool
-                .spawn(move || {
-                    backend_work.ofd_set_waiting(&fd_work, kind, range, interrupt.as_ref())
-                })
-                .await;
-            let delivered = weak_self.upgrade().is_some_and(|actor| {
-                actor
-                    .send(LockMsg::HostRecordWaitFinished {
-                        wait_id,
-                        fd: fd.clone(),
-                        result,
-                    })
-                    .is_ok()
-            });
-            if !delivered && matches!(result, Ok(Ok(()))) {
-                unlock_record_on_host(backend.as_ref(), &fd, range);
-            }
-        });
+        self.spawn_host_wait(
+            fd,
+            move |b, fd| b.ofd_set_waiting(fd, kind, range, interrupt.as_ref()),
+            move |fd, result| LockMsg::HostRecordWaitFinished(wait_id, fd, result),
+            move |b, fd| unlock_record_on_host(b, fd, range),
+        );
     }
 
     pub(crate) fn spawn_host_flock_wait(
@@ -185,27 +240,12 @@ impl<B: HostLockBackend> LockServices<'_, B> {
         mode: FlockMode,
         interrupt: Arc<B::Interrupt>,
     ) {
-        let pool = self.waiter_pool.clone();
-        let backend = Arc::clone(self.backend);
-        let weak_self = self.ctx.weak_self();
-        let (fd_work, backend_work) = (fd.clone(), Arc::clone(&backend));
-        self.ctx.spawn(async move {
-            let result = pool
-                .spawn(move || backend_work.flock_set_waiting(&fd_work, mode, interrupt.as_ref()))
-                .await;
-            let delivered = weak_self.upgrade().is_some_and(|actor| {
-                actor
-                    .send(LockMsg::HostFlockWaitFinished {
-                        wait_id,
-                        fd: fd.clone(),
-                        result,
-                    })
-                    .is_ok()
-            });
-            if !delivered && matches!(result, Ok(Ok(()))) {
-                unlock_flock_on_host(backend.as_ref(), &fd);
-            }
-        });
+        self.spawn_host_wait(
+            fd,
+            move |b, fd| b.flock_set_waiting(fd, mode, interrupt.as_ref()),
+            move |fd, result| LockMsg::HostFlockWaitFinished(wait_id, fd, result),
+            unlock_flock_on_host,
+        );
     }
 }
 

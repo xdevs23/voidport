@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use rustix::io::Errno;
-use voidport_actor::{OomError, Reply, try_reserve_map};
+use voidport_actor::{OomError, try_reserve_map};
 
 use crate::actor::{FlockOpResult, LockMsg};
 use crate::release::Released;
-use crate::runtime::{FileCtx, LockServices, put_entry, remove_entry, unlock_flock_on_host};
+use crate::runtime::{
+    FileCtx, LockServices, ReleaseReply, put_entry, remove_entry, unlock_flock_on_host,
+};
 use crate::types::{FlockMode, HandleId, HostLockBackend, LockError, LockInterrupt, WaitMode};
 
 use super::{FlockOp, FlockState, FlockWaiter, InFlightFlockOp};
@@ -46,12 +48,7 @@ impl<I: LockInterrupt> FlockState<I> {
                             }
                             FlockOpResult::GiveBack
                         },
-                        move |res| LockMsg::FlockOpFinished {
-                            session: fctx.session,
-                            file: fctx.file,
-                            entry_id: fctx.entry_id,
-                            result: res,
-                        },
+                        move |res| LockMsg::FlockOpFinished(fctx, res),
                     );
                     return;
                 }
@@ -64,7 +61,13 @@ impl<I: LockInterrupt> FlockState<I> {
                         reply.send(Err(LockError::Os(Errno::BADF)));
                         continue;
                     }
-                    if self.launch_unlock(fctx, handle, Some(released), reply, svc) {
+                    if self.launch_unlock(
+                        fctx,
+                        handle,
+                        Some(released),
+                        ReleaseReply::Direct(reply),
+                        svc,
+                    ) {
                         return;
                     }
                 }
@@ -173,12 +176,7 @@ impl<I: LockInterrupt> FlockState<I> {
         });
         svc.spawn_op(
             move |b| FlockOpResult::Set(b.flock_set(&fd_work, mode)),
-            move |res| LockMsg::FlockOpFinished {
-                session: fctx.session,
-                file: fctx.file,
-                entry_id: fctx.entry_id,
-                result: res,
-            },
+            move |res| LockMsg::FlockOpFinished(fctx, res),
         );
         true
     }
@@ -188,28 +186,28 @@ impl<I: LockInterrupt> FlockState<I> {
         fctx: FileCtx,
         handle: HandleId,
         released: Option<Released>,
-        reply: Reply<Result<(), LockError>>,
+        reply: ReleaseReply,
         svc: &mut LockServices<'_, B>,
     ) -> bool {
         if !self.holders.contains_key(&handle) {
-            reply.send(Ok(()));
+            reply.send(Ok(()), svc);
             return false;
         }
         if self.strongest_without(handle).is_some() || self.fd.is_none() {
             remove_entry(&mut self.holders, &handle);
-            reply.send(Ok(()));
+            reply.send(Ok(()), svc);
             self.requeue_parked();
             return false;
         }
         if !self.active_sleepers.is_empty() {
             self.preempt_all_sleepers();
-            let op = match released {
-                Some(released) => FlockOp::Unlock {
+            let op = match (released, reply) {
+                (Some(released), ReleaseReply::Direct(reply)) => FlockOp::Unlock {
                     handle,
                     released,
                     reply,
                 },
-                None => FlockOp::ReleaseHandle { handle, reply },
+                (_, reply) => FlockOp::ReleaseHandle { handle, reply },
             };
             self.pending_ops.push_front(op);
             return true;
@@ -221,12 +219,7 @@ impl<I: LockInterrupt> FlockState<I> {
                     unlock_flock_on_host(b, &fd);
                     FlockOpResult::Unlock
                 },
-                move |res| LockMsg::FlockOpFinished {
-                    session: fctx.session,
-                    file: fctx.file,
-                    entry_id: fctx.entry_id,
-                    result: res,
-                },
+                move |res| LockMsg::FlockOpFinished(fctx, res),
             );
             return true;
         }

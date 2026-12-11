@@ -5,7 +5,9 @@ use voidport_actor::{OomError, Reply, try_reserve_map};
 
 use crate::actor::{LockMsg, RecordOpResult};
 use crate::release::Released;
-use crate::runtime::{FileCtx, LockServices, put_entry, remove_entry, unlock_record_on_host};
+use crate::runtime::{
+    FileCtx, LockServices, ReleaseReply, put_entry, remove_entry, unlock_record_on_host,
+};
 use crate::types::{
     HostLockBackend, HostLockFd, LockError, LockInterrupt, LockKind, LockRange, OwnerId, WaitMode,
     ranges_overlap, uncovered,
@@ -82,12 +84,7 @@ impl<I: LockInterrupt> RecordState<I> {
                     self.in_flight = Some(InFlightRecordOp::Test { reply });
                     svc.spawn_op(
                         move |b| b.ofd_get(&target, kind, range),
-                        move |res| LockMsg::RecordOpFinished {
-                            session: fctx.session,
-                            file: fctx.file,
-                            entry_id: fctx.entry_id,
-                            result: res.map(RecordOpResult::Test),
-                        },
+                        move |res| LockMsg::RecordOpFinished(fctx, res.map(RecordOpResult::Test)),
                     );
                     return false;
                 }
@@ -190,12 +187,7 @@ impl<I: LockInterrupt> RecordState<I> {
                     }
                     Ok(())
                 },
-                move |res| LockMsg::RecordOpFinished {
-                    session: fctx.session,
-                    file: fctx.file,
-                    entry_id: fctx.entry_id,
-                    result: res.map(RecordOpResult::Unlock),
-                },
+                move |res| LockMsg::RecordOpFinished(fctx, res.map(RecordOpResult::Unlock)),
             );
             return true;
         }
@@ -206,11 +198,11 @@ impl<I: LockInterrupt> RecordState<I> {
         &mut self,
         fctx: FileCtx,
         owner: OwnerId,
-        reply: Reply<Result<(), LockError>>,
+        reply: ReleaseReply,
         svc: &mut LockServices<'_, B>,
     ) -> bool {
         let Some(existing) = self.holders.get(&owner) else {
-            reply.send(Ok(()));
+            reply.send(Ok(()), svc);
             return false;
         };
         let any_preempted = existing.ranges.iter().fold(false, |acc, &(_, span)| {
@@ -224,13 +216,13 @@ impl<I: LockInterrupt> RecordState<I> {
         let unlock_ranges = match self.collect_uncovered(owner, LockRange::whole_file()) {
             Ok(r) => r,
             Err(oom) => {
-                reply.send(Err(LockError::Oom(oom)));
+                reply.send(Err(LockError::Oom(oom)), svc);
                 return false;
             }
         };
         if unlock_ranges.is_empty() || self.fd.is_none() {
             remove_entry(&mut self.holders, &owner);
-            reply.send(Ok(()));
+            reply.send(Ok(()), svc);
             self.requeue_parked();
             return false;
         }
@@ -243,12 +235,7 @@ impl<I: LockInterrupt> RecordState<I> {
                     }
                     RecordOpResult::ReleaseOwner
                 },
-                move |res| LockMsg::RecordOpFinished {
-                    session: fctx.session,
-                    file: fctx.file,
-                    entry_id: fctx.entry_id,
-                    result: res,
-                },
+                move |res| LockMsg::RecordOpFinished(fctx, res),
             );
             return true;
         }
@@ -373,12 +360,7 @@ impl<I: LockInterrupt> RecordState<I> {
                     result,
                 }
             },
-            move |res| LockMsg::RecordOpFinished {
-                session: fctx.session,
-                file: fctx.file,
-                entry_id: fctx.entry_id,
-                result: res,
-            },
+            move |res| LockMsg::RecordOpFinished(fctx, res),
         );
         true
     }
@@ -418,12 +400,7 @@ impl<I: LockInterrupt> RecordState<I> {
                 }
                 RecordOpResult::GiveBack
             },
-            move |res| LockMsg::RecordOpFinished {
-                session: fctx.session,
-                file: fctx.file,
-                entry_id: fctx.entry_id,
-                result: res,
-            },
+            move |res| LockMsg::RecordOpFinished(fctx, res),
         );
     }
 }

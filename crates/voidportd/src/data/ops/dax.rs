@@ -10,7 +10,6 @@ use voidport_proto::ops::dax::{
 use voidport_transport::FrameOutcome;
 
 use super::OpCtx;
-use crate::data::ResultTraceExt as _;
 
 pub async fn map_window(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
     let channel = ctx.dax_window.ok_or(Errno::NODEV)?;
@@ -25,15 +24,11 @@ pub async fn map_window(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutco
     if !readable || (access == WindowAccess::ReadWrite && !writable) {
         return Err(Errno::ACCESS);
     }
-    ctx.plane
-        .coherence
-        .mark_open_used(
-            ctx.session.coherence_session(),
-            handle.identity.host_identity(),
-            handle.epoch,
-        )
-        .await
-        .or_trace("coherence stopped before mark_open_used");
+    ctx.plane.coherence.mark_open_used(
+        ctx.session.coherence_session(),
+        handle.identity.host_identity(),
+        handle.epoch,
+    );
     let fallback_fd = handle.own_fd;
     ctx.plane
         .coherence

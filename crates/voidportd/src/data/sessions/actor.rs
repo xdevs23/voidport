@@ -95,6 +95,29 @@ impl SessionsActor {
         });
     }
 
+    fn install_route(
+        &mut self,
+        handle: SessionHandle,
+        attached: AttachedConnection,
+        dax_window: Option<ChannelId>,
+        reply: AttachReply,
+    ) {
+        self.next_global_conn_id = self.next_global_conn_id.wrapping_add(1).max(1);
+        let global_cid = self.next_global_conn_id;
+        put_map(
+            &mut self.routes,
+            global_cid,
+            ConnectionRoute {
+                session: handle.clone(),
+                session_conn_id: attached.connection_id,
+                dax_window,
+            },
+        );
+        self.publish_sessions();
+        self.publish_routes();
+        reply.send(Ok((handle, global_cid, attached)));
+    }
+
     fn handle_register(
         &mut self,
         init: SessionInit,
@@ -110,8 +133,6 @@ impl SessionsActor {
                 Ok(created) => created,
                 Err(err) => return reply.send(Err(err)),
             };
-        self.next_global_conn_id = self.next_global_conn_id.wrapping_add(1).max(1);
-        let global_cid = self.next_global_conn_id;
         drop(self.sessions.insert(
             sid,
             RegisteredSession {
@@ -119,18 +140,7 @@ impl SessionsActor {
                 runner: Some(runner),
             },
         ));
-        put_map(
-            &mut self.routes,
-            global_cid,
-            ConnectionRoute {
-                session: handle.clone(),
-                session_conn_id: attached.connection_id,
-                dax_window,
-            },
-        );
-        self.publish_sessions();
-        self.publish_routes();
-        reply.send(Ok((handle, global_cid, attached)));
+        self.install_route(handle, attached, dax_window, reply);
     }
 
     fn handle_complete_join(
@@ -173,20 +183,7 @@ impl SessionsActor {
             });
             return reply.send(Err(Errno::NOMEM));
         }
-        self.next_global_conn_id = self.next_global_conn_id.wrapping_add(1).max(1);
-        let global_cid = self.next_global_conn_id;
-        put_map(
-            &mut self.routes,
-            global_cid,
-            ConnectionRoute {
-                session: handle.clone(),
-                session_conn_id: attached.connection_id,
-                dax_window,
-            },
-        );
-        self.publish_sessions();
-        self.publish_routes();
-        reply.send(Ok((handle, global_cid, attached)));
+        self.install_route(handle, attached, dax_window, reply);
     }
 
     fn handle_namespaces_changed(
@@ -236,6 +233,12 @@ impl SessionsActor {
                             .await
                             .or_trace("coherence stopped during immutable lease retire");
                     }
+                    for (node_id, covers) in reconciled.recall_synthesized {
+                        coherence
+                            .recall_node(sid, node_id, covers)
+                            .await
+                            .or_trace("coherence stopped during synthesized recall");
+                    }
                 }
             });
         }
@@ -256,13 +259,9 @@ impl SessionsActor {
             let attached = handle.attach_connection().await;
             if let Some(self_handle) = self_handle.upgrade() {
                 self_handle
-                    .send(SessionsMsg::CompleteJoin {
-                        session_id,
-                        handle,
-                        dax_window,
-                        attached,
-                        reply,
-                    })
+                    .send(SessionsMsg::CompleteJoin(
+                        session_id, handle, dax_window, attached, reply,
+                    ))
                     .or_trace("sessions actor stopped during join");
             }
         });
@@ -455,58 +454,34 @@ impl Actor for SessionsActor {
         ctx: &mut ActorContext<Self::Message>,
     ) -> impl Future<Output = Control<Self::Message>> + Send {
         match msg {
-            SessionsMsg::AttachServices {
-                coherence,
-                locks,
-                state,
-                metadata,
-            } => {
-                self.coherence = Some(coherence);
-                self.locks = Some(locks);
-                self.state = Some(state);
-                self.metadata = Some(metadata);
+            SessionsMsg::AttachServices(coherence, locks, state, metadata) => {
+                (self.coherence, self.locks, self.state, self.metadata) =
+                    (Some(coherence), Some(locks), Some(state), Some(metadata));
             }
-            SessionsMsg::AttachSessionEnded { tx } => {
-                self.session_ended_tx = Some(tx);
-            }
-            SessionsMsg::AllocateId { reply } => match self.next_session_id.checked_add(1) {
+            SessionsMsg::AttachSessionEnded(tx) => self.session_ended_tx = Some(tx),
+            SessionsMsg::AllocateId(reply) => match self.next_session_id.checked_add(1) {
                 Some(id) => {
                     self.next_session_id = id;
                     reply.send(Ok(id));
                 }
                 None => reply.send(Err(Errno::OVERFLOW)),
             },
-            SessionsMsg::RegisterAndAttach {
-                init,
-                dax_window,
-                reply,
-            } => self.handle_register(*init, dax_window, reply),
-            SessionsMsg::JoinAndAttach {
-                session_id,
-                dax_window,
-                reply,
-            } => self.handle_join(session_id, dax_window, reply, ctx),
-            SessionsMsg::CompleteJoin {
-                session_id,
-                handle,
-                dax_window,
-                attached,
-                reply,
-            } => self.handle_complete_join(session_id, handle, dax_window, attached, reply, ctx),
-            SessionsMsg::Disconnect {
-                global_conn_id,
-                reply,
-            } => self.handle_disconnect(global_conn_id, reply, ctx),
+            SessionsMsg::RegisterAndAttach(init, dax, r) => self.handle_register(*init, dax, r),
+            SessionsMsg::JoinAndAttach(sid, dax, r) => self.handle_join(sid, dax, r, ctx),
+            SessionsMsg::CompleteJoin(sid, h, dax, att, r) => {
+                self.handle_complete_join(sid, h, dax, att, r, ctx);
+            }
+            SessionsMsg::Disconnect(cid, r) => self.handle_disconnect(cid, r, ctx),
             SessionsMsg::CompleteDisconnect(done) => self.handle_complete_disconnect(done, ctx),
             SessionsMsg::DisconnectDrained => {
                 self.in_flight_disconnects = self.in_flight_disconnects.saturating_sub(1);
                 self.flush_disconnect_waiters(ctx);
             }
-            SessionsMsg::List { reply } => {
+            SessionsMsg::List(reply) => {
                 let handles = self.sessions.values().map(|s| s.handle.clone()).collect();
                 ctx.spawn(async move { reply.send(collect_summaries(handles).await) });
             }
-            SessionsMsg::ListOnceDisconnected { reply } => {
+            SessionsMsg::ListOnceDisconnected(reply) => {
                 if self.routes.is_empty() && self.in_flight_disconnects == 0 {
                     let handles = self.sessions.values().map(|s| s.handle.clone()).collect();
                     ctx.spawn(async move { reply.send(Some(collect_summaries(handles).await)) });
@@ -514,35 +489,20 @@ impl Actor for SessionsActor {
                     tracing::warn!(%err, "OOM queuing disconnect waiter");
                 }
             }
-            SessionsMsg::NamespacesChanged { changes } => {
-                self.handle_namespaces_changed(changes, ctx);
+            SessionsMsg::NamespacesChanged(changes) => self.handle_namespaces_changed(changes, ctx),
+            SessionsMsg::RebindAll(moves, r) => self.handle_rebind_all(&moves, r, ctx),
+            SessionsMsg::NotifyRemovedName(rem, p, nm, id) => {
+                self.handle_notify_removed(rem, p, &nm, id);
             }
-            SessionsMsg::RebindAll { moves, reply } => self.handle_rebind_all(&moves, reply, ctx),
-            SessionsMsg::NotifyRemovedName {
-                remover,
-                parent_host,
-                name,
-                identity,
-            } => self.handle_notify_removed(remover, parent_host, &name, identity),
-            SessionsMsg::NotifyUnnamed {
-                remover,
-                identity,
-                exclude_parent,
-                exclude_name,
-            } => {
-                self.handle_notify_unnamed(
-                    remover,
-                    identity,
-                    exclude_parent,
-                    exclude_name.as_ref(),
-                );
+            SessionsMsg::NotifyUnnamed(rem, id, ep, en) => {
+                self.handle_notify_unnamed(rem, id, ep, en.as_ref());
             }
-            SessionsMsg::PushRecall { session_id, notice } => {
-                if let Some(entry) = self.sessions.get(&session_id) {
+            SessionsMsg::PushRecall(sid, notice) => {
+                if let Some(entry) = self.sessions.get(&sid) {
                     entry.handle.push_recall(notice);
                 }
             }
-            SessionsMsg::StopAll { reply } => self.handle_stop_all(reply, ctx),
+            SessionsMsg::StopAll(reply) => self.handle_stop_all(reply, ctx),
         }
         std::future::ready(Control::Continue)
     }

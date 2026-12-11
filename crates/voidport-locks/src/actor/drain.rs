@@ -17,6 +17,7 @@ use super::{FileEntry, LockActor, LockMsg};
 
 pub(super) struct DrainBarrier {
     pub(super) remaining: usize,
+    pub(super) error: Option<LockError>,
     pub(super) reply: Reply<Result<(), LockError>>,
 }
 
@@ -143,7 +144,7 @@ impl<B: HostLockBackend> LockActor<B> {
                         unlock_flock_on_host(b, fd);
                     }
                 },
-                move |_| LockMsg::DrainingUnlockFinished { drain_id },
+                move |_| LockMsg::DrainingUnlockFinished(drain_id),
             );
             return;
         }
@@ -153,12 +154,21 @@ impl<B: HostLockBackend> LockActor<B> {
         for reply in df.finished_replies {
             reply.send(Err(LockError::Os(Errno::BADF)));
         }
-        if let Some(barrier) = self.barriers.get_mut(&df.barrier_id) {
+        self.step_barrier(df.barrier_id, Ok(()));
+    }
+
+    pub(super) fn step_barrier(&mut self, barrier_id: u64, result: Result<(), LockError>) {
+        if let Some(barrier) = self.barriers.get_mut(&barrier_id) {
+            if let Err(err) = result
+                && barrier.error.is_none()
+            {
+                barrier.error = Some(err);
+            }
             barrier.remaining = barrier.remaining.saturating_sub(1);
             if barrier.remaining == 0
-                && let Some(done) = self.barriers.remove(&df.barrier_id)
+                && let Some(done) = self.barriers.remove(&barrier_id)
             {
-                done.reply.send(Ok(()));
+                done.reply.send(done.error.map_or(Ok(()), Err));
             }
         }
     }

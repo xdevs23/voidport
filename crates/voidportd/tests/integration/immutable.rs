@@ -95,7 +95,7 @@ fn an_immutable_entry_grants_its_attributes_and_its_name_without_the_host() {
     let sub = guest.lookup(ROOT, "sub").expect("the directory").node_id;
 
     let (inner, names) = guest.lookup_granted(sub, "inner").expect("the file");
-    assert_eq!(names, Grants::NAMES);
+    assert_eq!(names, Grants::NAMES | Grants::ATTRIBUTES);
     let (_, attributes) = guest
         .getattr_granted(inner.node_id)
         .expect("the file stats");
@@ -111,7 +111,7 @@ fn a_change_through_a_writable_rule_recalls_the_names_granted_under_an_immutable
     } = leasing(&fixture);
     let sub = guest.lookup(ROOT, "sub").expect("the directory").node_id;
     let (_, names) = guest.lookup_granted(sub, "inner").expect("the file");
-    assert_eq!(names, Grants::NAMES);
+    assert_eq!(names, Grants::NAMES | Grants::ATTRIBUTES);
 
     let mut writer = fixture.server.mount("plain", "/tree");
     let alias = writer.lookup(ROOT, "alias").expect("the directory").node_id;
@@ -140,6 +140,49 @@ fn a_change_through_a_writable_rule_recalls_the_names_granted_under_an_immutable
         creating.join().expect("the create ends");
     });
     assert!(fixture.tree("sub/fresh").exists());
+}
+
+#[test]
+fn a_missing_lookup_under_an_immutable_rule_grants_names_and_is_recalled_on_create() {
+    let fixture = layered("immutable-absence-recalled");
+    let Leasing {
+        mount: mut guest,
+        mut route,
+    } = leasing(&fixture);
+    let sub = guest.lookup(ROOT, "sub").expect("the directory").node_id;
+    let (entry, grants) = guest
+        .looked_up(sub, "absent")
+        .expect("missing lookup under rule-immutable dir succeeds");
+    assert!(entry.is_none());
+    assert_eq!(grants, Grants::NAMES);
+
+    let mut writer = fixture.server.mount("plain", "/tree");
+    let alias = writer.lookup(ROOT, "alias").expect("the directory").node_id;
+    std::thread::scope(|scope| {
+        let creating = scope.spawn(|| {
+            let (_, created) = writer
+                .create(alias, "absent", OFlags::WRONLY, 0o644)
+                .expect("the writable rule creates the missing entry");
+            writer.release(created).expect("the handle releases");
+        });
+        let ShareNotification::Recall {
+            node_id,
+            recall,
+            covers,
+        } = route.share_event()
+        else {
+            panic!("creating the missing entry recalls the absence grant");
+        };
+        assert_eq!(node_id, sub);
+        assert!(covers.contains(Grants::NAMES));
+        assert!(
+            !fixture.tree("sub/absent").exists(),
+            "the create waits for the recall reply"
+        );
+        guest.recalled(node_id, recall).expect("the reply is taken");
+        creating.join().expect("the create ends");
+    });
+    assert!(fixture.tree("sub/absent").exists());
 }
 
 #[test]

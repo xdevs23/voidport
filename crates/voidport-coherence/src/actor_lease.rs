@@ -35,7 +35,15 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             self.close_created(&mut req);
             return reply.send(Err(CoherenceError::Stopping));
         }
-        let (k, wanted): (Key, Access) = ((req.session, req.identity), Access::wanted(req.flags));
+        let k: Key = (req.session, req.identity);
+        let wanted = if req.created.is_some() {
+            Access {
+                read: true,
+                write: true,
+            }
+        } else {
+            Access::wanted(req.flags)
+        };
         let entry = match self.leases.get_or_insert(k, req.node_id, req.coverage) {
             Ok(e) => e,
             Err(oom) => {
@@ -114,7 +122,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 self.start_lease_recall(k, ctx);
                 true
             }
-            Ls::Recalling { .. } if widens => {
+            Ls::Recalling { for_delegation, .. }
+                if widens || (for_delegation && entry.handles == 0) =>
+            {
                 entry.widening += 1;
                 true
             }
@@ -306,6 +316,10 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         let key: Key = (req.session, req.identity);
         let op = self.leases.inner.next_seq();
         let (created, pinned) = (req.created.take(), Arc::clone(&req.pinned));
+        let pre_transfer = req
+            .transfer
+            .filter(|t| !direct || t.is_direct())
+            .map(|t| if direct { t } else { t.buffered() });
         let preopened = created.map(|fd| (fd, OFlags::RDWR)).or_else(|| {
             self.lease_mut(key).and_then(|e| {
                 let matches = e
@@ -333,6 +347,21 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             };
             entry.state = Ls::Opening { op, prev };
         }
+        if !direct
+            && let Some(transfer) = pre_transfer
+            && let Some((fd, access)) = preopened
+        {
+            return self.handle_open_fd_finished(
+                OpenFdDone {
+                    key,
+                    op,
+                    req,
+                    reply,
+                    result: Ok(Ok((fd, access, transfer))),
+                },
+                ctx,
+            );
+        }
         self.run_in_pool(
             ctx,
             move || {
@@ -343,7 +372,10 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 if direct {
                     voidport_host::set_direct(fd.as_fd(), true)?;
                 }
-                let transfer = Transfer::of(fd.as_fd(), direct).map_err(TransferError::as_errno)?;
+                let transfer = match pre_transfer {
+                    Some(t) => t,
+                    None => Transfer::of(fd.as_fd(), direct).map_err(TransferError::as_errno)?,
+                };
                 Ok((fd, access, transfer))
             },
             move |result| {

@@ -75,7 +75,7 @@ impl<I: LockInterrupt> RecordState<I> {
             (InFlightRecordOp::ReleaseOwner { owner, reply }, Ok(RecordOpResult::ReleaseOwner)) => {
                 remove_entry(&mut self.holders, &owner);
                 self.requeue_parked();
-                reply.send(Ok(()));
+                reply.send(Ok(()), svc);
             }
             (InFlightRecordOp::Test { reply }, Ok(RecordOpResult::Test(res))) => {
                 reply.send(res.map_err(LockError::Os));
@@ -320,9 +320,8 @@ impl<I: LockInterrupt> RecordState<I> {
                     drop(w.done_tx);
                     pending.push(w.reply);
                 }
-                RecordOp::Unlock { reply, .. } | RecordOp::ReleaseOwner { reply, .. } => {
-                    pending.push(reply);
-                }
+                RecordOp::Unlock { reply, .. } => pending.push(reply),
+                RecordOp::ReleaseOwner { reply, .. } => reply.push_into_stop(pending),
                 RecordOp::Test { reply, .. } => reply.send(Err(LockError::Stopped)),
                 RecordOp::GiveBack {
                     grant_fd, action, ..
@@ -341,10 +340,8 @@ impl<I: LockInterrupt> RecordState<I> {
                     drop(waiter.done_tx);
                     pending.push(waiter.reply);
                 }
-                InFlightRecordOp::Unlock { reply, .. }
-                | InFlightRecordOp::ReleaseOwner { reply, .. } => {
-                    pending.push(reply);
-                }
+                InFlightRecordOp::Unlock { reply, .. } => pending.push(reply),
+                InFlightRecordOp::ReleaseOwner { reply, .. } => reply.push_into_stop(pending),
                 InFlightRecordOp::Test { reply } => reply.send(Err(LockError::Stopped)),
                 InFlightRecordOp::GiveBack { action } => push_give_back_reply(action, pending),
             }
@@ -358,9 +355,8 @@ impl<I: LockInterrupt> RecordState<I> {
     ) {
         match op {
             RecordOp::Place(w) => w.finish(Err(err), svc),
-            RecordOp::Unlock { reply, .. } | RecordOp::ReleaseOwner { reply, .. } => {
-                reply.send(Err(err));
-            }
+            RecordOp::Unlock { reply, .. } => reply.send(Err(err)),
+            RecordOp::ReleaseOwner { reply, .. } => reply.send(Err(err), svc),
             RecordOp::Test { reply, .. } => reply.send(Err(err)),
             RecordOp::GiveBack { action, .. } => finish_give_back_err(action, err, svc),
         }
@@ -373,10 +369,8 @@ impl<I: LockInterrupt> RecordState<I> {
     ) {
         match op {
             InFlightRecordOp::Place { waiter, .. } => waiter.finish(Err(err), svc),
-            InFlightRecordOp::Unlock { reply, .. }
-            | InFlightRecordOp::ReleaseOwner { reply, .. } => {
-                reply.send(Err(err));
-            }
+            InFlightRecordOp::Unlock { reply, .. } => reply.send(Err(err)),
+            InFlightRecordOp::ReleaseOwner { reply, .. } => reply.send(Err(err), svc),
             InFlightRecordOp::Test { reply } => reply.send(Err(err)),
             InFlightRecordOp::GiveBack { action } => finish_give_back_err(action, err, svc),
         }

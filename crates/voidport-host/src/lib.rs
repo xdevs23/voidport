@@ -41,8 +41,8 @@ pub use fs_ops::{
 pub use lease::{Breaks, LeaseError, LeaseKind};
 pub use lock::{Conflict, FlockMode, Interrupt, LockKind, LockRange};
 pub use metadata::{
-    MetadataError, MetadataStore, PRIVILEGED_BITS, Privileged, PrivilegedBits, StoredMetadata,
-    StripReason, XattrMetadataStore, host_mode, host_mode_with_owner_floor,
+    MODE_PERM_MASK, MetadataError, MetadataStore, PRIVILEGED_BITS, Privileged, PrivilegedBits,
+    StoredMetadata, StripReason, XattrMetadataStore, host_mode, host_mode_with_owner_floor,
 };
 pub use open::{
     CONTAINMENT, GraftError, Grafts, IfExists, ImmutableFingerprint, MadeEntry, Opened, PIN_FLAGS,
@@ -56,7 +56,7 @@ pub use sidecar::{
     SidecarMetadataStore, SidecarRow,
 };
 pub use xattr::{
-    POSIX_ACL_ACCESS, POSIX_ACL_DEFAULT, USER_VOIDPORT_MODE, USER_VOIDPORT_PREFIX,
+    ChildXattrProbe, POSIX_ACL_ACCESS, POSIX_ACL_DEFAULT, USER_VOIDPORT_MODE, USER_VOIDPORT_PREFIX,
     filter_guest_xattr_list, get_xattr_checked, is_internal_xattr, is_posix_acl,
     list_xattr_checked, remove_xattr_checked, set_xattr_checked, size_xattr_checked,
 };

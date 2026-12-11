@@ -333,7 +333,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     fn dispatch_data(&mut self, msg: M, ctx: &mut Ctx) {
         match msg {
             M::OpenFile(req, r) => self.handle_open_file(req, r, ctx),
-            M::MarkOpenUsed(k, epoch, r) => {
+            M::MarkOpenUsed(k, epoch) => {
                 if let Some(e) = self.lease_mut(k)
                     && e.epoch == epoch
                 {
@@ -342,7 +342,6 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                         *covered = true;
                     }
                 }
-                r.send(());
             }
             M::AcquireIo(k, c, pf, d, r) => self.handle_acquire_io(k, c, pf, d, r, ctx),
             M::TryAcquireIo(k, c, pf, d, r) => {
@@ -365,10 +364,20 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 self.start_delegation_recall(k, None, ctx);
                 r.send(());
             }
-            M::BeginServerWrite(id, r) => self.handle_begin_server_write(id, r, ctx),
+            M::RecallNode(session, node_id, covers, r) => {
+                self.send_synthesized_recall(session, node_id, covers, ctx);
+                r.send(());
+            }
+            M::BeginServerWrite(id, r) => r.send(self.start_server_write(id, ctx)),
             M::AcquireDelegation(req) => self.handle_acquire_delegation(req, ctx),
             M::RecordDelegationGrant(k, h, g, r) => self.handle_record_delegation_grant(k, h, g, r),
-            M::GiveWayToOwnChange(k, r) => self.handle_give_way_to_own_change(k, r, ctx),
+            M::GiveWayToOwnChange(k, r) => {
+                r.send(self.start_own_change(k, crate::delegation::OwnChangeWait::SelfBusy, ctx));
+            }
+            M::GiveWayToOwnChangeSelfInvalidated(k, r) => {
+                r.send(self.start_own_change(k, crate::delegation::OwnChangeWait::AllBusy, ctx));
+            }
+            M::BeginOwnDirWrite(s, p, v, r) => r.send(self.start_own_dir_write(s, p, v, ctx)),
             M::MapWindow(req, r) => self.handle_map_window(req, r, ctx),
             M::UnmapWindow(s, slot, len, r) => self.handle_unmap_window(s, slot, len, r, ctx),
             M::BeginCut(file, sz, r) => self.handle_begin_cut(file, sz, r, ctx),
@@ -378,11 +387,21 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
 
     fn dispatch_internal(&mut self, msg: M, ctx: &mut Ctx) {
         match msg {
-            M::EndOwnChange(k) => {
-                if let Some(e) = self.deleg_mut(k) {
+            M::EndOwnChange {
+                key,
+                self_invalidated,
+                rollback_recall,
+            } => {
+                if let Some(e) = self.deleg_mut(key) {
                     e.own_changes = e.own_changes.saturating_sub(1);
                 }
-                self.delegations.prune(k);
+                if self_invalidated {
+                    self.delegations.dec_all_own_changes(key.1);
+                }
+                if let Some((node_id, grants)) = rollback_recall {
+                    self.send_synthesized_recall(key.0, node_id, grants, ctx);
+                }
+                self.delegations.prune(key);
             }
             M::EndServerWrite(id) => {
                 self.delegations.dec_server_writer(id);

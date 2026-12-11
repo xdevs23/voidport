@@ -80,11 +80,14 @@ pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
     )
 }
 
-pub async fn setxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
-    let req = frame
-        .request::<SetxattrRequest>()
-        .map_err(|_| Errno::INVAL)?;
-    let node = ctx.session.node(req.head().node_id.get()).await?;
+async fn mutate_xattr(
+    ctx: &OpCtx<'_>,
+    node_id: u64,
+    run: impl FnOnce(std::os::fd::BorrowedFd<'_>, &voidport_rules::XattrRules) -> Result<(), Errno>
+    + Send
+    + 'static,
+) -> Result<(), Errno> {
+    let node = ctx.session.node(node_id).await?;
     node.require_writable()?;
     let namespace = ctx.session.namespace();
     let pin = node.pin.ok_or(Errno::OPNOTSUPP)?;
@@ -93,25 +96,40 @@ pub async fn setxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
         .budget
         .descriptor(pin, Arc::clone(&namespace))
         .await?;
-    let name = req.name().to_vec();
-    let value = req.value().to_vec();
-    let flags = xattr_flags(req.body().flags.get());
-    let _own_change = if let Some(id) = node.identity {
-        Some(
+    let own_change = match node.identity {
+        Some(id) => Some(
             ctx.plane
                 .coherence
                 .give_way_to_own_change(ctx.session.coherence_session(), id.host_identity())
                 .await
                 .map_err(voidport_coherence::CoherenceError::to_errno)?,
-        )
-    } else {
-        None
+        ),
+        None => None,
     };
     ctx.plane
         .io_pool
-        .spawn(move || set_xattr_checked(fd.as_fd(), namespace.xattr(), &name, &value, flags))
+        .spawn(move || run(fd.as_fd(), namespace.xattr()))
         .await
         .map_err(|_| Errno::IO)??;
+    if let Some(guard) = own_change {
+        guard.commit();
+    }
+    Ok(())
+}
+
+pub async fn setxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
+    let req = frame
+        .request::<SetxattrRequest>()
+        .map_err(|_| Errno::INVAL)?;
+    let (name, value, flags) = (
+        req.name().to_vec(),
+        req.value().to_vec(),
+        xattr_flags(req.body().flags.get()),
+    );
+    mutate_xattr(ctx, req.head().node_id.get(), move |fd, rules| {
+        set_xattr_checked(fd, rules, &name, &value, flags)
+    })
+    .await?;
     ctx.reply(&SetxattrResponse {})
 }
 
@@ -119,32 +137,11 @@ pub async fn removexattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutc
     let req = frame
         .request::<RemovexattrRequest>()
         .map_err(|_| Errno::INVAL)?;
-    let node = ctx.session.node(req.head().node_id.get()).await?;
-    node.require_writable()?;
-    let namespace = ctx.session.namespace();
-    let pin = node.pin.ok_or(Errno::OPNOTSUPP)?;
-    let fd = ctx
-        .plane
-        .budget
-        .descriptor(pin, Arc::clone(&namespace))
-        .await?;
     let name = req.name().to_vec();
-    let _own_change = if let Some(id) = node.identity {
-        Some(
-            ctx.plane
-                .coherence
-                .give_way_to_own_change(ctx.session.coherence_session(), id.host_identity())
-                .await
-                .map_err(voidport_coherence::CoherenceError::to_errno)?,
-        )
-    } else {
-        None
-    };
-    ctx.plane
-        .io_pool
-        .spawn(move || remove_xattr_checked(fd.as_fd(), namespace.xattr(), &name))
-        .await
-        .map_err(|_| Errno::IO)??;
+    mutate_xattr(ctx, req.head().node_id.get(), move |fd, rules| {
+        remove_xattr_checked(fd, rules, &name)
+    })
+    .await?;
     ctx.reply(&RemovexattrResponse {})
 }
 

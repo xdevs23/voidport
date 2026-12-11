@@ -94,17 +94,22 @@ pub(crate) enum LeaseState {
     Acquiring {
         op: u64,
         fd: SharedFd,
+        registered_fd: Option<RawFd>,
         access: OFlags,
         kind: LeaseKind,
+        broken: bool,
+        needs_break_check: bool,
         pending_open: Option<PendingOpenReply>,
     },
     Held {
         lease: HeldLease,
         covered: bool,
+        idle_deleg_seen: bool,
     },
     Recalling {
         lease: HeldLease,
         recall_id: u64,
+        for_delegation: bool,
     },
     Waiting {
         fd: Option<SharedFd>,
@@ -175,8 +180,11 @@ impl FileEntry {
 
     pub(crate) fn complete_open(&mut self, transfer: Transfer, access: OFlags) -> OpenedFile {
         self.handles += 1;
-        let pages = match &self.state {
-            Ls::Held { .. } => {
+        let pages = match &mut self.state {
+            Ls::Held {
+                idle_deleg_seen, ..
+            } => {
+                *idle_deleg_seen = false;
                 self.cached += 1;
                 if self.coverage == Coverage::Immutable || self.pages_given {
                     Pages::Kept
@@ -199,7 +207,7 @@ impl FileEntry {
             Ls::Closed | Ls::Opening { .. } => LeaseSnapshot::Closed,
             Ls::Open { .. } => LeaseSnapshot::Open,
             Ls::Acquiring { .. } => LeaseSnapshot::Acquiring,
-            Ls::Held { lease, covered } => LeaseSnapshot::Held {
+            Ls::Held { lease, covered, .. } => LeaseSnapshot::Held {
                 kind: lease.kind,
                 covered: *covered,
             },

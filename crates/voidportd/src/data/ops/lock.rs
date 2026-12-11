@@ -248,18 +248,7 @@ async fn setlk_flock_file(
         .map_err(|err| LockWaitGuard::map_err(guard.as_ref(), err))
 }
 
-async fn acquire_regular_io(ctx: &OpCtx<'_>, file: &FileHandleData) -> Result<IoGuard, Errno> {
-    ctx.plane
-        .coherence
-        .acquire_lock_fd(
-            ctx.session.coherence_session(),
-            file.identity.host_identity(),
-        )
-        .await
-        .map_err(CoherenceError::to_errno)
-}
-
-async fn reopen_pin(
+pub(super) async fn reopen_pin(
     ctx: &OpCtx<'_>,
     pin: crate::data::descriptor_budget::PinId,
     flags: OFlags,
@@ -369,7 +358,15 @@ async fn lock_fd_for_file(ctx: &OpCtx<'_>, file: &FileHandleData) -> Result<Host
         ));
     }
     if file.identity.kind == FileKind::Regular {
-        let guard = acquire_regular_io(ctx, file).await?;
+        let guard = ctx
+            .plane
+            .coherence
+            .acquire_lock_fd(
+                ctx.session.coherence_session(),
+                file.identity.host_identity(),
+            )
+            .await
+            .map_err(CoherenceError::to_errno)?;
         return Ok(HostLockFd::new(
             HostLockToken(guard.fd_token()),
             guard.is_writable(),
@@ -438,18 +435,12 @@ pub async fn release(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
         match removed {
             OpenHandle::File(f) => {
                 let key = SessionHandle::file_key(f.identity);
-                release_lock_op("release_flock_handle", || {
-                    locks.release_flock_handle(sid, key, hid)
+                let owner = (body.release_flags.get() & release_flags::UNLOCK != 0)
+                    .then(|| OwnerId(body.lock_owner.get()));
+                release_lock_op("release_handle", || {
+                    locks.release_handle(sid, key, hid, owner)
                 })
                 .await;
-                if body.release_flags.get() & release_flags::UNLOCK != 0 {
-                    let owner = OwnerId(body.lock_owner.get());
-                    release_lock_op("release_record_owner", || {
-                        locks.release_record_owner(sid, key, owner)
-                    })
-                    .await;
-                }
-                release_lock_op("leave_file", || locks.leave_file(sid, key)).await;
                 if f.identity.kind == FileKind::Regular {
                     ctx.plane
                         .coherence
@@ -469,11 +460,10 @@ pub async fn release(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
                 match d.identity {
                     Some(id) => {
                         let key = SessionHandle::file_key(id);
-                        release_lock_op("dir release_flock_handle", || {
-                            locks.release_flock_handle(sid, key, hid)
+                        release_lock_op("dir release_handle", || {
+                            locks.release_handle(sid, key, hid, None)
                         })
                         .await;
-                        release_lock_op("dir leave_file", || locks.leave_file(sid, key)).await;
                     }
                     None => {
                         release_lock_op("release_synthesized_flock", || {
@@ -482,10 +472,11 @@ pub async fn release(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
                         .await;
                     }
                 }
-                if let Some(fd) = d.pin_fd.and_then(Arc::into_inner) {
-                    ctx.plane.io_pool.defer_close(fd);
-                }
-                if let Some(fd) = d.list_fd.and_then(Arc::into_inner) {
+                for fd in [d.pin_fd, d.list_fd]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Arc::into_inner)
+                {
                     ctx.plane.io_pool.defer_close(fd);
                 }
             }

@@ -273,6 +273,7 @@ async fn flock_conversion_and_direct_release_handle_cancels_waiters() {
     let fd = backend.open_fd(MockFileId(5), true);
     let (h1, h2) = (HandleRelease::new(), HandleRelease::new());
     must(locks.join_file(session, file).await);
+    must(locks.join_file(session, file).await);
 
     for (hid, hr) in [(HandleId(1), &h1), (HandleId(2), &h2)] {
         must(
@@ -331,7 +332,7 @@ async fn flock_conversion_and_direct_release_handle_cancels_waiters() {
         .await
     });
     wait_for_waiters(&locks, 1).await;
-    must(locks.release_flock_handle(session, file, HandleId(1)).await);
+    must(locks.release_handle(session, file, HandleId(1), None).await);
     assert_eq!(must(parked.await), Err(LockError::Os(Errno::BADF)));
 
     let ops_before = backend.host_flock_ops(&fd).len();
@@ -422,6 +423,60 @@ async fn synthesized_cross_session_contention_and_direct_handle_release() {
                 released: h1.observer(),
             })
             .await,
+        Err(LockError::Os(Errno::BADF))
+    );
+    must(runner.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_handle_merges_flock_record_and_leave() {
+    let (backend, _events) = MockHostBackend::new();
+    let (locks, runner) = must(spawn_lock_actor(backend.clone()));
+    let (session, file) = (SessionId(9), FileKey::new(1, 900));
+    let fd = backend.open_fd(MockFileId(9), true);
+    let handles = [(HandleId(1), OwnerId(1)), (HandleId(2), OwnerId(2))];
+    for _ in 0..2 {
+        must(locks.join_file(session, file).await);
+    }
+    for (hid, oid) in handles {
+        let rel = HandleRelease::new();
+        must(
+            locks
+                .lock_flock(flock_req(
+                    session,
+                    file,
+                    hid,
+                    FlockMode::Exclusive,
+                    WaitMode::Try,
+                    fd.clone(),
+                    rel.observer(),
+                ))
+                .await,
+        );
+        must(
+            locks
+                .lock_record(rec_req(
+                    (session, file),
+                    oid,
+                    LockKind::Write,
+                    LockRange::new(0, 63),
+                    WaitMode::Try,
+                    fd.clone(),
+                    rel.observer(),
+                ))
+                .await,
+        );
+        rel.release();
+        must(locks.release_handle(session, file, hid, Some(oid)).await);
+    }
+    assert_eq!(
+        locks.leave_file(session, file).await,
+        Err(LockError::Os(Errno::BADF))
+    );
+    must(locks.join_file(session, file).await);
+    must(locks.release_handle(session, file, HandleId(3), None).await);
+    assert_eq!(
+        locks.leave_file(session, file).await,
         Err(LockError::Os(Errno::BADF))
     );
     must(runner.stop().await);

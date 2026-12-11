@@ -54,72 +54,29 @@ impl DescriptorWaiter {
 }
 
 pub(super) enum BudgetMsg {
-    Install {
-        spec: PinSpec,
-        reply: Reply<Result<PinId, Errno>>,
-    },
-    InstallWithFd {
-        spec: PinSpec,
-        reply: Reply<Result<(PinId, Arc<OwnedFd>), Errno>>,
-    },
-    InstallBatch {
-        specs: Vec<PinSpec>,
-        reply: Reply<Result<Vec<PinId>, Errno>>,
-    },
-    Descriptor {
-        pin: PinId,
-        namespace: Arc<Namespace>,
-        reply: DescriptorReply,
-    },
-    DescriptorForGraft {
-        pin: PinId,
-        graft: HostTarget,
-        namespace: Arc<Namespace>,
-        reply: GraftDescriptorReply,
-    },
-    ReopenFinished {
-        pin: PinId,
-        result: Result<ReopenResult, Errno>,
-    },
-    DropPin {
-        pin: PinId,
-    },
-    DropPins {
-        pins: Vec<PinId>,
-    },
-    AdoptUnnamed {
-        identity: NodeIdentity,
-        fd: Arc<OwnedFd>,
-    },
-    UpdatePaths {
-        updates: Vec<PinPathUpdate>,
-    },
-    RewriteHostPaths {
-        swaps: Vec<(HostBacking, HostBacking)>,
-    },
-    AddHostPath {
-        pin: PinId,
-        host_path: HostBacking,
-    },
-    EvictForRoom {
-        count: Option<usize>,
-        reply: Reply<usize>,
-    },
-    SnapshotPaths {
-        pin: PinId,
-        reply: Reply<Option<(Placement, Vec<HostBacking>)>>,
-    },
-    Counts {
-        reply: Reply<DescriptorCounts>,
-    },
+    InstallWithFd(PinSpec, Reply<Result<(PinId, Arc<OwnedFd>), Errno>>),
+    InstallBatch(Vec<PinSpec>, Reply<Result<Vec<PinId>, Errno>>),
+    Descriptor(PinId, Arc<Namespace>, DescriptorReply),
+    DescriptorForGraft(PinId, HostTarget, Arc<Namespace>, GraftDescriptorReply),
+    ReopenFinished(PinId, Result<ReopenResult, Errno>),
+    DropPin(PinId),
+    DropPins(Vec<PinId>),
+    AdoptUnnamed(NodeIdentity, Arc<OwnedFd>),
+    UpdatePaths(Vec<PinPathUpdate>),
+    RewriteHostPaths(Vec<(HostBacking, HostBacking)>),
+    AddHostPath(PinId, HostBacking),
+    EvictForRoom(Option<usize>, Reply<usize>),
+    SnapshotPaths(PinId, Reply<Option<(Placement, Vec<HostBacking>)>>),
+    Counts(Reply<DescriptorCounts>),
     NoteEmfile,
-    ClearEmfile,
+    ClearEmfile(usize, u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BudgetPressure {
     pub counts: DescriptorCounts,
     pub emfile: bool,
+    pub lowered: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +138,7 @@ impl DescriptorBudget {
                 budget: initial_budget,
             },
             emfile: false,
+            lowered: false,
         };
         let (pressure_tx, pressure) = watch::channel(initial_pressure);
         let (coherence_tx, _) = watch::channel(None);
@@ -231,27 +189,27 @@ impl DescriptorBudget {
         self.fire(BudgetMsg::NoteEmfile, "note_emfile");
     }
 
-    pub fn clear_emfile(&self) {
-        self.fire(BudgetMsg::ClearEmfile, "clear_emfile");
+    pub fn clear_emfile(&self, open_fds: usize, soft_nofile: u64) {
+        self.fire(
+            BudgetMsg::ClearEmfile(open_fds, soft_nofile),
+            "clear_emfile",
+        );
     }
 
     pub async fn counts(&self) -> DescriptorCounts {
         self.inner
-            .ask(|reply| BudgetMsg::Counts { reply })
+            .ask(BudgetMsg::Counts)
             .await
             .unwrap_or_else(|_| self.counts_snapshot())
     }
 
     pub async fn install(&self, spec: PinSpec) -> Result<PinId, Errno> {
-        self.inner
-            .ask(|reply| BudgetMsg::Install { spec, reply })
-            .await
-            .map_err(|_| Errno::NODEV)?
+        self.install_with_fd(spec).await.map(|(id, _)| id)
     }
 
     pub async fn install_with_fd(&self, spec: PinSpec) -> Result<(PinId, Arc<OwnedFd>), Errno> {
         self.inner
-            .ask(|reply| BudgetMsg::InstallWithFd { spec, reply })
+            .ask(|r| BudgetMsg::InstallWithFd(spec, r))
             .await
             .map_err(|_| Errno::NODEV)?
     }
@@ -261,9 +219,27 @@ impl DescriptorBudget {
             return Ok(Vec::new());
         }
         self.inner
-            .ask(|reply| BudgetMsg::InstallBatch { specs, reply })
+            .ask(|r| BudgetMsg::InstallBatch(specs, r))
             .await
             .map_err(|_| Errno::NODEV)?
+    }
+
+    pub(crate) async fn retry_emfile<T, Fut>(&self, mut op: impl FnMut() -> Fut) -> Result<T, Errno>
+    where
+        Fut: std::future::Future<Output = Result<T, Errno>>,
+    {
+        loop {
+            match op().await {
+                Ok(val) => return Ok(val),
+                Err(errno) if out_of_descriptors(errno) => {
+                    self.note_emfile();
+                    if self.evict_for_room(None).await == 0 {
+                        return Err(errno);
+                    }
+                }
+                Err(errno) => return Err(errno),
+            }
+        }
     }
 
     pub async fn descriptor(
@@ -271,29 +247,13 @@ impl DescriptorBudget {
         pin: PinId,
         namespace: Arc<Namespace>,
     ) -> Result<Arc<OwnedFd>, Errno> {
-        for attempt in 0..3 {
-            let res = self
-                .inner
-                .ask(|reply| BudgetMsg::Descriptor {
-                    pin,
-                    namespace: Arc::clone(&namespace),
-                    reply,
-                })
+        self.retry_emfile(|| async {
+            self.inner
+                .ask(|r| BudgetMsg::Descriptor(pin, Arc::clone(&namespace), r))
                 .await
-                .map_err(|_| Errno::NODEV)?;
-            match res {
-                Ok(fd) => return Ok(fd),
-                Err(errno) if out_of_descriptors(errno) => {
-                    self.note_emfile();
-                    if attempt < 2 && self.evict_for_room(None).await > 0 {
-                        continue;
-                    }
-                    return Err(errno);
-                }
-                Err(errno) => return Err(errno),
-            }
-        }
-        Err(Errno::MFILE)
+                .map_err(|_| Errno::NODEV)?
+        })
+        .await
     }
 
     pub async fn descriptor_for_graft(
@@ -302,65 +262,50 @@ impl DescriptorBudget {
         graft: HostTarget,
         namespace: Arc<Namespace>,
     ) -> Result<Option<(Arc<OwnedFd>, HostBacking)>, Errno> {
-        for attempt in 0..3 {
-            let res = self
-                .inner
-                .ask(|reply| BudgetMsg::DescriptorForGraft {
-                    pin,
-                    graft: graft.clone(),
-                    namespace: Arc::clone(&namespace),
-                    reply,
+        self.retry_emfile(|| async {
+            self.inner
+                .ask(|r| {
+                    BudgetMsg::DescriptorForGraft(pin, graft.clone(), Arc::clone(&namespace), r)
                 })
                 .await
-                .map_err(|_| Errno::NODEV)?;
-            match res {
-                Ok(found) => return Ok(found),
-                Err(errno) if out_of_descriptors(errno) => {
-                    self.note_emfile();
-                    if attempt < 2 && self.evict_for_room(None).await > 0 {
-                        continue;
-                    }
-                    return Err(errno);
-                }
-                Err(errno) => return Err(errno),
-            }
-        }
-        Err(Errno::MFILE)
+                .map_err(|_| Errno::NODEV)?
+        })
+        .await
     }
 
     pub fn drop_pin(&self, pin: PinId) {
-        self.fire(BudgetMsg::DropPin { pin }, "drop_pin");
+        self.fire(BudgetMsg::DropPin(pin), "drop_pin");
     }
 
     pub fn drop_pins(&self, pins: Vec<PinId>) {
         if !pins.is_empty() {
-            self.fire(BudgetMsg::DropPins { pins }, "drop_pins");
+            self.fire(BudgetMsg::DropPins(pins), "drop_pins");
         }
     }
 
     pub fn adopt_unnamed(&self, identity: NodeIdentity, fd: Arc<OwnedFd>) {
-        self.fire(BudgetMsg::AdoptUnnamed { identity, fd }, "adopt_unnamed");
+        self.fire(BudgetMsg::AdoptUnnamed(identity, fd), "adopt_unnamed");
     }
 
     pub fn update_paths(&self, updates: Vec<PinPathUpdate>) {
         if !updates.is_empty() {
-            self.fire(BudgetMsg::UpdatePaths { updates }, "update_paths");
+            self.fire(BudgetMsg::UpdatePaths(updates), "update_paths");
         }
     }
 
     pub fn rewrite_host_paths(&self, swaps: Vec<(HostBacking, HostBacking)>) {
         if !swaps.is_empty() {
-            self.fire(BudgetMsg::RewriteHostPaths { swaps }, "rewrite_host_paths");
+            self.fire(BudgetMsg::RewriteHostPaths(swaps), "rewrite_host_paths");
         }
     }
 
     pub fn add_host_path(&self, pin: PinId, host_path: HostBacking) {
-        self.fire(BudgetMsg::AddHostPath { pin, host_path }, "add_host_path");
+        self.fire(BudgetMsg::AddHostPath(pin, host_path), "add_host_path");
     }
 
     pub async fn snapshot_paths(&self, pin: PinId) -> Option<(Placement, Vec<HostBacking>)> {
         self.inner
-            .ask(|reply| BudgetMsg::SnapshotPaths { pin, reply })
+            .ask(|r| BudgetMsg::SnapshotPaths(pin, r))
             .await
             .ok()
             .flatten()
@@ -368,7 +313,7 @@ impl DescriptorBudget {
 
     pub async fn flush_drops(&self) {
         self.inner
-            .ask(|reply| BudgetMsg::Counts { reply })
+            .ask(BudgetMsg::Counts)
             .await
             .or_trace("budget stopped before flush_drops");
         self.io_pool.flush_closes().await;
@@ -377,7 +322,7 @@ impl DescriptorBudget {
     pub async fn evict_for_room(&self, count: Option<usize>) -> usize {
         let evicted_pins = self
             .inner
-            .ask(|reply| BudgetMsg::EvictForRoom { count, reply })
+            .ask(|r| BudgetMsg::EvictForRoom(count, r))
             .await
             .unwrap_or(0);
         if evicted_pins > 0 {
@@ -401,21 +346,11 @@ impl DescriptorBudget {
         T: Send + 'static,
         F: FnOnce() -> Result<T, Errno> + Send + 'static,
     {
-        for attempt in 0..3 {
+        self.retry_emfile(|| {
             let op = make_op();
-            match self.io_pool.spawn(op).await.unwrap_or(Err(Errno::IO)) {
-                Ok(val) => return Ok(val),
-                Err(errno) if out_of_descriptors(errno) => {
-                    self.note_emfile();
-                    if attempt < 2 && self.evict_for_room(None).await > 0 {
-                        continue;
-                    }
-                    return Err(errno);
-                }
-                Err(errno) => return Err(errno),
-            }
-        }
-        Err(Errno::MFILE)
+            async move { self.io_pool.spawn(op).await.unwrap_or(Err(Errno::IO)) }
+        })
+        .await
     }
 }
 

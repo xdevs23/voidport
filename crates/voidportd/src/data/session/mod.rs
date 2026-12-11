@@ -18,7 +18,7 @@ use voidport_control::{NamespaceName, SessionSummary};
 use voidport_host::{HostIdentity, NodeIdentity, Transfer};
 use voidport_locks::{FileKey, HandleRelease, LockAccess, LockHandle, SessionId};
 use voidport_proto::ops::handshake::{Mutability, RemovedNames};
-use voidport_rules::{Name, NamespacePath};
+use voidport_rules::{HostBacking, Name, NamespacePath};
 use voidport_state::{Namespace, ShareSubscription};
 use voidport_transport::subscribe::RecallNotice;
 
@@ -53,6 +53,7 @@ pub struct DirHandleData {
     pub node_id: u64,
     pub pin: Option<PinId>,
     pub pin_fd: Option<Arc<OwnedFd>>,
+    pub host_path: Option<HostBacking>,
     pub list_fd: Option<Arc<OwnedFd>>,
     pub identity: Option<NodeIdentity>,
     pub ino: u64,
@@ -230,7 +231,7 @@ impl SessionHandle {
             return None;
         }
         let (reply, rx) = oneshot::channel();
-        self.fire(SessionMsg::Rebind { moves, reply }, "rebind");
+        self.fire(SessionMsg::Rebind(moves, reply), "rebind");
         Some(rx)
     }
 
@@ -240,7 +241,7 @@ impl SessionHandle {
     ) -> oneshot::Receiver<NamespaceReconcile> {
         let (reply, rx) = oneshot::channel();
         self.fire(
-            SessionMsg::NamespaceUpdated { namespace, reply },
+            SessionMsg::NamespaceUpdated(namespace, reply),
             "namespace_updated",
         );
         rx
@@ -252,45 +253,57 @@ impl SessionHandle {
 }
 
 macro_rules! session_fire {
-    ($(pub fn $name:ident(&self $(, $arg:ident : $ty:ty)*) => $variant:ident;)*) => {
+    ($(pub fn $name:ident(&self $(, $arg:ident : $ty:ty)*) => $($variant:ident)::+;)*) => {
         $(
             pub fn $name(&self $(, $arg: $ty)*) {
-                self.fire(SessionMsg::$variant { $($arg),* }, stringify!($name));
+                self.fire(session_fire!(@msg $($variant)::+ { $($arg),* }), stringify!($name));
             }
         )*
+    };
+    (@msg Outcome::$variant:ident { $($arg:ident),* }) => {
+        SessionMsg::Outcome(OutcomeMsg::$variant { $($arg),* })
+    };
+    (@msg $variant:ident { $($arg:ident),* }) => {
+        SessionMsg::$variant($($arg),*)
     };
 }
 
 macro_rules! session_ask {
-    (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ok:ty, Errno> => res $variant:ident, $err:expr;) => {
+    (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ok:ty, Errno> => res $($variant:ident)::+, $err:expr;) => {
         pub async fn $name(&self $(, $arg: $ty)*) -> Result<$ok, Errno> {
-            self.inner.ask(|reply| SessionMsg::$variant { $($arg,)* reply }).await.map_err(|_| $err)?
+            self.inner.ask(|reply| session_ask!(@msg $($variant)::+ { $($arg,)* reply })).await.map_err(|_| $err)?
         }
     };
     (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ok:ty, Errno> => some $variant:ident, $err:expr;) => {
         pub async fn $name(&self $(, $arg: $ty)*) -> Result<$ok, Errno> {
-            self.inner.ask(|reply| SessionMsg::$variant { $($arg,)* reply }).await.map_err(|_| $err)?.ok_or($err)
+            self.inner.ask(|reply| SessionMsg::$variant($($arg,)* reply)).await.map_err(|_| $err)?.ok_or($err)
         }
     };
     (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ok:ty, Errno> => ok $variant:ident, $err:expr;) => {
         pub async fn $name(&self $(, $arg: $ty)*) -> Result<$ok, Errno> {
-            self.inner.ask(|reply| SessionMsg::$variant { $($arg,)* reply }).await.map_err(|_| $err)
+            self.inner.ask(|reply| SessionMsg::$variant($($arg,)* reply)).await.map_err(|_| $err)
         }
     };
     (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Option<$ok:ty> => flat $variant:ident;) => {
         pub async fn $name(&self $(, $arg: $ty)*) -> Option<$ok> {
-            self.inner.ask(|reply| SessionMsg::$variant { $($arg,)* reply }).await.ok().flatten()
+            self.inner.ask(|reply| SessionMsg::$variant($($arg,)* reply)).await.ok().flatten()
         }
     };
     (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty => or $variant:ident, $fallback:expr;) => {
         pub async fn $name(&self $(, $arg: $ty)*) -> $ret {
-            self.inner.ask(|reply| SessionMsg::$variant { $($arg,)* reply }).await.unwrap_or_else(|_| $fallback)
+            self.inner.ask(|reply| SessionMsg::$variant($($arg,)* reply)).await.unwrap_or_else(|_| $fallback)
         }
     };
-    (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) => unit $variant:ident;) => {
+    (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) => unit $($variant:ident)::+;) => {
         pub async fn $name(&self $(, $arg: $ty)*) {
-            self.inner.ask(|reply| SessionMsg::$variant { $($arg,)* reply }).await.or_trace(stringify!($name));
+            self.inner.ask(|reply| session_ask!(@msg $($variant)::+ { $($arg,)* reply })).await.or_trace(stringify!($name));
         }
+    };
+    (@msg Outcome::$variant:ident { $($arg:ident),* }) => {
+        SessionMsg::Outcome(OutcomeMsg::$variant { $($arg),* })
+    };
+    (@msg $variant:ident { $($arg:ident),* }) => {
+        SessionMsg::$variant($($arg),*)
     };
 }
 
@@ -306,101 +319,31 @@ impl SessionHandle {
         pub fn push_unnamed(&self, identity: HostIdentity, exclude_parent: Option<HostIdentity>, exclude_name: Option<Name>) => PushUnnamed;
         pub fn rename_given_name(&self, identity: HostIdentity, old_parent: HostIdentity, old_name: Name, new_given: GivenName) => RenameGivenName;
         pub fn set_dir_list_fd(&self, id: u64, list_fd: Arc<OwnedFd>) => SetDirListFd;
+        pub fn record_read(&self, connection_id: u64, request_id: u64, settled: bool) => Outcome::RecordRead;
+        pub fn keep_reply(&self, connection_id: u64, request_id: u64, reply_bytes: Arc<[u8]>, is_intr: bool) => Outcome::KeepReply;
     }
 
-    pub fn record_read(&self, connection_id: u64, request_id: u64, settled: bool) {
-        self.fire(
-            SessionMsg::Outcome(OutcomeMsg::RecordRead {
-                connection_id,
-                request_id,
-                settled,
-            }),
-            "record_read",
-        );
-    }
-
-    pub fn keep_reply(
-        &self,
-        connection_id: u64,
-        request_id: u64,
-        reply_bytes: Arc<[u8]>,
-        is_intr: bool,
-    ) {
-        self.fire(
-            SessionMsg::Outcome(OutcomeMsg::KeepReply {
-                connection_id,
-                request_id,
-                reply_bytes,
-                is_intr,
-            }),
-            "keep_reply",
-        );
-    }
-
-    pub async fn wait_connection_ended(
-        &self,
-        caller_connection_id: u64,
-        connection_id: u64,
-    ) -> Result<(watch::Receiver<bool>, Option<watch::Receiver<bool>>), Errno> {
-        self.inner
-            .ask(|reply| {
-                SessionMsg::Outcome(OutcomeMsg::WaitConnectionEnded {
-                    caller_connection_id,
-                    connection_id,
-                    reply,
-                })
-            })
-            .await
-            .map_err(|_| Errno::STALE)?
-    }
-
-    pub async fn query_outcome(
-        &self,
-        connection_id: u64,
-        request_id: u64,
-    ) -> Result<RequestOutcome, Errno> {
-        self.inner
-            .ask(|reply| {
-                SessionMsg::Outcome(OutcomeMsg::QueryOutcome {
-                    connection_id,
-                    request_id,
-                    reply,
-                })
-            })
-            .await
-            .map_err(|_| Errno::STALE)?
-    }
-
-    pub async fn retire_connection(&self, connection_id: u64) {
-        self.inner
-            .ask(|reply| {
-                SessionMsg::Outcome(OutcomeMsg::RetireConnection {
-                    connection_id,
-                    reply,
-                })
-            })
-            .await
-            .or_trace("retire_connection");
-    }
+    session_ask!(pub async fn wait_connection_ended(&self, caller_connection_id: u64, connection_id: u64) -> Result<(watch::Receiver<bool>, Option<watch::Receiver<bool>>), Errno> => res Outcome::WaitConnectionEnded, Errno::STALE;);
+    session_ask!(pub async fn query_outcome(&self, connection_id: u64, request_id: u64) -> Result<RequestOutcome, Errno> => res Outcome::QueryOutcome, Errno::STALE;);
+    session_ask!(pub async fn retire_connection(&self, connection_id: u64) => unit Outcome::RetireConnection;);
 
     session_ask!(pub async fn attach_connection(&self) -> Result<AttachedConnection, Errno> => res AttachConnection, Errno::NOENT;);
     session_ask!(pub async fn detach_connection(&self, connection_id: u64) -> bool => or DetachConnection, true;);
     session_ask!(pub async fn node(&self, id: u64) -> Result<NodeSnapshot, Errno> => some Node, Errno::STALE;);
+    session_ask!(pub async fn lookup_nodes(&self, parent_id: u64, name: Name) -> Result<(NodeSnapshot, Option<NodeSnapshot>), Errno> => some LookupNodes, Errno::STALE;);
     session_ask!(pub async fn revisit(&self, key: NodeKey, expected: Option<NodeIdentity>, given: Option<GivenName>) -> Option<NodeSnapshot> => flat Revisit;);
     session_ask!(pub async fn revisit_batch(&self, candidates: Vec<RevisitCandidate>) -> Result<Vec<Option<NodeSnapshot>>, Errno> => ok RevisitBatch, Errno::NODEV;);
     session_ask!(pub async fn intern(&self, item: BatchInternItem) -> Result<NodeSnapshot, Errno> => res Intern, Errno::NODEV;);
     session_ask!(pub async fn intern_batch(&self, items: Vec<BatchInternItem>) -> Result<Vec<NodeSnapshot>, Errno> => res InternBatch, Errno::NODEV;);
     session_ask!(pub async fn insert_handle(&self, handle: OpenHandle) -> Result<u64, Errno> => res InsertHandle, Errno::NODEV;);
     session_ask!(pub async fn handle(&self, id: u64) -> Result<OpenHandle, Errno> => some GetHandle, Errno::BADF;);
+    session_ask!(pub async fn dir_handle(&self, node_id: u64, handle_id: u64) -> Result<(NodeSnapshot, DirHandleData), Errno> => res DirHandle, Errno::STALE;);
     session_ask!(pub async fn remove_handle(&self, id: u64) -> Option<OpenHandle> => flat RemoveHandle;);
     session_ask!(pub async fn subscribe(&self, connection_id: u64, subscription: ShareSubscription, on_queued: oneshot::Receiver<()>) -> Result<(), Errno> => res Subscribe, Errno::NODEV;);
     session_ask!(pub async fn unsubscribe(&self) => unit Unsubscribe;);
     session_ask!(pub async fn teardown(&self, coherence: Option<CoherenceHandle>, locks: Option<LockHandle>) => unit Teardown;);
 
     pub async fn summary(&self) -> Option<SessionSummary> {
-        self.inner
-            .ask(|reply| SessionMsg::Summary { reply })
-            .await
-            .ok()
+        self.inner.ask(SessionMsg::Summary).await.ok()
     }
 }

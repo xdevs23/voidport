@@ -29,10 +29,11 @@ pub use handle::{
     spawn_coherence_actor_with_pool,
 };
 pub use types::{
-    Access, BreakTimeReader, ChannelId, CoherenceConfig, CoherenceError, CoherenceStats, Coverage,
-    CutGuard, DaxMapRequest, DaxWindowBackend, DelegationGrant, Delivery, DirectMode, Holding,
-    IdleLeaseKind, IoGuard, LeaseSnapshot, Need, NoopPeerCoherence, NoticeSink, OpenFileRequest,
-    OpenedFile, OwnChangeGuard, Pages, PeerCoherence, ServerWriteGuard, SessionId, Unleased,
+    Access, AttrGrantPolicy, BreakTimeReader, ChannelId, CoherenceConfig, CoherenceError,
+    CoherenceStats, Coverage, CutGuard, DaxMapRequest, DaxWindowBackend, DelegationGrant,
+    DelegationGrantRequest, Delivery, DirectMode, Holding, IdleLeaseKind, IoGuard, LeaseSnapshot,
+    LookupDelegationRequest, Need, NoopPeerCoherence, NoticeSink, OpenFileRequest, OpenedFile,
+    OwnChangeGuard, OwnDirWriteGuard, Pages, PeerCoherence, ServerWriteGuard, SessionId, Unleased,
     WindowRange,
 };
 

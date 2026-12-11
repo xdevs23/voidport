@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use voidport_actor::{OomError, try_reserve_map};
 use voidport_host::{HostIdentity, NodeIdentity};
+use voidport_proto::ops::recall::Grants;
 use voidport_rules::{EffectiveMode, HostBacking, Name, NamespacePath, Resolution, RuleTable};
 use voidport_state::Namespace;
 
@@ -36,6 +37,7 @@ pub struct InternOom {
 pub struct NamespaceReconcile {
     pub retire_delegations: Vec<HostIdentity>,
     pub retire_immutable: Vec<HostIdentity>,
+    pub recall_synthesized: Vec<(u64, Grants)>,
 }
 
 #[derive(Debug)]
@@ -43,6 +45,7 @@ pub struct NodeTable {
     ids: IdSpace,
     entries: HashMap<u64, NodeEntry>,
     keys: HashMap<NodeKey, u64>,
+    by_path: HashMap<NamespacePath, u64>,
     identities: HashMap<HostIdentity, SmallSet<u64>>,
 }
 
@@ -53,6 +56,7 @@ impl NodeTable {
             ids,
             entries: HashMap::new(),
             keys: HashMap::new(),
+            by_path: HashMap::new(),
             identities: HashMap::new(),
         }
     }
@@ -67,11 +71,28 @@ impl NodeTable {
         self.entries.get(&id)
     }
 
+    fn unindex_path(&mut self, path: &NamespacePath, id: u64) {
+        if self.by_path.get(path) == Some(&id) {
+            del_map(&mut self.by_path, path);
+        }
+    }
+
+    #[must_use]
+    pub fn lookup_by_path(&self, path: &NamespacePath) -> Option<NodeSnapshot> {
+        self.by_path
+            .get(path)
+            .and_then(|id| self.entries.get(id))
+            .filter(|e| e.indexed && !e.unnamed)
+            .map(NodeEntry::snapshot)
+    }
+
     pub fn insert_root(&mut self, entry: NodeEntry) -> Result<(), OomError> {
         try_reserve_map(&mut self.entries, 1)?;
         if let Some(key) = entry.node_key() {
             try_reserve_map(&mut self.keys, 1)?;
+            try_reserve_map(&mut self.by_path, 1)?;
             put_map(&mut self.keys, key, entry.id);
+            put_map(&mut self.by_path, entry.path.clone(), entry.id);
         }
         if let Some(identity) = entry.identity() {
             let host_id = identity.host_identity();
@@ -139,6 +160,7 @@ impl NodeTable {
         }
         let reserve_res = try_reserve_map(&mut self.entries, 1)
             .and_then(|()| try_reserve_map(&mut self.keys, 1))
+            .and_then(|()| try_reserve_map(&mut self.by_path, 1))
             .and_then(|()| {
                 if let NodeBacking::Host { identity, .. } = &backing {
                     let host_id = identity.host_identity();
@@ -162,6 +184,7 @@ impl NodeTable {
                 existing.indexed = false;
             } else if let Some(old) = self.entries.remove(&existing_id) {
                 dropped_pin = old.pin();
+                self.unindex_path(&old.path, existing_id);
                 if let Some(old_id) = old.identity().map(|id| id.host_identity())
                     && let Some(ids) = self.identities.get_mut(&old_id)
                     && ids.remove(&existing_id)
@@ -191,6 +214,7 @@ impl NodeTable {
         };
         debug_assert_eq!(entry.node_key().as_ref(), Some(&key));
         let snapshot = entry.snapshot();
+        put_map(&mut self.by_path, entry.path.clone(), id);
         put_map(&mut self.keys, key, id);
         drop(self.entries.insert(id, entry));
         Ok(Interned {
@@ -223,6 +247,7 @@ impl NodeTable {
         {
             del_map(&mut self.keys, &key);
         }
+        self.unindex_path(&removed.path, id);
         if let Some(identity) = removed.identity() {
             let host_id = identity.host_identity();
             if let Some(ids) = self.identities.get_mut(&host_id)
@@ -244,12 +269,7 @@ impl NodeTable {
         let mut seen_immut = HashSet::new();
 
         for entry in self.entries.values_mut() {
-            let NodeBacking::Host { identity, mode, .. } = &entry.backing else {
-                continue;
-            };
-            let host_id = identity.host_identity();
-            let old_mode = *mode;
-            let is_dir = identity.kind.is_directory();
+            let is_dir = entry.is_directory();
             let old_res = old.rules().resolve_path(&entry.path);
             let new_res = next.rules().resolve_path(&entry.path);
             let own_changed = old_res != new_res;
@@ -262,14 +282,34 @@ impl NodeTable {
                         != next.rules().child_allowlist(&entry.path)
                     || old.rules().is_immutable_at(&entry.path)
                         != next.rules().is_immutable_at(&entry.path));
-
             if own_changed {
                 if let Some(key) = entry.node_key()
                     && self.keys.get(&key) == Some(&entry.id)
                 {
                     del_map(&mut self.keys, &key);
                 }
+                if self.by_path.get(&entry.path) == Some(&entry.id) {
+                    del_map(&mut self.by_path, &entry.path);
+                }
                 entry.indexed = false;
+            }
+            let NodeBacking::Host { identity, mode, .. } = &entry.backing else {
+                let mut covers = Grants::NONE;
+                if own_changed || global_changed {
+                    covers |= Grants::ATTRIBUTES;
+                }
+                if own_changed || dir_changed {
+                    covers |= Grants::NAMES;
+                }
+                if !covers.is_empty() {
+                    out.recall_synthesized.push((entry.id, covers));
+                }
+                continue;
+            };
+            let host_id = identity.host_identity();
+            let old_mode = *mode;
+
+            if own_changed {
                 if old_mode.is_immutable() {
                     if let NodeBacking::Host { mode, .. } = &mut entry.backing {
                         *mode = match new_res {
@@ -297,86 +337,21 @@ impl NodeTable {
         let pins = self.entries.values().filter_map(NodeEntry::pin).collect();
         self.entries.clear();
         self.keys.clear();
+        self.by_path.clear();
         self.identities.clear();
         self.entries.shrink_to_fit();
         self.keys.shrink_to_fit();
+        self.by_path.shrink_to_fit();
         self.identities.shrink_to_fit();
         pins
     }
 
-    pub fn rebind(&mut self, moves: &[NodeMove]) -> Vec<PinPathUpdate> {
-        let mut pin_updates = Vec::new();
-        let mut moved_entries: Vec<(u64, NamespacePath, NamespacePath, bool)> = Vec::new();
-        let mut subtree_moved = HashSet::new();
-        for mv in moves {
-            let mut handled_for_mv = HashSet::new();
-            if let (Some(old_place), Some(new_place)) = (&mv.old_place, &mv.new_place) {
-                for entry in self.entries.values() {
-                    if entry.id == ROOT_NODE_ID
-                        || entry.unnamed
-                        || subtree_moved.contains(&entry.id)
-                    {
-                        continue;
-                    }
-                    let Some(below) = entry
-                        .path
-                        .components()
-                        .strip_prefix(old_place.path.components())
-                    else {
-                        continue;
-                    };
-                    if below.is_empty()
-                        && entry
-                            .identity()
-                            .is_some_and(|id| id.host_identity() != mv.entry)
-                    {
-                        continue;
-                    }
-                    let next_path = NamespacePath::from_components(
-                        new_place.path.components().iter().chain(below).cloned(),
-                    );
-                    let rekey_dir = entry.indexed && entry.is_directory();
-                    moved_entries.push((
-                        entry.id,
-                        entry.path.clone(),
-                        next_path.clone(),
-                        rekey_dir,
-                    ));
-                    put_set(&mut subtree_moved, entry.id);
-                    put_set(&mut handled_for_mv, entry.id);
-                    if let Some(pin) = entry.pin() {
-                        let moved_place = Placement {
-                            path: next_path,
-                            backing: new_place.backing.extend(below),
-                        };
-                        pin_updates.push((
-                            pin,
-                            Some(moved_place),
-                            mv.old_host.clone(),
-                            Some(mv.new_host.clone()),
-                        ));
-                    }
-                }
-            }
-            if let Some(ids) = self.identities.get(&mv.entry) {
-                for &id in ids.iter() {
-                    if handled_for_mv.contains(&id) {
-                        continue;
-                    }
-                    if let Some(entry) = self.entries.get(&id)
-                        && let Some(pin) = entry.pin()
-                    {
-                        pin_updates.push((
-                            pin,
-                            None,
-                            mv.old_host.clone(),
-                            Some(mv.new_host.clone()),
-                        ));
-                    }
-                }
-            }
-        }
+    fn apply_moved_entries(
+        &mut self,
+        moved_entries: Vec<(u64, NamespacePath, NamespacePath, bool)>,
+    ) {
         for (id, old_path, _, rekey_dir) in &moved_entries {
+            self.unindex_path(old_path, *id);
             if *rekey_dir {
                 let old_key = NodeKey::Directory(old_path.clone());
                 if self.keys.get(&old_key) == Some(id) {
@@ -389,11 +364,25 @@ impl NodeTable {
             if let Some(entry) = self.entries.get_mut(&id) {
                 entry.path = new_path.clone();
                 if rekey_dir {
-                    entry.indexed = true;
-                    if let Some(prev_id) = self.keys.insert(NodeKey::Directory(new_path), id)
-                        && prev_id != id
+                    let key = NodeKey::Directory(new_path.clone());
+                    if self.keys.contains_key(&key) || try_reserve_map(&mut self.keys, 1).is_ok() {
+                        entry.indexed = true;
+                        if let Some(prev_id) = self.keys.insert(key, id)
+                            && prev_id != id
+                        {
+                            displaced = Some(prev_id);
+                        }
+                    } else {
+                        entry.indexed = false;
+                    }
+                }
+                if entry.indexed {
+                    if self.by_path.contains_key(&new_path)
+                        || try_reserve_map(&mut self.by_path, 1).is_ok()
                     {
-                        displaced = Some(prev_id);
+                        put_map(&mut self.by_path, new_path, id);
+                    } else {
+                        del_map(&mut self.by_path, &new_path);
                     }
                 }
             }
@@ -403,6 +392,81 @@ impl NodeTable {
                 prev.indexed = false;
             }
         }
+    }
+
+    pub fn rebind(&mut self, moves: &[NodeMove]) -> Vec<PinPathUpdate> {
+        let mut pin_updates = Vec::new();
+        let mut moved_entries = Vec::new();
+        let mut subtree_moved = HashSet::new();
+        for mv in moves {
+            let mut handled_for_mv = HashSet::new();
+            if let (Some(old_place), Some(new_place)) = (&mv.old_place, &mv.new_place) {
+                let mut record = |entry: &NodeEntry| {
+                    if entry.id == ROOT_NODE_ID
+                        || entry.unnamed
+                        || subtree_moved.contains(&entry.id)
+                    {
+                        return;
+                    }
+                    let Some(below) = entry
+                        .path
+                        .components()
+                        .strip_prefix(old_place.path.components())
+                    else {
+                        return;
+                    };
+                    if below.is_empty()
+                        && entry
+                            .identity()
+                            .is_some_and(|id| id.host_identity() != mv.entry)
+                    {
+                        return;
+                    }
+                    let next_path = NamespacePath::from_components(
+                        new_place.path.components().iter().chain(below).cloned(),
+                    );
+                    moved_entries.push((
+                        entry.id,
+                        entry.path.clone(),
+                        next_path.clone(),
+                        entry.indexed && entry.is_directory(),
+                    ));
+                    put_set(&mut subtree_moved, entry.id);
+                    put_set(&mut handled_for_mv, entry.id);
+                    if let Some(pin) = entry.pin() {
+                        pin_updates.push((
+                            pin,
+                            Some(Placement {
+                                path: next_path,
+                                backing: new_place.backing.extend(below),
+                            }),
+                            mv.old_host.clone(),
+                            Some(mv.new_host.clone()),
+                        ));
+                    }
+                };
+                if mv.entry.kind.is_directory() {
+                    self.entries.values().for_each(&mut record);
+                } else if let Some(ids) = self.identities.get(&mv.entry) {
+                    ids.iter()
+                        .filter_map(|id| self.entries.get(id))
+                        .for_each(&mut record);
+                }
+            }
+            if let Some(ids) = self.identities.get(&mv.entry) {
+                for &id in ids.iter().filter(|id| !handled_for_mv.contains(*id)) {
+                    if let Some(pin) = self.entries.get(&id).and_then(NodeEntry::pin) {
+                        pin_updates.push((
+                            pin,
+                            None,
+                            mv.old_host.clone(),
+                            Some(mv.new_host.clone()),
+                        ));
+                    }
+                }
+            }
+        }
+        self.apply_moved_entries(moved_entries);
         pin_updates
     }
 
@@ -481,13 +545,20 @@ impl NodeTable {
         }
     }
 
+    fn total_capacity(&self) -> usize {
+        self.entries.capacity()
+            + self.keys.capacity()
+            + self.by_path.capacity()
+            + self.identities.capacity()
+    }
+
     fn maybe_shrink(&mut self) -> bool {
-        let before = self.entries.capacity() + self.keys.capacity() + self.identities.capacity();
+        let before = self.total_capacity();
         shrink_map_if_sparse(&mut self.entries);
         shrink_map_if_sparse(&mut self.keys);
+        shrink_map_if_sparse(&mut self.by_path);
         shrink_map_if_sparse(&mut self.identities);
-        let after = self.entries.capacity() + self.keys.capacity() + self.identities.capacity();
-        after < before
+        self.total_capacity() < before
     }
 }
 

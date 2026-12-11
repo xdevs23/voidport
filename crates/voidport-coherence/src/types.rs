@@ -177,6 +177,49 @@ pub struct OpenFileRequest {
     pub pinned: Arc<OwnedFd>,
     pub flags: OFlags,
     pub created: Option<OwnedFd>,
+    pub transfer: Option<Transfer>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttrGrantPolicy {
+    Never,
+    IfNoAtime,
+    Always,
+}
+
+impl AttrGrantPolicy {
+    #[must_use]
+    pub(crate) const fn allows(self, no_atime: bool) -> bool {
+        match self {
+            Self::Never => false,
+            Self::IfNoAtime => no_atime,
+            Self::Always => true,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct DelegationGrantRequest {
+    pub session: SessionId,
+    pub identity: HostIdentity,
+    pub node_id: u64,
+    pub coverage: Coverage,
+    pub pinned: Arc<OwnedFd>,
+    pub parent: Option<HostIdentity>,
+    pub grant: DelegationGrant,
+    pub require_no_atime: bool,
+}
+
+#[derive(Debug)]
+pub struct LookupDelegationRequest {
+    pub session: SessionId,
+    pub parent: Option<(HostIdentity, Holding)>,
+    pub child_identity: HostIdentity,
+    pub child_node_id: u64,
+    pub child_coverage: Coverage,
+    pub child_pinned: Arc<OwnedFd>,
+    pub child_is_directory: bool,
+    pub child_attributes: AttrGrantPolicy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -395,14 +438,35 @@ impl Drop for IoGuard {
 pub struct OwnChangeGuard {
     pub(crate) session: SessionId,
     pub(crate) identity: HostIdentity,
+    pub(crate) node_id: u64,
+    pub(crate) dropped_grants: Grants,
+    pub(crate) self_invalidated: bool,
+    pub(crate) committed: bool,
     pub(crate) actor: WeakActorHandle<CoherenceMsg>,
+}
+
+impl OwnChangeGuard {
+    #[must_use]
+    pub const fn dropped_grants(&self) -> Grants {
+        self.dropped_grants
+    }
+
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
 }
 
 impl Drop for OwnChangeGuard {
     fn drop(&mut self) {
+        let rollback_recall = (!self.committed && !self.dropped_grants.is_empty())
+            .then_some((self.node_id, self.dropped_grants));
         send_to(
             &self.actor,
-            CoherenceMsg::EndOwnChange((self.session, self.identity)),
+            CoherenceMsg::EndOwnChange {
+                key: (self.session, self.identity),
+                self_invalidated: self.self_invalidated,
+                rollback_recall,
+            },
         );
     }
 }
@@ -435,5 +499,36 @@ pub struct ServerWriteGuard {
 impl Drop for ServerWriteGuard {
     fn drop(&mut self) {
         send_to(&self.actor, CoherenceMsg::EndServerWrite(self.identity));
+    }
+}
+
+#[derive(Debug)]
+pub struct OwnDirWriteGuard {
+    pub(crate) parent_own: OwnChangeGuard,
+    pub(crate) parent_write: ServerWriteGuard,
+    pub(crate) victim_own: Option<OwnChangeGuard>,
+}
+
+impl OwnDirWriteGuard {
+    #[must_use]
+    pub const fn dropped_grants(&self) -> (Grants, Option<Grants>) {
+        let victim = match &self.victim_own {
+            Some(v) => Some(v.dropped_grants),
+            None => None,
+        };
+        (self.parent_own.dropped_grants, victim)
+    }
+
+    pub fn commit(self) {
+        let Self {
+            parent_own,
+            parent_write,
+            victim_own,
+        } = self;
+        parent_own.commit();
+        if let Some(victim) = victim_own {
+            victim.commit();
+        }
+        drop(parent_write);
     }
 }

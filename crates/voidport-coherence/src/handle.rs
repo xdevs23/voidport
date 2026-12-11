@@ -11,16 +11,17 @@ use voidport_actor::{
     spawn_actor_with_memory,
 };
 use voidport_host::{HostIdentity, LeaseKind};
+use voidport_proto::ops::recall::Grants;
 use voidport_session::Window;
 
 use crate::actor::CoherenceActor;
 use crate::breaks::BreakBridge;
-use crate::msg::{AcquireDelegationReq, CoherenceMsg};
+use crate::msg::{AcquireDelegationReq, CoherenceMsg, DelegationReply};
 use crate::types::{
     ChannelId, CoherenceConfig, CoherenceError, CoherenceStats, Coverage, CutGuard, DaxMapRequest,
-    DaxWindowBackend, DelegationGrant, Delivery, DirectMode, Holding, IoGuard, LeaseSnapshot,
-    NoticeSink, OpenFileRequest, OpenedFile, OwnChangeGuard, PeerCoherence, ServerWriteGuard,
-    SessionId,
+    DaxWindowBackend, DelegationGrant, DelegationGrantRequest, Delivery, DirectMode, Holding,
+    IoGuard, LeaseSnapshot, LookupDelegationRequest, NoticeSink, OpenFileRequest, OpenedFile,
+    OwnChangeGuard, OwnDirWriteGuard, PeerCoherence, ServerWriteGuard, SessionId,
 };
 
 #[derive(Clone, Debug)]
@@ -40,6 +41,11 @@ macro_rules! ask {
             self.inner.ask($build).await?
         }
     };
+    ($vis:vis async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty => slot $build:expr) => {
+        $vis async fn $name(&self $(, $arg: $ty)*) -> Result<$ret, CoherenceError> {
+            self.inner.ask($build).await??.resolve().await
+        }
+    };
 }
 
 impl CoherenceHandle {
@@ -48,24 +54,31 @@ impl CoherenceHandle {
         self.mapped_files.clone()
     }
 
-    pub fn attach_peer_coherence(&self, peer: Arc<dyn PeerCoherence>) {
-        if self
-            .inner
-            .send(CoherenceMsg::SetPeerCoherence(peer))
-            .is_err()
-        {
-            tracing::trace!("coherence actor stopped before attach_peer_coherence");
+    fn fire(&self, msg: CoherenceMsg, label: &'static str) {
+        if self.inner.send(msg).is_err() {
+            tracing::trace!("coherence actor stopped before {label}");
         }
     }
 
+    pub fn attach_peer_coherence(&self, peer: Arc<dyn PeerCoherence>) {
+        self.fire(
+            CoherenceMsg::SetPeerCoherence(peer),
+            "attach_peer_coherence",
+        );
+    }
+
+    pub fn mark_open_used(&self, session: SessionId, identity: HostIdentity, epoch: u64) {
+        self.fire(
+            CoherenceMsg::MarkOpenUsed((session, identity), epoch),
+            "mark_open_used",
+        );
+    }
+
     pub fn give_way_external(&self, file: HostIdentity, kind: LeaseKind) {
-        if self
-            .inner
-            .send(CoherenceMsg::GiveWayExternal(file, kind))
-            .is_err()
-        {
-            tracing::trace!("coherence actor stopped before give_way_external");
-        }
+        self.fire(
+            CoherenceMsg::GiveWayExternal(file, kind),
+            "give_way_external",
+        );
     }
 
     ask!(pub async fn subscribe(&self, session: SessionId) -> () => res |r| CoherenceMsg::Subscribe(session, r));
@@ -77,17 +90,44 @@ impl CoherenceHandle {
     ask!(pub async fn session_disconnected(&self, session: SessionId) -> () => ok |r| CoherenceMsg::SessionDisconnected(session, r));
     ask!(pub async fn channel_disconnected(&self, channel: ChannelId) -> () => ok |r| CoherenceMsg::ChannelDisconnected(channel, r));
     ask!(pub async fn open_file(&self, req: OpenFileRequest) -> OpenedFile => res |r| CoherenceMsg::OpenFile(req, r));
-    ask!(pub async fn mark_open_used(&self, session: SessionId, identity: HostIdentity, epoch: u64) -> () => ok |r| CoherenceMsg::MarkOpenUsed((session, identity), epoch, r));
     ask!(pub async fn acquire_io(&self, session: SessionId, identity: HostIdentity, handle_cached: bool, for_page_fill: bool, direct: DirectMode) -> IoGuard => res |r| CoherenceMsg::AcquireIo((session, identity), handle_cached, for_page_fill, direct, r));
     ask!(pub async fn try_acquire_io(&self, session: SessionId, identity: HostIdentity, handle_cached: bool, for_page_fill: bool, direct: DirectMode) -> Option<IoGuard> => res |r| CoherenceMsg::TryAcquireIo((session, identity), handle_cached, for_page_fill, direct, r));
     ask!(pub async fn acquire_lock_fd(&self, session: SessionId, identity: HostIdentity) -> IoGuard => res |r| CoherenceMsg::AcquireLockFd((session, identity), r));
     ask!(pub async fn close_handle(&self, session: SessionId, identity: HostIdentity, handle_cached: bool) -> () => ok |r| CoherenceMsg::CloseHandle((session, identity), handle_cached, r));
     ask!(pub async fn retire_immutable_lease(&self, session: SessionId, identity: HostIdentity) -> () => ok |r| CoherenceMsg::RetireImmutableLease((session, identity), r));
-    ask!(pub async fn acquire_delegation(&self, session: SessionId, identity: HostIdentity, node_id: u64, coverage: Coverage, pinned: Arc<OwnedFd>, parent: Option<HostIdentity>) -> Option<Holding> => ok |reply| CoherenceMsg::AcquireDelegation(AcquireDelegationReq { key: (session, identity), node_id, coverage, pinned, parent_id: parent, reply }));
+    ask!(pub async fn acquire_delegation(&self, session: SessionId, identity: HostIdentity, node_id: u64, coverage: Coverage, pinned: Arc<OwnedFd>, parent: Option<HostIdentity>) -> Option<Holding> => ok |reply| CoherenceMsg::AcquireDelegation(AcquireDelegationReq { key: (session, identity), node_id, coverage, pinned, parent_id: parent, reply: DelegationReply::Holding(reply) }));
+    ask!(pub async fn acquire_and_record_delegation(&self, req: DelegationGrantRequest) -> bool => ok |reply| CoherenceMsg::AcquireDelegation(AcquireDelegationReq { key: (req.session, req.identity), node_id: req.node_id, coverage: req.coverage, pinned: req.pinned, parent_id: req.parent, reply: DelegationReply::Record { grant: req.grant, require_no_atime: req.require_no_atime, reply } }));
+    ask!(pub async fn acquire_and_record_lookup_grants(&self, req: LookupDelegationRequest) -> Grants => ok |reply| CoherenceMsg::AcquireDelegation(AcquireDelegationReq { key: (req.session, req.child_identity), node_id: req.child_node_id, coverage: req.child_coverage, pinned: req.child_pinned, parent_id: req.parent.map(|(id, _)| id), reply: DelegationReply::Lookup { parent: req.parent, child_is_directory: req.child_is_directory, child_attributes: req.child_attributes, reply } }));
     ask!(pub async fn record_delegation_grant(&self, session: SessionId, identity: HostIdentity, holding: Holding, grant: DelegationGrant) -> bool => ok |r| CoherenceMsg::RecordDelegationGrant((session, identity), holding, grant, r));
-    ask!(pub async fn give_way_to_own_change(&self, session: SessionId, identity: HostIdentity) -> OwnChangeGuard => res |r| CoherenceMsg::GiveWayToOwnChange((session, identity), r));
+    ask!(pub async fn give_way_to_own_change(&self, session: SessionId, identity: HostIdentity) -> OwnChangeGuard => slot |r| CoherenceMsg::GiveWayToOwnChange((session, identity), r));
+    ask!(pub async fn give_way_to_own_change_self_invalidated(&self, session: SessionId, identity: HostIdentity) -> OwnChangeGuard => slot |r| CoherenceMsg::GiveWayToOwnChangeSelfInvalidated((session, identity), r));
     ask!(pub async fn retire_delegation(&self, session: SessionId, identity: HostIdentity) -> () => ok |r| CoherenceMsg::RetireDelegation((session, identity), r));
-    ask!(pub async fn begin_server_write(&self, identity: HostIdentity) -> ServerWriteGuard => res |r| CoherenceMsg::BeginServerWrite(identity, r));
+    ask!(pub async fn recall_node(&self, session: SessionId, node_id: u64, covers: Grants) -> () => ok |r| CoherenceMsg::RecallNode(session, node_id, covers, r));
+    ask!(pub async fn begin_server_write(&self, identity: HostIdentity) -> ServerWriteGuard => slot |r| CoherenceMsg::BeginServerWrite(identity, r));
+
+    pub async fn begin_own_dir_write(
+        &self,
+        session: SessionId,
+        parent: HostIdentity,
+        victim: Option<(HostIdentity, bool)>,
+    ) -> Result<OwnDirWriteGuard, CoherenceError> {
+        let (p_own, p_write, v_own) = self
+            .inner
+            .ask(|r| CoherenceMsg::BeginOwnDirWrite(session, parent, victim, r))
+            .await??;
+        let (parent_own, parent_write, victim_own) =
+            tokio::try_join!(p_own.resolve(), p_write.resolve(), async {
+                match v_own {
+                    Some(slot) => slot.resolve().await.map(Some),
+                    None => Ok(None),
+                }
+            })?;
+        Ok(OwnDirWriteGuard {
+            parent_own,
+            parent_write,
+            victim_own,
+        })
+    }
     ask!(pub async fn map_window(&self, req: DaxMapRequest) -> () => res |r| CoherenceMsg::MapWindow(req, r));
     ask!(pub async fn unmap_window(&self, session: SessionId, channel: ChannelId, window_offset: u64, len: u64) -> () => res |r| CoherenceMsg::UnmapWindow(session, (channel, window_offset), len, r));
     ask!(pub async fn begin_cut(&self, file: HostIdentity, new_size: u64) -> CutGuard => res |r| CoherenceMsg::BeginCut(file, new_size, r));

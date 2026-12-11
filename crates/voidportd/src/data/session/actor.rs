@@ -20,7 +20,7 @@ use voidport_transport::subscribe::{NotificationQueue, namespace_removed_frame};
 
 use super::conn::{ConnectionSlot, NoticeAck, NoticePump, convert_share_set};
 use super::msg::{AttachedConnection, BatchInternItem, RevisitCandidate, SessionInit, SessionMsg};
-use super::{CancelTarget, OpenHandle};
+use super::{CancelTarget, DirHandleData, OpenHandle};
 use crate::data::descriptor_budget::{DescriptorBudget, PinId};
 use crate::data::ids::{Generations, IdSpace};
 use crate::data::node::{NamespaceReconcile, NodeEntry, NodeSnapshot, NodeTable};
@@ -158,7 +158,11 @@ impl SessionActor {
         }
     }
 
-    fn intern_one(&mut self, item: BatchInternItem) -> Result<NodeSnapshot, Errno> {
+    fn intern_item(
+        &mut self,
+        item: BatchInternItem,
+        mut on_drop_pin: impl FnMut(PinId),
+    ) -> Result<NodeSnapshot, Errno> {
         let host_path = item.host_path;
         let interned =
             match self
@@ -168,13 +172,13 @@ impl SessionActor {
                 Ok(res) => res,
                 Err(err) => {
                     if let Some(pin) = err.dropped_pin {
-                        self.budget.drop_pin(pin);
+                        on_drop_pin(pin);
                     }
                     return Err(Errno::NOMEM);
                 }
             };
         if let Some(pin) = interned.dropped_pin {
-            self.budget.drop_pin(pin);
+            on_drop_pin(pin);
         }
         if interned.existed
             && let (Some(existing_pin), Some(hp)) = (interned.snapshot.pin, host_path)
@@ -186,54 +190,28 @@ impl SessionActor {
 
     fn intern_batch(&mut self, items: Vec<BatchInternItem>) -> Result<Vec<NodeSnapshot>, Errno> {
         let Ok(mut snaps) = try_vec_with_capacity(items.len()) else {
-            let pins: Vec<PinId> = items
-                .into_iter()
-                .filter_map(|item| item.backing.pin())
-                .collect();
-            self.budget.drop_pins(pins);
+            self.budget
+                .drop_pins(items.into_iter().filter_map(|i| i.backing.pin()).collect());
             return Err(Errno::NOMEM);
         };
         let mut to_drop = Vec::new();
         let mut iter = items.into_iter();
         for item in iter.by_ref() {
-            let host_path = item.host_path;
-            match self
-                .nodes
-                .intern(item.key, item.path, item.ino, item.backing, item.given)
-            {
-                Ok(interned) => {
-                    if let Some(pin) = interned.dropped_pin {
-                        to_drop.push(pin);
-                    }
-                    if interned.existed
-                        && let (Some(existing_pin), Some(hp)) = (interned.snapshot.pin, host_path)
-                    {
-                        self.budget.add_host_path(existing_pin, hp);
-                    }
-                    snaps.push(interned.snapshot);
-                }
+            match self.intern_item(item, |p| to_drop.push(p)) {
+                Ok(snap) => snaps.push(snap),
                 Err(err) => {
-                    if let Some(pin) = err.dropped_pin {
-                        to_drop.push(pin);
-                    }
-                    for rest in iter {
-                        if let Some(pin) = rest.backing.pin() {
-                            to_drop.push(pin);
-                        }
-                    }
+                    to_drop.extend(iter.filter_map(|rest| rest.backing.pin()));
                     let mut shrank = false;
                     for snap in snaps {
                         let (s, dropped) = self.nodes.forget(snap.id, 1);
                         shrank |= s;
-                        if let Some(pin) = dropped {
-                            to_drop.push(pin);
-                        }
+                        to_drop.extend(dropped);
                     }
                     self.budget.drop_pins(to_drop);
                     if shrank {
                         self.releases.notify();
                     }
-                    return Err(Errno::NOMEM);
+                    return Err(err);
                 }
             }
         }
@@ -334,7 +312,7 @@ impl SessionActor {
             queue.open(Arc::new(initial));
             if let Some(actor) = self_weak.upgrade() {
                 actor
-                    .send(SessionMsg::SubscribeReady { connection_id })
+                    .send(SessionMsg::SubscribeReady(connection_id))
                     .or_trace("session actor stopped before SubscribeReady");
             }
             loop {
@@ -357,13 +335,15 @@ impl SessionActor {
         }
         let old = self.current_ns.replace(Arc::clone(next));
         drop(self.ns_tx.send_replace(Arc::clone(next)));
-        if self.mutability == Mutability::Immutable {
-            self.close_all_immutable();
-        }
-        match old {
+        let mut reconciled = match old {
             Some(previous) => self.nodes.reconcile_namespace(&previous, next),
             None => NamespaceReconcile::default(),
+        };
+        if self.mutability == Mutability::Immutable {
+            self.close_all_immutable();
+            reconciled.recall_synthesized.clear();
         }
+        reconciled
     }
 
     fn handle_namespace_removed(&mut self) {
@@ -510,103 +490,93 @@ impl SessionActor {
         }
     }
 
+    fn dir_handle(
+        &self,
+        node_id: u64,
+        handle_id: u64,
+    ) -> Result<(NodeSnapshot, DirHandleData), Errno> {
+        let node = self.nodes.get(node_id).ok_or(Errno::STALE)?;
+        if !node.is_directory() {
+            return Err(Errno::NOTDIR);
+        }
+        match self.handles.get(&handle_id) {
+            Some(OpenHandle::Directory(dir)) if dir.node_id == node.id => {
+                Ok((node.snapshot(), dir.clone()))
+            }
+            Some(OpenHandle::File(file)) if file.node_id == node.id => Err(Errno::NOTDIR),
+            _ => Err(Errno::BADF),
+        }
+    }
+
+    fn lookup_nodes(
+        &self,
+        parent_id: u64,
+        name: &voidport_rules::Name,
+    ) -> Option<(NodeSnapshot, Option<NodeSnapshot>)> {
+        let parent = self.nodes.get(parent_id)?;
+        let child = self.nodes.lookup_by_path(&parent.path.child(name));
+        Some((parent.snapshot(), child))
+    }
+
+    fn on_rebind(&mut self, moves: &[crate::data::node::NodeMove], reply: oneshot::Sender<()>) {
+        self.budget.update_paths(self.nodes.rebind(moves));
+        if reply.send(()).is_err() {
+            tracing::trace!("rebind waiter dropped");
+        }
+    }
+
+    fn set_dir_list_fd(&mut self, id: u64, list_fd: Arc<std::os::fd::OwnedFd>) {
+        if let Some(OpenHandle::Directory(dir)) = self.handles.get_mut(&id) {
+            dir.list_fd = Some(list_fd);
+        }
+    }
+
     fn handle_session_msg(&mut self, msg: SessionMsg, ctx: &mut ActorContext<SessionMsg>) {
         match msg {
-            SessionMsg::AttachConnection { reply } => reply.send(self.attach_slot()),
-            SessionMsg::DetachConnection {
-                connection_id,
-                reply,
-            } => self.handle_detach(connection_id, reply, ctx),
-            SessionMsg::Node { id, reply } => {
-                reply.send(self.nodes.get(id).map(NodeEntry::snapshot));
+            SessionMsg::AttachConnection(r) => r.send(self.attach_slot()),
+            SessionMsg::DetachConnection(cid, r) => self.handle_detach(cid, r, ctx),
+            SessionMsg::Node(id, r) => r.send(self.nodes.get(id).map(NodeEntry::snapshot)),
+            SessionMsg::LookupNodes(pid, nm, r) => r.send(self.lookup_nodes(pid, &nm)),
+            SessionMsg::Revisit(k, exp, g, r) => r.send(self.nodes.revisit(&k, exp, g)),
+            SessionMsg::RevisitBatch(c, r) => r.send(self.revisit_batch(c)),
+            SessionMsg::Intern(item, r) => {
+                let budget = self.budget.clone();
+                r.send(self.intern_item(item, |p| budget.drop_pin(p)));
             }
-            SessionMsg::Revisit {
-                key,
-                expected,
-                given,
-                reply,
-            } => reply.send(self.nodes.revisit(&key, expected, given)),
-            SessionMsg::RevisitBatch { candidates, reply } => {
-                reply.send(self.revisit_batch(candidates));
-            }
-            SessionMsg::Intern { item, reply } => reply.send(self.intern_one(item)),
-            SessionMsg::InternBatch { items, reply } => reply.send(self.intern_batch(items)),
-            SessionMsg::Forget { id, nlookup } => self.on_forget(id, nlookup),
-            SessionMsg::InsertHandle { handle, reply } => reply.send(self.insert_handle(handle)),
-            SessionMsg::GetHandle { id, reply } => reply.send(self.handles.get(&id).cloned()),
-            SessionMsg::RemoveHandle { id, reply } => reply.send(self.remove_handle(id)),
-            SessionMsg::SetDirListFd { id, list_fd } => {
-                if let Some(OpenHandle::Directory(dir)) = self.handles.get_mut(&id) {
-                    dir.list_fd = Some(list_fd);
-                }
-            }
-            SessionMsg::Subscribe {
-                connection_id,
-                subscription,
-                on_queued,
-                reply,
-            } => self.handle_subscribe(connection_id, subscription, on_queued, reply, ctx),
-            SessionMsg::SubscribeReady { connection_id } => self.on_subscribe_ready(connection_id),
-            SessionMsg::Unsubscribe { reply } => {
+            SessionMsg::InternBatch(items, r) => r.send(self.intern_batch(items)),
+            SessionMsg::Forget(id, n) => self.on_forget(id, n),
+            SessionMsg::InsertHandle(h, r) => r.send(self.insert_handle(h)),
+            SessionMsg::GetHandle(id, r) => r.send(self.handles.get(&id).cloned()),
+            SessionMsg::DirHandle(nid, hid, r) => r.send(self.dir_handle(nid, hid)),
+            SessionMsg::RemoveHandle(id, r) => r.send(self.remove_handle(id)),
+            SessionMsg::SetDirListFd(id, fd) => self.set_dir_list_fd(id, fd),
+            SessionMsg::Subscribe(cid, sub, q, r) => self.handle_subscribe(cid, sub, q, r, ctx),
+            SessionMsg::SubscribeReady(cid) => self.on_subscribe_ready(cid),
+            SessionMsg::Unsubscribe(r) => {
                 self.stop_share_task(true);
-                reply.send(());
+                r.send(());
             }
-            SessionMsg::RegisterCancel {
-                connection_id,
-                request_id,
-                target,
-            } => self.on_register_cancel(connection_id, request_id, target),
-            SessionMsg::UnregisterCancel {
-                connection_id,
-                request_id,
-            } => self.on_unregister_cancel(connection_id, request_id),
-            SessionMsg::CancelRequest {
-                connection_id,
-                request_id,
-            } => self.on_cancel_request(connection_id, request_id),
-            SessionMsg::CancelConnection { connection_id } => {
-                self.on_cancel_connection(connection_id);
-            }
+            SessionMsg::RegisterCancel(c, req, t) => self.on_register_cancel(c, req, t),
+            SessionMsg::UnregisterCancel(c, req) => self.on_unregister_cancel(c, req),
+            SessionMsg::CancelRequest(c, req) => self.on_cancel_request(c, req),
+            SessionMsg::CancelConnection(c) => self.on_cancel_connection(c),
             SessionMsg::CancelAllWaits => self.on_cancel_all_waits(),
-            SessionMsg::PushRecall { notice } => self.on_push_recall(notice),
-            SessionMsg::PushRemovedName {
-                parent_host,
-                name,
-                identity,
-                silent,
-            } => self.on_push_removed_name(parent_host, &name, identity, silent),
-            SessionMsg::PushUnnamed {
-                identity,
-                exclude_parent,
-                exclude_name,
-            } => self.on_push_unnamed(identity, exclude_parent, exclude_name.as_ref()),
-            SessionMsg::RenameGivenName {
-                identity,
-                old_parent,
-                old_name,
-                new_given,
-            } => self.on_rename_given_name(identity, old_parent, &old_name, &new_given),
+            SessionMsg::PushRecall(notice) => self.on_push_recall(notice),
+            SessionMsg::PushRemovedName(p, nm, id, s) => self.on_push_removed_name(p, &nm, id, s),
+            SessionMsg::PushUnnamed(id, ep, en) => self.on_push_unnamed(id, ep, en.as_ref()),
+            SessionMsg::RenameGivenName(id, op, on, ng) => {
+                self.on_rename_given_name(id, op, &on, &ng);
+            }
             SessionMsg::NoticeAck(ack) => {
                 let q = self.active_queue();
                 self.notices.on_ack(ack, q.as_ref());
             }
             SessionMsg::Outcome(outcome) => self.handle_outcome(outcome, ctx),
-            SessionMsg::Rebind { moves, reply } => {
-                self.budget.update_paths(self.nodes.rebind(&moves));
-                if reply.send(()).is_err() {
-                    tracing::trace!("rebind waiter dropped");
-                }
-            }
-            SessionMsg::NamespaceUpdated { namespace, reply } => {
-                drop(reply.send(self.handle_namespace_update(&namespace)));
-            }
+            SessionMsg::Rebind(moves, r) => self.on_rebind(&moves, r),
+            SessionMsg::NamespaceUpdated(ns, r) => drop(r.send(self.handle_namespace_update(&ns))),
             SessionMsg::NamespaceRemoved => self.handle_namespace_removed(),
-            SessionMsg::Summary { reply } => reply.send(self.summary()),
-            SessionMsg::Teardown {
-                coherence,
-                locks,
-                reply,
-            } => self.handle_teardown(coherence, locks, reply, ctx),
+            SessionMsg::Summary(r) => r.send(self.summary()),
+            SessionMsg::Teardown(coh, locks, r) => self.handle_teardown(coh, locks, r, ctx),
         }
     }
 }

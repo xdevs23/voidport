@@ -6,7 +6,7 @@ use voidport_actor::{ActorContext, IoPoolError, Reply};
 use crate::flock::{FlockOp, FlockWaiter};
 use crate::record::{RecordOp, RecordWaiter};
 use crate::release::Released;
-use crate::runtime::{WaitTarget, remove_entry};
+use crate::runtime::{ReleaseReply, WaitTarget, remove_entry};
 use crate::types::{
     FileKey, HostLockBackend, HostLockFd, LockError, LockKind, LockRange, SessionId,
 };
@@ -99,9 +99,10 @@ impl<B: HostLockBackend> LockActor<B> {
                     reply.send(Err(LockError::Oom(oom)));
                     return;
                 }
-                entry
-                    .records
-                    .push_op(RecordOp::ReleaseOwner { owner, reply });
+                entry.records.push_op(RecordOp::ReleaseOwner {
+                    owner,
+                    reply: ReleaseReply::Direct(reply),
+                });
                 self.drive_file(session, file, ctx);
             }
             _ => {}
@@ -175,22 +176,6 @@ impl<B: HostLockBackend> LockActor<B> {
                     ctx,
                 );
             }
-            LockMsg::ReleaseFlockHandle(session, file, handle, reply) => {
-                let Some(entry) = self.files.get_mut(&(session, file)) else {
-                    reply.send(Ok(()));
-                    return;
-                };
-                let mut svc = self.runtime.services(ctx);
-                entry.flocks.cancel_handle_waiters(handle, &mut svc);
-                if let Err(oom) = entry.flocks.reserve_op() {
-                    reply.send(Err(LockError::Oom(oom)));
-                    return;
-                }
-                entry
-                    .flocks
-                    .push_op(FlockOp::ReleaseHandle { handle, reply });
-                self.drive_file(session, file, ctx);
-            }
             LockMsg::LockSynthesizedFlock(req, reply) => {
                 let mut svc = self.runtime.services(ctx);
                 self.synthesized.place(req, reply, &mut svc);
@@ -239,56 +224,50 @@ impl<B: HostLockBackend> LockActor<B> {
         self.drive_file(session, file, ctx);
     }
 
+    fn finish_draining_op(&mut self, entry_id: u64, ctx: &mut ActorContext<LockMsg>) {
+        if let Some(df) = self.draining.get_mut(&entry_id) {
+            df.in_flight_ops = df.in_flight_ops.saturating_sub(1);
+            self.advance_drain(entry_id, ctx);
+        }
+    }
+
     pub(super) fn handle_internal(&mut self, msg: LockMsg, ctx: &mut ActorContext<LockMsg>) {
         match msg {
-            LockMsg::WaiterReleased { wait_id } => self.handle_waiter_released(wait_id, ctx),
-            LockMsg::RecordOpFinished {
-                session,
-                file,
-                entry_id,
-                result,
-            } => {
-                if let Some(entry) = self.files.get_mut(&(session, file))
-                    && entry.id == entry_id
+            LockMsg::WaiterReleased(wait_id) => self.handle_waiter_released(wait_id, ctx),
+            LockMsg::RecordOpFinished(fctx, result) => {
+                if let Some(entry) = self.files.get_mut(&(fctx.session, fctx.file))
+                    && entry.id == fctx.entry_id
                 {
                     let mut svc = self.runtime.services(ctx);
                     entry
                         .records
-                        .on_op_finished(session, file, result, &mut svc);
-                    self.drive_file(session, file, ctx);
-                } else if let Some(df) = self.draining.get_mut(&entry_id) {
-                    df.in_flight_ops = df.in_flight_ops.saturating_sub(1);
-                    self.advance_drain(entry_id, ctx);
+                        .on_op_finished(fctx.session, fctx.file, result, &mut svc);
+                    self.drive_file(fctx.session, fctx.file, ctx);
+                } else {
+                    self.finish_draining_op(fctx.entry_id, ctx);
                 }
             }
-            LockMsg::FlockOpFinished {
-                session,
-                file,
-                entry_id,
-                result,
-            } => {
-                if let Some(entry) = self.files.get_mut(&(session, file))
-                    && entry.id == entry_id
+            LockMsg::FlockOpFinished(fctx, result) => {
+                if let Some(entry) = self.files.get_mut(&(fctx.session, fctx.file))
+                    && entry.id == fctx.entry_id
                 {
                     let mut svc = self.runtime.services(ctx);
-                    entry.flocks.on_op_finished(session, file, result, &mut svc);
-                    self.drive_file(session, file, ctx);
-                } else if let Some(df) = self.draining.get_mut(&entry_id) {
-                    df.in_flight_ops = df.in_flight_ops.saturating_sub(1);
-                    self.advance_drain(entry_id, ctx);
+                    entry
+                        .flocks
+                        .on_op_finished(fctx.session, fctx.file, result, &mut svc);
+                    self.drive_file(fctx.session, fctx.file, ctx);
+                } else {
+                    self.finish_draining_op(fctx.entry_id, ctx);
                 }
             }
-            LockMsg::HostRecordWaitFinished {
-                wait_id,
-                fd,
-                result,
-            } => self.handle_host_record_wait_finished(wait_id, fd, result, ctx),
-            LockMsg::HostFlockWaitFinished {
-                wait_id,
-                fd,
-                result,
-            } => self.handle_host_flock_wait_finished(wait_id, fd, result, ctx),
-            LockMsg::DrainingUnlockFinished { drain_id } => self.advance_drain(drain_id, ctx),
+            LockMsg::HostRecordWaitFinished(wait_id, fd, result) => {
+                self.handle_host_wait_finished(true, wait_id, fd, result, ctx);
+            }
+            LockMsg::HostFlockWaitFinished(wait_id, fd, result) => {
+                self.handle_host_wait_finished(false, wait_id, fd, result, ctx);
+            }
+            LockMsg::DrainingUnlockFinished(drain_id) => self.advance_drain(drain_id, ctx),
+            LockMsg::BarrierStep(barrier_id, result) => self.step_barrier(barrier_id, result),
             _ => {}
         }
     }
@@ -322,8 +301,9 @@ impl<B: HostLockBackend> LockActor<B> {
         }
     }
 
-    fn handle_host_record_wait_finished(
+    fn handle_host_wait_finished(
         &mut self,
+        is_record: bool,
         wait_id: u64,
         fd: HostLockFd,
         result: Result<Result<(), Errno>, IoPoolError>,
@@ -332,8 +312,8 @@ impl<B: HostLockBackend> LockActor<B> {
         let Some(&target) = self.runtime.wait_locations.get(&wait_id) else {
             return;
         };
-        match target {
-            WaitTarget::Record(s, f) => {
+        match (is_record, target) {
+            (true, WaitTarget::Record(s, f)) => {
                 if let Some(entry) = self.files.get_mut(&(s, f)) {
                     let mut svc = self.runtime.services(ctx);
                     entry
@@ -342,41 +322,7 @@ impl<B: HostLockBackend> LockActor<B> {
                 }
                 self.drive_file(s, f, ctx);
             }
-            WaitTarget::Draining(drain_id) => {
-                remove_entry(&mut self.runtime.wait_locations, &wait_id);
-                if let Some(df) = self.draining.get_mut(&drain_id)
-                    && let Some(pos) = df
-                        .record_sleepers
-                        .iter()
-                        .position(|s| s.waiter.wait_id == Some(wait_id))
-                {
-                    let sleeper = df.record_sleepers.remove(pos);
-                    drop(sleeper.waiter.done_tx);
-                    if matches!(result, Ok(Ok(())))
-                        && !df.record_fds.iter().any(|cur| cur.same_description(&fd))
-                    {
-                        df.record_fds.push(fd);
-                    }
-                    df.finished_replies.push(sleeper.waiter.reply);
-                    self.advance_drain(drain_id, ctx);
-                }
-            }
-            WaitTarget::Flock(..) | WaitTarget::Synthesized(_) => {}
-        }
-    }
-
-    fn handle_host_flock_wait_finished(
-        &mut self,
-        wait_id: u64,
-        fd: HostLockFd,
-        result: Result<Result<(), Errno>, IoPoolError>,
-        ctx: &mut ActorContext<LockMsg>,
-    ) {
-        let Some(&target) = self.runtime.wait_locations.get(&wait_id) else {
-            return;
-        };
-        match target {
-            WaitTarget::Flock(s, f) => {
+            (false, WaitTarget::Flock(s, f)) => {
                 if let Some(entry) = self.files.get_mut(&(s, f)) {
                     let mut svc = self.runtime.services(ctx);
                     entry
@@ -385,26 +331,42 @@ impl<B: HostLockBackend> LockActor<B> {
                 }
                 self.drive_file(s, f, ctx);
             }
-            WaitTarget::Draining(drain_id) => {
+            (_, WaitTarget::Draining(drain_id)) => {
                 remove_entry(&mut self.runtime.wait_locations, &wait_id);
-                if let Some(df) = self.draining.get_mut(&drain_id)
-                    && let Some(pos) = df
+                let Some(df) = self.draining.get_mut(&drain_id) else {
+                    return;
+                };
+                let (reply, fds) = if is_record {
+                    let Some(pos) = df
+                        .record_sleepers
+                        .iter()
+                        .position(|s| s.waiter.wait_id == Some(wait_id))
+                    else {
+                        return;
+                    };
+                    let s = df.record_sleepers.remove(pos);
+                    drop(s.waiter.done_tx);
+                    (s.waiter.reply, &mut df.record_fds)
+                } else {
+                    let Some(pos) = df
                         .flock_sleepers
                         .iter()
                         .position(|s| s.waiter.wait_id == Some(wait_id))
+                    else {
+                        return;
+                    };
+                    let s = df.flock_sleepers.remove(pos);
+                    drop(s.waiter.done_tx);
+                    (s.waiter.reply, &mut df.flock_fds)
+                };
+                if matches!(result, Ok(Ok(()))) && !fds.iter().any(|cur| cur.same_description(&fd))
                 {
-                    let sleeper = df.flock_sleepers.remove(pos);
-                    drop(sleeper.waiter.done_tx);
-                    if matches!(result, Ok(Ok(())))
-                        && !df.flock_fds.iter().any(|cur| cur.same_description(&fd))
-                    {
-                        df.flock_fds.push(fd);
-                    }
-                    df.finished_replies.push(sleeper.waiter.reply);
-                    self.advance_drain(drain_id, ctx);
+                    fds.push(fd);
                 }
+                df.finished_replies.push(reply);
+                self.advance_drain(drain_id, ctx);
             }
-            WaitTarget::Record(..) | WaitTarget::Synthesized(_) => {}
+            _ => {}
         }
     }
 }

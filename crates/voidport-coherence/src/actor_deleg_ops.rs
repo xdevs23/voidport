@@ -5,7 +5,7 @@ use voidport_host::HostIdentity;
 use crate::actor::{CoherenceActor, ReleaseOp};
 use crate::delegation::{DelegationEntry, DelegationState};
 use crate::idle::IdleKey;
-use crate::msg::{Ctx, Key};
+use crate::msg::{Ctx, Key, deliver_slot};
 use crate::recalls::{RecallCovers, RecallSpec, RecallTarget, TrackedItem};
 use crate::store::ignore_bool;
 use crate::types::{CoherenceError, Coverage, DaxWindowBackend, NoticeSink};
@@ -43,7 +43,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             return;
         };
         if granted.is_empty() {
-            return self.drop_delegation(k, false, ctx);
+            return self.drop_delegation(k, ctx);
         }
         self.idle.remove(IdleKey::Delegation(k));
         let spec = RecallSpec {
@@ -56,7 +56,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             .recalls
             .open_recall(spec, &self.sink, ctx, ctx.weak_self())
         else {
-            return self.drop_delegation(k, true, ctx);
+            return self.drop_delegation(k, ctx);
         };
         if mount_gen.is_some() {
             self.delegations.mounts_recalling += 1;
@@ -75,14 +75,13 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
     }
 
-    pub(crate) fn drop_delegation(&mut self, k: Key, notify_own_change: bool, ctx: &mut Ctx) {
-        ignore_bool(self.clear_delegation(k, notify_own_change, None, ctx));
+    pub(crate) fn drop_delegation(&mut self, k: Key, ctx: &mut Ctx) {
+        ignore_bool(self.clear_delegation(k, None, ctx));
     }
 
     pub(crate) fn clear_delegation(
         &mut self,
         k: Key,
-        notify_own_change: bool,
         evict_id: Option<u64>,
         ctx: &mut Ctx,
     ) -> bool {
@@ -93,7 +92,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             match std::mem::replace(&mut entry.state, DelegationState::Free) {
                 DelegationState::Free => return false,
                 DelegationState::Acquiring { reply, .. } => {
-                    reply.send(None);
+                    reply.send_none();
                     (None, None, None, None)
                 }
                 DelegationState::Held {
@@ -118,20 +117,15 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             self.wake_session_page_fills(k.0, ctx);
         }
         let released = if let Some(fd) = fd {
-            self.release_host_fd(
-                fd,
-                ReleaseOp::Undelegate,
-                notify_own_change.then_some(k),
-                evict_id,
-                ctx,
-            );
+            if let Some(e) = self.deleg_mut(k) {
+                e.undelegating += 1;
+            }
+            self.release_host_fd(fd, ReleaseOp::Undelegate, Some(k), evict_id, ctx);
             true
         } else {
-            if notify_own_change {
-                self.drain_own_change_waiters(k, ctx);
-            }
             false
         };
+        self.drain_own_change_waiters_on(k.1, ctx);
         self.wake_identity(k.1, ctx);
         self.delegations.prune(k);
         released
@@ -142,19 +136,33 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             .deleg(k)
             .is_some_and(|e| matches!(e.state, DelegationState::Recalling { recall_id: cur, .. } if cur == recall_id))
         {
-            self.drop_delegation(k, true, ctx);
+            self.drop_delegation(k, ctx);
             self.advance_stop(ctx);
         }
     }
 
-    pub(crate) fn disconnect_delegation(&mut self, k: Key, ctx: &mut Ctx) {
-        if let Some(entry) = self.deleg_mut(k) {
-            (entry.own_changes, entry.retired) = (0, false);
-            for w in entry.own_change_waiters.drain(..) {
-                w.send(Err(CoherenceError::Stopping));
+    fn fail_own_change_waiters(&mut self, k: Key, reset_entry: bool) {
+        let mut dec_all_own = 0usize;
+        if let Some(e) = self.deleg_mut(k) {
+            if reset_entry {
+                (e.own_changes, e.retired) = (0, false);
+            }
+            for w in e.own_change_waiters.drain(..) {
+                if !reset_entry {
+                    e.own_changes = e.own_changes.saturating_sub(1);
+                }
+                dec_all_own += usize::from(w.wait.is_self_invalidated());
+                deliver_slot(w.reply, Err(CoherenceError::Stopping));
             }
         }
-        self.drop_delegation(k, false, ctx);
+        for _ in 0..dec_all_own {
+            self.delegations.dec_all_own_changes(k.1);
+        }
+    }
+
+    pub(crate) fn disconnect_delegation(&mut self, k: Key, ctx: &mut Ctx) {
+        self.fail_own_change_waiters(k, true);
+        self.drop_delegation(k, ctx);
         self.delegations.prune(k);
     }
 
@@ -170,16 +178,11 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         for (id, waiters) in std::mem::take(&mut self.delegations.pending_server_writes) {
             for reply in waiters {
                 self.delegations.dec_server_writer(id);
-                reply.send(Err(CoherenceError::Stopping));
+                deliver_slot(reply, Err(CoherenceError::Stopping));
             }
         }
         for k in self.delegations.inner.all_keys().unwrap_or_default() {
-            if let Some(e) = self.deleg_mut(k) {
-                for w in e.own_change_waiters.drain(..) {
-                    e.own_changes = e.own_changes.saturating_sub(1);
-                    w.send(Err(CoherenceError::Stopping));
-                }
-            }
+            self.fail_own_change_waiters(k, false);
         }
     }
 
@@ -197,7 +200,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 fd: Some(_),
                 granted,
                 ..
-            } if granted.is_empty() => (self.clear_delegation(k, false, evict_id, ctx), false),
+            } if granted.is_empty() => (self.clear_delegation(k, evict_id, ctx), false),
             DelegationState::Held { fd: Some(_), .. } => {
                 self.start_delegation_recall(k, None, ctx);
                 (false, true)

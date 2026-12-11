@@ -42,7 +42,7 @@ impl DataPlane {
     async fn should_spill_on_primary(&self, soft_nofile: u64) -> bool {
         let pressure = self.budget.pressure_snapshot();
         let counts = pressure.counts;
-        if counts.resident.saturating_add(counts.unnamed) >= counts.budget {
+        if !pressure.lowered && counts.resident.saturating_add(counts.unnamed) >= counts.budget {
             return true;
         }
         let half_soft = usize::try_from(soft_nofile / 2).unwrap_or(usize::MAX);
@@ -51,7 +51,7 @@ impl DataPlane {
             .resident
             .saturating_add(counts.unnamed)
             .saturating_add(active_conns);
-        if !pressure.emfile && tracked < half_soft / 2 {
+        if !pressure.emfile && !pressure.lowered && tracked < half_soft / 2 {
             return false;
         }
         let open_fds = self
@@ -61,13 +61,30 @@ impl DataPlane {
             .unwrap_or(Err(Errno::IO));
         match open_fds {
             Ok(fds) => {
-                let over = should_spill_local(counts, fds, soft_nofile, false);
-                if !over && pressure.emfile {
-                    self.budget.clear_emfile();
+                let over = if pressure.lowered {
+                    fds >= half_soft
+                } else {
+                    should_spill_local(counts, fds, soft_nofile, false)
+                };
+                if !over && (pressure.emfile || pressure.lowered) {
+                    self.budget.clear_emfile(fds, soft_nofile);
                 }
                 over
             }
             Err(_) => true,
+        }
+    }
+    fn op_ctx<'a>(
+        &'a self,
+        route: &'a crate::data::sessions::ConnectionRoute,
+        request_id: u64,
+    ) -> OpCtx<'a> {
+        OpCtx {
+            plane: self,
+            session: &route.session,
+            session_conn_id: route.session_conn_id,
+            dax_window: route.dax_window,
+            request_id,
         }
     }
 }
@@ -221,14 +238,7 @@ impl RequestHandler for DataPlane {
         let Some(route) = self.sessions.route(connection_id) else {
             return FrameOutcome::Error(Errno::NODEV);
         };
-        let ctx = OpCtx {
-            plane: self,
-            session: &route.session,
-            session_conn_id: route.session_conn_id,
-            dax_window: route.dax_window,
-            request_id,
-        };
-        ops::dispatch(&ctx, opcode, frame_bytes).await
+        ops::dispatch(&self.op_ctx(&route, request_id), opcode, frame_bytes).await
     }
 
     async fn on_prepare_read(
@@ -243,14 +253,7 @@ impl RequestHandler for DataPlane {
         route
             .session
             .record_read(route.session_conn_id, request_id, false);
-        let ctx = OpCtx {
-            plane: self,
-            session: &route.session,
-            session_conn_id: route.session_conn_id,
-            dax_window: route.dax_window,
-            request_id,
-        };
-        ops::io::prepare_read(&ctx, request).await
+        ops::io::prepare_read(&self.op_ctx(&route, request_id), request).await
     }
 
     async fn on_prepare_write(
@@ -266,14 +269,7 @@ impl RequestHandler for DataPlane {
         route
             .session
             .record_read(route.session_conn_id, request_id, true);
-        let ctx = OpCtx {
-            plane: self,
-            session: &route.session,
-            session_conn_id: route.session_conn_id,
-            dax_window: route.dax_window,
-            request_id,
-        };
-        ops::io::prepare_write(&ctx, node_id, request).await
+        ops::io::prepare_write(&self.op_ctx(&route, request_id), node_id, request).await
     }
 
     fn on_store_write_reply(

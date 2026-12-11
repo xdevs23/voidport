@@ -16,7 +16,7 @@ use voidport_transport::Peer;
 use voidport_transport::subscribe::{NoticeProvider, NotificationQueue, RecallNotice};
 
 use super::conn::NoticeAck;
-use super::{CancelTarget, OpenHandle, RequestOutcome};
+use super::{CancelTarget, DirHandleData, OpenHandle, RequestOutcome};
 use crate::data::descriptor_budget::DescriptorBudget;
 use crate::data::metadata::PrivilegedMap;
 use crate::data::node::{
@@ -94,121 +94,58 @@ pub(super) enum OutcomeMsg {
 }
 
 pub(super) enum SessionMsg {
-    AttachConnection {
-        reply: Reply<Result<AttachedConnection, Errno>>,
-    },
-    DetachConnection {
-        connection_id: u64,
-        reply: Reply<bool>,
-    },
-    Node {
-        id: u64,
-        reply: Reply<Option<NodeSnapshot>>,
-    },
-    Revisit {
-        key: NodeKey,
-        expected: Option<NodeIdentity>,
-        given: Option<GivenName>,
-        reply: Reply<Option<NodeSnapshot>>,
-    },
-    RevisitBatch {
-        candidates: Vec<RevisitCandidate>,
-        reply: Reply<Vec<Option<NodeSnapshot>>>,
-    },
-    Intern {
-        item: BatchInternItem,
-        reply: Reply<Result<NodeSnapshot, Errno>>,
-    },
-    InternBatch {
-        items: Vec<BatchInternItem>,
-        reply: Reply<Result<Vec<NodeSnapshot>, Errno>>,
-    },
-    Forget {
-        id: u64,
-        nlookup: u64,
-    },
-    InsertHandle {
-        handle: OpenHandle,
-        reply: Reply<Result<u64, Errno>>,
-    },
-    GetHandle {
-        id: u64,
-        reply: Reply<Option<OpenHandle>>,
-    },
-    RemoveHandle {
-        id: u64,
-        reply: Reply<Option<OpenHandle>>,
-    },
-    SetDirListFd {
-        id: u64,
-        list_fd: std::sync::Arc<std::os::fd::OwnedFd>,
-    },
-    Subscribe {
-        connection_id: u64,
-        subscription: ShareSubscription,
-        on_queued: oneshot::Receiver<()>,
-        reply: Reply<Result<(), Errno>>,
-    },
-    SubscribeReady {
-        connection_id: u64,
-    },
-    Unsubscribe {
-        reply: Reply<()>,
-    },
-    RegisterCancel {
-        connection_id: u64,
-        request_id: u64,
-        target: CancelTarget,
-    },
-    UnregisterCancel {
-        connection_id: u64,
-        request_id: u64,
-    },
-    CancelRequest {
-        connection_id: u64,
-        request_id: u64,
-    },
-    CancelConnection {
-        connection_id: u64,
-    },
+    AttachConnection(Reply<Result<AttachedConnection, Errno>>),
+    DetachConnection(u64, Reply<bool>),
+    Node(u64, Reply<Option<NodeSnapshot>>),
+    LookupNodes(
+        u64,
+        Name,
+        Reply<Option<(NodeSnapshot, Option<NodeSnapshot>)>>,
+    ),
+    Revisit(
+        NodeKey,
+        Option<NodeIdentity>,
+        Option<GivenName>,
+        Reply<Option<NodeSnapshot>>,
+    ),
+    RevisitBatch(Vec<RevisitCandidate>, Reply<Vec<Option<NodeSnapshot>>>),
+    Intern(BatchInternItem, Reply<Result<NodeSnapshot, Errno>>),
+    InternBatch(
+        Vec<BatchInternItem>,
+        Reply<Result<Vec<NodeSnapshot>, Errno>>,
+    ),
+    Forget(u64, u64),
+    InsertHandle(OpenHandle, Reply<Result<u64, Errno>>),
+    GetHandle(u64, Reply<Option<OpenHandle>>),
+    DirHandle(
+        u64,
+        u64,
+        Reply<Result<(NodeSnapshot, DirHandleData), Errno>>,
+    ),
+    RemoveHandle(u64, Reply<Option<OpenHandle>>),
+    SetDirListFd(u64, Arc<std::os::fd::OwnedFd>),
+    Subscribe(
+        u64,
+        ShareSubscription,
+        oneshot::Receiver<()>,
+        Reply<Result<(), Errno>>,
+    ),
+    SubscribeReady(u64),
+    Unsubscribe(Reply<()>),
+    RegisterCancel(u64, u64, CancelTarget),
+    UnregisterCancel(u64, u64),
+    CancelRequest(u64, u64),
+    CancelConnection(u64),
     CancelAllWaits,
-    PushRecall {
-        notice: RecallNotice,
-    },
-    PushRemovedName {
-        parent_host: HostIdentity,
-        name: Name,
-        identity: Option<HostIdentity>,
-        silent: bool,
-    },
-    PushUnnamed {
-        identity: HostIdentity,
-        exclude_parent: Option<HostIdentity>,
-        exclude_name: Option<Name>,
-    },
-    RenameGivenName {
-        identity: HostIdentity,
-        old_parent: HostIdentity,
-        old_name: Name,
-        new_given: GivenName,
-    },
+    PushRecall(RecallNotice),
+    PushRemovedName(HostIdentity, Name, Option<HostIdentity>, bool),
+    PushUnnamed(HostIdentity, Option<HostIdentity>, Option<Name>),
+    RenameGivenName(HostIdentity, HostIdentity, Name, GivenName),
     NoticeAck(NoticeAck),
     Outcome(OutcomeMsg),
-    Rebind {
-        moves: Vec<NodeMove>,
-        reply: oneshot::Sender<()>,
-    },
-    NamespaceUpdated {
-        namespace: Arc<Namespace>,
-        reply: oneshot::Sender<NamespaceReconcile>,
-    },
+    Rebind(Vec<NodeMove>, oneshot::Sender<()>),
+    NamespaceUpdated(Arc<Namespace>, oneshot::Sender<NamespaceReconcile>),
     NamespaceRemoved,
-    Summary {
-        reply: Reply<SessionSummary>,
-    },
-    Teardown {
-        coherence: Option<CoherenceHandle>,
-        locks: Option<LockHandle>,
-        reply: Reply<()>,
-    },
+    Summary(Reply<SessionSummary>),
+    Teardown(Option<CoherenceHandle>, Option<LockHandle>, Reply<()>),
 }

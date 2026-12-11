@@ -12,12 +12,11 @@ use voidport_proto::attr::{Attr, Timespec, file_type};
 use voidport_rules::{GuestIds, HostIds, Name, OwnerPresentation, Ownership};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
-use crate::metadata::{Privileged, host_mode, host_mode_with_owner_floor};
+use crate::metadata::{MODE_PERM_MASK, Privileged, host_mode, host_mode_with_owner_floor};
 use crate::retry_eintr;
 
 const SYNTHESIZED_NLINK: u32 = 2;
 const SYNTHESIZED_DIR_PERMISSIONS: u32 = 0o555;
-const MODE_PERM_MASK: u32 = 0o7777;
 const NSEC_PER_SEC: u32 = 1_000_000_000;
 const WANTED: StatxFlags = StatxFlags::BASIC_STATS.union(StatxFlags::BTIME);
 
@@ -286,6 +285,11 @@ impl HostAttr {
     #[must_use]
     pub const fn mtime(&self) -> (i64, u32) {
         (self.stat.stx_mtime.tv_sec, self.stat.stx_mtime.tv_nsec)
+    }
+
+    #[must_use]
+    pub const fn ctime(&self) -> (i64, u32) {
+        (self.stat.stx_ctime.tv_sec, self.stat.stx_ctime.tv_nsec)
     }
 
     #[must_use]

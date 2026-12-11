@@ -8,11 +8,9 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_coherence::{CoherenceError, Coverage, DirectMode, OpenFileRequest, Pages};
 use voidport_control::HostDirectIo;
-use voidport_host::metadata::{MetadataError, PrivilegedBits, StripReason, XattrMetadataStore};
-use voidport_host::open::{IfExists, Opened, create_or_pin, out_of_descriptors, reopen};
-use voidport_host::{
-    FileKind, FileOffset, HostAttr, HostLocator, NodeIdentity, Transfer, ftruncate,
-};
+use voidport_host::metadata::{StripReason, XattrMetadataStore};
+use voidport_host::open::{IfExists, Opened, create_or_pin, reopen};
+use voidport_host::{FileKind, FileOffset, HostAttr, NodeIdentity, Transfer, ftruncate};
 use voidport_locks::{HandleRelease, LockAccess, LockError};
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::file::{
@@ -24,10 +22,11 @@ use voidport_transport::FrameOutcome;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::dir::{
-    apply_create_ownership, host_create_permissions, permissions, resolve_write_site,
+    finish_created_attrs, host_create_permissions, permissions, record_created_privileged,
+    resolve_write_site,
 };
-use super::node::{ParentDir, PinnedChild, admit_pinned, entry_of};
-use super::{OpCtx, apply_mode_with_floor, name_of, strip_privileged_bits};
+use super::node::{ParentDir, admit_pinned, entry_of};
+use super::{OpCtx, name_of, strip_privileged_bits};
 use crate::data::ResultTraceExt as _;
 use crate::data::descriptor_budget::PinId;
 use crate::data::session::{DirHandleData, FileHandleData, OpenHandle, SessionHandle};
@@ -61,14 +60,6 @@ fn wants_write(flags: OFlags) -> bool {
     flags.intersects(OFlags::WRONLY | OFlags::RDWR | OFlags::TRUNC)
 }
 
-fn page_reply_flags(pages: Pages) -> u32 {
-    match pages {
-        Pages::Kept => open_flags::KEEP_CACHE,
-        Pages::Uncached => open_flags::UNCACHED,
-        Pages::Taken => 0,
-    }
-}
-
 pub async fn open(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
     let req = frame.request::<OpenRequest>().map_err(|_| Errno::INVAL)?;
     let node = ctx.session.node(req.head().node_id.get()).await?;
@@ -97,6 +88,7 @@ pub async fn open(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Er
                 node_id: node.id,
                 pin: node.pin,
                 pin_fd: parent.fd,
+                host_path: parent.host_path,
                 list_fd: None,
                 identity: node.identity,
                 ino: node.ino,
@@ -146,6 +138,7 @@ pub async fn open(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Er
             pinned,
             flags,
             created: None,
+            transfer: None,
         },
     )
     .await?;
@@ -165,6 +158,7 @@ struct OpenFileArgs<'a> {
     pinned: Arc<OwnedFd>,
     flags: OFlags,
     created: Option<OwnedFd>,
+    transfer: Option<Transfer>,
 }
 
 async fn rollback_file_open(
@@ -205,33 +199,29 @@ async fn open_file_backing(
     };
     if args.identity.kind == FileKind::Regular {
         let mut created = created;
-        for attempt in 0..4 {
-            let res = ctx
-                .plane
-                .coherence
-                .open_file(OpenFileRequest {
-                    session: ctx.session.coherence_session(),
-                    identity: args.identity.host_identity(),
-                    node_id: args.node_id,
-                    coverage,
-                    pinned: Arc::clone(&args.pinned),
-                    flags: args.flags,
-                    created: created.take(),
-                })
-                .await
-                .map(|o| (o.pages, o.epoch, o.transfer, None))
-                .map_err(CoherenceError::to_errno);
-            match res {
-                Ok(opened) => return Ok(opened),
-                Err(err) if out_of_descriptors(err) && attempt < 3 => {
-                    if ctx.plane.budget.evict_for_room(None).await == 0 {
-                        return Err(err);
-                    }
+        ctx.plane
+            .budget
+            .retry_emfile(|| {
+                let created = created.take();
+                async move {
+                    ctx.plane
+                        .coherence
+                        .open_file(OpenFileRequest {
+                            session: ctx.session.coherence_session(),
+                            identity: args.identity.host_identity(),
+                            node_id: args.node_id,
+                            coverage,
+                            pinned: Arc::clone(&args.pinned),
+                            flags: args.flags,
+                            created,
+                            transfer: args.transfer,
+                        })
+                        .await
+                        .map(|o| (o.pages, o.epoch, o.transfer, None))
+                        .map_err(CoherenceError::to_errno)
                 }
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Errno::MFILE)
+            })
+            .await
     } else {
         let (direct_req, flags, pfd) = (
             args.flags.contains(OFlags::DIRECT),
@@ -351,8 +341,13 @@ async fn open_and_install_file(
         release: Arc::new(HandleRelease::new()),
         lock_token: next_lock_token(),
     };
+    let reply_flags = match pages {
+        Pages::Kept => open_flags::KEEP_CACHE,
+        Pages::Uncached => open_flags::UNCACHED,
+        Pages::Taken => 0,
+    };
     match ctx.session.insert_handle(OpenHandle::File(data)).await {
-        Ok(handle_id) => Ok((handle_id, page_reply_flags(pages))),
+        Ok(handle_id) => Ok((handle_id, reply_flags)),
         Err(err) => {
             rollback_file_open(ctx, args.identity, close_coh).await;
             Err(err)
@@ -367,6 +362,7 @@ async fn finish_create_open(
     was_created: bool,
     flags: OFlags,
     created_fd: Option<OwnedFd>,
+    transfer: Option<Transfer>,
 ) -> Result<(u64, u32), Errno> {
     if !was_created && wants_write(flags) && resolved.node.require_writable().is_err() {
         return Err(Errno::ROFS);
@@ -389,6 +385,7 @@ async fn finish_create_open(
             pinned: pin_fd,
             flags,
             created: created_fd,
+            transfer,
         },
     )
     .await
@@ -397,7 +394,7 @@ async fn finish_create_open(
 pub async fn create(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
     let req = frame.request::<CreateRequest>().map_err(|_| Errno::INVAL)?;
     let name = name_of(req.name())?;
-    let site = resolve_write_site(ctx, req.head().node_id.get(), &name).await?;
+    let mut site = resolve_write_site(ctx, req.head().node_id.get(), &name).await?;
     let body = req.body();
     let flags = sanitize_open_flags(body.flags.get(), site.namespace.direct_io());
     let mode = permissions(body.mode.get(), body.umask.get());
@@ -413,7 +410,7 @@ pub async fn create(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
         site.name.clone(),
         Arc::clone(&site.namespace),
     );
-    let (pinned_fd, created_fd, attr, vmode) = ctx
+    let (pinned_fd, created_fd, attr, vmode, transfer) = ctx
         .plane
         .budget
         .open_making_room(|| {
@@ -421,33 +418,27 @@ pub async fn create(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
             move || {
                 let Opened { pinned, created } =
                     create_or_pin(dfd.as_fd(), &nm, host_perm, if_exists)?;
-                if let Some(fd) = &created {
-                    apply_create_ownership(&ns, fd.as_fd(), caller);
-                    apply_mode_with_floor(fd.as_fd(), FileKind::Regular, mode)?;
-                }
-                let attr = HostAttr::of(pinned.as_fd())?;
-                let vmode = XattrMetadataStore::read_virtual_mode_for(pinned.as_fd(), &attr)?;
-                Ok((pinned, created, attr, vmode))
+                let mut attr = HostAttr::of(pinned.as_fd())?;
+                let vmode = if let Some(fd) = &created {
+                    finish_created_attrs(
+                        &ns,
+                        fd.as_fd(),
+                        &mut attr,
+                        caller,
+                        Some((FileKind::Regular, mode)),
+                    )?
+                } else {
+                    XattrMetadataStore::read_virtual_mode_for(pinned.as_fd(), &attr)?
+                };
+                let transfer = Transfer::of(pinned.as_fd(), flags.contains(OFlags::DIRECT)).ok();
+                Ok((pinned, created, attr, vmode, transfer))
             }
         })
         .await?;
 
     let was_created = created_fd.is_some();
-    if was_created && !ctx.session.privileged(&site.namespace).is_masked() {
-        let bits = PrivilegedBits::of(mode);
-        if !bits.is_empty() {
-            let loc = vec![HostLocator::of(&site.host_path)];
-            match ctx
-                .plane
-                .metadata
-                .set_privileged(ctx.session.name().clone(), attr.node_identity(), loc, bits)
-                .await
-            {
-                Ok(_) | Err(MetadataError::Retired) => {}
-                Err(MetadataError::Oom(_)) => return Err(Errno::NOMEM),
-                Err(_) => return Err(Errno::IO),
-            }
-        }
+    if was_created {
+        record_created_privileged(ctx, &site, attr.node_identity(), mode).await?;
     }
 
     let priv_after = ctx.session.privileged(&site.namespace);
@@ -455,32 +446,33 @@ pub async fn create(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
         ctx,
         &site.namespace,
         &priv_after,
-        PinnedChild {
-            parent: &site.parent,
-            name: &site.name,
-            path: site.path.clone(),
-            backing: site.backing.clone(),
-            host_path: site.host_path.clone(),
-            mode: site.mode,
-            fd: pinned_fd,
-            host_attr: attr,
-            vmode,
-        },
+        site.pinned_child(pinned_fd, &attr, vmode),
     )
     .await?;
 
-    let (handle_id, reply_flags) =
-        match finish_create_open(ctx, &site, &resolved, was_created, flags, created_fd).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                ctx.session.forget(resolved.node.id, 1);
-                return Err(err);
-            }
-        };
-    ctx.reply(&CreateResponse {
+    let (handle_id, reply_flags) = match finish_create_open(
+        ctx,
+        &site,
+        &resolved,
+        was_created,
+        flags,
+        created_fd,
+        transfer,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            ctx.session.forget(resolved.node.id, 1);
+            return Err(err);
+        }
+    };
+    let reply = ctx.reply(&CreateResponse {
         entry: entry_of(&resolved),
         handle: U64::new(handle_id),
         flags: U32::new(reply_flags),
         reserved: U32::ZERO,
-    })
+    })?;
+    site.commit();
+    Ok(reply)
 }

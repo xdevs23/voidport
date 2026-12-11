@@ -4,12 +4,12 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use voidport_coherence::{Coverage, DelegationGrant};
+use voidport_coherence::{
+    AttrGrantPolicy, Coverage, DelegationGrant, Delivery, LookupDelegationRequest,
+};
 use voidport_host::metadata::XattrMetadataStore;
 use voidport_host::open::{ImmutableFingerprint, pin_child, pin_relative};
-use voidport_host::{
-    FileKind, HostAttr, HostIdentity, PresentOutcome, fstatfs, readlink_fd, synthesized_attr,
-};
+use voidport_host::{FileKind, HostAttr, PresentOutcome, fstatfs, readlink_fd, synthesized_attr};
 use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::handshake::{Mutability, RemovedNames};
@@ -45,6 +45,7 @@ pub fn entry_of(resolved: &Resolved) -> EntryOut {
     }
 }
 
+#[derive(Clone)]
 pub struct ParentDir {
     pub context: DirContext,
     pub node: NodeSnapshot,
@@ -106,6 +107,64 @@ impl ParentDir {
     }
 }
 
+pub(super) fn is_direct_child_backing(
+    parent: &DirContext,
+    backing: &HostBacking,
+    name: &Name,
+) -> bool {
+    parent.backing().is_some_and(|pb| {
+        backing.graft() == pb.graft()
+            && backing.relative().len() == pb.relative().len() + 1
+            && backing.relative().starts_with(pb.relative())
+            && backing.relative().last() == Some(name)
+    })
+}
+
+fn present_attr(
+    host_attr: &HostAttr,
+    ino: u64,
+    namespace: &Namespace,
+    privileged: &PrivilegedView,
+    vmode: Option<u32>,
+) -> Result<Attr, Errno> {
+    let identity = host_attr.node_identity();
+    match host_attr.present(ino, namespace.ownership(), privileged.of(&identity), vmode) {
+        PresentOutcome::Visible(attr) => Ok(attr),
+        PresentOutcome::HiddenOwner => Err(Errno::NOENT),
+        PresentOutcome::DeviceNumberTooWide => Err(Errno::OVERFLOW),
+    }
+}
+
+pub(super) async fn session_can_deliver(ctx: &OpCtx<'_>) -> bool {
+    ctx.plane
+        .coherence
+        .delivery(ctx.session.coherence_session())
+        .await
+        .is_ok_and(|d| d == Delivery::Possible)
+}
+
+pub(super) fn given_name_for(
+    ctx: &OpCtx<'_>,
+    parent: &ParentDir,
+    name: &Name,
+) -> Option<GivenName> {
+    if ctx.session.removed_names() != RemovedNames::Asked {
+        return None;
+    }
+    Some(GivenName {
+        parent_id: parent.node.id,
+        parent_host: parent.node.identity?.host_identity(),
+        name: name.clone(),
+    })
+}
+
+struct AdmitCtx<'a> {
+    op: &'a OpCtx<'a>,
+    namespace: &'a Arc<Namespace>,
+    privileged: &'a PrivilegedView,
+    parent: &'a ParentDir,
+}
+
 pub async fn admit_name(
     ctx: &OpCtx<'_>,
     namespace: &Arc<Namespace>,
@@ -113,29 +172,34 @@ pub async fn admit_name(
     parent: &ParentDir,
     name: &Name,
 ) -> Result<Resolved, Errno> {
-    admit_name_with_fd(ctx, namespace, privileged, parent, name)
+    let admit = AdmitCtx {
+        op: ctx,
+        namespace,
+        privileged,
+        parent,
+    };
+    admit_name_with_fd(&admit, name, None)
         .await
         .map(|(resolved, _)| resolved)
 }
 
 async fn admit_name_with_fd(
-    ctx: &OpCtx<'_>,
-    namespace: &Arc<Namespace>,
-    privileged: &PrivilegedView,
-    parent: &ParentDir,
+    admit: &AdmitCtx<'_>,
     name: &Name,
+    warm_child: Option<&NodeSnapshot>,
 ) -> Result<(Resolved, Option<Arc<OwnedFd>>), Errno> {
-    match namespace.rules().resolve(&parent.context, name) {
+    match admit.namespace.rules().resolve(&admit.parent.context, name) {
         Resolution::Nonexistent => Err(Errno::NOENT),
         Resolution::SynthesizedDir => {
-            let path = parent.context.path().child(name);
-            let hold = ctx
-                .plane
+            let path = admit.parent.context.path().child(name);
+            let plane = admit.op.plane;
+            let hold = plane
                 .ino
-                .hold(Numbered::synthesized(ctx.session.name(), &path))
+                .hold(Numbered::synthesized(admit.op.session.name(), &path))
                 .await?;
             let ino = hold.ino();
-            let node = ctx
+            let node = admit
+                .op
                 .session
                 .intern(BatchInternItem {
                     key: NodeKey::Directory(path.clone()),
@@ -146,47 +210,124 @@ async fn admit_name_with_fd(
                     given: None,
                 })
                 .await?;
-            let attr = synthesized_attr(ino, namespace.ownership(), ctx.plane.synthesized_times);
+            let attr = synthesized_attr(ino, admit.namespace.ownership(), plane.synthesized_times);
             Ok((Resolved { node, attr }, None))
         }
         Resolution::HostBacked { backing, mode } => {
-            admit_host_child(ctx, namespace, privileged, parent, name, backing, mode).await
+            admit_host_child(admit, name, backing, mode, warm_child).await
         }
     }
 }
 
-async fn admit_host_child(
+async fn revisit_host_node(
     ctx: &OpCtx<'_>,
-    namespace: &Arc<Namespace>,
-    privileged: &PrivilegedView,
-    parent: &ParentDir,
+    key: NodeKey,
+    identity: voidport_host::NodeIdentity,
+    given: Option<GivenName>,
+    host_path: &HostBacking,
+    mut attr: Attr,
+) -> Option<Resolved> {
+    let node = ctx.session.revisit(key, Some(identity), given).await?;
+    attr.ino = U64::new(node.ino);
+    if let Some(pin) = node.pin {
+        ctx.plane.budget.add_host_path(pin, host_path.clone());
+    }
+    Some(Resolved { node, attr })
+}
+
+async fn try_warm_host_child(
+    admit: &AdmitCtx<'_>,
+    parent_fd: &Arc<OwnedFd>,
+    name: &Name,
+    host_path: &HostBacking,
+    mode: EffectiveMode,
+    warm: &NodeSnapshot,
+) -> Result<Option<(Resolved, Option<Arc<OwnedFd>>)>, Errno> {
+    let (Some(expected), Some(pin)) = (warm.identity, warm.pin) else {
+        return Ok(None);
+    };
+    if warm.mode != Some(mode) {
+        return Ok(None);
+    }
+    let plane = admit.op.plane;
+    let Ok(existing_fd) = plane
+        .budget
+        .descriptor(pin, Arc::clone(admit.namespace))
+        .await
+    else {
+        return Ok(None);
+    };
+    let (pfd, nm, efd) = (
+        Arc::clone(parent_fd),
+        name.clone(),
+        Arc::clone(&existing_fd),
+    );
+    let Some((host_attr, vmode)) = plane
+        .io_pool
+        .spawn(move || {
+            let attr = HostAttr::of_child(pfd.as_fd(), &nm)?;
+            if !expected.matches(&attr.node_identity()) {
+                return Ok::<_, Errno>(None);
+            }
+            Ok(Some((
+                attr,
+                XattrMetadataStore::read_virtual_mode_for(efd.as_fd(), &attr)?,
+            )))
+        })
+        .await
+        .map_err(|_| Errno::IO)??
+    else {
+        return Ok(None);
+    };
+    let identity = host_attr.node_identity();
+    let attr = present_attr(
+        &host_attr,
+        warm.ino,
+        admit.namespace,
+        admit.privileged,
+        vmode,
+    )?;
+    let key = NodeKey::of(
+        &admit.parent.context.path().child(name),
+        identity.host_identity(),
+        mode,
+    );
+    let given = given_name_for(admit.op, admit.parent, name);
+    Ok(
+        revisit_host_node(admit.op, key, identity, given, host_path, attr)
+            .await
+            .map(|resolved| (resolved, Some(existing_fd))),
+    )
+}
+
+async fn admit_host_child(
+    admit: &AdmitCtx<'_>,
     name: &Name,
     backing: HostBacking,
     mode: EffectiveMode,
+    warm_child: Option<&NodeSnapshot>,
 ) -> Result<(Resolved, Option<Arc<OwnedFd>>), Errno> {
-    let use_parent_fd = parent.context.backing().is_some_and(|pb| {
-        backing.graft() == pb.graft()
-            && backing.relative().len() == pb.relative().len() + 1
-            && backing.relative().starts_with(pb.relative())
-            && backing.relative().last() == Some(name)
-    });
-    let parent_fd = if use_parent_fd {
-        parent.fd.clone()
-    } else {
-        None
-    };
-    let host_path = match (&parent_fd, &parent.host_path) {
+    let parent_fd = is_direct_child_backing(&admit.parent.context, &backing, name)
+        .then(|| admit.parent.fd.clone())
+        .flatten();
+    let host_path = match (&parent_fd, &admit.parent.host_path) {
         (Some(_), Some(hp)) => hp.child(name),
         _ => backing.clone(),
     };
-    let child_path = parent.context.path().child(name);
+    if let (Some(pfd), Some(warm)) = (&parent_fd, warm_child)
+        && let Some(hit) = try_warm_host_child(admit, pfd, name, &host_path, mode, warm).await?
+    {
+        return Ok(hit);
+    }
+    let child_path = admit.parent.context.path().child(name);
     let (ns_open, name_open, backing_open, parent_fd_open) = (
-        Arc::clone(namespace),
+        Arc::clone(admit.namespace),
         name.clone(),
         backing.clone(),
         parent_fd.clone(),
     );
-    let (fd, host_attr, vmode) = ctx
+    let (fd, host_attr, vmode) = admit
+        .op
         .plane
         .budget
         .open_making_room(|| {
@@ -211,18 +352,18 @@ async fn admit_host_child(
         .await?;
 
     admit_pinned_with_fd(
-        ctx,
-        namespace,
-        privileged,
+        admit.op,
+        admit.namespace,
+        admit.privileged,
         PinnedChild {
-            parent,
+            parent: admit.parent,
             name,
             path: child_path,
             backing,
             host_path,
             mode,
             fd,
-            host_attr,
+            host_attr: &host_attr,
             vmode,
         },
     )
@@ -237,7 +378,7 @@ pub struct PinnedChild<'a> {
     pub host_path: HostBacking,
     pub mode: EffectiveMode,
     pub fd: OwnedFd,
-    pub host_attr: HostAttr,
+    pub host_attr: &'a HostAttr,
     pub vmode: Option<u32>,
 }
 
@@ -262,53 +403,30 @@ async fn admit_pinned_with_fd(
     let host_id = identity.host_identity();
     let hold = ctx.plane.ino.hold(Numbered::host(host_id)).await?;
     let ino = hold.ino();
-    let attr = match child.host_attr.present(
-        ino,
-        namespace.ownership(),
-        privileged.of(&identity),
-        child.vmode,
-    ) {
-        PresentOutcome::Visible(a) => a,
-        PresentOutcome::HiddenOwner => {
+    let attr = match present_attr(child.host_attr, ino, namespace, privileged, child.vmode) {
+        Ok(a) => a,
+        Err(err) => {
             ctx.plane.io_pool.defer_close(child.fd);
-            return Err(Errno::NOENT);
-        }
-        PresentOutcome::DeviceNumberTooWide => {
-            ctx.plane.io_pool.defer_close(child.fd);
-            return Err(Errno::OVERFLOW);
+            return Err(err);
         }
     };
-    let given = if ctx.session.removed_names() == RemovedNames::Asked {
-        child.parent.node.identity.map(|pid| GivenName {
-            parent_id: child.parent.node.id,
-            parent_host: pid.host_identity(),
-            name: child.name.clone(),
-        })
-    } else {
-        None
-    };
+    let given = given_name_for(ctx, child.parent, child.name);
     let key = NodeKey::of(&child.path, host_id, child.mode);
-    if let Some(existing) = ctx
-        .session
-        .revisit(key.clone(), Some(identity), given.clone())
-        .await
+    if let Some(resolved) = revisit_host_node(
+        ctx,
+        key.clone(),
+        identity,
+        given.clone(),
+        &child.host_path,
+        attr,
+    )
+    .await
     {
-        if let Some(existing_pin) = existing.pin {
-            ctx.plane
-                .budget
-                .add_host_path(existing_pin, child.host_path);
-        }
         ctx.plane.io_pool.defer_close(child.fd);
-        return Ok((
-            Resolved {
-                node: existing,
-                attr,
-            },
-            None,
-        ));
+        return Ok((resolved, None));
     }
     let immutable_fingerprint = (child.mode.is_immutable() && identity.kind == FileKind::Regular)
-        .then(|| ImmutableFingerprint::from_attr(&child.host_attr));
+        .then(|| ImmutableFingerprint::from_attr(child.host_attr));
     let (pin, installed_fd) = ctx
         .plane
         .budget
@@ -352,18 +470,14 @@ async fn admit_pinned_with_fd(
     Ok((Resolved { node, attr }, returned_fd))
 }
 
-pub async fn try_delegation(
+async fn try_parent_delegation(
     ctx: &OpCtx<'_>,
     node: &NodeSnapshot,
     fd: Option<Arc<OwnedFd>>,
-    parent: Option<HostIdentity>,
 ) -> Option<voidport_coherence::Holding> {
     let (Some(id), Some(mode), Some(fd)) = (node.identity, node.mode, fd) else {
         return None;
     };
-    if !matches!(node.kind, FileKind::Regular | FileKind::Directory) {
-        return None;
-    }
     let coverage = if mode.is_immutable() {
         Coverage::Immutable
     } else {
@@ -377,76 +491,115 @@ pub async fn try_delegation(
             node.id,
             coverage,
             fd,
-            parent,
+            None,
         )
         .await
         .ok()
         .flatten()
 }
 
+async fn lookup_grants(
+    admit: &AdmitCtx<'_>,
+    parent_holding: Option<voidport_coherence::Holding>,
+    child: &NodeSnapshot,
+    admitted_fd: Option<Arc<OwnedFd>>,
+) -> Grants {
+    let (ctx, parent_node) = (admit.op, &admit.parent.node);
+    let parent_deleg = match (parent_node.pin, parent_holding, parent_node.identity) {
+        (None, _, _) => None,
+        (Some(_), Some(ph), Some(p_id)) => Some((p_id.host_identity(), ph)),
+        _ => return Grants::NONE,
+    };
+    let grants = if child.pin.is_none() {
+        if parent_deleg.is_none() && session_can_deliver(ctx).await {
+            Grants::NAMES | Grants::ATTRIBUTES
+        } else {
+            return Grants::NONE;
+        }
+    } else {
+        let (Some(cid), Some(cpin), Some(cmode)) = (child.identity, child.pin, child.mode) else {
+            return Grants::NONE;
+        };
+        if !matches!(child.kind, FileKind::Regular | FileKind::Directory) {
+            return Grants::NONE;
+        }
+        let child_fd = match admitted_fd {
+            Some(fd) => fd,
+            None => match ctx
+                .plane
+                .budget
+                .descriptor(cpin, Arc::clone(admit.namespace))
+                .await
+            {
+                Ok(fd) => fd,
+                Err(_) => return Grants::NONE,
+            },
+        };
+        let child_coverage = if cmode.is_immutable() {
+            Coverage::Immutable
+        } else {
+            Coverage::HostLease
+        };
+        ctx.plane
+            .coherence
+            .acquire_and_record_lookup_grants(LookupDelegationRequest {
+                session: ctx.session.coherence_session(),
+                parent: parent_deleg,
+                child_identity: cid.host_identity(),
+                child_node_id: child.id,
+                child_coverage,
+                child_pinned: child_fd,
+                child_is_directory: child.is_directory(),
+                child_attributes: AttrGrantPolicy::IfNoAtime,
+            })
+            .await
+            .unwrap_or(Grants::NONE)
+    };
+    if Arc::ptr_eq(&ctx.session.namespace(), admit.namespace) {
+        grants
+    } else {
+        Grants::NONE
+    }
+}
+
+fn can_cache_absent(ns: &Namespace, parent: &ParentDir, name: &Name) -> bool {
+    parent.node.pin.is_some()
+        && match ns.rules().resolve(&parent.context, name) {
+            Resolution::HostBacked { backing, mode } => {
+                mode.is_immutable() && is_direct_child_backing(&parent.context, &backing, name)
+            }
+            Resolution::Nonexistent => parent.node.mode.is_some_and(EffectiveMode::is_immutable),
+            Resolution::SynthesizedDir => false,
+        }
+}
+
 pub async fn lookup(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
     let req = frame.request::<LookupRequest>().map_err(|_| Errno::INVAL)?;
-    let parent_node = ctx.session.node(req.head().node_id.get()).await?;
     let name = name_of(req.name())?;
+    let (parent_node, warm_child) = ctx
+        .session
+        .lookup_nodes(req.head().node_id.get(), name.clone())
+        .await?;
     let namespace = ctx.session.namespace();
     let privileged = ctx.session.privileged(&namespace);
     let parent = ParentDir::of(ctx, &namespace, &parent_node).await?;
-    let parent_holding = try_delegation(ctx, &parent_node, parent.fd.clone(), None).await;
-    match admit_name_with_fd(ctx, &namespace, &privileged, &parent, &name).await {
+    let parent_holding = try_parent_delegation(ctx, &parent_node, parent.fd.clone()).await;
+    let admit = AdmitCtx {
+        op: ctx,
+        namespace: &namespace,
+        privileged: &privileged,
+        parent: &parent,
+    };
+    let is_imm_session = ctx.session.mutability() == Mutability::Immutable;
+    match admit_name_with_fd(&admit, &name, warm_child.as_ref()).await {
         Ok((resolved, admitted_fd)) => {
-            let mut grants = Grants::NONE;
-            if let (Some(ph), Some(p_id), Some(c_id), Some(c_pin)) = (
-                parent_holding,
-                parent_node.identity,
-                resolved.node.identity,
-                resolved.node.pin,
-            ) {
-                let c_fd = match admitted_fd {
-                    Some(fd) => Ok(fd),
-                    None => {
-                        ctx.plane
-                            .budget
-                            .descriptor(c_pin, Arc::clone(&namespace))
-                            .await
-                    }
-                };
-                if let Ok(c_fd) = c_fd
-                    && let Some(ch) =
-                        try_delegation(ctx, &resolved.node, Some(c_fd), Some(p_id.host_identity()))
-                            .await
-                {
-                    let coh = &ctx.plane.coherence;
-                    let sid = ctx.session.coherence_session();
-                    let (g1, g2) = tokio::join!(
-                        coh.record_delegation_grant(
-                            sid,
-                            p_id.host_identity(),
-                            ph,
-                            DelegationGrant::EntryName {
-                                of_a_directory: resolved.node.is_directory(),
-                            },
-                        ),
-                        coh.record_delegation_grant(
-                            sid,
-                            c_id.host_identity(),
-                            ch,
-                            DelegationGrant::OwnName,
-                        ),
-                    );
-                    if g1.unwrap_or(false)
-                        && g2.unwrap_or(false)
-                        && Arc::ptr_eq(&ctx.session.namespace(), &namespace)
-                    {
-                        grants = Grants::NAMES;
-                    }
-                }
-            }
+            let grants = lookup_grants(&admit, parent_holding, &resolved.node, admitted_fd).await;
             ctx.reply(&LookupResponse::entry(entry_of(&resolved), grants))
         }
-        Err(Errno::NOENT) if ctx.session.mutability() == Mutability::Immutable => {
-            let mut grants = Grants::NONE;
-            if let (Some(ph), Some(p_id)) = (parent_holding, parent_node.identity)
-                && ctx
+        Err(Errno::NOENT) if is_imm_session || can_cache_absent(&namespace, &parent, &name) => {
+            let granted = match (parent_node.pin, parent_holding, parent_node.identity) {
+                (None, _, _) if is_imm_session => session_can_deliver(ctx).await,
+                (Some(_), Some(ph), Some(p_id)) => ctx
                     .plane
                     .coherence
                     .record_delegation_grant(
@@ -456,12 +609,16 @@ pub async fn lookup(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
                         DelegationGrant::Absence,
                     )
                     .await
-                    .unwrap_or(false)
-                && Arc::ptr_eq(&ctx.session.namespace(), &namespace)
-            {
-                grants = Grants::NAMES;
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if granted && Arc::ptr_eq(&ctx.session.namespace(), &namespace) {
+                ctx.reply(&LookupResponse::absent(Grants::NAMES))
+            } else if is_imm_session {
+                ctx.reply(&LookupResponse::absent(Grants::NONE))
+            } else {
+                Err(Errno::NOENT)
             }
-            ctx.reply(&LookupResponse::absent(grants))
         }
         Err(err) => Err(err),
     }

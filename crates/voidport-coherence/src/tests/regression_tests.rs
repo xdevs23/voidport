@@ -816,8 +816,11 @@ async fn uncached_io_waits_for_acquiring_and_serves_waiting_only_when_host_block
     entry.state = LeaseState::Acquiring {
         op: 1,
         fd: Arc::clone(&shared_fd),
+        registered_fd: None,
         access: OFlags::RDWR,
         kind: LeaseKind::Write,
+        broken: false,
+        needs_break_check: false,
         pending_open: None,
     };
 

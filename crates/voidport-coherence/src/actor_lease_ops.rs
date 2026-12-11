@@ -122,7 +122,14 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         let Some(entry) = self.lease(k) else {
             return false;
         };
-        if entry.closing_for_give_way {
+        if entry.closing_for_give_way
+            || (entry.active_io > 0
+                && need == Need::Lease
+                && entry.retained_fd.as_ref().is_some_and(|(acc, w)| {
+                    w.strong_count() > 0
+                        && (need_kind == LeaseKind::Write || Access::of(*acc).write)
+                }))
+        {
             return true;
         }
         if !entry.blocks_sibling(need, need_kind) {
@@ -232,7 +239,11 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if let Some(e) = self.lease_mut(k)
             && let Ls::Held { lease, .. } = std::mem::replace(&mut e.state, Ls::Closed)
         {
-            e.state = Ls::Recalling { lease, recall_id };
+            e.state = Ls::Recalling {
+                lease,
+                recall_id,
+                for_delegation: false,
+            };
         }
     }
 
@@ -293,7 +304,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         };
         let (lease, cancel_rid) = match std::mem::replace(&mut entry.state, Ls::Closed) {
             Ls::Held { lease, .. } if lapsed => (lease, None),
-            Ls::Recalling { lease, recall_id } => (lease, lapsed.then_some(recall_id)),
+            Ls::Recalling {
+                lease, recall_id, ..
+            } => (lease, lapsed.then_some(recall_id)),
             other => {
                 entry.state = other;
                 return false;
@@ -310,7 +323,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             self.wake_session_page_fills(k.0, ctx);
         }
         let active = handles > 0 && !self.is_stopping();
-        let arm_gw = lapsed || widening > 0 || self.has_sibling_waiters(k.1, k.0);
+        let arm_gw = lapsed || widening > 0 || !active || self.has_sibling_waiters(k.1, k.0);
         let will_wait =
             !lapsed && active && coverage == Coverage::HostLease && cached > 0 && widening == 0;
         let (mut kept_fd, mut released) = (None, false);
@@ -401,7 +414,13 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 fd.arm_give_way();
                 self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);
             }
-            Ls::Acquiring { fd, kind, .. } => {
+            Ls::Acquiring {
+                fd,
+                registered_fd,
+                kind,
+                ..
+            } => {
+                self.leases.unregister_fd(registered_fd);
                 fd.arm_give_way();
                 ignore_bool(self.release_lease_fd_respecting_dax(
                     LeaseReleaseParams::drop_now(k, kind, fd),

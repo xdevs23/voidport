@@ -53,6 +53,7 @@ pub(crate) enum RecallTarget {
     StalePages(Key),
     Delegation(Key),
     Window(HostIdentity),
+    Synthesized,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -186,6 +187,17 @@ impl RecallsState {
 
     pub(crate) fn is_connected(&self, s: SessionId) -> bool {
         !self.disconnected.contains(&s) && self.sessions.get(&s).is_some_and(|e| e.connected)
+    }
+
+    pub(crate) fn has_active_window(&self, s: SessionId) -> bool {
+        !self.disconnected.contains(&s)
+            && self.sessions.get(&s).is_some_and(|e| {
+                !e.lapsed
+                    && matches!(
+                        e.grant,
+                        WindowGrant::Window(..) | WindowGrant::Withheld(Some(..))
+                    )
+            })
     }
 
     pub(crate) fn delivery(&self, s: SessionId) -> Delivery {

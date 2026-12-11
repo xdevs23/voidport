@@ -191,6 +191,7 @@ fn build_mesh_and_plane(inputs: MeshPlaneInputs<'_>) -> BuiltMeshPlane {
         signer: Some(signer),
         max_token_len,
         synthesized_times,
+        child_xattr: voidport_host::ChildXattrProbe::detect(),
         accept_gate: accept_gate.clone(),
         releases,
         mesh: MeshBridge::Primary(mesh.clone()),
@@ -357,10 +358,14 @@ impl DaemonActors {
         if let Err(err) = self.coherence_runner.stop().await {
             tracing::debug!(%err, "coherence actor stopped with error");
         }
-        stop_runner("state", self.state_runner).await;
-        stop_runner("budget", self.budget_runner).await;
-        stop_runner("ino", self.ino_runner).await;
-        stop_runner("dax", self.dax_runner).await;
+        for (name, runner) in [
+            ("state", self.state_runner),
+            ("budget", self.budget_runner),
+            ("ino", self.ino_runner),
+            ("dax", self.dax_runner),
+        ] {
+            stop_runner(name, runner).await;
+        }
         self.metadata.flush_all().await;
         stop_runner("metadata", self.metadata_runner).await;
         self.memory_coordinator.stop().await;

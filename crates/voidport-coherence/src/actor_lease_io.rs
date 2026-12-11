@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::os::fd::RawFd;
 use std::sync::Arc;
 
 use rustix::fs::OFlags;
@@ -60,6 +61,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 Ls::Held {
                     lease,
                     covered: true,
+                    idle_deleg_seen: false,
                 },
                 access,
                 pending,
@@ -69,14 +71,21 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         let Some(signal_tid) = self.signal_tid() else {
             return self.finish_unleased_open(k, fd, access, pending, ctx);
         };
+        let raw_fd = fd.as_raw_fd();
+        if let Err(oom) = self.leases.register_fd(raw_fd, BreakTarget::Lease(k)) {
+            return self.abort_lease_oom(k, fd, access, pending, oom, ctx);
+        }
         let op = self.leases.inner.next_seq();
         if let Some(e) = self.lease_mut(k) {
             e.retry_waiting = false;
             e.state = Ls::Acquiring {
                 op,
                 fd: Arc::clone(&fd),
+                registered_fd: Some(raw_fd),
                 access,
                 kind,
+                broken: false,
+                needs_break_check: false,
                 pending_open: pending,
             };
         }
@@ -85,7 +94,8 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             ctx,
             move || {
                 let raw = fd.borrow().ok_or(LeaseError::Unavailable(Errno::BADF))?;
-                voidport_host::lease::take(raw, kind, signal_tid)
+                voidport_host::lease::take(raw, kind, signal_tid)?;
+                Ok(voidport_host::lease::is_broken(raw, kind).unwrap_or(true))
             },
             move |result| CoherenceMsg::LeaseTakeFinished(k, op, kind, result),
         );
@@ -96,12 +106,15 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         k: Key,
         op: u64,
         kind: LeaseKind,
-        result: Result<Result<(), LeaseError>, IoPoolError>,
+        result: Result<Result<bool, LeaseError>, IoPoolError>,
         ctx: &mut Ctx,
     ) {
         let Some(Ls::Acquiring {
             fd,
+            registered_fd,
             access,
+            broken,
+            needs_break_check,
             pending_open: pending,
             ..
         }) = self
@@ -112,8 +125,16 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             return self.advance_stop(ctx);
         };
         match result {
-            Ok(Ok(())) => self.finish_lease_take_ok(k, (fd, access, kind), pending, ctx),
+            Ok(Ok(broken_in_pool)) => self.finish_lease_take_ok(
+                k,
+                (fd, registered_fd, access, kind),
+                broken || broken_in_pool,
+                needs_break_check,
+                pending,
+                ctx,
+            ),
             Ok(Err(err)) => {
+                self.leases.unregister_fd(registered_fd);
                 if err.refuses_the_inode()
                     && let Some(e) = self.lease_mut(k)
                 {
@@ -151,18 +172,24 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     self.finish_unleased_open(k, fd, access, pending, ctx);
                 }
             }
-            Err(_) => self.finish_unleased_open(k, fd, access, pending, ctx),
+            Err(_) => {
+                self.leases.unregister_fd(registered_fd);
+                self.finish_unleased_open(k, fd, access, pending, ctx);
+            }
         }
     }
 
     fn finish_lease_take_ok(
         &mut self,
         k: Key,
-        (fd, access, kind): (SharedFd, OFlags, LeaseKind),
+        (fd, registered_fd, access, kind): (SharedFd, Option<RawFd>, OFlags, LeaseKind),
+        broken: bool,
+        needs_break_check: bool,
         pending: Option<PendingOpenReply>,
         ctx: &mut Ctx,
     ) {
         if self.is_stopping() {
+            self.leases.unregister_fd(registered_fd);
             self.release_host_fd(fd, ReleaseOp::GiveUpLease, None, None, ctx);
             if let Some((_, reply)) = pending {
                 reply.send(Err(CoherenceError::Stopping));
@@ -175,33 +202,18 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             || self.delegations.has_server_writers(k.1)
             || self.lease(k).is_some_and(|e| e.unleased.is_some());
         if degraded {
+            self.leases.unregister_fd(registered_fd);
             self.release_host_fd(Arc::clone(&fd), ReleaseOp::GiveUpLease, None, None, ctx);
             return self.finish_unleased_open(k, fd, access, pending, ctx);
         }
-        let raw_fd = fd.as_raw_fd();
-        if let Err(oom) = self
-            .recalls
-            .track(k.0, TrackedItem::Lease(k.1))
-            .and_then(|()| self.leases.register_fd(raw_fd, BreakTarget::Lease(k)))
-        {
-            self.recalls.untrack(k.0, TrackedItem::Lease(k.1));
+        if let Err(oom) = self.recalls.track(k.0, TrackedItem::Lease(k.1)) {
+            self.leases.unregister_fd(registered_fd);
             self.release_host_fd(Arc::clone(&fd), ReleaseOp::GiveUpLease, None, None, ctx);
-            if let Some((_, reply)) = pending {
-                reply.send(Err(CoherenceError::Oom(oom)));
-            }
-            self.restore_opening_prev(
-                k,
-                OpeningPrev::Open {
-                    fd: Some(fd),
-                    access,
-                },
-                ctx,
-            );
-            return self.wake_identity(k.1, ctx);
+            return self.abort_lease_oom(k, fd, access, pending, oom, ctx);
         }
         let lease = HeldLease {
             fd: Some(fd),
-            registered_fd: Some(raw_fd),
+            registered_fd,
             access,
             kind,
         };
@@ -210,11 +222,40 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             Ls::Held {
                 lease,
                 covered: false,
+                idle_deleg_seen: false,
             },
             access,
             pending,
             ctx,
         );
+        if broken {
+            self.start_lease_recall(k, ctx);
+        } else if needs_break_check && let Some(raw_fd) = registered_fd {
+            self.dispatch_break_check(BreakTarget::Lease(k), raw_fd, ctx);
+        }
+    }
+
+    fn abort_lease_oom(
+        &mut self,
+        k: Key,
+        fd: SharedFd,
+        access: OFlags,
+        pending: Option<PendingOpenReply>,
+        oom: OomError,
+        ctx: &mut Ctx,
+    ) {
+        if let Some((_, reply)) = pending {
+            reply.send(Err(CoherenceError::Oom(oom)));
+        }
+        self.restore_opening_prev(
+            k,
+            OpeningPrev::Open {
+                fd: Some(fd),
+                access,
+            },
+            ctx,
+        );
+        self.wake_identity(k.1, ctx);
     }
 
     fn install_open_state(
@@ -225,10 +266,6 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         pending: Option<PendingOpenReply>,
         ctx: &mut Ctx,
     ) {
-        let reg_fd = match &state {
-            Ls::Held { lease, .. } => lease.registered_fd,
-            _ => None,
-        };
         let is_held = matches!(state, Ls::Held { .. });
         let epoch = is_held.then(|| self.leases.inner.next_seq());
         self.drop_waiting_watch(k);
@@ -263,9 +300,6 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
         }
         self.sync_lease_idle(k);
-        if let Some(raw_fd) = reg_fd {
-            self.dispatch_break_check(BreakTarget::Lease(k), raw_fd, ctx);
-        }
         self.wake_identity(k.1, ctx);
         self.advance_stop(ctx);
     }
@@ -444,10 +478,13 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if !became_zero {
             return;
         }
-        if self
-            .lease(k)
-            .is_some_and(|e| e.direct_flip_op.is_none() && !e.pending_opens.is_empty())
-        {
+        if self.lease(k).is_some_and(|e| {
+            e.direct_flip_op.is_none()
+                && (!e.pending_opens.is_empty()
+                    || e.retained_fd
+                        .as_ref()
+                        .is_some_and(|(_, w)| w.strong_count() > 0))
+        }) {
             self.wake_identity(k.1, ctx);
         }
         self.maybe_start_direct_flip(k, ctx);

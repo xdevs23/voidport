@@ -8,16 +8,17 @@ use std::time::Duration;
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use rustix::process::Pid;
-use tokio::sync::mpsc;
-use voidport_actor::{ActorContext, IoPoolError, Reply, WeakActorHandle};
+use tokio::sync::{mpsc, oneshot};
+use voidport_actor::{ActorContext, ActorError, IoPoolError, Reply, WeakActorHandle};
 use voidport_host::{Closed, Closes, HostIdentity, LeaseError, LeaseKind, Transfer};
+use voidport_proto::ops::recall::Grants;
 use voidport_session::Window;
 
 use crate::lease::BreakTarget;
 use crate::types::{
-    ChannelId, CoherenceError, CoherenceStats, Coverage, CutGuard, DaxMapRequest, DelegationGrant,
-    Delivery, DirectMode, Holding, IoGuard, LeaseSnapshot, OpenFileRequest, OpenedFile,
-    OwnChangeGuard, PeerCoherence, ServerWriteGuard, SessionId,
+    AttrGrantPolicy, ChannelId, CoherenceError, CoherenceStats, Coverage, CutGuard, DaxMapRequest,
+    DelegationGrant, Delivery, DirectMode, Holding, IoGuard, LeaseSnapshot, OpenFileRequest,
+    OpenedFile, OwnChangeGuard, PeerCoherence, ServerWriteGuard, SessionId,
 };
 
 pub(crate) type Key = (SessionId, HostIdentity);
@@ -31,13 +32,74 @@ pub(crate) struct BridgeReadyInfo {
     pub(crate) host_supports_deleg: bool,
 }
 
+pub(crate) enum DelegationReply {
+    Holding(Reply<Option<Holding>>),
+    Record {
+        grant: DelegationGrant,
+        require_no_atime: bool,
+        reply: Reply<bool>,
+    },
+    Lookup {
+        parent: Option<(HostIdentity, Holding)>,
+        child_is_directory: bool,
+        child_attributes: AttrGrantPolicy,
+        reply: Reply<Grants>,
+    },
+}
+
+impl DelegationReply {
+    pub(crate) fn send_none(self) {
+        match self {
+            Self::Holding(reply) => reply.send(None),
+            Self::Record { reply, .. } => reply.send(false),
+            Self::Lookup { reply, .. } => reply.send(Grants::NONE),
+        }
+    }
+}
+
+pub(crate) enum GuardSlot<T> {
+    Ready(T),
+    Pending(oneshot::Receiver<Result<T, CoherenceError>>),
+}
+
+impl<T> GuardSlot<T> {
+    pub(crate) async fn resolve(self) -> Result<T, CoherenceError> {
+        match self {
+            Self::Ready(guard) => Ok(guard),
+            Self::Pending(rx) => rx
+                .await
+                .map_err(|_| CoherenceError::Actor(ActorError::Stopped))?,
+        }
+    }
+}
+
+pub(crate) fn deliver_slot<T>(
+    tx: oneshot::Sender<Result<T, CoherenceError>>,
+    val: Result<T, CoherenceError>,
+) {
+    if tx.send(val).is_err() {
+        tracing::trace!("coherence guard waiter dropped before delivery");
+    }
+}
+
+pub(crate) struct DelegOpenDone {
+    pub(crate) fd: OwnedFd,
+    pub(crate) no_atime: bool,
+}
+
+pub(crate) type DirWriteSlots = (
+    GuardSlot<OwnChangeGuard>,
+    GuardSlot<ServerWriteGuard>,
+    Option<GuardSlot<OwnChangeGuard>>,
+);
+
 pub(crate) struct AcquireDelegationReq {
     pub(crate) key: Key,
     pub(crate) node_id: u64,
     pub(crate) coverage: Coverage,
     pub(crate) pinned: Arc<OwnedFd>,
     pub(crate) parent_id: Option<HostIdentity>,
-    pub(crate) reply: Reply<Option<Holding>>,
+    pub(crate) reply: DelegationReply,
 }
 
 pub(crate) struct OpenFdDone {
@@ -119,7 +181,7 @@ pub(crate) enum CoherenceMsg {
     RelinquishSession(SessionId, Reply<Result<(), CoherenceError>>),
     AcknowledgeRecall(SessionId, u64, Reply<()>),
     OpenFile(OpenFileRequest, Reply<Result<OpenedFile, CoherenceError>>),
-    MarkOpenUsed(Key, u64, Reply<()>),
+    MarkOpenUsed(Key, u64),
     AcquireIo(
         Key,
         bool,
@@ -139,13 +201,27 @@ pub(crate) enum CoherenceMsg {
     CloseHandle(Key, bool, Reply<()>),
     RetireImmutableLease(Key, Reply<()>),
     RetireDelegation(Key, Reply<()>),
+    RecallNode(SessionId, u64, Grants, Reply<()>),
     BeginServerWrite(
         HostIdentity,
-        Reply<Result<ServerWriteGuard, CoherenceError>>,
+        Reply<Result<GuardSlot<ServerWriteGuard>, CoherenceError>>,
     ),
     AcquireDelegation(AcquireDelegationReq),
     RecordDelegationGrant(Key, Holding, DelegationGrant, Reply<bool>),
-    GiveWayToOwnChange(Key, Reply<Result<OwnChangeGuard, CoherenceError>>),
+    GiveWayToOwnChange(
+        Key,
+        Reply<Result<GuardSlot<OwnChangeGuard>, CoherenceError>>,
+    ),
+    GiveWayToOwnChangeSelfInvalidated(
+        Key,
+        Reply<Result<GuardSlot<OwnChangeGuard>, CoherenceError>>,
+    ),
+    BeginOwnDirWrite(
+        SessionId,
+        HostIdentity,
+        Option<(HostIdentity, bool)>,
+        Reply<Result<DirWriteSlots, CoherenceError>>,
+    ),
     MapWindow(DaxMapRequest, Reply<Result<(), CoherenceError>>),
     UnmapWindow(SessionId, SlotKey, u64, Reply<Result<(), CoherenceError>>),
     BeginCut(HostIdentity, u64, Reply<Result<CutGuard, CoherenceError>>),
@@ -159,7 +235,11 @@ pub(crate) enum CoherenceMsg {
 
     BridgeReady(BridgeReadyInfo),
     BreaksLost,
-    EndOwnChange(Key),
+    EndOwnChange {
+        key: Key,
+        self_invalidated: bool,
+        rollback_recall: Option<(u64, Grants)>,
+    },
     EndServerWrite(HostIdentity),
     EndCut(HostIdentity),
     GiveWayClosed(Key),
@@ -190,11 +270,15 @@ pub(crate) enum CoherenceMsg {
         Key,
         u64,
         LeaseKind,
-        Result<Result<(), LeaseError>, IoPoolError>,
+        Result<Result<bool, LeaseError>, IoPoolError>,
     ),
     ProbeFinished(Key, u64, Result<(OwnedFd, OFlags), Errno>),
     BreakChecked(BreakTarget, RawFd, bool),
-    DelegationAcquireFinished(Key, u64, Result<Result<OwnedFd, LeaseError>, IoPoolError>),
+    DelegationAcquireFinished(
+        Key,
+        u64,
+        Result<Result<DelegOpenDone, LeaseError>, IoPoolError>,
+    ),
     HostReleaseDone(Option<Key>, bool, Option<u64>),
     EvictFlushed(u64),
     DaxMapFinished(DaxMapDone),

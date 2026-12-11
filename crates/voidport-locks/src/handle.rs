@@ -19,107 +19,31 @@ pub struct LockHandle {
     waiting_rx: watch::Receiver<usize>,
 }
 
+macro_rules! lock_ask {
+    ($(pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty => $variant:ident;)*) => {
+        $(
+            pub async fn $name(&self $(, $arg: $ty)*) -> Result<$ret, LockError> {
+                self.inner.ask(|reply| LockMsg::$variant($($arg,)* reply)).await?
+            }
+        )*
+    };
+}
+
 impl LockHandle {
-    pub async fn join_file(&self, session: SessionId, file: FileKey) -> Result<(), LockError> {
-        self.inner
-            .ask(|reply| LockMsg::JoinFile(session, file, reply))
-            .await?
-    }
-
-    pub async fn leave_file(&self, session: SessionId, file: FileKey) -> Result<(), LockError> {
-        self.inner
-            .ask(|reply| LockMsg::LeaveFile(session, file, reply))
-            .await?
-    }
-
-    pub async fn test_record(
-        &self,
-        req: RecordTestRequest,
-    ) -> Result<Option<LockConflict>, LockError> {
-        self.inner
-            .ask(|reply| LockMsg::TestRecord(req, reply))
-            .await?
-    }
-
-    pub async fn lock_record(&self, req: RecordLockRequest) -> Result<(), LockError> {
-        self.inner
-            .ask(|reply| LockMsg::LockRecord(req, reply))
-            .await?
-    }
-
-    pub async fn unlock_record(&self, req: RecordUnlockRequest) -> Result<(), LockError> {
-        self.inner
-            .ask(|reply| LockMsg::UnlockRecord(req, reply))
-            .await?
-    }
-
-    pub async fn release_record_owner(
-        &self,
-        session: SessionId,
-        file: FileKey,
-        owner: OwnerId,
-    ) -> Result<(), LockError> {
-        self.inner
-            .ask(|reply| LockMsg::ReleaseRecordOwner(session, file, owner, reply))
-            .await?
-    }
-
-    pub async fn lock_flock(&self, req: FlockRequest) -> Result<(), LockError> {
-        self.inner
-            .ask(|reply| LockMsg::LockFlock(req, reply))
-            .await?
-    }
-
-    pub async fn unlock_flock(&self, req: FlockUnlockRequest) -> Result<(), LockError> {
-        self.inner
-            .ask(|reply| LockMsg::UnlockFlock(req, reply))
-            .await?
-    }
-
-    pub async fn release_flock_handle(
-        &self,
-        session: SessionId,
-        file: FileKey,
-        handle: HandleId,
-    ) -> Result<(), LockError> {
-        self.inner
-            .ask(|reply| LockMsg::ReleaseFlockHandle(session, file, handle, reply))
-            .await?
-    }
-
-    pub async fn lock_synthesized_flock(
-        &self,
-        req: SynthesizedFlockRequest,
-    ) -> Result<(), LockError> {
-        self.inner
-            .ask(|reply| LockMsg::LockSynthesizedFlock(req, reply))
-            .await?
-    }
-
-    pub async fn unlock_synthesized_flock(
-        &self,
-        req: SynthesizedFlockUnlockRequest,
-    ) -> Result<(), LockError> {
-        self.inner
-            .ask(|reply| LockMsg::UnlockSynthesizedFlock(req, reply))
-            .await?
-    }
-
-    pub async fn release_synthesized_flock(
-        &self,
-        ino: u64,
-        session: SessionId,
-        handle: HandleId,
-    ) -> Result<(), LockError> {
-        self.inner
-            .ask(|reply| LockMsg::ReleaseSynthesizedFlock(ino, session, handle, reply))
-            .await?
-    }
-
-    pub async fn disconnect_session(&self, session: SessionId) -> Result<(), LockError> {
-        self.inner
-            .ask(|reply| LockMsg::DisconnectSession(session, reply))
-            .await?
+    lock_ask! {
+        pub async fn join_file(&self, session: SessionId, file: FileKey) -> () => JoinFile;
+        pub async fn leave_file(&self, session: SessionId, file: FileKey) -> () => LeaveFile;
+        pub async fn release_handle(&self, session: SessionId, file: FileKey, handle: HandleId, owner: Option<OwnerId>) -> () => ReleaseHandle;
+        pub async fn test_record(&self, req: RecordTestRequest) -> Option<LockConflict> => TestRecord;
+        pub async fn lock_record(&self, req: RecordLockRequest) -> () => LockRecord;
+        pub async fn unlock_record(&self, req: RecordUnlockRequest) -> () => UnlockRecord;
+        pub async fn release_record_owner(&self, session: SessionId, file: FileKey, owner: OwnerId) -> () => ReleaseRecordOwner;
+        pub async fn lock_flock(&self, req: FlockRequest) -> () => LockFlock;
+        pub async fn unlock_flock(&self, req: FlockUnlockRequest) -> () => UnlockFlock;
+        pub async fn lock_synthesized_flock(&self, req: SynthesizedFlockRequest) -> () => LockSynthesizedFlock;
+        pub async fn unlock_synthesized_flock(&self, req: SynthesizedFlockUnlockRequest) -> () => UnlockSynthesizedFlock;
+        pub async fn release_synthesized_flock(&self, ino: u64, session: SessionId, handle: HandleId) -> () => ReleaseSynthesizedFlock;
+        pub async fn disconnect_session(&self, session: SessionId) -> () => DisconnectSession;
     }
 
     #[must_use]

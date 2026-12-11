@@ -346,6 +346,7 @@ pub(crate) fn open_req(
         pinned: Arc::clone(pinned),
         flags,
         created: None,
+        transfer: None,
     }
 }
 

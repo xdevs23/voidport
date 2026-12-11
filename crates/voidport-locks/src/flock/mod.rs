@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use voidport_actor::{OomError, Reply};
 
 use crate::release::Released;
-use crate::runtime::{LockServices, WaitTarget};
+use crate::runtime::{LockServices, ReleaseReply, WaitTarget, unlock_flock_on_host};
 use crate::types::{
     FileKey, FlockMode, HandleId, HostLockBackend, HostLockFd, LockError, LockInterrupt, SessionId,
     WaitMode,
@@ -88,7 +88,7 @@ pub(crate) enum FlockOp {
     },
     ReleaseHandle {
         handle: HandleId,
-        reply: Reply<Result<(), LockError>>,
+        reply: ReleaseReply,
     },
 }
 
@@ -100,7 +100,7 @@ pub(super) enum InFlightFlockOp {
     },
     Unlock {
         handle: HandleId,
-        reply: Reply<Result<(), LockError>>,
+        reply: ReleaseReply,
     },
     GiveBack {
         action: FlockGiveBack,
@@ -144,12 +144,43 @@ impl<I: LockInterrupt> FlockState<I> {
         }
     }
 
+    pub(crate) fn is_idle(&self) -> bool {
+        self.holders.is_empty()
+            && self.parked_server.is_empty()
+            && self.active_sleepers.is_empty()
+            && self.pending_ops.is_empty()
+            && self.in_flight.is_none()
+            && self.fd.is_none()
+    }
+
+    pub(crate) fn needs_release(&self, handle: HandleId) -> bool {
+        self.holders.contains_key(&handle)
+            || self.in_flight.is_some()
+            || !self.pending_ops.is_empty()
+    }
+
     pub(crate) fn reserve_op(&mut self) -> Result<(), OomError> {
         self.pending_ops.try_reserve(1).map_err(OomError::from)
     }
 
     pub(crate) fn push_op(&mut self, op: FlockOp) {
         self.pending_ops.push_back(op);
+    }
+
+    pub(crate) fn drop_handle_on_oom<B: HostLockBackend<Interrupt = I>>(
+        &mut self,
+        handle: HandleId,
+        svc: &mut LockServices<'_, B>,
+    ) {
+        if self.holders.remove(&handle).is_some()
+            && self.holders.is_empty()
+            && self.in_flight.is_none()
+        {
+            self.preempt_all_sleepers();
+            if let Some(fd) = self.fd.take() {
+                svc.spawn_fire_and_forget(move |b| unlock_flock_on_host(b, &fd));
+            }
+        }
     }
 
     pub(crate) fn waiting_count(&self) -> usize {

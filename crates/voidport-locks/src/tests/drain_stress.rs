@@ -238,6 +238,7 @@ async fn run_stress_worker(
     let owner = OwnerId(worker + 1);
     let handle = HandleId(worker + 1);
     for iter in 0u64..20 {
+        must(locks.join_file(session, file).await);
         let start = (iter * 7) % 30;
         let range = LockRange::new(start, start + 5);
         let kind = if iter % 3 == 0 {
@@ -297,7 +298,11 @@ async fn run_stress_worker(
             .await;
         assert!(matches!(sres, Ok(()) | Err(LockError::Os(Errno::AGAIN))));
         if iter % 4 == 0 {
-            must(locks.release_record_owner(session, file, owner).await);
+            must(
+                locks
+                    .release_handle(session, file, handle, Some(owner))
+                    .await,
+            );
         } else {
             must(
                 locks
@@ -310,8 +315,8 @@ async fn run_stress_worker(
                     })
                     .await,
             );
+            must(locks.release_handle(session, file, handle, None).await);
         }
-        must(locks.release_flock_handle(session, file, handle).await);
         must(
             locks
                 .release_synthesized_flock(500 + (iter % 2), session, handle)
