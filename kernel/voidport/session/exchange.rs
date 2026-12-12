@@ -9,6 +9,8 @@ use voidport_session::cleanup::Disposition;
 use voidport_session::interrupt::{self, InterruptClass};
 use voidport_session::replay::{self, Decision};
 use voidport_session::settling::{conclude, settled, Concluded};
+use voidport_transport::part::fitting;
+use voidport_transport::wire::{encode, request_len, LIMITS};
 
 use super::{CallError, ExtractError, Session};
 use crate::aops::Read;
@@ -19,11 +21,8 @@ use crate::connection::{
     Pieces, Reply, Transmit, Wait,
 };
 use crate::ops::{Expect, Operation, Request, Unserved};
-use crate::part::fitting;
 use crate::pool::StreamConnection;
 use crate::stats;
-use crate::task::FatalSignalsOnly;
-use crate::wire::{encode, request_len, LIMITS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExchangeError {
@@ -183,7 +182,7 @@ impl<'a, Q: Operation> RequestAttempt<'a, Q> {
             &body,
             request.payload,
         )
-        .map_err(|_| crate::errno::enametoolong())?
+        .map_err(|_| voidport_transport::errno::enametoolong())?
         .len();
         frame.truncate(frame_len);
         let interrupt = interrupt_of(replay, body.interrupt_class(), &pieces, request.fatal_only);
@@ -251,6 +250,7 @@ impl Session {
         let since = self.refusals();
         loop {
             let pool = match (generation, request.unserved) {
+                (None, Unserved::Waits) if request.fatal_only => self.connected_killable(since)?,
                 (None, Unserved::Waits) => self.connected(since)?,
                 (None, Unserved::Fails) => self.connected_now(since)?,
                 (Some(generation), _) => match self.serving(generation) {
@@ -258,11 +258,20 @@ impl Session {
                     None => return Ok(None),
                 },
             };
-            let Some(lent) = pool.take(self)? else {
+            let lent = if request.fatal_only {
+                pool.take_killable(self)?
+            } else {
+                pool.take(self)?
+            };
+            let Some(lent) = lent else {
                 if generation.is_some() {
                     return Ok(None);
                 }
-                self.replaced(&pool)?;
+                if request.fatal_only {
+                    self.replaced_killable(&pool)?;
+                } else {
+                    self.replaced(&pool)?;
+                }
                 continue;
             };
             let lost = match self.attempt(lent.connection(), request) {
@@ -287,17 +296,15 @@ impl Session {
                 Attempt::Lost(lost) => lost,
             };
             let source = lent.connection().clone();
-            let fate = {
-                let once = replay::of(Q::OPCODE, request.body.open_flags()) == replay::Replay::Once;
-                let _signals = once.then(FatalSignalsOnly::enter);
-                self.fate_after_loss(
-                    &pool,
-                    &source,
-                    Q::OPCODE,
-                    lost.request_id,
-                    lost.landing.kept_bound(),
-                )
-            };
+            let once = replay::of(Q::OPCODE, request.body.open_flags()) == replay::Replay::Once;
+            let fate = self.fate_after_loss(
+                &pool,
+                &source,
+                Q::OPCODE,
+                lost.request_id,
+                lost.landing.kept_bound(),
+                request.fatal_only || once,
+            );
             let fate = match fate {
                 Ok(fate) => fate,
                 Err(error) => {
@@ -442,7 +449,7 @@ impl Session {
         &self,
         request: Request<'_, Q>,
     ) -> core::result::Result<(Q::Output, Arc<Connection>), CallError> {
-        let _scope = crate::task::NoFsScope::enter();
+        let _scope = voidport_transport::task::NoFsScope::enter();
         let (owned, body) = self
             .exchange(&request)
             .map_err(|error| CallError::Unknown(error.into_error()))?
@@ -455,7 +462,7 @@ impl Session {
         generation: u64,
         request: Request<'_, Q>,
     ) -> core::result::Result<Option<Q::Output>, CallError> {
-        let _scope = crate::task::NoFsScope::enter();
+        let _scope = voidport_transport::task::NoFsScope::enter();
         let exchanged = self
             .exchange_in(Some(generation), &request)
             .map_err(|error| CallError::Unknown(error.into_error()))?;
@@ -488,7 +495,7 @@ impl Session {
         &self,
         request: Request<'_, ReadRequest>,
     ) -> core::result::Result<Read, ExchangeError> {
-        let _scope = crate::task::NoFsScope::enter();
+        let _scope = voidport_transport::task::NoFsScope::enter();
         let (owned, body) = self
             .exchange(&request)?
             .ok_or(ExchangeError::Failed(EIO))?;
@@ -499,7 +506,7 @@ impl Session {
         &self,
         request: Request<'_, ReadRequest>,
     ) -> core::result::Result<(Read, Option<AheadStream>), ExchangeError> {
-        let _scope = crate::task::NoFsScope::enter();
+        let _scope = voidport_transport::task::NoFsScope::enter();
         let (mut owned, body) = self
             .exchange(&request)?
             .ok_or(ExchangeError::Failed(EIO))?;

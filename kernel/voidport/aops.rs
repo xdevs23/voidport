@@ -5,17 +5,16 @@ use core::ops::ControlFlow;
 
 use kernel::bindings;
 use kernel::prelude::*;
+use voidport_transport::part::Part;
+use voidport_transport::task::NoFsScope;
+use voidport_transport::wire::{Behind, Caller, Source};
 
 use crate::ahead::Reader;
 use crate::connection::{ReadEnd, ReadPages, ReadRange};
 use crate::folio::{FolioRun, ReadFolio, ReadFolios, Readahead};
-use crate::mount::Mount;
-use crate::node::inode_mount;
-use crate::part::Part;
+use crate::node::VoidportInode;
 use crate::session::ExchangeError;
-use crate::task::NoFsScope;
 use crate::vtable::Table;
-use crate::wire::{Behind, Caller, Source};
 
 pub(crate) static DATA_AOPS: Table<bindings::address_space_operations> =
     Table::new(bindings::address_space_operations {
@@ -28,13 +27,13 @@ pub(crate) static DATA_AOPS: Table<bindings::address_space_operations> =
         ..pin_init::zeroed()
     });
 
-enum Unfilled {
+enum Unfilled<'a> {
     Failed(Error),
-    Delayed(&'static Mount, u64),
+    Delayed(VoidportInode<'a>),
     Handed,
 }
 
-impl From<Error> for Unfilled {
+impl From<Error> for Unfilled<'_> {
     fn from(error: Error) -> Self {
         Self::Failed(error)
     }
@@ -44,9 +43,16 @@ unsafe extern "C" fn read_folio(file: *mut bindings::file, folio: *mut bindings:
     // SAFETY: the read path passes a live folio locked for us, whose read we
     // end.
     let folios = ReadFolios::of_folio(unsafe { ReadFolio::from_raw(folio) });
+    if file.is_null() {
+        folios.end_reads(0);
+        return EIO.to_errno();
+    }
+    // SAFETY: `file` is non-null and live for this callback, so its inode is
+    // live and initialised for the callback scope.
+    let inode = unsafe { VoidportInode::from_file(file) };
     let mut filled = 0;
-    // SAFETY: the read path passes a file that authorizes the read.
-    match unsafe { fill(file, &folios, &mut filled) } {
+    // SAFETY: the read path passes a live file that authorizes the read.
+    match unsafe { fill(inode, file, &folios, &mut filled) } {
         Ok(()) => {
             folios.end_reads(filled);
             0
@@ -55,9 +61,13 @@ unsafe extern "C" fn read_folio(file: *mut bindings::file, folio: *mut bindings:
             folios.hand_over();
             0
         }
-        Err(Unfilled::Delayed(mount, node_id)) => {
+        Err(Unfilled::Delayed(delayed)) => {
             folios.unlock();
-            match mount.grants.gate().wait_to_fill(&mount.session, node_id) {
+            match delayed
+                .mount()
+                .gate()
+                .wait_to_fill(delayed.session(), delayed.id())
+            {
                 Ok(()) => bindings::positive_aop_returns_AOP_TRUNCATED_PAGE as c_int,
                 Err(error) => error.to_errno(),
             }
@@ -77,42 +87,40 @@ unsafe extern "C" fn readahead(rac: *mut bindings::readahead_control) {
     let Some(folios) = (unsafe { Readahead::new(rac) }).into_folios() else {
         return;
     };
+    if file.is_null() {
+        folios.end_reads(0);
+        return;
+    }
+    // SAFETY: `file` is non-null and live for this callback.
+    let inode = unsafe { VoidportInode::from_file(file) };
     let mut filled = 0;
     // SAFETY: `file` authorizes the read.
-    match unsafe { fill(file, &folios, &mut filled) } {
-        Ok(()) | Err(Unfilled::Failed(_) | Unfilled::Delayed(..)) => folios.end_reads(filled),
+    match unsafe { fill(inode, file, &folios, &mut filled) } {
+        Ok(()) | Err(Unfilled::Failed(_) | Unfilled::Delayed(_)) => folios.end_reads(filled),
         Err(Unfilled::Handed) => folios.hand_over(),
     }
 }
 
 /// # Safety
 ///
-/// The folios are folios of a voidport inode's mapping; `file`, if non-null,
-/// must be a live file open on that inode.
-unsafe fn fill(
+/// The folios are folios of `inode`'s mapping; `file` must be a live file open
+/// on `inode`.
+unsafe fn fill<'a>(
+    inode: VoidportInode<'a>,
     file: *mut bindings::file,
     folios: &ReadFolios,
     filled: &mut usize,
-) -> core::result::Result<(), Unfilled> {
-    if file.is_null() {
-        return Err(EIO.into());
-    }
-    // SAFETY: `file` is live; its inode is the folios', and its private data
-    // holds the wire handle the read needs.
-    let (inode, handle, caller) = unsafe {
-        let inode = (*file).f_inode;
+) -> core::result::Result<(), Unfilled<'a>> {
+    // SAFETY: `file` is live; its private data holds the wire handle the read
+    // needs.
+    let (handle, caller) = unsafe {
         let handle = crate::handle::handle_of(file).ok_or(EIO)?;
-        (inode, handle, Caller::of_file(file))
+        (handle, Caller::of_file(file))
     };
-    // SAFETY: the inode belongs to a live voidport superblock.
-    let mount = unsafe { inode_mount(inode) };
-    // SAFETY: the inode is live for this call.
-    let node_id = unsafe { crate::node::id_of(inode) };
-    if !mount.grants.gate().may_fill(node_id) {
-        return Err(Unfilled::Delayed(mount, node_id));
+    if !inode.mount().gate().may_fill(inode.id()) {
+        return Err(Unfilled::Delayed(inode));
     }
-    // SAFETY: as above.
-    let reader = unsafe { Reader::new(inode, caller, handle) };
+    let reader = Reader::new(inode, caller, handle);
     let run = folios.run();
     let (pos, size) = (run.position(), run.len());
     let _scope = NoFsScope::enter();

@@ -5,6 +5,8 @@ use kernel::sync::atomic::Release;
 use kernel::sync::{Arc, MutexGuard};
 use voidport_proto::ops::dax::WindowAccess;
 use voidport_session::dax_admission::FileExtent;
+use voidport_transport::clock::now;
+use voidport_transport::task::NoFsScope;
 
 use super::admission::nanos_since;
 use super::extents::{Extent, ExtentId, Phase};
@@ -12,10 +14,8 @@ use super::{
     CopyMeasured, Cover, DaxFile, DaxMount, PendingExtent, Pinned, ReadOnlyMaps, State,
     TruncationEpoch, Zap,
 };
-use crate::clock::now;
 use crate::session::window::MapFailed;
 use crate::stats::{self, Event};
-use crate::task::NoFsScope;
 
 pub(crate) struct PinRequest<'a> {
     pub(crate) file: &'a DaxFile,
@@ -23,6 +23,7 @@ pub(crate) struct PinRequest<'a> {
     pub(crate) file_end: u64,
     pub(crate) access: WindowAccess,
     pub(crate) truncations: TruncationEpoch,
+    pub(crate) fatal_only: bool,
 }
 
 impl DaxMount {
@@ -104,6 +105,7 @@ impl DaxMount {
             file_end,
             access,
             truncations,
+            fatal_only,
         } = request;
         let _scope = NoFsScope::enter();
         let probes_read_only_maps = access == WindowAccess::Read && !file.window_shared;
@@ -132,7 +134,7 @@ impl DaxMount {
                     extent.active_io != 0,
                 );
                 state = if !ready || (!usable && in_use) {
-                    self.wait(state)?
+                    self.wait(state, fatal_only)?
                 } else if !usable {
                     self.take_back(state, id, Zap::FilePages)
                 } else if self.fills(file) {
@@ -146,10 +148,10 @@ impl DaxMount {
                 return Err(EAGAIN);
             }
             if probes_read_only_maps && state.read_only_maps == ReadOnlyMaps::Unsupported {
-                return Err(crate::errno::eopnotsupp());
+                return Err(voidport_transport::errno::eopnotsupp());
             }
             let seen = state.window.changes();
-            let geometry = state.window.geometry();
+            let geometry = state.geometry;
             let largest_free_block = state.window.largest_free_block();
             let neighbors = state.extents.neighbors(file.node_id, offset);
             let range = largest_free_block.and_then(|largest_free_block| {
@@ -278,7 +280,8 @@ impl DaxMount {
                     continue;
                 }
                 Err(MapFailed::Refused(error))
-                    if access == WindowAccess::Read && error == crate::errno::eopnotsupp() =>
+                    if access == WindowAccess::Read
+                        && error == voidport_transport::errno::eopnotsupp() =>
                 {
                     if same_session {
                         state.read_only_maps = ReadOnlyMaps::Unsupported;
@@ -288,7 +291,12 @@ impl DaxMount {
                 Err(MapFailed::Refused(error)) if error == ENOSPC || error == ENOMEM => {
                     drop(self.remove_extent(&mut state, id));
                     self.changed.notify_all();
-                    if kernel::current!().signal_pending() {
+                    let signalled = if fatal_only {
+                        voidport_transport::task::fatal_signal_pending()
+                    } else {
+                        kernel::current!().signal_pending()
+                    };
+                    if signalled {
                         return Err(ERESTARTSYS);
                     }
                     state = self.relieve_host(state, error)?;
@@ -405,9 +413,11 @@ impl DaxMount {
 
     pub(super) fn wait<'a>(
         &self,
-        mut state: MutexGuard<'a, State>,
+        state: MutexGuard<'a, State>,
+        fatal_only: bool,
     ) -> Result<MutexGuard<'a, State>> {
-        if self.changed.wait_interruptible(&mut state) {
+        let (state, signalled) = self.changed.wait_signalled(state, fatal_only);
+        if signalled {
             return Err(ERESTARTSYS);
         }
         Ok(state)

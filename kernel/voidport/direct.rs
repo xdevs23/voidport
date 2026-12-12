@@ -6,27 +6,15 @@ use kernel::page::{Page, PAGE_SIZE};
 use kernel::prelude::*;
 use kernel::sync::Arc;
 use voidport_transport::pages::page_folio;
+use voidport_transport::task::NoFsScope;
+use voidport_transport::wire::Caller;
 
 use crate::ahead::Reader;
 use crate::buffer::Buffer;
 use crate::connection::{ReadPages, ReadRange};
 use crate::folio::flush_dcache_folio;
-use crate::handle::{file_handle, handle_of};
-use crate::node::inode_mount;
-use crate::task::NoFsScope;
-use crate::wire::Caller;
-
-/// # Safety
-///
-/// `file` is a live voidport file.
-pub(crate) unsafe fn bypasses_cache(file: *const bindings::file, o_direct: bool) -> bool {
-    // SAFETY: the inode of a live voidport file belongs to a live voidport
-    // superblock.
-    let mount = unsafe { inode_mount((*file).f_inode) };
-    // SAFETY: the file outlives this call.
-    let handle = unsafe { file_handle(file) };
-    o_direct || mount.direct_io() || handle.is_some_and(|handle| !handle.leased())
-}
+use crate::handle::handle_of;
+use crate::node::VoidportInode;
 
 /// # Safety
 ///
@@ -41,16 +29,17 @@ pub(crate) unsafe fn read(
     if length == 0 {
         return Ok(0);
     }
-    // SAFETY: the request is on a live voidport file, whose inode belongs to a
-    // live voidport superblock.
-    let reader = unsafe {
+    // SAFETY: the request is on a live voidport file, whose inode is live and
+    // initialised for this call.
+    let (inode, caller, handle) = unsafe {
         let file = (*iocb).ki_filp;
-        Reader::new(
-            (*file).f_inode,
+        (
+            VoidportInode::from_file(file),
             Caller::of_file(file),
             handle_of(file).ok_or(EIO)?,
         )
     };
+    let reader = Reader::new(inode, caller, handle);
     // SAFETY: as above.
     let offset = u64::try_from(unsafe { (*iocb).ki_pos }).map_err(|_| EINVAL)?;
     // SAFETY: the request is live.
@@ -69,13 +58,13 @@ pub(crate) unsafe fn read(
                     return Err(EFAULT);
                 }
                 // SAFETY: as above.
-                unsafe { read_bounced(&reader, offset, length, to)? }
+                unsafe { read_bounced(inode, &reader, offset, length, to)? }
             }
             Err(error) => return Err(error),
         }
     } else {
         // SAFETY: the destination is live, and this task holds no lock.
-        unsafe { read_bounced(&reader, offset, length, to)? }
+        unsafe { read_bounced(inode, &reader, offset, length, to)? }
     };
     // SAFETY: the request is live.
     unsafe { (*iocb).ki_pos += done as bindings::loff_t };
@@ -107,12 +96,14 @@ unsafe fn read_in_place(
 /// `to` is a live destination, and the caller holds no lock that a fault on
 /// it could need.
 unsafe fn read_bounced(
+    inode: VoidportInode<'_>,
     reader: &Reader<'_>,
     offset: u64,
     length: usize,
     to: *mut bindings::iov_iter,
 ) -> Result<(usize, Option<Error>)> {
-    let buffer = Arc::new(Buffer::bounce(length.min(PAGE_SIZE))?, GFP_KERNEL)?;
+    let budget = inode.read_bounce_budget();
+    let buffer = Arc::new(Buffer::bounce_fitting(length.min(budget))?, GFP_KERNEL)?;
     let mut total = 0;
     let mut failure = None;
     while total < length {
@@ -148,8 +139,10 @@ pub(crate) enum PageUnreadable {
 
 /// # Safety
 ///
-/// `file` is a live voidport file, and the caller holds no folio of it.
+/// `file` is a live voidport file of `inode`, and the caller holds no folio of
+/// it.
 pub(crate) unsafe fn read_page(
+    inode: VoidportInode<'_>,
     file: *mut bindings::file,
     offset: u64,
 ) -> core::result::Result<Option<Page>, PageUnreadable> {
@@ -167,15 +160,14 @@ pub(crate) unsafe fn read_page(
     // as long, and holds no folio that the write-back could wait for.
     to_result(unsafe { bindings::filemap_write_and_wait_range((*file).f_mapping, start, end) })
         .map_err(|_| PageUnreadable::ReadFailed)?;
-    // SAFETY: as above. The inode of a live voidport file belongs to a live
-    // voidport superblock.
-    let reader = unsafe {
-        Reader::new(
-            (*file).f_inode,
+    // SAFETY: `file` is a live voidport file.
+    let (caller, handle) = unsafe {
+        (
             Caller::of_file(file),
             handle_of(file).ok_or(PageUnreadable::ReadFailed)?,
         )
     };
+    let reader = Reader::new_killable(inode, caller, handle);
     let fill = fill_buffer(&reader, &buffer, 0, offset);
     match fill.end {
         FillEnd::Failed(_) => return Err(PageUnreadable::ReadFailed),

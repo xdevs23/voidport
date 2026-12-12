@@ -4,9 +4,9 @@ use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
 use voidport_session::dax_admission::{AdmissionDecision, Miss, Price, Rent};
 use voidport_session::Instant;
+use voidport_transport::clock::now;
 
 use super::DaxMount;
-use crate::clock::now;
 use crate::stats::{self, Event};
 
 pub(super) fn nanos_since(since: Instant) -> u64 {
@@ -59,13 +59,13 @@ impl RentLedger {
     }
 }
 
-pub(crate) struct RentedMiss {
-    dax: &'static DaxMount,
+pub(crate) struct RentedMiss<'a> {
+    dax: &'a DaxMount,
     node_id: u64,
     started: Instant,
 }
 
-impl RentedMiss {
+impl RentedMiss<'_> {
     pub(crate) fn served(self, bytes: u64) {
         let miss = Miss {
             bytes,
@@ -80,7 +80,7 @@ impl DaxMount {
         self.state.lock().rents.next_miss(node_id)
     }
 
-    pub(crate) fn rent(&'static self, node_id: u64) -> RentedMiss {
+    pub(crate) fn rent(&self, node_id: u64) -> RentedMiss<'_> {
         stats::record(Event::DaxMissRented);
         RentedMiss {
             dax: self,

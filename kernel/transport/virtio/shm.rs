@@ -7,20 +7,18 @@ use core::ptr::NonNull;
 use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode, RBTreeNodeReservation};
-use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
+use kernel::revocable::Revocable;
+use kernel::sync::atomic::{Acquire, Atomic, Full, Release};
 use kernel::sync::barrier::smp_mb;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_bindings as generated;
 use voidport_proto::chain::ChannelNumber;
-use voidport_session::dax_admission::TileGeometry;
 use voidport_session::window_extents::{
     AllocatedExtent, AllocationRefused, BuddyAllocator, WindowLayout,
 };
 
 use super::chain::Mailbox;
 use free_blocks::{BlockRoom, KernelFreeBlocks};
-
-const PMD_SIZE: u64 = 1 << generated::PMD_SHIFT;
 
 struct Mapping(NonNull<c_void>);
 
@@ -29,6 +27,12 @@ struct Mapping(NonNull<c_void>);
 unsafe impl Send for Mapping {}
 // SAFETY: as above.
 unsafe impl Sync for Mapping {}
+
+impl Mapping {
+    fn as_ptr(&self) -> *mut u8 {
+        self.0.as_ptr().cast()
+    }
+}
 
 impl Drop for Mapping {
     fn drop(&mut self) {
@@ -55,7 +59,6 @@ struct HeldExtent {
 struct Extents {
     free: BuddyAllocator<KernelFreeBlocks>,
     parked: RBTree<ParkedKey, ParkedExtent>,
-    revoked: bool,
 }
 
 impl Extents {
@@ -84,7 +87,6 @@ struct Holders {
     last_id: u64,
     registered: RBTree<u64, Arc<dyn ExtentHolder>>,
     next_asked: u64,
-    revoked: bool,
 }
 
 impl Holders {
@@ -110,10 +112,9 @@ impl Drop for ChangeWaiter<'_> {
 #[pin_data]
 pub struct ShmWindow {
     #[pin]
-    mapping: Mutex<Option<Mapping>>,
-    mapping_base: Atomic<usize>,
+    mapping: Revocable<Arc<Mapping>>,
     phys_addr: u64,
-    geometry: TileGeometry,
+    length: u64,
     changes: Atomic<u64>,
     waiters: Atomic<usize>,
     #[pin]
@@ -132,41 +133,40 @@ impl ShmWindow {
             return Err(EINVAL);
         }
         let layout = WindowLayout::new(page_size, region.len).map_err(|_| EINVAL)?;
-        let geometry = TileGeometry::new(page_size, PMD_SIZE, region.len).map_err(|_| EINVAL)?;
         let free = BuddyAllocator::new(layout, KernelFreeBlocks::new(layout)?)?;
         // SAFETY: the region is memory of the device that no one else maps
         // into kernel memory, and the mapping is undone when it drops.
         let mapped =
             unsafe { generated::memremap(region.addr, len, generated::MEMREMAP_WB as c_ulong) };
-        let kernel_mapping = Mapping(NonNull::new(mapped).ok_or(ENOMEM)?);
-        let base = kernel_mapping.0.as_ptr().expose_provenance();
+        let kernel_mapping = Arc::new(Mapping(NonNull::new(mapped).ok_or(ENOMEM)?), GFP_KERNEL)?;
         Arc::pin_init(
             pin_init!(Self {
-                mapping <- new_mutex!(Some(kernel_mapping), "voidport::shm_mapping"),
-                mapping_base: Atomic::new(base),
+                mapping <- Revocable::new(kernel_mapping),
                 phys_addr: region.addr,
-                geometry,
+                length: region.len,
                 changes: Atomic::new(0),
                 waiters: Atomic::new(0),
                 extents <- new_mutex!(Extents {
                     free,
                     parked: RBTree::new(),
-                    revoked: false,
                 }, "voidport::shm_extents"),
                 changed <- new_condvar!("voidport::shm_extents_changed"),
                 holders <- new_mutex!(Holders {
                     last_id: 0,
                     registered: RBTree::new(),
                     next_asked: 0,
-                    revoked: false,
                 }, "voidport::shm_holders"),
             }),
             GFP_KERNEL,
         )
     }
 
-    pub fn geometry(&self) -> TileGeometry {
-        self.geometry
+    pub fn base_phys(&self) -> u64 {
+        self.phys_addr
+    }
+
+    pub fn length(&self) -> u64 {
+        self.length
     }
 
     pub fn largest_free_block(&self) -> Option<u64> {
@@ -181,7 +181,7 @@ impl ShmWindow {
         let free_room = KernelFreeBlocks::room_for(AllocatedExtent::blocks_when_freed(len))?;
         let park_room = RBTreeNodeReservation::new(GFP_KERNEL)?;
         let mut extents = self.extents.lock();
-        if extents.revoked {
+        if self.is_revoked() {
             return Err(ENODEV);
         }
         let extent = match extents.free.allocate(len) {
@@ -206,7 +206,7 @@ impl ShmWindow {
     }
 
     pub fn is_revoked(&self) -> bool {
-        self.extents.lock().revoked
+        self.mapping.try_access().is_none()
     }
 
     pub fn changes(&self) -> u64 {
@@ -219,7 +219,7 @@ impl ShmWindow {
         let waiter = ChangeWaiter(&self.waiters);
         smp_mb(Full);
         let result = loop {
-            if extents.revoked {
+            if self.is_revoked() {
                 break Err(ENODEV);
             }
             if self.changes.load(Acquire) != seen {
@@ -244,7 +244,7 @@ impl ShmWindow {
 
     pub fn register(self: &Arc<Self>, holder: Arc<dyn ExtentHolder>) -> Result<HolderRegistration> {
         let mut holders = self.holders.lock();
-        if holders.revoked {
+        if self.is_revoked() {
             return Err(ENODEV);
         }
         let id = holders.last_id + 1;
@@ -278,22 +278,26 @@ impl ShmWindow {
     }
 
     pub(super) fn revoke(&self) {
-        let mut extents = self.extents.lock();
-        extents.revoked = true;
+        let Some(kept) = self
+            .mapping
+            .try_access()
+            .map(|mapping| Arc::clone(&mapping))
+        else {
+            return;
+        };
+        if !self.mapping.revoke() {
+            return;
+        }
+        let extents = self.extents.lock();
         self.changes.fetch_add(1, Release);
         drop(extents);
         self.changed.notify_all();
-        let mut holders = self.holders.lock();
-        holders.revoked = true;
-        let registered = core::mem::take(&mut holders.registered);
-        drop(holders);
+        let registered = core::mem::take(&mut self.holders.lock().registered);
         for holder in registered.values() {
             holder.revoke();
         }
         drop(registered);
-        self.mapping_base.store(0, Relaxed);
-        let mapping = self.mapping.lock().take();
-        drop(mapping);
+        drop(kept);
     }
 
     pub(super) fn release_parked(&self, number: ChannelNumber) {
@@ -393,15 +397,12 @@ impl ExtentSpan {
     pub fn bytes_at(&self, offset: u64) -> Option<(*mut u8, usize)> {
         let at = usize::try_from(self.in_window(offset)?).ok()?;
         let following = usize::try_from(self.len - offset).ok()?;
-        let base = self.window.mapping_base.load(Relaxed);
-        if base == 0 {
-            return None;
-        }
-        let mapping = core::ptr::with_exposed_provenance_mut::<u8>(base);
-        // SAFETY: `base` is the address of the mapping, exposed when it was
-        // made, and `at` lies inside the mapping, which has every extent of
-        // the window.
-        let bytes = unsafe { mapping.add(at) };
+        let mapping = self.window.mapping.try_access()?;
+        // SAFETY: `mapping` holds the base address of the mapped window while
+        // the guard is live, and `at` lies inside the window. The holder's
+        // extent pin keeps `ShmWindow::revoke` from dropping the `Mapping`
+        // until the pin is released.
+        let bytes = unsafe { mapping.as_ptr().add(at) };
         Some((bytes, following))
     }
 

@@ -1,25 +1,39 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use core::sync::atomic::Ordering::Acquire;
+use core::ptr::NonNull;
 
 use kernel::bindings;
 use kernel::error::to_result;
 use kernel::prelude::*;
-use kernel::sync::atomic::{Acquire as AtomicAcquire, Atomic, Full, Relaxed, Release};
-use kernel::sync::barrier::smp_mb;
+use kernel::revocable::Revocable;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex, MutexGuard};
 use kernel::workqueue::{impl_has_work, new_work, Work, WorkItem};
 use voidport_bindings as generated;
 use voidport_proto::chain::ChainKind;
 
 use super::chain::{Chain, Flight, Mailbox};
-use super::Wait;
+use super::{OwnedWorkqueue, Wait};
+
+struct Virtqueue(NonNull<generated::virtqueue>);
+
+// SAFETY: access to the virtqueue is serialized by `Queue::access`, except for
+// `virtqueue_notify`, which the virtio core allows concurrently while the
+// `Revocable` wrapper keeps the virtqueue live.
+unsafe impl Send for Virtqueue {}
+// SAFETY: as above.
+unsafe impl Sync for Virtqueue {}
+
+impl Virtqueue {
+    fn as_raw(&self) -> *mut generated::virtqueue {
+        self.0.as_ptr()
+    }
+}
 
 #[pin_data]
 pub(super) struct Queue {
-    vq: *mut generated::virtqueue,
-    notifying: Atomic<usize>,
-    removed: Atomic<bool>,
+    #[pin]
+    vq: Revocable<Virtqueue>,
+    workqueue: Arc<OwnedWorkqueue>,
     #[pin]
     access: Mutex<Access>,
     #[pin]
@@ -28,18 +42,11 @@ pub(super) struct Queue {
     work: Work<Queue>,
 }
 
-// SAFETY: the queue is used under its lock, and the queue callback, which the
-// virtio core runs at any time, only reads the private pointer of the queue.
-unsafe impl Send for Queue {}
-// SAFETY: as above.
-unsafe impl Sync for Queue {}
-
 impl_has_work! {
     impl HasWork<Self> for Queue { self.work }
 }
 
 struct Access {
-    removed: bool,
     reserved: bool,
     pending_closes: KVec<(Arc<Mailbox>, Chain)>,
 }
@@ -62,14 +69,16 @@ impl Need {
 }
 
 impl Queue {
-    pub(super) fn new(vq: *mut generated::virtqueue) -> Result<Arc<Self>> {
+    pub(super) fn new(
+        vq: *mut generated::virtqueue,
+        workqueue: Arc<OwnedWorkqueue>,
+    ) -> Result<Arc<Self>> {
+        let vq = Virtqueue(NonNull::new(vq).ok_or(EINVAL)?);
         Arc::pin_init(
             pin_init!(Self {
-                vq,
-                notifying: Atomic::new(0),
-                removed: Atomic::new(false),
+                vq <- Revocable::new(vq),
+                workqueue,
                 access <- new_mutex!(Access {
-                    removed: false,
                     reserved: false,
                     pending_closes: KVec::new(),
                 }, "voidport::queue"),
@@ -105,13 +114,12 @@ impl Queue {
         wait: Wait,
     ) -> Result<Option<Room<'a>>> {
         let held = self.access.lock();
-        if held.removed {
-            return Err(ENODEV);
-        }
+        let free = {
+            let vq = self.vq.try_access().ok_or(ENODEV)?;
+            // SAFETY: `self.access` is held and `vq` is live while the guard is held.
+            unsafe { (*vq.as_raw()).num_free as usize }
+        };
         mailbox.admit(kind)?;
-        // SAFETY: the lock is held, and the queue exists until the device is
-        // removed.
-        let free = unsafe { (*self.vq).num_free } as usize;
         if !(Need::Room { slots }).met(&held, free) {
             return Ok(None);
         }
@@ -132,13 +140,12 @@ impl Queue {
         wait: Wait,
     ) -> Result {
         loop {
-            if held.removed {
-                return Err(ENODEV);
-            }
+            let free = {
+                let vq = self.vq.try_access().ok_or(ENODEV)?;
+                // SAFETY: `self.access` is held and `vq` is live while the guard is held.
+                unsafe { (*vq.as_raw()).num_free as usize }
+            };
             mailbox.admit(kind)?;
-            // SAFETY: the lock is held, and the queue exists until the device
-            // is removed.
-            let free = unsafe { (*self.vq).num_free } as usize;
             if need.met(held, free) {
                 return Ok(());
             }
@@ -191,6 +198,9 @@ impl Queue {
         chain: Chain,
         kick: &mut bool,
     ) -> core::result::Result<(), (Error, Chain)> {
+        let Some(vq) = self.vq.try_access().map(|vq| vq.as_raw()) else {
+            return Err((ENODEV, chain));
+        };
         if let Err(error) = mailbox.count(&chain) {
             return Err((error, chain));
         }
@@ -199,18 +209,13 @@ impl Queue {
         let (mut lists, writable) = flight.scatter();
         let token = KBox::into_raw(flight);
         let flags = generated::GFP_NOIO;
-        // SAFETY: the lock is held, and the queue exists until the device is
-        // removed. The lists contain pages that the flight owns or has a
-        // reference to until the device returns its token.
+        // SAFETY: `self.access` is held and `self.vq` was live on entry.
+        // `Queue::retire` revokes `self.vq` and then locks `self.access`
+        // before the device is reset or its queues are freed, so `vq` stays
+        // live for this call. The lists contain pages that the flight owns or
+        // has a reference to until the device returns its token.
         let added = to_result(unsafe {
-            generated::virtqueue_add_sgs(
-                self.vq,
-                lists.as_mut_ptr(),
-                1,
-                writable,
-                token.cast(),
-                flags,
-            )
+            generated::virtqueue_add_sgs(vq, lists.as_mut_ptr(), 1, writable, token.cast(), flags)
         });
         if let Err(error) = added {
             // SAFETY: the queue did not accept the token, which is the box
@@ -222,29 +227,27 @@ impl Queue {
             }
             return Err((error, Chain(flight)));
         }
-        // SAFETY: the lock is held, and the queue exists.
-        if unsafe { generated::virtqueue_kick_prepare(self.vq) } {
+        // SAFETY: `self.access` is held and `vq` stays live until `retire`
+        // acquires `self.access`.
+        if unsafe { generated::virtqueue_kick_prepare(vq) } {
             *kick = true;
         }
         Ok(())
     }
 
     fn finish_add(&self, held: MutexGuard<'_, Access>, kick: bool) {
-        if kick {
-            self.notifying.fetch_add(1, Relaxed);
-        }
         drop(held);
         if kick {
-            // SAFETY: `notifying` was incremented under `self.access` while
-            // `!removed`; `give_back_all` waits for `notifying == 0` before
-            // `del_vqs` frees `self.vq`.
-            unsafe { generated::virtqueue_notify(self.vq) };
-            self.notifying.fetch_sub(1, Full);
-            if self.removed.load(Relaxed) {
-                let _held = self.access.lock();
-                self.room.notify_all();
+            if let Some(vq) = self.vq.try_access() {
+                // SAFETY: `vq` is live while the guard is held, and
+                // `virtqueue_notify` does not sleep.
+                unsafe { generated::virtqueue_notify(vq.as_raw()) };
             }
         }
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.vq.try_access().is_none()
     }
 
     fn try_add_close(
@@ -256,12 +259,14 @@ impl Queue {
     ) -> Option<Chain> {
         match self.try_add(held, mailbox, close, kick) {
             Ok(()) => None,
-            Err((error, close)) if error == ENOSPC && !held.removed => Some(close),
+            Err((error, close)) if error == ENOSPC && !self.is_revoked() => Some(close),
             Err((error, _)) => {
-                pr_warn!(
-                    "the close chain of a channel was not made available: {:?}\n",
-                    error
-                );
+                if error != ENODEV {
+                    pr_warn!(
+                        "the close chain of a channel was not made available: {:?}\n",
+                        error
+                    );
+                }
                 None
             }
         }
@@ -289,7 +294,7 @@ impl Queue {
 
     pub(super) fn try_enqueue_close(&self, mailbox: &Arc<Mailbox>, close: Chain) -> Option<Chain> {
         let mut held = self.access.lock();
-        if held.removed {
+        if self.is_revoked() {
             return None;
         }
         let mut kick = false;
@@ -300,7 +305,7 @@ impl Queue {
 
     pub(super) fn enqueue_close(&self, mailbox: &Arc<Mailbox>, close: Chain) {
         let mut held = self.access.lock();
-        if held.removed {
+        if self.is_revoked() {
             return;
         }
         let mut kick = false;
@@ -323,12 +328,15 @@ impl Queue {
         }
     }
 
-    fn reap_into(&self, _held: &MutexGuard<'_, Access>, reaped: &mut Option<KBox<Flight>>) {
+    /// # Safety
+    ///
+    /// `self.access` is held and `vq` is live for the duration of the call.
+    unsafe fn reap_into(&self, vq: *mut generated::virtqueue, reaped: &mut Option<KBox<Flight>>) {
         let mut written = 0;
         loop {
-            // SAFETY: the lock is held, and the queue exists until the device
-            // is removed.
-            let token = unsafe { generated::virtqueue_get_buf(self.vq, &mut written) };
+            // SAFETY: `self.access` is held and `vq` is live, as the caller
+            // ensures.
+            let token = unsafe { generated::virtqueue_get_buf(vq, &mut written) };
             if token.is_null() {
                 return;
             }
@@ -363,10 +371,10 @@ impl Queue {
     }
 
     pub(super) fn retire(&self) {
-        let mut held = self.access.lock();
-        held.removed = true;
-        self.removed.store(true, Release);
-        smp_mb(Full);
+        if !self.vq.revoke() {
+            return;
+        }
+        let held = self.access.lock();
         drop(held);
         self.room.notify_all();
     }
@@ -377,19 +385,22 @@ impl Queue {
         drop(held);
     }
 
-    pub(super) fn give_back_all(&self) {
+    /// # Safety
+    ///
+    /// `retire` has already returned, the device has been reset so no queue
+    /// callback can run, and `vq` is still live until `del_vqs`.
+    pub(super) unsafe fn give_back_all(&self, vq: *mut generated::virtqueue) {
         // SAFETY: the work is part of the queue. The reset ended the queue
         // callbacks, so once the work queued last has run, no other runs.
         unsafe { bindings::flush_work(Work::raw_get(&self.work)) };
         let mut reaped = None;
         let mut held = self.access.lock();
-        while self.notifying.load(AtomicAcquire) != 0 {
-            self.room.wait(&mut held);
-        }
-        self.reap_into(&held, &mut reaped);
+        // SAFETY: `self.access` is held and `vq` is live, as the caller ensures.
+        unsafe { self.reap_into(vq, &mut reaped) };
         loop {
-            // SAFETY: the lock is held, and the device is reset.
-            let token = unsafe { generated::virtqueue_detach_unused_buf(self.vq) };
+            // SAFETY: the lock is held, the device is reset, and `vq` is live,
+            // as the caller ensures.
+            let token = unsafe { generated::virtqueue_detach_unused_buf(vq) };
             if token.is_null() {
                 break;
             }
@@ -412,13 +423,7 @@ impl Queue {
     }
 
     pub(super) fn schedule(self: &Arc<Self>) {
-        // SAFETY: only the queue callback of a device of the driver calls
-        // this, while the driver is registered. `Driver::register` stores the
-        // workqueue before it registers the driver, and the drop of the driver
-        // destroys it after the removal of every device ended the callbacks.
-        let workqueue =
-            unsafe { kernel::workqueue::Queue::from_raw(super::WORKQUEUE.load(Acquire)) };
-        drop(workqueue.enqueue(self.clone()));
+        drop(self.workqueue.queue().enqueue(self.clone()));
     }
 }
 
@@ -428,19 +433,20 @@ impl WorkItem for Queue {
     fn run(queue: Arc<Queue>) {
         let mut reaped = None;
         let mut held = queue.access.lock();
-        if held.removed {
+        let Some(vq) = queue.vq.try_access() else {
             return;
-        }
+        };
         loop {
-            // SAFETY: the lock is held, and the queue exists until the device
-            // is removed.
-            unsafe { generated::virtqueue_disable_cb(queue.vq) };
-            queue.reap_into(&held, &mut reaped);
+            // SAFETY: `self.access` is held and `vq` is live while the guard is held.
+            unsafe { generated::virtqueue_disable_cb(vq.as_raw()) };
             // SAFETY: as above.
-            if unsafe { generated::virtqueue_enable_cb(queue.vq) } {
+            unsafe { queue.reap_into(vq.as_raw(), &mut reaped) };
+            // SAFETY: as above.
+            if unsafe { generated::virtqueue_enable_cb(vq.as_raw()) } {
                 break;
             }
         }
+        drop(vq);
         let mut kick = false;
         queue.drain_pending_closes(&mut held, &mut kick);
         queue.finish_add(held, kick);

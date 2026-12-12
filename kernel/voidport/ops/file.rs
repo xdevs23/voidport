@@ -10,13 +10,13 @@ use voidport_proto::ops::file::{
 use voidport_session::interrupt::{self, InterruptClass};
 use voidport_session::owed;
 use voidport_session::replay::OpenFlags;
+use voidport_transport::wire::Caller;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::{acknowledged_operations, Operation, Paged, Request, Unserved};
 use crate::cleanup::Cleanup;
 use crate::connection::{Data, ReplyTail};
 use crate::session::{CallError, ExtractError, Session};
-use crate::wire::Caller;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Through {
@@ -167,6 +167,7 @@ impl Session {
         data: &dyn Data,
         privileged: Privileged,
         unserved: Unserved,
+        fatal_only: bool,
     ) -> Result<u32> {
         let body = WriteRequest {
             handle: U64::new(through.handle),
@@ -179,11 +180,13 @@ impl Session {
             }),
             reserved: U32::ZERO,
         };
-        self.call(
-            Request::new(through.caller, through.node_id, body)
-                .data(data)
-                .unserved(unserved),
-        )
+        let mut request = Request::new(through.caller, through.node_id, body)
+            .data(data)
+            .unserved(unserved);
+        if fatal_only {
+            request = request.fatal_interrupt();
+        }
+        self.call(request)
     }
 
     pub(crate) fn flush(&self, through: Through, lock_owner: u64) -> Result {
@@ -191,7 +194,7 @@ impl Session {
             handle: U64::new(through.handle),
             lock_owner: U64::new(lock_owner),
         };
-        self.call(Request::new(through.caller, through.node_id, body))
+        self.call(Request::new(through.caller, through.node_id, body).fatal_interrupt())
     }
 
     pub(crate) fn fsync(&self, through: Through, scope: SyncScope) -> Result {
@@ -233,7 +236,7 @@ impl Session {
         through: Through,
         unlock: SetlkRequest,
     ) -> UnlockSent {
-        let request = Request::new(through.caller, through.node_id, unlock);
+        let request = Request::new(through.caller, through.node_id, unlock).fatal_interrupt();
         match self.call_in(generation, request) {
             Ok(Some(())) | Err(CallError::Unchanged(_)) => UnlockSent::Answered,
             Ok(None) => UnlockSent::SessionEnded,

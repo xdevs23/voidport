@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use core::cmp::Ordering;
 use core::mem::offset_of;
 use core::num::NonZeroUsize;
-use core::ptr::{null_mut, NonNull};
-use core::sync::atomic::AtomicPtr;
-use core::sync::atomic::Ordering::{Acquire, Release};
+use core::ptr::NonNull;
 
 use kernel::bindings;
 use kernel::error::to_result;
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
+use kernel::rbtree::{RBTree, RBTreeNodeReservation};
+use kernel::revocable::Revocable;
 use kernel::sync::atomic::{Atomic, Relaxed};
 use kernel::sync::{global_lock, Arc};
 use kernel::types::Opaque;
@@ -49,10 +50,30 @@ const CACHE_SHMID: u8 = {
     0
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct Tag {
     bytes: [u8; TAG_LEN],
     len: usize,
+}
+
+impl PartialEq for Tag {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for Tag {}
+
+impl PartialOrd for Tag {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Tag {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
 }
 
 impl Tag {
@@ -77,6 +98,7 @@ impl Tag {
         const OFFSET: u32 = config_u32(offset_of!(generated::virtio_fs_config, tag));
         vdev.read_config(OFFSET, &mut bytes)?;
         let len = bytes.iter().position(|&byte| byte == 0).unwrap_or(TAG_LEN);
+        bytes[len..].fill(0);
         Ok(Self { bytes, len })
     }
 
@@ -85,13 +107,55 @@ impl Tag {
     }
 }
 
+pub(super) struct OwnedWorkqueue(NonNull<bindings::workqueue_struct>);
+
+// SAFETY: kernel workqueues are thread-safe to enqueue onto and destroy once
+// the last `Arc<OwnedWorkqueue>` drops after all devices are removed.
+unsafe impl Send for OwnedWorkqueue {}
+// SAFETY: as above.
+unsafe impl Sync for OwnedWorkqueue {}
+
+impl OwnedWorkqueue {
+    fn new() -> Result<Arc<Self>> {
+        let tag = crate::alloc_tag::alloc_tag!(c"Driver::register");
+        // SAFETY: allocates a workqueue, or returns null.
+        let workqueue = crate::alloc_tag::alloc_hooks(tag, || unsafe {
+            bindings::alloc_workqueue_noprof(
+                c"voidport".as_ptr().cast(),
+                bindings::wq_flags_WQ_UNBOUND | bindings::wq_flags_WQ_MEM_RECLAIM,
+                DEFAULT_MAX_ACTIVE,
+            )
+        });
+        let workqueue = NonNull::new(workqueue).ok_or(ENOMEM)?;
+        Ok(Arc::new(Self(workqueue), GFP_KERNEL)?)
+    }
+
+    pub(super) fn queue(&self) -> &kernel::workqueue::Queue {
+        // SAFETY: `self.0` is a live workqueue owned by `OwnedWorkqueue` for
+        // at least as long as `&self`.
+        unsafe { kernel::workqueue::Queue::from_raw(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for OwnedWorkqueue {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `alloc_workqueue_noprof`, and
+        // `OwnedWorkqueue` drops only after the driver unregistered and every
+        // queue flushed and dropped its reference.
+        unsafe { bindings::destroy_workqueue(self.0.as_ptr()) };
+    }
+}
+
+struct ActiveRegistry {
+    workqueue: Arc<OwnedWorkqueue>,
+    devices: RBTree<Tag, Arc<Device>>,
+}
+
 global_lock! {
     // SAFETY: `Driver::register` initializes the lock once, before it
     // registers the driver, whose callbacks are the only other users.
-    unsafe(uninit) static DEVICES: Mutex<KVec<Arc<Device>>> = KVec::new();
+    unsafe(uninit) static REGISTRY: Mutex<Option<ActiveRegistry>> = None;
 }
-
-static WORKQUEUE: AtomicPtr<bindings::workqueue_struct> = AtomicPtr::new(null_mut());
 
 static ID_TABLE: [generated::virtio_device_id; 2] = [
     generated::virtio_device_id {
@@ -124,7 +188,9 @@ static RECORD: Record = Record(Opaque::new(generated::virtio_driver {
 
 const DEFAULT_MAX_ACTIVE: c_int = 0;
 
-pub struct Driver(());
+pub struct Driver {
+    workqueue: Option<Arc<OwnedWorkqueue>>,
+}
 
 impl Driver {
     /// # Safety
@@ -132,30 +198,22 @@ impl Driver {
     /// Called once per module load.
     pub unsafe fn register(owner: *mut bindings::module) -> Result<Self> {
         // SAFETY: this runs once, before the driver can probe a device.
-        unsafe { DEVICES.init() };
-        let tag = crate::alloc_tag::alloc_tag!(c"Driver::register");
-        // SAFETY: allocates a workqueue, or returns null.
-        let workqueue = crate::alloc_tag::alloc_hooks(tag, || unsafe {
-            bindings::alloc_workqueue_noprof(
-                c"voidport".as_ptr().cast(),
-                bindings::wq_flags_WQ_UNBOUND | bindings::wq_flags_WQ_MEM_RECLAIM,
-                DEFAULT_MAX_ACTIVE,
-            )
+        unsafe { REGISTRY.init() };
+        let workqueue = OwnedWorkqueue::new()?;
+        *REGISTRY.lock() = Some(ActiveRegistry {
+            workqueue: workqueue.clone(),
+            devices: RBTree::new(),
         });
-        if workqueue.is_null() {
-            return Err(ENOMEM);
-        }
-        WORKQUEUE.store(workqueue, Release);
         // SAFETY: the record is complete and lives as long as the module,
         // which unregisters it before it goes.
         let registered =
             to_result(unsafe { generated::__register_virtio_driver(RECORD.0.get(), owner) });
         if registered.is_err() {
-            // SAFETY: the driver has no device, so nothing queues work on the
-            // workqueue.
-            unsafe { bindings::destroy_workqueue(WORKQUEUE.swap(null_mut(), Acquire)) };
+            drop(REGISTRY.lock().take());
         }
-        registered.map(|()| Self(()))
+        registered.map(|()| Self {
+            workqueue: Some(workqueue),
+        })
     }
 }
 
@@ -164,10 +222,9 @@ impl Drop for Driver {
         // SAFETY: the driver is registered. Unregistering it removes every
         // device it has.
         unsafe { generated::unregister_virtio_driver(RECORD.0.get()) };
-        drop(core::mem::take(&mut *DEVICES.lock()));
-        // SAFETY: the removal reset every device, which ended the queue
-        // callbacks, so nothing queues work on the workqueue any more.
-        unsafe { bindings::destroy_workqueue(WORKQUEUE.swap(null_mut(), Acquire)) };
+        let drained = REGISTRY.lock().take();
+        drop(drained);
+        drop(self.workqueue.take());
     }
 }
 
@@ -188,10 +245,14 @@ unsafe extern "C" fn validate(vdev: *mut generated::virtio_device) -> c_int {
 ///
 /// `vdev` is a device that `validate` accepted, which the bus is probing.
 unsafe extern "C" fn probe(vdev: *mut generated::virtio_device) -> c_int {
+    let workqueue = match REGISTRY.lock().as_ref() {
+        Some(registry) => registry.workqueue.clone(),
+        None => return ENODEV.to_errno(),
+    };
     // SAFETY: the bus passes a device that it is probing.
     let probed = unsafe { VirtioDevice::new(vdev) }.and_then(|vdev| {
         // SAFETY: as above.
-        unsafe { Device::probe(vdev) }
+        unsafe { Device::probe(vdev, &workqueue) }
     });
     match probed {
         Ok(()) => 0,
@@ -204,14 +265,26 @@ unsafe extern "C" fn probe(vdev: *mut generated::virtio_device) -> c_int {
 /// `vdev` is a device this driver probed, which the bus removes.
 unsafe extern "C" fn remove(vdev: *mut generated::virtio_device) {
     let removed = {
-        let mut devices = DEVICES.lock();
-        let index = devices
-            .iter()
-            .position(|device| device.vdev.as_ptr().cast() == vdev);
-        index.and_then(|index| devices.remove(index).ok())
+        let mut registry = REGISTRY.lock();
+        // SAFETY: `vdev` is bound to this driver, so `driver_data` holds the
+        // `Device` registered in `REGISTRY` by `start`.
+        let ptr = unsafe { VirtioDevice::from_raw(vdev) }
+            .driver_data()
+            .cast::<Device>()
+            .cast_const();
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `REGISTRY` is locked and owns an `Arc<Device>` for every
+            // bound device until `remove` below.
+            let tag = unsafe { (*ptr).tag };
+            registry
+                .as_mut()
+                .and_then(|active| active.devices.remove(&tag))
+        }
     };
     if let Some(device) = removed {
-        device.remove();
+        device.shutdown();
     }
 }
 
@@ -240,41 +313,66 @@ unsafe extern "C" fn returned(vq: *mut generated::virtqueue) {
     queue.schedule();
 }
 
-pub(crate) struct Device {
+struct BoundDevice {
     vdev: NonNull<VirtioDevice>,
+    vqs: KVec<*mut generated::virtqueue>,
+}
+
+// SAFETY: `vdev` and `vqs` are accessed only through virtio core operations
+// synchronized by driver locks and revoked before the bus unbinds the device.
+unsafe impl Send for BoundDevice {}
+// SAFETY: as above.
+unsafe impl Sync for BoundDevice {}
+
+impl Drop for BoundDevice {
+    fn drop(&mut self) {
+        // SAFETY: `BoundDevice` is constructed only after `find_vqs` succeeds,
+        // and dropped either on probe failure before `ready()` or via
+        // `Revocable::revoke` in `Device::shutdown` after all queues have been
+        // retired and drained and the device has been reset.
+        unsafe { self.vdev.as_ref().del_vqs() };
+    }
+}
+
+#[pin_data]
+pub(crate) struct Device {
     tag: Tag,
     queues: KVec<Arc<Queue>>,
     request_queues: NonZeroUsize,
-    request_slots: usize,
+    request_capacity: NonZeroUsize,
     longest: usize,
     indirect: bool,
     channels: Atomic<u64>,
     reset: Arc<Mailbox>,
     shm: Option<Arc<ShmWindow>>,
+    #[pin]
+    vdev: Revocable<BoundDevice>,
 }
 
-// SAFETY: the device record is used only through the virtio core, which
-// locks what it changes, and each queue is used under the lock of the queue.
-unsafe impl Send for Device {}
-// SAFETY: as above.
-unsafe impl Sync for Device {}
+fn slots_for(indirect: bool, descriptors: usize) -> usize {
+    if indirect {
+        descriptors.min(1)
+    } else {
+        descriptors
+    }
+}
+
+fn request_capacity(request_slots: usize, request_queues: NonZeroUsize, indirect: bool) -> usize {
+    let per_frame = slots_for(
+        indirect,
+        Chain::fixed_descriptors(FRAME_HEADER_LEN, FRAME_HEADER_LEN),
+    );
+    let per_close = slots_for(indirect, Chain::fixed_descriptors(0, 0));
+    let reserve = request_queues.get().saturating_mul(per_close);
+    request_slots
+        .saturating_sub(reserve)
+        .checked_div(per_frame)
+        .unwrap_or(0)
+}
 
 impl Device {
-    /// # Safety
-    ///
-    /// The bus has not removed the device yet.
-    unsafe fn vdev(&self) -> &VirtioDevice {
-        // SAFETY: the device is live until the bus removes it, as the caller
-        // ensures.
-        unsafe { self.vdev.as_ref() }
-    }
-
     pub(crate) fn find(tag: &Tag) -> Option<Arc<Self>> {
-        DEVICES
-            .lock()
-            .iter()
-            .find(|device| device.tag == *tag)
-            .cloned()
+        REGISTRY.lock().as_ref()?.devices.get(tag).cloned()
     }
 
     pub(crate) fn wait_reset(&self) -> Result {
@@ -297,27 +395,12 @@ impl Device {
         Ok(channel)
     }
 
-    pub(crate) fn request_queue_slots(&self) -> usize {
-        self.request_slots
-    }
-
     pub(crate) fn request_queue_capacity(&self) -> usize {
-        let per_frame = self.slots(Chain::fixed_descriptors(FRAME_HEADER_LEN, FRAME_HEADER_LEN));
-        let per_close = self.slots(Chain::fixed_descriptors(0, 0));
-        let reserve = self.request_queues.get().saturating_mul(per_close);
-        self.request_queue_slots()
-            .saturating_sub(reserve)
-            .checked_div(per_frame)
-            .unwrap_or(0)
-            .max(1)
+        self.request_capacity.get()
     }
 
     fn slots(&self, descriptors: usize) -> usize {
-        if self.indirect {
-            descriptors.min(1)
-        } else {
-            descriptors
-        }
+        slots_for(self.indirect, descriptors)
     }
 
     fn request_queues_from_here(&self) -> (&Queue, impl Iterator<Item = &Queue>) {
@@ -336,7 +419,7 @@ impl Device {
     /// # Safety
     ///
     /// `vdev` is a device of this driver that the bus is probing.
-    unsafe fn probe(vdev: &VirtioDevice) -> Result {
+    unsafe fn probe(vdev: &VirtioDevice, workqueue: &Arc<OwnedWorkqueue>) -> Result {
         let tag = Tag::of(vdev)?;
         const REQUESTS: u32 =
             config_u32(offset_of!(generated::virtio_fs_config, num_request_queues));
@@ -359,67 +442,86 @@ impl Device {
         }
         // SAFETY: the bus is probing the device, as the caller promises.
         unsafe { vdev.find_vqs(&mut vqs, &mut info) }?;
+        let bound = BoundDevice {
+            vdev: NonNull::from(vdev),
+            vqs,
+        };
         // SAFETY: the queues were just found on the device.
-        let started = unsafe { Self::start(vdev, tag, &vqs) };
-        if started.is_err() {
-            // SAFETY: nothing of the device has used the queues.
-            unsafe { vdev.del_vqs() };
-        }
-        started
+        unsafe { Self::start(bound, tag, workqueue) }
     }
 
     /// # Safety
     ///
-    /// `vqs` are the queues just found on `vdev`, which no one uses yet.
-    unsafe fn start(vdev: &VirtioDevice, tag: Tag, vqs: &[*mut generated::virtqueue]) -> Result {
-        let request_queues = vqs
+    /// `bound` holds the queues just found on the device, which no one uses yet.
+    unsafe fn start(bound: BoundDevice, tag: Tag, workqueue: &Arc<OwnedWorkqueue>) -> Result {
+        let request_queues = bound
+            .vqs
             .len()
             .checked_sub(1)
             .and_then(NonZeroUsize::new)
-            .or_else(|| NonZeroUsize::new(vqs.len()))
+            .or_else(|| NonZeroUsize::new(bound.vqs.len()))
             .ok_or(EINVAL)?;
-        let first_request = vqs.len() - request_queues.get();
-        let mut queues = KVec::with_capacity(vqs.len(), GFP_KERNEL)?;
+        let first_request = bound.vqs.len() - request_queues.get();
+        let mut queues = KVec::with_capacity(bound.vqs.len(), GFP_KERNEL)?;
         let mut longest = usize::MAX;
         let mut request_slots = 0usize;
-        for (index, &vq) in vqs.iter().enumerate() {
+        for (index, &vq) in bound.vqs.iter().enumerate() {
             // SAFETY: the queue was found on the device.
             let size = unsafe { generated::virtqueue_get_vring_size(vq) } as usize;
             longest = longest.min(size);
             if index >= first_request {
                 request_slots = request_slots.saturating_add(size);
             }
-            queues.push(Queue::new(vq)?, GFP_KERNEL)?;
+            queues.push(Queue::new(vq, workqueue.clone())?, GFP_KERNEL)?;
         }
-        let shm = vdev.shm_region(CACHE_SHMID).and_then(map_cache_window);
-        let device = Arc::new(
-            Device {
-                vdev: NonNull::from(vdev),
+        let vdev_ptr = bound.vdev;
+        // SAFETY: `bound.vdev` is the live device being probed.
+        let indirect = unsafe { vdev_ptr.as_ref() }
+            .has_feature::<{ generated::VIRTIO_RING_F_INDIRECT_DESC }>();
+        let request_capacity =
+            NonZeroUsize::new(request_capacity(request_slots, request_queues, indirect))
+                .ok_or(EINVAL)?;
+        if longest < Chain::fixed_descriptors(0, 0) {
+            return Err(EINVAL);
+        }
+        // SAFETY: `bound.vdev` is the live device being probed.
+        let shm = unsafe { vdev_ptr.as_ref() }
+            .shm_region(CACHE_SHMID)
+            .and_then(map_cache_window);
+        let reset_mailbox = Mailbox::new(ChannelNumber(0), None)?;
+        let device = Arc::pin_init(
+            pin_init!(Device {
                 tag,
                 queues,
                 request_queues,
-                request_slots,
+                request_capacity,
                 longest,
-                indirect: vdev.has_feature::<{ generated::VIRTIO_RING_F_INDIRECT_DESC }>(),
+                indirect,
                 channels: Atomic::new(0),
-                reset: Mailbox::new(ChannelNumber(0), None)?,
+                reset: reset_mailbox,
                 shm,
-            },
+                vdev <- Revocable::new(bound),
+            }),
             GFP_KERNEL,
         )?;
         let reset = Chain::new(ChainId(0), ChannelNumber(0), ChainKind::Reset, &[], 0, None)?;
-        let mut devices = DEVICES.lock();
-        if devices.iter().any(|existing| existing.tag == tag) {
+        let reservation = RBTreeNodeReservation::new(GFP_KERNEL)?;
+        let mut registry = REGISTRY.lock();
+        let Some(active) = registry.as_mut() else {
+            return Err(ENODEV);
+        };
+        if active.devices.get(&tag).is_some() {
             return Err(EEXIST);
         }
-        devices.reserve(1, GFP_KERNEL)?;
         // SAFETY: the device is not ready, so no callback runs yet. From here
-        // on, every path stops the device before it drops `device`, and the
-        // stop clears the driver data after the reset that ends the
-        // callbacks.
-        unsafe { vdev.set_driver_data(core::ptr::from_ref::<Device>(&device).cast_mut().cast()) };
-        // SAFETY: the queues are set up and the callbacks find them.
-        unsafe { vdev.ready() };
+        // on, every path shuts down the device before it drops `device`,
+        // clearing `driver_data` after the reset that ends the callbacks.
+        unsafe {
+            vdev_ptr
+                .as_ref()
+                .set_driver_data(core::ptr::from_ref::<Device>(&device).cast_mut().cast());
+            vdev_ptr.as_ref().ready();
+        }
         let added = device
             .high_priority()
             .room(
@@ -429,51 +531,46 @@ impl Device {
                 Wait::Always,
             )
             .and_then(|room| room.make_available(reset));
-        let published = added.and_then(|()| {
-            devices
-                .push_within_capacity(device.clone())
-                .map_err(|_| ENOMEM)
-        });
-        if published.is_err() {
-            drop(devices);
-            device.stop();
+        if let Err(error) = added {
+            drop(registry);
+            drop(reservation);
+            device.shutdown();
+            return Err(error);
         }
-        published
+        let replaced = active.devices.insert(reservation.into_node(tag, device));
+        drop(registry);
+        drop(replaced);
+        Ok(())
     }
 
-    fn stop(&self) {
-        self.retire_queues();
-        self.reset_device();
-    }
-
-    fn retire_queues(&self) {
+    fn shutdown(&self) {
+        let Some(vdev) = self.vdev.try_access().map(|bound| bound.vdev) else {
+            return;
+        };
         for queue in &self.queues {
             queue.retire();
         }
-    }
-
-    fn reset_device(&self) {
-        // SAFETY: the device is bound to this driver until it is removed. The
-        // reset ends the callbacks, so none reads the driver data after it is
-        // cleared.
-        unsafe {
-            self.vdev().reset();
-            self.vdev().set_driver_data(core::ptr::null_mut());
-        }
-        for queue in &self.queues {
-            queue.give_back_all();
-        }
-    }
-
-    fn remove(&self) {
-        self.retire_queues();
         if let Some(window) = &self.shm {
             window.revoke();
         }
-        self.reset_device();
-        // SAFETY: the device is bound to this driver until it is removed. It
-        // uses no chain any more, and no task uses a queue that is retired.
-        unsafe { self.vdev().del_vqs() };
+        // SAFETY: `self.vdev` is live until revoked below, and the device is
+        // bound to this driver until `shutdown` finishes. The reset ends the
+        // queue callbacks before `driver_data` is cleared.
+        unsafe {
+            vdev.as_ref().reset();
+            vdev.as_ref().set_driver_data(core::ptr::null_mut());
+        }
+        for (index, queue) in self.queues.iter().enumerate() {
+            if let Some(vq) = self.vdev.try_access().map(|bound| bound.vqs[index]) {
+                // SAFETY: `queue.retire()` has returned, the device is reset so
+                // no callback runs, and `self.vdev` stays live until revoked
+                // below.
+                unsafe { queue.give_back_all(vq) };
+            }
+        }
+        if !self.vdev.revoke() {
+            pr_warn!("virtio device was already revoked\n");
+        }
     }
 }
 

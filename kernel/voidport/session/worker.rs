@@ -8,13 +8,13 @@ use kernel::sync::lock::{Backend, Guard};
 use kernel::sync::{Arc, CondVar, CondVarTimeoutResult};
 use voidport_session::cleanup::{Pass, WorkerStep, Written};
 use voidport_session::time::{deadline_verdict, DeadlineVerdict};
+use voidport_transport::clock::{now, timeout_of};
+use voidport_transport::thread::Thread;
 
 use super::Session;
 use crate::cleanup::{Batch, Connections};
-use crate::clock::{now, timeout_of};
 use crate::connection::{Connection, Death};
 use crate::pool::{Member, Pool};
-use crate::thread::Thread;
 
 impl Session {
     pub(crate) fn start_cleanup(self: &Arc<Self>) -> Result {
@@ -49,7 +49,7 @@ impl Session {
 }
 
 fn cleanup(session: &Session) {
-    let _scope = crate::task::NoFsScope::enter();
+    let _scope = voidport_transport::task::NoFsScope::enter();
     let mut sleeps = Sleeps::Interruptible;
     loop {
         let mut records = session.records.lock();

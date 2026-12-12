@@ -2,13 +2,13 @@
 
 use kernel::prelude::*;
 use kernel::sync::{new_mutex, Arc, Mutex};
+use voidport_transport::wire::{drain_pieces, read_piece, Piece, Source};
 
 use super::{
     death_of, fill_range, Connection, Death, End, Filled, Interrupt, Left, PastRange, Pieces,
     ReadRange, Tail,
 };
 use crate::killable_condvar::KillableCondVar;
-use crate::wire::{drain_pieces, read_piece, Piece, Source};
 
 pub(crate) struct AheadStream {
     handoff: Arc<StreamHandoff>,

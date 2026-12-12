@@ -14,6 +14,7 @@ use voidport_session::settling::{
     attempted, forget_settled, read_outcome, settled, AfterLoss, Attempted, Fate, OutcomeAnswer,
     Settled, Unsettled,
 };
+use voidport_transport::wire::Caller;
 use zerocopy::byteorder::little_endian::U64;
 
 use crate::cleanup::{Callerless, Connections};
@@ -24,7 +25,6 @@ use crate::diag::warn_limited;
 use crate::ops::{Expect, Operation, Request};
 use crate::pool::{Member, Pool};
 use crate::session::{Attempt, ExtractError, Owned, Session};
-use crate::wire::Caller;
 
 impl Operation for OutcomeRequest {
     type Response = OutcomeResponse;
@@ -146,7 +146,7 @@ impl Session {
 
     fn settle_forget(&self, pool: &Arc<Pool>, lost: &Connection, forgotten: &Forgotten) {
         let fate = self
-            .fate_after_loss(pool, lost, Opcode::Forget, forgotten.request_id, 0)
+            .fate_after_loss(pool, lost, Opcode::Forget, forgotten.request_id, 0, true)
             .unwrap_or(Fate::Unsettled(Unsettled::Unanswerable));
         match forget_settled(&fate).discharge() {
             Some(by) => record_owed(forgotten.count(), forgotten.forget.nlookup, by),
@@ -181,6 +181,7 @@ impl Session {
                 owed.opcode,
                 owed.request_id,
                 landing.kept_bound(),
+                true,
             );
             settled(fate.unwrap_or(Fate::Unsettled(Unsettled::Unanswerable)))
         };
@@ -242,7 +243,12 @@ impl Session {
         request: &Request<'_, Q>,
     ) -> Result<Option<(Owned, Q)>> {
         loop {
-            let Some(lent) = pool.take(self)? else {
+            let taken = if request.fatal_only {
+                pool.take_killable(self)?
+            } else {
+                pool.take(self)?
+            };
+            let Some(lent) = taken else {
                 return Ok(None);
             };
             let attempt = self.attempt(lent.connection(), request);
@@ -262,10 +268,11 @@ impl Session {
         opcode: Opcode,
         request_id: u64,
         kept: usize,
+        fatal_only: bool,
     ) -> Result<Fate<KVVec<u8>>> {
         match pool.after_loss(opcode) {
             AfterLoss::Settled(unasked) => Ok(unasked.into()),
-            AfterLoss::Ask => self.ask_pool(pool, lost, request_id, kept),
+            AfterLoss::Ask => self.ask_pool(pool, lost, request_id, kept, fatal_only),
         }
     }
 
@@ -275,14 +282,17 @@ impl Session {
         lost: &Connection,
         request_id: u64,
         kept: usize,
+        fatal_only: bool,
     ) -> Result<Fate<KVVec<u8>>> {
         let question = OutcomeRequest {
             connection_id: U64::new(lost.id()),
             request_id: U64::new(request_id),
         };
-        let Some((owned, question)) =
-            self.on_pool(pool, &request(question, Expect::Bytes(kept)))?
-        else {
+        let mut ask = request(question, Expect::Bytes(kept));
+        if fatal_only {
+            ask = ask.fatal_interrupt();
+        }
+        let Some((owned, question)) = self.on_pool(pool, &ask)? else {
             return Ok(Fate::Ended);
         };
         let answer = self.interpret(&owned, &question);
@@ -311,5 +321,5 @@ fn request<Q>(body: Q, expect: Expect) -> Request<'static, Q> {
 }
 
 fn stale() -> i32 {
-    -crate::errno::estale().to_errno()
+    -voidport_transport::errno::estale().to_errno()
 }

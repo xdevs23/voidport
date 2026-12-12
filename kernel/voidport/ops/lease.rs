@@ -31,7 +31,7 @@ impl Operation for SubscribeRequest {
 
     fn refused(&self, status: i32) -> core::result::Result<Subscription, ExtractError> {
         let error = peer_error(status);
-        if error == crate::errno::eopnotsupp() {
+        if error == voidport_transport::errno::eopnotsupp() {
             Ok(Subscription::Refused)
         } else {
             Err(ExtractError::Local(error))

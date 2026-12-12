@@ -9,6 +9,9 @@ use voidport_session::flights::{
     FlightSlot, Flights, ForgetReturned, ListenReturn, ListenStart, ReserveRequest, StartForget,
     StartRequest,
 };
+use voidport_transport::virtio::{
+    Chain, Channel, ChannelWindow, DirectReturn, Next, Returned, Room, Wait,
+};
 
 use super::{
     ArmMode, ArmOutcome, CancelOutcome, Carrying, ChannelEvent, Death, DirectClaim, Ending,
@@ -16,7 +19,6 @@ use super::{
     RecordForget, SendOutcome, CANCEL_LEN, FORGET_LEN, NOTIFICATION_LEN,
 };
 use crate::grow_vec::GrowVec;
-use crate::virtio::{Chain, Channel, ChannelWindow, DirectReturn, Next, Returned, Room, Wait};
 
 const LISTENING: usize = 2;
 
@@ -240,7 +242,7 @@ impl Link for ChannelLink {
         arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
     ) -> SendOutcome {
         let (signalled, wait) = match interrupt {
-            Interrupt::Fatal => (crate::task::fatal_signal_pending(), Wait::Always),
+            Interrupt::Fatal => (voidport_transport::task::fatal_signal_pending(), Wait::Always),
             Interrupt::Any | Interrupt::CancelAndWait => {
                 (kernel::current!().signal_pending(), Wait::Interruptible)
             }

@@ -7,8 +7,7 @@ use kernel::sync::{LockClassKey, MutexGuard};
 use kernel::task::MAX_SCHEDULE_TIMEOUT;
 use kernel::time::Jiffies;
 use kernel::types::Opaque;
-
-use crate::task::fatal_signal_pending;
+use voidport_transport::task::fatal_signal_pending;
 
 pub(crate) enum TimeoutWait<'a, T> {
     Woken(MutexGuard<'a, T>),

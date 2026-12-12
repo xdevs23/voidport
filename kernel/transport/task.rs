@@ -52,35 +52,6 @@ pub fn fatal_signal_pending() -> bool {
     thread_flags & (1 << bindings::TIF_SIGPENDING) != 0 && pending & SIGKILL_MASK != 0
 }
 
-pub struct FatalSignalsOnly(bindings::sigset_t, NotThreadSafe);
-
-impl FatalSignalsOnly {
-    pub fn enter() -> Self {
-        let mut blocked = bindings::sigset_t::default();
-        blocked.sig.fill(c_ulong::MAX);
-        blocked.sig[0] = !SIGKILL_MASK;
-        let mut saved = bindings::sigset_t::default();
-        // SAFETY: changes only the signal mask of the current task, and
-        // writes the mask it replaces into `saved`.
-        unsafe { bindings::sigprocmask(bindings::SIG_BLOCK as c_int, &mut blocked, &mut saved) };
-        Self(saved, NotThreadSafe)
-    }
-}
-
-impl Drop for FatalSignalsOnly {
-    fn drop(&mut self) {
-        // SAFETY: NotThreadSafe restricts the restore to the task that saved
-        // the mask, and `self.0` is that mask.
-        unsafe {
-            bindings::sigprocmask(
-                bindings::SIG_SETMASK as c_int,
-                &mut self.0,
-                core::ptr::null_mut(),
-            )
-        };
-    }
-}
-
 pub struct NoFsScope(c_uint, NotThreadSafe);
 
 const _: fn() = || {
@@ -155,12 +126,15 @@ pub(crate) struct InitFsScope {
 
 impl InitFsScope {
     fn enter() -> Self {
-        let fs = filesystem_context();
-        // SAFETY: the current task is live while it runs, and only the task
-        // itself replaces its filesystem context.
-        let saved = unsafe { *fs };
-        // SAFETY: as above. The context of init lives as long as the kernel.
-        unsafe { core::ptr::write_volatile(fs, voidport_bindings::userspace_init_fs.cast()) };
+        let saved = with_task_lock(|task| {
+            // SAFETY: `alloc_lock` is held for the current task, and
+            // `userspace_init_fs` lives as long as the kernel.
+            unsafe {
+                let saved = (*task).fs;
+                (*task).fs = voidport_bindings::userspace_init_fs.cast();
+                saved
+            }
+        });
         Self {
             saved,
             _task: NotThreadSafe,
@@ -170,14 +144,24 @@ impl InitFsScope {
 
 impl Drop for InitFsScope {
     fn drop(&mut self) {
-        // SAFETY: `NotThreadSafe` confines the drop to the task that entered
-        // the scope, and `saved` is the context of that task. Only the task
-        // itself replaces its filesystem context.
-        unsafe { core::ptr::write_volatile(filesystem_context(), self.saved) };
+        with_task_lock(|task| {
+            // SAFETY: `NotThreadSafe` confines the drop to the task that entered
+            // the scope, `alloc_lock` is held, and `self.saved` is the context
+            // saved by that task.
+            unsafe { (*task).fs = self.saved };
+        });
     }
 }
 
-fn filesystem_context() -> *mut *mut bindings::fs_struct {
-    // SAFETY: the current task is live while it runs.
-    unsafe { &raw mut (*Task::current_raw()).fs }
+fn with_task_lock<T>(f: impl FnOnce(*mut bindings::task_struct) -> T) -> T {
+    let task = Task::current_raw();
+    // SAFETY: `task` is the current task, live while it runs, and `alloc_lock`
+    // is the `task_lock` protecting `task->fs` against `/proc` readers.
+    unsafe {
+        let lock = &raw mut (*task).alloc_lock;
+        bindings::spin_lock(lock);
+        let result = f(task);
+        bindings::spin_unlock(lock);
+        result
+    }
 }

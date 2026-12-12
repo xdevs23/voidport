@@ -12,33 +12,42 @@ use core::ops::Range;
 use core::ptr::NonNull;
 
 use kernel::bindings;
+use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::atomic::{Acquire, Atomic, Release};
-use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
+use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::workqueue::{new_work, Work};
 use voidport_proto::ops::dax::WindowAccess;
-use voidport_session::dax_admission::{FileExtent, Price};
+use voidport_session::dax_admission::{FileExtent, Price, TileGeometry};
+use voidport_transport::task::NoFsScope;
+use voidport_transport::virtio::{ExtentHolder, ExtentSpan, HolderRegistration, ShmWindow};
 
 use crate::grants::FillGate;
+use crate::killable_condvar::KillableCondVar;
 use crate::mapping::{Mapping, PrivateCopies};
-use crate::node::{id_of, inode_mount, shared_map_mode, SharedMapMode};
+use crate::mount::MountRef;
+use crate::node::{SharedMapMode, VoidportInode};
+use crate::rwsem::{Exclusive, InvalidateLock};
 use crate::session::window::{WindowWatch, WindowWatcher};
 use crate::session::Session;
-use crate::task::NoFsScope;
-use crate::virtio::{ExtentHolder, ExtentSpan, HolderRegistration, ShmWindow};
+use crate::vfs::generated::PMD_SHIFT;
 use admission::RentLedger;
 use extents::{Extent, ExtentId, ExtentTable, Scope, Walk};
 
-/// # Safety
-///
-/// `inode` is a live, initialised voidport inode, whose invalidate lock the
-/// caller holds exclusively.
-pub(crate) unsafe fn truncating(inode: *mut bindings::inode, size: u64) -> Result {
-    // SAFETY: the caller promises a live, initialised inode.
-    let (mount, node_id) = unsafe { (inode_mount(inode), id_of(inode)) };
-    match mount.dax() {
-        Some(dax) => dax.invalidate(node_id, size, Zap::TruncatedFrom(size)),
+const PMD_SIZE: u64 = 1 << PMD_SHIFT;
+
+fn tile_geometry(window: &ShmWindow) -> Result<TileGeometry> {
+    TileGeometry::new(PAGE_SIZE as u64, PMD_SIZE, window.length()).map_err(|_| EINVAL)
+}
+
+pub(crate) fn truncating(
+    inode: VoidportInode<'_>,
+    _lock: &InvalidateLock<'_, Exclusive>,
+    size: u64,
+) -> Result {
+    match inode.mount().dax() {
+        Some(dax) => dax.invalidate(inode.id(), size, Zap::TruncatedFrom(size)),
         None => Ok(()),
     }
 }
@@ -47,10 +56,10 @@ pub(crate) unsafe fn truncating(inode: *mut bindings::inode, size: u64) -> Resul
 ///
 /// `inode` is a live voidport inode being evicted.
 pub(crate) unsafe fn evicting(inode: *mut bindings::inode) {
-    // SAFETY: the caller promises a live inode.
+    // SAFETY: the caller promises a live inode of a live superblock.
     let (mount, mapping, initialised) = unsafe {
         (
-            inode_mount(inode),
+            MountRef::from_sb((*inode).i_sb),
             InodeMapping::of(inode),
             !(*inode).i_private.is_null(),
         )
@@ -58,21 +67,14 @@ pub(crate) unsafe fn evicting(inode: *mut bindings::inode) {
     let (Some(dax), Some(mapping), true) = (mount.dax(), mapping, initialised) else {
         return;
     };
-    // SAFETY: as above, and the inode is initialised.
-    let node_id = unsafe { id_of(inode) };
+    // SAFETY: as above, and `i_private` is non-null.
+    let node_id = unsafe { VoidportInode::from_raw(inode) }.id();
     dax.forget_file(node_id, mapping);
 }
 
-/// # Safety
-///
-/// `inode` is a live, initialised voidport inode.
-pub(crate) unsafe fn writes_bypass_page_cache(inode: *mut bindings::inode) -> bool {
-    // SAFETY: the caller promises a live, initialised inode.
-    let (mount, node_id) = unsafe { (inode_mount(inode), id_of(inode)) };
-    mount.dax().is_some_and(|dax| {
-        // SAFETY: as above.
-        let mode = unsafe { shared_map_mode(inode) };
-        mode == Some(SharedMapMode::Dax) || dax.has_writable_extent(node_id)
+pub(crate) fn writes_bypass_page_cache(inode: VoidportInode<'_>) -> bool {
+    inode.mount().dax().is_some_and(|dax| {
+        inode.shared_map_mode() == Some(SharedMapMode::Dax) || dax.has_writable_extent(inode.id())
     })
 }
 
@@ -107,7 +109,8 @@ impl InodeMapping {
     unsafe fn shared_through_window(self) -> bool {
         // SAFETY: the caller promises a live, initialised inode, which owns
         // the mapping.
-        unsafe { shared_map_mode((*self.0.as_ptr()).host) == Some(SharedMapMode::Dax) }
+        unsafe { VoidportInode::from_raw((*self.0.as_ptr()).host) }.shared_map_mode()
+            == Some(SharedMapMode::Dax)
     }
 }
 
@@ -188,6 +191,7 @@ enum ReadOnlyMaps {
 
 struct State {
     window: Arc<ShmWindow>,
+    geometry: TileGeometry,
     registration: Option<HolderRegistration>,
     extents: ExtentTable,
     read_only_maps: ReadOnlyMaps,
@@ -209,7 +213,7 @@ pub(crate) struct DaxMount {
     #[pin]
     state: Mutex<State>,
     #[pin]
-    changed: CondVar,
+    changed: KillableCondVar,
     #[pin]
     take_back_idle: Work<DaxMount>,
 }
@@ -294,6 +298,7 @@ impl DaxWindow {
         window: Arc<ShmWindow>,
         gate: Arc<FillGate>,
     ) -> Result<Self> {
+        let geometry = tile_geometry(&window)?;
         let owned_window = window.clone();
         let mount = Arc::pin_init(
             pin_init!(DaxMount {
@@ -302,6 +307,7 @@ impl DaxWindow {
                 writable_vma_extents: Atomic::new(0),
                 state <- new_mutex!(State {
                     window: owned_window,
+                    geometry,
                     registration: None,
                     extents: ExtentTable::new(),
                     read_only_maps: ReadOnlyMaps::Untried,
@@ -314,7 +320,10 @@ impl DaxWindow {
                     price: Price::default(),
                     rents: RentLedger::new(),
                 }, "voidport::dax"),
-                changed <- new_condvar!("voidport::dax_changed"),
+                changed <- KillableCondVar::new(
+                    kernel::optional_name!("voidport::dax_changed"),
+                    kernel::static_lock_class!(),
+                ),
                 take_back_idle <- new_work!("voidport::dax_take_back_idle"),
             }),
             GFP_KERNEL,
@@ -381,7 +390,7 @@ impl DaxMount {
     }
 
     fn maps_in(state: &State, offset: u64, file_end: u64) -> bool {
-        offset < state.window.geometry().layout().round_down_to_page(file_end)
+        offset < state.geometry.layout().round_down_to_page(file_end)
     }
 
     pub(crate) fn maps_for(&self, access: WindowAccess) -> bool {
@@ -418,7 +427,7 @@ impl DaxMount {
         let old_window = {
             let mut state = self.state.lock();
             while state.reattaching {
-                self.changed.wait(&mut state);
+                state = self.changed.wait(state);
             }
             if !state.revoked {
                 return true;
@@ -434,16 +443,17 @@ impl DaxMount {
             .shm_window()
             .filter(|window| !Arc::ptr_eq(&old_window, window) && !window.is_revoked())
             .and_then(|new_window| {
+                let geometry = tile_geometry(&new_window).ok()?;
                 let holder: Arc<dyn ExtentHolder> = self.clone();
                 new_window
                     .register(holder)
                     .ok()
-                    .map(|registration| (new_window, registration))
+                    .map(|registration| (new_window, geometry, registration))
             });
         let mut state = self.state.lock();
         state.reattaching = false;
         let attached = match registered {
-            Some((new_window, registration))
+            Some((new_window, geometry, registration))
                 if !state.unmounted
                     && state.revoked
                     && state.revoking == 0
@@ -452,6 +462,7 @@ impl DaxMount {
             {
                 let old_registration = state.registration.replace(registration);
                 state.window = new_window;
+                state.geometry = geometry;
                 state.revoked = false;
                 state.read_only_maps = ReadOnlyMaps::Untried;
                 drop(state);
@@ -473,7 +484,7 @@ impl DaxMount {
         let mut state = self.state.lock();
         state.unmounted = true;
         while state.reattaching {
-            self.changed.wait(&mut state);
+            state = self.changed.wait(state);
         }
         let registration = state.registration.take();
         drop(state);

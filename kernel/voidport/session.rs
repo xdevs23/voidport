@@ -3,23 +3,23 @@
 use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, ArcBorrow, CondVar, Mutex};
 use voidport_proto::opcode::NotificationOpcode;
-use voidport_proto::ops::file::{WriteRequest, WriteResponse};
+use voidport_proto::ops::file::{ReadRequest, ReadResponse, WriteRequest, WriteResponse};
 use voidport_proto::ops::handshake::Mutability;
 use voidport_session::backoff::Pauses;
 use voidport_session::cleanup::Disposition;
 use voidport_session::reconnect::Machine;
+use voidport_transport::handshake::{Dial, Dialer, Server};
+use voidport_transport::socket::Network;
+use voidport_transport::thread::Thread;
+use voidport_transport::virtio::ShmWindow;
+use voidport_transport::wire::{reply_capacity, request_len, Caller};
 
 use crate::cleanup::{Cleanup, EndedSession, Records, Retiring};
 use crate::connection::{Connection, ConnectionIdentity, Fault, Notification};
 use crate::diag::warn_limited;
 use crate::handle::Handle;
-use crate::handshake::{Dial, Dialer, Server};
 use crate::killable_condvar::KillableCondVar;
 use crate::pool::{Member, Pool};
-use crate::socket::Network;
-use crate::thread::Thread;
-use crate::virtio::ShmWindow;
-use crate::wire::{reply_capacity, request_len, Caller};
 
 mod exchange;
 pub(crate) mod lease;
@@ -42,6 +42,15 @@ pub(crate) enum ExtractError {
 impl From<voidport_proto::error::FramingError> for ExtractError {
     fn from(error: voidport_proto::error::FramingError) -> Self {
         Self::Protocol(Fault::Framing(error))
+    }
+}
+
+impl From<crate::attr::AttrError> for ExtractError {
+    fn from(error: crate::attr::AttrError) -> Self {
+        match error {
+            crate::attr::AttrError::Framing(error) => Self::Protocol(Fault::Framing(error)),
+            crate::attr::AttrError::Local(error) => Self::Local(error),
+        }
     }
 }
 
@@ -137,7 +146,7 @@ impl Session {
         mutability: Mutability,
         network: Network,
     ) -> core::result::Result<Arc<Self>, OpenError> {
-        let _scope = crate::task::NoFsScope::enter();
+        let _scope = voidport_transport::task::NoFsScope::enter();
         let dialer = Dialer::new(network, server, namespace, path, mutability)
             .map_err(|_| OpenError::Allocation)?;
         let dialed = dialer.dial().map_err(OpenError::Dial)?;
@@ -259,6 +268,14 @@ impl Session {
         pool.write_run_limit(
             request_len::<WriteRequest>(0),
             reply_capacity::<WriteResponse>(0),
+        )
+    }
+
+    pub(crate) fn read_run_limit(&self) -> Option<u64> {
+        let pool = self.current()?;
+        pool.write_run_limit(
+            request_len::<ReadRequest>(0),
+            reply_capacity::<ReadResponse>(0),
         )
     }
 }

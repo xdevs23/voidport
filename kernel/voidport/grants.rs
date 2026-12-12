@@ -11,13 +11,13 @@ use voidport_proto::ops::recall::Grants;
 use voidport_session::backoff::Pauses;
 use voidport_session::time::{deadline_verdict, DeadlineVerdict, Instant};
 use voidport_session::window::{Granted, Validity};
+use voidport_transport::clock::{boottime_now, timeout_of};
 
-use crate::clock::{boottime_now, timeout_of};
 use crate::dax::DaxMount;
 use crate::diag::warn_limited;
 use crate::inodes::{Inodes, Scope};
 use crate::killable_condvar::{KillableCondVar, TimeoutWait};
-use crate::node::{doubt_size, drop_contents};
+use crate::node::{drop_contents, Change};
 use crate::session::lease::{LeaseHolder, Recall, WindowRecall};
 use crate::session::Session;
 use kept::Kept;
@@ -115,7 +115,7 @@ impl FillGate {
             let ended = state.sessions_ended;
             if served_since != Some(ended) {
                 drop(state);
-                drop(session.connected(since)?);
+                drop(session.connected_killable(since)?);
                 served_since = Some(ended);
                 state = self.state.lock();
                 continue;
@@ -373,7 +373,7 @@ impl LeaseHolder for MountCache {
 }
 
 fn process_recalls(session: &Session, cache: &MountCache) {
-    let _scope = crate::task::NoFsScope::enter();
+    let _scope = voidport_transport::task::NoFsScope::enter();
     let mut signalled = false;
     loop {
         let batch = {
@@ -404,10 +404,9 @@ fn process_recalls(session: &Session, cache: &MountCache) {
 }
 
 fn take_back_for_window_recall(session: &Session, cache: &MountCache, recall: WindowRecall) {
-    let _scope = crate::task::NoFsScope::enter();
+    let _scope = voidport_transport::task::NoFsScope::enter();
     cache.inodes.each(Scope::Node(recall.node_id), |inode| {
-        // SAFETY: `each` passes live inodes of the registry.
-        unsafe { doubt_size(inode) }
+        inode.apply_change(Change::Size);
     });
     if let Some(dax) = &cache.dax {
         dax.invalidate_for_window_recall(recall.node_id, recall.from);
@@ -421,7 +420,7 @@ fn take_back_for_window_recall(session: &Session, cache: &MountCache, recall: Wi
 }
 
 fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages: bool) {
-    let _scope = crate::task::NoFsScope::enter();
+    let _scope = voidport_transport::task::NoFsScope::enter();
     let MountCache {
         gate,
         inodes,
@@ -439,7 +438,9 @@ fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages:
         kept.expire_names();
     }
     if pages {
-        drop_contents(inodes, scope, || drop_pages(session, inodes, scope));
+        drop_contents(inodes, scope, Change::Contents, || {
+            drop_pages(session, inodes, scope)
+        });
         if let Some(dax) = dax {
             dax.invalidate_for_recall(recall.node_id);
         }
@@ -456,7 +457,7 @@ fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages:
 }
 
 fn lapse(session: &Session, cache: &MountCache) {
-    let _scope = crate::task::NoFsScope::enter();
+    let _scope = voidport_transport::task::NoFsScope::enter();
     let MountCache {
         gate,
         inodes,
@@ -470,7 +471,7 @@ fn lapse(session: &Session, cache: &MountCache) {
         }
         kept.drop_attributes(inodes, Scope::Every);
         kept.expire_names();
-        drop_contents(inodes, Scope::Every, || {
+        drop_contents(inodes, Scope::Every, Change::Lapse, || {
             drop_pages(session, inodes, Scope::Every)
         });
         gate.lapse_dropped();

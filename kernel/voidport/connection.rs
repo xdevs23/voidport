@@ -28,6 +28,13 @@ use voidport_session::reply::{
 use voidport_session::table::{
     InvariantError, LifecycleError, Requests, RoutingFault, Slot, Ticket,
 };
+use voidport_transport::handshake;
+use voidport_transport::part::{ended, for_first_bytes, Part, Step};
+use voidport_transport::virtio::{ChannelWindow, DirectOutcome, DirectReturn, Returned};
+use voidport_transport::wire::{
+    encode, read_header, read_message, read_piece, read_rest, reply_capacity, request_len, Behind,
+    Caller, Kept, Message, Piece, PieceReader, ReadError, ReadFrame, Source, LIMITS,
+};
 use zerocopy::byteorder::little_endian::U64;
 
 use crate::aops::FolioPages;
@@ -35,14 +42,7 @@ use crate::buffer::Buffer;
 use crate::cleanup::{Callerless, Cleanup, CALLERLESS_LEN};
 use crate::diag::warn_limited;
 use crate::grow_vec::GrowVec;
-use crate::handshake;
-use crate::part::{ended, for_first_bytes, Part, Step};
 use crate::stats::{self, Counted, Event, Gauge, Reference};
-use crate::virtio::{ChannelWindow, DirectOutcome, DirectReturn, Returned};
-use crate::wire::{
-    encode, read_header, read_message, read_piece, read_rest, reply_capacity, request_len, Behind,
-    Caller, Kept, Message, Piece, PieceReader, ReadError, ReadFrame, Source, LIMITS,
-};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Death {
@@ -703,7 +703,7 @@ impl Reply {
             }
             if interrupt == Interrupt::CancelAndWait
                 && state.is_active()
-                && !crate::task::fatal_signal_pending()
+                && !voidport_transport::task::fatal_signal_pending()
             {
                 drop(state);
                 on_cancel();
@@ -1372,7 +1372,7 @@ impl Connection {
                 }
                 self.bury(Death::Transport(error));
                 let signalled = match interrupt {
-                    Interrupt::Fatal => crate::task::fatal_signal_pending(),
+                    Interrupt::Fatal => voidport_transport::task::fatal_signal_pending(),
                     Interrupt::Any | Interrupt::CancelAndWait => {
                         kernel::current!().signal_pending()
                     }
@@ -1743,7 +1743,7 @@ impl Connection {
         let mut header = [0u8; FRAME_HEADER_LEN];
         match read_header(source, &mut header) {
             Ok(true) => {}
-            Ok(false) => return Err(Death::Transport(crate::errno::econnreset())),
+            Ok(false) => return Err(Death::Transport(voidport_transport::errno::econnreset())),
             Err(error) => return Err(death_of(error)),
         }
         let head = FrameHeader::parse(&header)
@@ -1870,7 +1870,7 @@ impl Connection {
         returned: &Returned,
     ) -> core::result::Result<Received, Death> {
         if returned.written() == 0 {
-            return Err(Death::Transport(crate::errno::econnreset()));
+            return Err(Death::Transport(voidport_transport::errno::econnreset()));
         }
         let source = returned.reply();
         let (header, _) = self.accept_frame(&source, Some(FrameKind::Notification))?;
@@ -1887,7 +1887,7 @@ impl Connection {
 
     fn accept_chain_reply(&self, returned: Returned, carrying: Carrying) -> Option<Received> {
         if returned.written() == 0 {
-            let death = Death::Transport(crate::errno::econnreset());
+            let death = Death::Transport(voidport_transport::errno::econnreset());
             return self.end_unanswered(death, carrying);
         }
         let written = returned.written();

@@ -3,21 +3,16 @@
 use kernel::bindings;
 use kernel::prelude::*;
 use kernel::sync::Arc;
+use voidport_transport::task::NoFsScope;
+use voidport_transport::wire::Caller;
 
 use crate::fault::pending::{Fault, Pending};
 use crate::fault::{offset_of_page, FaultFailure, FaultWait};
 use crate::folio::ReadCached;
 use crate::handle::{file_handle, Handle};
-use crate::inode::Inode;
-use crate::node::{
-    copy_shared, enter_shared_mapping, inode_mount, invalidate_page_range, leave_shared, refresh,
-    size_doubted, SharedFallback, SharedMapDecision, SharedMapMode,
-};
-use crate::rwsem::{Hold, Locked};
-use crate::task::{FatalSignalsOnly, NoFsScope};
+use crate::node::{SharedFallback, SharedMapDecision, SharedMapMode, VoidportInode};
 use crate::vfs::{status, vma_maps_shared, vma_may_write};
 use crate::vtable::Table;
-use crate::wire::Caller;
 
 static FILE_VM_OPS: Table<bindings::vm_operations_struct> =
     Table::new(bindings::vm_operations_struct {
@@ -48,7 +43,12 @@ pub(crate) unsafe extern "C" fn mmap(
 /// `f_op->mmap` is setting up.
 unsafe fn set_up_mapping(file: *mut bindings::file, vma: *mut bindings::vm_area_struct) -> Result {
     // SAFETY: the caller upholds the contract of this function.
-    let leased = unsafe { file_handle(file) }.is_none_or(Handle::leased);
+    let (inode, leased) = unsafe {
+        (
+            VoidportInode::from_file(file),
+            file_handle(file).is_none_or(Handle::leased),
+        )
+    };
     // SAFETY: as above.
     if !unsafe { vma_maps_shared(vma) } {
         if !leased {
@@ -69,21 +69,14 @@ unsafe fn set_up_mapping(file: *mut bindings::file, vma: *mut bindings::vm_area_
         SharedFallback::UncachedReadOnly
     };
     // SAFETY: as above.
-    let offer = unsafe { crate::dax::shared_offer(file) };
-    // SAFETY: as above. The inode of an open file lives as long. Nothing
-    // fails after the count, and the close of the mapping undoes it.
-    match unsafe { enter_shared_mapping((*file).f_inode, offer, fallback) }? {
+    let offer = unsafe { crate::dax::shared_offer(inode, file) };
+    match inode.enter_shared_mapping(offer, fallback)? {
         SharedMapDecision::Dax => {
             // SAFETY: as above, and the mapping is counted as reaching the bytes
             // of the file through the window.
             if let Err(error) = unsafe { crate::dax::attach_shared_mapping(vma) } {
-                // SAFETY: `file` is open and `enter_shared_mapping` just counted
-                // this mapping on its inode.
-                let inode = unsafe { (*file).f_inode };
-                // SAFETY: as above.
-                if unsafe { leave_shared(inode, SharedMapMode::Dax) } {
-                    // SAFETY: as above.
-                    if let Some(dax) = unsafe { inode_mount(inode) }.dax() {
+                if inode.leave_shared(SharedMapMode::Dax) {
+                    if let Some(dax) = inode.mount().dax() {
                         dax.queue_take_back_idle();
                     }
                 }
@@ -120,7 +113,7 @@ unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
     unsafe {
         RefreshedPages::open(vma);
         if vma_maps_shared(vma) {
-            copy_shared((*(*vma).vm_file).f_inode, SharedMapMode::PageCache);
+            VoidportInode::from_file((*vma).vm_file).copy_shared(SharedMapMode::PageCache);
         }
     }
 }
@@ -131,7 +124,7 @@ unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     // which `mmap` or `open` counted when it is shared.
     unsafe {
         if vma_maps_shared(vma) {
-            leave_shared((*(*vma).vm_file).f_inode, SharedMapMode::PageCache);
+            VoidportInode::from_file((*vma).vm_file).leave_shared(SharedMapMode::PageCache);
         }
         RefreshedPages::close(vma);
     }
@@ -144,9 +137,8 @@ unsafe extern "C" fn map_pages(
 ) -> bindings::vm_fault_t {
     // SAFETY: the fault code passes a live fault in a mapping of a voidport
     // file, which the mapping has open, and holds the lock of the mapping.
-    let inode = unsafe { (*(*(*vmf).__bindgen_anon_1.vma).vm_file).f_inode };
-    // SAFETY: as above. The inode of an open file lives as long.
-    if unsafe { crate::dax::writes_bypass_page_cache(inode) || size_doubted(inode) } {
+    let inode = unsafe { VoidportInode::from_file((*(*vmf).__bindgen_anon_1.vma).vm_file) };
+    if !inode.page_cache_ready() {
         return 0;
     }
     // SAFETY: as above.
@@ -162,7 +154,10 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         (fault.vma, (*vmf).flags, fault.pgoff)
     };
     // SAFETY: as above.
-    let (file, pending) = unsafe { ((*vma).vm_file, RefreshedPages::of(vma)) };
+    let (file, pending, inode) = unsafe {
+        let file = (*vma).vm_file;
+        (file, RefreshedPages::of(vma), VoidportInode::from_file(file))
+    };
     let fault = Fault::current(pgoff);
     if let Some(refreshed) = pending.take(&fault) {
         return match refreshed {
@@ -175,12 +170,8 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
             Err(failure) => failure.reason(),
         };
     }
-    // SAFETY: as above. The inode of an open file lives as long.
-    let inode = unsafe { (*file).f_inode };
-    // SAFETY: as above.
-    let stale = unsafe { crate::dax::writes_bypass_page_cache(inode) };
-    // SAFETY: as above.
-    if !stale && !unsafe { size_doubted(inode) } {
+    let stale = inode.page_cache_bypasses_writes();
+    if !stale && !inode.size_doubted() {
         // SAFETY: as above.
         return unsafe { bindings::filemap_fault(vmf) };
     }
@@ -189,19 +180,15 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         return bindings::vm_fault_reason_VM_FAULT_RETRY;
     }
     let _scope = NoFsScope::enter();
-    let _signals = FatalSignalsOnly::enter();
     let fresh = || -> Result {
-        // SAFETY: as above.
-        if unsafe { size_doubted(inode) } {
-            // SAFETY: as above.
-            unsafe { refresh(inode, Caller::of_file(file)) }?;
+        if inode.size_doubted() {
+            // SAFETY: `file` is live for the fault.
+            inode.refresh_killable(unsafe { Caller::of_file(file) })?;
         }
         if !stale {
             return Ok(());
         }
-        // SAFETY: as above. The fault holds no folio and no lock of the
-        // file.
-        unsafe { drop_folio(inode, pgoff) }
+        drop_folio(inode, pgoff)
     };
     if wait == FaultWait::LockReleased {
         let Ok(room) = RefreshedPages::room() else {
@@ -209,12 +196,12 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         };
         let refresh_for_retry = || -> Refreshed {
             fresh().map_err(|_| FaultFailure::Unserved)?;
-            // SAFETY: as above.
-            if !stale || !unsafe { starts_inside(inode, pgoff) } {
+            if !stale || !starts_inside(inode, pgoff) {
                 return Ok(None);
             }
-            // SAFETY: as above.
-            let read = unsafe { read_cached(file, pgoff) };
+            // SAFETY: `file` is live for the fault, and the caller holds no
+            // folio and no lock of it.
+            let read = unsafe { read_cached(inode, file, pgoff) };
             read.map(Some).map_err(|_| FaultFailure::Unserved)
         };
         // SAFETY: as above, and the fault may release its lock. The work
@@ -236,37 +223,28 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
     }
 }
 
-/// # Safety
-///
-/// `inode` is a live inode.
-unsafe fn starts_inside(inode: *mut bindings::inode, pgoff: c_ulong) -> bool {
-    // SAFETY: the caller promises a live inode.
-    let size = unsafe { Inode::from_raw(inode) }.size();
+fn starts_inside(inode: VoidportInode<'_>, pgoff: c_ulong) -> bool {
     offset_of_page(pgoff)
-        .zip(u64::try_from(size).ok())
+        .zip(u64::try_from(inode.size()).ok())
         .is_some_and(|(offset, size)| offset < size)
 }
 
-/// # Safety
-///
-/// `inode` is a live voidport inode, and the caller holds no folio and no
-/// lock of its file.
-unsafe fn drop_folio(inode: *mut bindings::inode, pgoff: c_ulong) -> Result {
-    // SAFETY: the caller promises a live inode, of which it holds no lock.
-    let _invalidate = unsafe { Locked::invalidate(inode, Hold::Exclusive) }?;
-    // SAFETY: as above, with the invalidate lock held exclusively.
-    unsafe { invalidate_page_range(inode, pgoff, pgoff) }
+fn drop_folio(inode: VoidportInode<'_>, pgoff: c_ulong) -> Result {
+    let exclusive = inode.invalidate_exclusive()?;
+    inode.invalidate_page_range(&exclusive, pgoff, pgoff)
 }
 
 /// # Safety
 ///
-/// `file` is a live voidport file, and the caller holds no folio and no lock
-/// of it.
-unsafe fn read_cached(file: *mut bindings::file, pgoff: c_ulong) -> Result<ReadCached> {
-    // SAFETY: the caller promises a live file, whose inode lives as long, of
-    // which it holds no lock.
-    let _invalidate = unsafe { Locked::invalidate((*file).f_inode, Hold::Shared) }?;
-    // SAFETY: as above, with the invalidate lock held shared.
+/// `file` is a live voidport file of `inode`, and the caller holds no folio
+/// and no lock of it.
+unsafe fn read_cached(
+    inode: VoidportInode<'_>,
+    file: *mut bindings::file,
+    pgoff: c_ulong,
+) -> Result<ReadCached> {
+    let _invalidate = inode.invalidate_shared()?;
+    // SAFETY: `file` is live and this task holds the invalidate lock shared.
     unsafe { ReadCached::read(file, pgoff) }
 }
 
@@ -275,13 +253,15 @@ pub(crate) unsafe extern "C" fn page_mkwrite(
 ) -> bindings::vm_fault_t {
     // SAFETY: the fault code passes a live fault in a mapping of a voidport
     // file, which the mapping has open.
-    let file = unsafe { (*(*vmf).__bindgen_anon_1.vma).vm_file };
+    let (file, inode) = unsafe {
+        let file = (*(*vmf).__bindgen_anon_1.vma).vm_file;
+        (file, VoidportInode::from_file(file))
+    };
     // SAFETY: as above.
     if !unsafe { file_handle(file) }.is_some_and(Handle::writes_in_place) {
         return bindings::vm_fault_reason_VM_FAULT_SIGBUS;
     }
-    // SAFETY: as above. The inode of an open file lives as long.
-    let Ok(_invalidate) = (unsafe { Locked::invalidate((*file).f_inode, Hold::Shared) }) else {
+    let Ok(_invalidate) = inode.invalidate_shared() else {
         return bindings::vm_fault_reason_VM_FAULT_SIGBUS;
     };
     // SAFETY: as above.

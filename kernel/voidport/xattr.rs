@@ -1,24 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0
 
+pub(crate) mod kept;
+
 use kernel::bindings;
 use kernel::error::to_result;
 use kernel::prelude::*;
-
-pub(crate) mod kept;
+use voidport_transport::task::NoFsScope;
+use voidport_transport::wire::{Caller, LIMITS};
 
 use crate::compat::Idmap;
 use crate::grants::kept::{Kept, KeptName};
-use crate::mount::Mount;
-use crate::node::{inode_mount, kept_xattrs, session_and_id};
+use crate::node::{Change, VoidportInode};
 use crate::ops::xattr::Xattr;
-use crate::task::NoFsScope;
 use crate::vfs::{
     length, posix_acl_from_xattr, posix_acl_to_xattr, posix_acl_update_mode, status, xattr_handler,
     AccessAclUpdate, ACL_TYPE_ACCESS, ACL_TYPE_DEFAULT, XATTR_NAME_POSIX_ACL_ACCESS,
     XATTR_NAME_POSIX_ACL_DEFAULT,
 };
 use crate::vtable::Table;
-use crate::wire::{Caller, LIMITS};
 use kept::{accounted, Found, KeptXattrs, Listed};
 
 static HANDLER: Table<xattr_handler> = Table::new(xattr_handler {
@@ -39,18 +38,17 @@ unsafe extern "C" fn get(
     buffer: *mut c_void,
     size: usize,
 ) -> c_int {
-    // SAFETY: the VFS passes a live inode of this filesystem and a
-    // NUL-terminated name.
-    let (mount, name) = unsafe {
+    // SAFETY: the VFS passes a live, initialised inode of this filesystem and
+    // a NUL-terminated name.
+    let (inode, name) = unsafe {
         (
-            inode_mount(inode),
+            VoidportInode::from_raw(inode),
             core::ffi::CStr::from_ptr(name.cast()).to_bytes(),
         )
     };
-    let answered = if mount.keeps_xattrs() {
-        // SAFETY: the VFS passes a live, initialised inode, and a buffer of
-        // `size` writable bytes.
-        unsafe { get_kept(mount, inode, name, buffer.cast(), size) }
+    let answered = if inode.mount().keeps_xattrs() {
+        // SAFETY: the VFS passes a buffer of `size` writable bytes.
+        unsafe { get_kept(inode, name, buffer.cast(), size) }
     } else {
         // SAFETY: as above.
         unsafe { get_asked(inode, name, buffer.cast(), size) }
@@ -62,73 +60,86 @@ unsafe extern "C" fn get(
 
 /// # Safety
 ///
-/// `inode` must be a live, initialised voidport inode, and `buffer` must have
-/// `size` writable bytes.
+/// `buffer` must have `size` writable bytes.
 unsafe fn get_asked(
-    inode: *mut bindings::inode,
+    inode: VoidportInode<'_>,
     name: &[u8],
     buffer: *mut u8,
     size: usize,
 ) -> Result<usize> {
-    // SAFETY: the caller promises a live, initialised inode.
-    let (session, node_id) = unsafe { session_and_id(inode) };
     let asked = u32::try_from(size).map_err(|_| E2BIG)?;
-    let reply = session.getxattr(Caller::current(), node_id, name, asked)?;
+    let reply = inode
+        .session()
+        .getxattr(Caller::current(), inode.id(), name, asked)?;
     // SAFETY: the caller promises `size` writable bytes at `buffer`.
     unsafe { answer(reply, buffer, size) }
 }
 
 /// # Safety
 ///
-/// As [`get_asked`].
+/// `buffer` must have `size` writable bytes.
 unsafe fn get_kept(
-    mount: &Mount,
-    inode: *mut bindings::inode,
+    inode: VoidportInode<'_>,
     name: &[u8],
     buffer: *mut u8,
     size: usize,
 ) -> Result<usize> {
+    with_kept_value(
+        inode,
+        name,
+        // SAFETY: the caller promises `size` writable bytes at `buffer`.
+        |value| unsafe { copy_value(value, buffer, size) },
+        // SAFETY: as above.
+        || unsafe { get_asked(inode, name, buffer, size) },
+    )
+}
+
+fn with_kept_value<R>(
+    inode: VoidportInode<'_>,
+    name: &[u8],
+    mut use_value: impl FnMut(&[u8]) -> Result<R>,
+    on_unlisted: impl FnOnce() -> Result<R>,
+) -> Result<R> {
     let _scope = NoFsScope::enter();
-    // SAFETY: the caller promises a live, initialised inode.
-    let (node_id, named, xattrs) = unsafe { kept_xattrs(inode) };
-    let kept = mount.grants.kept();
-    // SAFETY: the caller promises `size` writable bytes at `buffer`.
-    let copy = |value: &[u8]| unsafe { copy_value(value, buffer, size) };
-    let found = match xattrs.find(kept, named, name, copy) {
+    let node = inode.node();
+    let (named, xattrs) = (node.kept_name(), node.kept_xattrs());
+    let kept = inode.mount().kept();
+    let found = match xattrs.find(kept, named, name, &mut use_value) {
         Found::Unlisted => {
             let epoch = kept.names_epoch();
             if kept.names_node_at(named, epoch) {
-                let listed = list_whole(mount, node_id)?;
+                let listed = list_whole(inode)?;
                 keep_list(xattrs, kept, named, epoch, &listed.bytes);
             }
-            xattrs.find(kept, named, name, copy)
+            xattrs.find(kept, named, name, &mut use_value)
         }
         found => found,
     };
     match found {
         Found::Value(answered) => answered,
-        Found::Absent => Err(crate::errno::enodata()),
+        Found::Absent => Err(voidport_transport::errno::enodata()),
         Found::Unread { epoch } => {
-            let reply =
-                mount
-                    .session
-                    .getxattr(Caller::current(), node_id, name, LIMITS.xattr_size_max)?;
-            let answered = copy(&reply.bytes);
+            let reply = inode.session().getxattr(
+                Caller::current(),
+                inode.id(),
+                name,
+                LIMITS.xattr_size_max,
+            )?;
+            let answered = use_value(&reply.bytes);
             match accounted(&reply.bytes) {
                 Ok(value) => xattrs.keep_value(kept, named, epoch, name, value),
                 Err(error) => warn_not_kept(error),
             }
             answered
         }
-        // SAFETY: as the caller promises.
-        Found::Unlisted => unsafe { get_asked(inode, name, buffer, size) },
+        Found::Unlisted => on_unlisted(),
     }
 }
 
-fn list_whole(mount: &Mount, node_id: u64) -> Result<Xattr> {
-    mount
-        .session
-        .listxattr(Caller::current(), node_id, LIMITS.xattr_list_max)
+fn list_whole(inode: VoidportInode<'_>) -> Result<Xattr> {
+    inode
+        .session()
+        .listxattr(Caller::current(), inode.id(), LIMITS.xattr_list_max)
 }
 
 fn keep_list(xattrs: &KeptXattrs, kept: &Kept, named: &KeptName, epoch: c_ulong, names: &[u8]) {
@@ -168,16 +179,16 @@ unsafe extern "C" fn set(
     size: usize,
     flags: c_int,
 ) -> c_int {
-    // SAFETY: the VFS passes a NUL-terminated name, and a value of `size`
-    // readable bytes unless it is null.
-    let (name, value) = unsafe {
+    // SAFETY: the VFS passes a live, initialised inode of this filesystem, a
+    // NUL-terminated name, and a value of `size` readable bytes unless null.
+    let (inode, name, value) = unsafe {
         (
+            VoidportInode::from_raw(inode),
             core::ffi::CStr::from_ptr(name.cast()).to_bytes(),
             (!value.is_null()).then(|| core::slice::from_raw_parts(value.cast::<u8>(), size)),
         )
     };
-    // SAFETY: the VFS passes a live inode of this filesystem.
-    status(unsafe { change(inode, name, value, flags) })
+    status(change(inode, name, value, flags))
 }
 
 pub(crate) unsafe extern "C" fn listxattr(
@@ -185,15 +196,12 @@ pub(crate) unsafe extern "C" fn listxattr(
     list: *mut c_char,
     size: usize,
 ) -> isize {
-    // SAFETY: the VFS passes a live dentry of a live inode of this
-    // filesystem.
-    let inode = unsafe { (*dentry).d_inode };
-    // SAFETY: as above.
-    let mount = unsafe { inode_mount(inode) };
-    let listed = if mount.keeps_xattrs() {
-        // SAFETY: as above, and the VFS passes a list buffer of `size`
-        // writable bytes.
-        unsafe { list_kept(mount, inode, list.cast(), size) }
+    // SAFETY: the VFS passes a live dentry of a live, initialised inode of
+    // this filesystem.
+    let inode = unsafe { VoidportInode::from_raw((*dentry).d_inode) };
+    let listed = if inode.mount().keeps_xattrs() {
+        // SAFETY: the VFS passes a list buffer of `size` writable bytes.
+        unsafe { list_kept(inode, list.cast(), size) }
     } else {
         // SAFETY: as above.
         unsafe { list_asked(inode, list.cast(), size) }
@@ -203,30 +211,24 @@ pub(crate) unsafe extern "C" fn listxattr(
 
 /// # Safety
 ///
-/// `inode` must be a live, initialised voidport inode, and `list` must have
-/// `size` writable bytes.
-unsafe fn list_asked(inode: *mut bindings::inode, list: *mut u8, size: usize) -> Result<usize> {
-    // SAFETY: the caller promises a live, initialised inode.
-    let (session, node_id) = unsafe { session_and_id(inode) };
+/// `list` must have `size` writable bytes.
+unsafe fn list_asked(inode: VoidportInode<'_>, list: *mut u8, size: usize) -> Result<usize> {
     let asked = u32::try_from(size).map_err(|_| E2BIG)?;
-    let reply = session.listxattr(Caller::current(), node_id, asked)?;
+    let reply = inode
+        .session()
+        .listxattr(Caller::current(), inode.id(), asked)?;
     // SAFETY: the caller promises `size` writable bytes at `list`.
     unsafe { answer(reply, list, size) }
 }
 
 /// # Safety
 ///
-/// As [`list_asked`].
-unsafe fn list_kept(
-    mount: &Mount,
-    inode: *mut bindings::inode,
-    list: *mut u8,
-    size: usize,
-) -> Result<usize> {
+/// `list` must have `size` writable bytes.
+unsafe fn list_kept(inode: VoidportInode<'_>, list: *mut u8, size: usize) -> Result<usize> {
     let _scope = NoFsScope::enter();
-    // SAFETY: the caller promises a live, initialised inode.
-    let (node_id, named, xattrs) = unsafe { kept_xattrs(inode) };
-    let kept = mount.grants.kept();
+    let node = inode.node();
+    let (named, xattrs) = (node.kept_name(), node.kept_xattrs());
+    let kept = inode.mount().kept();
     // SAFETY: the caller promises `size` writable bytes at `list`.
     let copy = |names: &[u8]| unsafe { copy_value(names, list, size) };
     if let Some(answered) = xattrs.with_names(kept, named, copy) {
@@ -237,7 +239,7 @@ unsafe fn list_kept(
         // SAFETY: as the caller promises.
         return unsafe { list_asked(inode, list, size) };
     }
-    let listed = list_whole(mount, node_id)?;
+    let listed = list_whole(inode)?;
     keep_list(xattrs, kept, named, epoch, &listed.bytes);
     copy(&listed.bytes)
 }
@@ -255,15 +257,35 @@ pub(crate) unsafe extern "C" fn get_acl(
     dentry: *mut bindings::dentry,
     kind: c_int,
 ) -> *mut bindings::posix_acl {
-    // SAFETY: the VFS passes a live dentry of a live inode of this
-    // filesystem.
-    let (session, node_id) = unsafe { session_and_id((*dentry).d_inode) };
-    let value = acl_name(kind)
-        .and_then(|name| session.getxattr(Caller::current(), node_id, name, LIMITS.xattr_size_max));
-    match value {
-        Ok(Xattr { bytes, .. }) if !bytes.is_empty() => posix_acl_from_xattr(&bytes),
-        Ok(_) => core::ptr::null_mut(),
-        Err(error) if error == crate::errno::enodata() => core::ptr::null_mut(),
+    // SAFETY: the VFS passes a live dentry of a live, initialised inode of
+    // this filesystem.
+    let inode = unsafe { VoidportInode::from_raw((*dentry).d_inode) };
+    let parse_acl = |bytes: &[u8]| -> Result<*mut bindings::posix_acl> {
+        if bytes.is_empty() {
+            Ok(core::ptr::null_mut())
+        } else {
+            Ok(posix_acl_from_xattr(bytes))
+        }
+    };
+    let ask = |name: &[u8]| -> Result<*mut bindings::posix_acl> {
+        let reply = inode.session().getxattr(
+            Caller::current(),
+            inode.id(),
+            name,
+            LIMITS.xattr_size_max,
+        )?;
+        parse_acl(&reply.bytes)
+    };
+    let resolved = acl_name(kind).and_then(|name| {
+        if inode.mount().keeps_xattrs() {
+            with_kept_value(inode, name, parse_acl, || ask(name))
+        } else {
+            ask(name)
+        }
+    });
+    match resolved {
+        Ok(acl) => acl,
+        Err(error) if error == voidport_transport::errno::enodata() => core::ptr::null_mut(),
         Err(error) => error.to_ptr(),
     }
 }
@@ -290,30 +312,28 @@ unsafe fn store_acl(
     acl: *mut bindings::posix_acl,
     kind: c_int,
 ) -> Result {
-    // SAFETY: the caller promises a live dentry of a live inode.
-    let inode = unsafe { (*dentry).d_inode };
+    // SAFETY: the caller promises a live dentry of a live, initialised inode.
+    let inode = unsafe { VoidportInode::from_raw((*dentry).d_inode) };
     let name = acl_name(kind)?;
     if acl.is_null() {
-        // SAFETY: as above.
-        return unsafe { change(inode, name, None, 0) };
+        return change(inode, name, None, 0);
     }
     if name != ACCESS_ACL_NAME {
-        // SAFETY: as above, and the caller promises a live ACL.
+        // SAFETY: the caller promises a live ACL.
         return unsafe { change_to_acl(inode, name, acl) };
     }
-    // SAFETY: as above, and the caller holds the inode lock.
-    let AccessAclUpdate { mode, acl } = unsafe { posix_acl_update_mode(idmap, inode, acl) }?;
+    // SAFETY: `inode` is live and the caller holds its inode lock.
+    let AccessAclUpdate { mode, acl } = unsafe { posix_acl_update_mode(idmap, inode.raw(), acl) }?;
     match acl {
         // SAFETY: as above.
         Some(acl) => unsafe { change_to_acl(inode, name, acl) }?,
-        // SAFETY: as above.
-        None => match unsafe { change(inode, name, None, 0) } {
-            Err(error) if error == crate::errno::enodata() => {}
+        None => match change(inode, name, None, 0) {
+            Err(error) if error == voidport_transport::errno::enodata() => {}
             removed => removed?,
         },
     }
-    // SAFETY: as above.
-    if mode == unsafe { (*inode).i_mode } {
+    // SAFETY: `inode` is live and locked.
+    if mode == unsafe { (*inode.raw()).i_mode } {
         return Ok(());
     }
     let mut attr = bindings::iattr {
@@ -328,34 +348,33 @@ unsafe fn store_acl(
 
 /// # Safety
 ///
-/// `inode` must be a live, initialised voidport inode, and `acl` a live ACL.
+/// `acl` must be a live ACL.
 unsafe fn change_to_acl(
-    inode: *mut bindings::inode,
+    inode: VoidportInode<'_>,
     name: &[u8],
     acl: *const bindings::posix_acl,
 ) -> Result {
     // SAFETY: the caller promises a live ACL.
     let value = unsafe { posix_acl_to_xattr(acl) }?;
-    // SAFETY: the caller promises a live, initialised inode.
-    unsafe { change(inode, name, Some(&value), 0) }
+    change(inode, name, Some(&value), 0)
 }
 
-/// # Safety
-///
-/// `inode` must be a live, initialised voidport inode.
-unsafe fn change(
-    inode: *mut bindings::inode,
+fn change(
+    inode: VoidportInode<'_>,
     name: &[u8],
     value: Option<&[u8]>,
     flags: c_int,
 ) -> Result {
-    // SAFETY: the caller promises a live, initialised inode.
-    let (session, node_id) = unsafe { session_and_id(inode) };
     let caller = Caller::current();
-    match value {
-        Some(value) => session.setxattr(caller, node_id, name, value, flags),
-        None => session.removexattr(caller, node_id, name),
-    }
+    let result = match value {
+        Some(value) => inode
+            .session()
+            .setxattr(caller, inode.id(), name, value, flags),
+        None => inode.session().removexattr(caller, inode.id(), name),
+    };
+    inode.apply_change(Change::Xattrs);
+    inode.apply_change(Change::Attributes);
+    result
 }
 
 /// # Safety

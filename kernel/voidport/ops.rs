@@ -5,7 +5,7 @@ use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 use kernel::sync::Arc;
 use voidport_proto::attr::{Attr, EntryOut};
-use voidport_proto::message::{RequestBody, ResponseBody};
+use voidport_proto::message::{RequestBody, ResponseBody, ResponseOutcome};
 use voidport_proto::ops::connection::{PingRequest, PingResponse};
 use voidport_proto::ops::dir::{
     DirCursor, DirEntryIter, EntryType, ReaddirplusRequest, ReaddirplusResponse,
@@ -20,18 +20,18 @@ use voidport_session::cache::Pages;
 use voidport_session::interrupt::{self, InterruptClass};
 use voidport_session::owed::{self, Lookups};
 use voidport_session::replay::OpenFlags;
+use voidport_transport::task::NoFsScope;
+use voidport_transport::wire::{reply_capacity, Caller, LIMITS};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::aops::Read;
+use crate::attr::{validate_listed_attr, ValidatedAttr};
 use crate::cleanup::{Cleanup, Closing, DecodeId, Retiring};
 use crate::connection::ahead::{AheadStream, StreamHandoff};
 use crate::connection::{
     Connection, Data, Fault, PageData, ReadEnd, ReadPages, ReadRange, ReplyTail,
 };
 use crate::session::{peer_error, ExchangeError, ExtractError, Session};
-use crate::task::NoFsScope;
-use crate::wire::{reply_capacity, Caller, LIMITS};
-use voidport_proto::message::ResponseOutcome;
 
 pub(crate) mod dax;
 pub(crate) mod file;
@@ -205,21 +205,21 @@ impl EntryNodeId {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct Entry {
     pub(crate) node_id: EntryNodeId,
     pub(crate) generation: u64,
-    pub(crate) attr: Attr,
+    pub(crate) attr: ValidatedAttr,
 }
 
 impl Entry {
     fn of(entry: &EntryOut) -> core::result::Result<Self, ExtractError> {
         let node_id = EntryNodeId::new(entry.node_id.get())?;
-        crate::node::validate_attr(&entry.attr)?;
+        let attr = ValidatedAttr::parse(&entry.attr)?;
         Ok(Self {
             node_id,
             generation: entry.generation.get(),
-            attr: entry.attr,
+            attr,
         })
     }
 }
@@ -340,14 +340,14 @@ acknowledged_operations!(PingRequest => PingResponse);
 
 impl Operation for GetattrRequest {
     type Response = GetattrResponse;
-    type Output = Granted<Attr>;
+    type Output = Granted<ValidatedAttr>;
 
     fn extract(
         &self,
         response: &GetattrResponse,
         _: &[u8],
         _: ReplyTail<'_>,
-    ) -> core::result::Result<Granted<Attr>, ExtractError> {
+    ) -> core::result::Result<Granted<ValidatedAttr>, ExtractError> {
         Ok(Granted {
             value: live_attr(&response.attr)?,
             grants: Grants::from_wire(response.grants),
@@ -357,26 +357,25 @@ impl Operation for GetattrRequest {
 
 impl Operation for SetattrRequest {
     type Response = SetattrResponse;
-    type Output = Attr;
+    type Output = ValidatedAttr;
 
     fn extract(
         &self,
         response: &SetattrResponse,
         _: &[u8],
         _: ReplyTail<'_>,
-    ) -> core::result::Result<Attr, ExtractError> {
+    ) -> core::result::Result<ValidatedAttr, ExtractError> {
         live_attr(&response.attr)
     }
 }
 
-fn live_attr(attr: &Attr) -> core::result::Result<Attr, ExtractError> {
-    crate::node::validate_attr(attr).map_err(|error| match error {
-        ExtractError::Local(error) if error.to_errno() == -(bindings::EOPNOTSUPP as c_int) => {
-            ExtractError::Local(crate::errno::estale())
+fn live_attr(attr: &Attr) -> core::result::Result<ValidatedAttr, ExtractError> {
+    ValidatedAttr::parse(attr).map_err(|error| match ExtractError::from(error) {
+        ExtractError::Local(error) if error == voidport_transport::errno::eopnotsupp() => {
+            ExtractError::Local(voidport_transport::errno::estale())
         }
         error => error,
-    })?;
-    Ok(*attr)
+    })
 }
 
 impl Operation for ReadlinkRequest {
@@ -575,7 +574,7 @@ impl Operation for ReaddirplusRequest {
         for item in DirEntryIter::new(entries) {
             let item = item?;
             EntryNodeId::new(item.header.entry.node_id.get())?;
-            crate::node::validate_listed_attr(&item.header.entry.attr)?;
+            validate_listed_attr(&item.header.entry.attr)?;
             let mode = item.header.entry.attr.mode.get();
             let entry_type = item.header.entry_type()?;
             let from_mode = EntryType::of_mode(mode);
@@ -634,7 +633,26 @@ impl Session {
         caller: Caller,
         node_id: u64,
         handle: Option<u64>,
-    ) -> Result<Granted<Attr>> {
+    ) -> Result<Granted<ValidatedAttr>> {
+        self.getattr_with(caller, node_id, handle, false)
+    }
+
+    pub(crate) fn getattr_killable(
+        &self,
+        caller: Caller,
+        node_id: u64,
+        handle: Option<u64>,
+    ) -> Result<Granted<ValidatedAttr>> {
+        self.getattr_with(caller, node_id, handle, true)
+    }
+
+    fn getattr_with(
+        &self,
+        caller: Caller,
+        node_id: u64,
+        handle: Option<u64>,
+        fatal_only: bool,
+    ) -> Result<Granted<ValidatedAttr>> {
         use voidport_proto::ops::node::getattr_flags;
         let body = GetattrRequest {
             handle: U64::new(handle.unwrap_or_default()),
@@ -645,7 +663,11 @@ impl Session {
             }),
             reserved: U32::ZERO,
         };
-        self.call(Request::new(caller, node_id, body))
+        let mut request = Request::new(caller, node_id, body);
+        if fatal_only {
+            request = request.fatal_interrupt();
+        }
+        self.call(request)
     }
 
     pub(crate) fn setattr(
@@ -653,7 +675,7 @@ impl Session {
         caller: Caller,
         node_id: u64,
         change: SetattrRequest,
-    ) -> Result<Attr> {
+    ) -> Result<ValidatedAttr> {
         self.call(Request::new(caller, node_id, change))
     }
 
@@ -679,9 +701,14 @@ impl Session {
         through: Through,
         offset: u64,
         range: ReadRange,
+        fatal_only: bool,
     ) -> core::result::Result<Read, ExchangeError> {
         let body = read_request(through.handle, offset, &range)?;
-        self.call_read(Request::new(through.caller, through.node_id, body).reading(range))
+        let mut request = Request::new(through.caller, through.node_id, body).reading(range);
+        if fatal_only {
+            request = request.fatal_interrupt();
+        }
+        self.call_read(request)
     }
 
     pub(crate) fn read_ahead(
@@ -690,10 +717,15 @@ impl Session {
         offset: u64,
         range: ReadRange,
         handoff: Arc<StreamHandoff>,
+        fatal_only: bool,
     ) -> core::result::Result<(Read, Option<AheadStream>), ExchangeError> {
         let range = range.reading_ahead(handoff);
         let body = read_request(through.handle, offset, &range)?;
-        self.call_ahead(Request::new(through.caller, through.node_id, body).reading(range))
+        let mut request = Request::new(through.caller, through.node_id, body).reading(range);
+        if fatal_only {
+            request = request.fatal_interrupt();
+        }
+        self.call_ahead(request)
     }
 
     pub(crate) fn readdirplus(

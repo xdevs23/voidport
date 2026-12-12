@@ -13,14 +13,14 @@ use voidport_session::pool::{
 use voidport_session::settling::AfterLoss;
 use voidport_session::table::InvariantError;
 use voidport_session::time::{deadline_verdict, DeadlineVerdict};
+use voidport_transport::clock::{now, timeout_of};
+use voidport_transport::handshake::{Dial, Dialed, Link, Token};
+use voidport_transport::thread::{CancelRun, CancelSlot};
 
-use crate::clock::{now, timeout_of};
 use crate::connection::{Connection, Death};
 use crate::diag::warn_limited;
 use crate::grow_vec::GrowVec;
-use crate::handshake::{Dial, Dialed, Link, Token};
 use crate::killable_condvar::{KillableCondVar, TimeoutWait};
-use crate::thread::{CancelRun, CancelSlot};
 
 impl Pooled for Connection {
     fn lives(&self) -> bool {
@@ -710,7 +710,7 @@ fn unstarted(error: Error) -> Result<Outcome> {
 }
 
 fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
-    let _scope = crate::task::NoFsScope::enter();
+    let _scope = voidport_transport::task::NoFsScope::enter();
     let dialed = match dialing.cancel.run_current(|| joiner.dial_joining(&pool.token)) {
         CancelRun::Completed(dialed) => dialed,
         CancelRun::Cancelled => {

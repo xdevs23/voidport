@@ -5,18 +5,18 @@ use core::num::NonZeroU16;
 
 use kernel::bindings;
 use kernel::prelude::*;
+use voidport_mount_abi::{MountOption, ValueKind};
+use voidport_proto::ops::handshake::Mutability;
+use voidport_transport::handshake::Server;
+use voidport_transport::socket::{Address, Endpoint, Network, UnixPath};
+use voidport_transport::virtio::Tag;
 
-use crate::handshake::Server;
 use crate::mount::{Mount, Options};
 use crate::session::Session;
-use crate::socket::{Address, Endpoint, Network, UnixPath};
 use crate::vfs::{
     fc_error, fc_force_readonly, fc_net, fc_private, fc_readonly, fc_set_private, fc_source,
     fc_unsets_readonly, fs_parse, get_tree_nodev, sb_readonly, Parameter, Parameters,
 };
-use crate::virtio::Tag;
-use voidport_mount_abi::{MountOption, ValueKind};
-use voidport_proto::ops::handshake::Mutability;
 
 fn parsed_option(parsed: c_int) -> Result<MountOption> {
     MountOption::ALL
@@ -199,7 +199,7 @@ pub(crate) unsafe extern "C" fn voidport_rs_free_fs_context(fc: *mut bindings::f
     // mount failed after `get_tree`) is closed as it drops.
     let mut context = unsafe { KBox::from_raw(private.cast::<Context>()) };
     if let Some(mount) = context.mount.take() {
-        mount.session.close();
+        mount.session().close();
     }
 }
 
@@ -409,7 +409,7 @@ pub(crate) unsafe extern "C" fn voidport_rs_reconfigure(fc: *mut bindings::fs_co
         (&*fc_private(fc).cast::<Context>(), (*root).d_sb)
     };
     // SAFETY: the superblock is live for the whole reconfiguration.
-    let mount = unsafe { crate::node::mount_of(sb) };
+    let mount = unsafe { crate::mount::MountRef::from_sb(sb) };
     let options = mount.options();
     let changed = context
         .server
@@ -417,11 +417,11 @@ pub(crate) unsafe extern "C" fn voidport_rs_reconfigure(fc: *mut bindings::fs_co
         || context
             .namespace
             .as_deref()
-            .is_some_and(|namespace| namespace != mount.session.namespace())
+            .is_some_and(|namespace| namespace != mount.session().namespace())
         || context
             .path
             .as_deref()
-            .is_some_and(|path| path != mount.session.path())
+            .is_some_and(|path| path != mount.session().path())
         || (context.mask_privileged && !options.mask_privileged)
         || (context.direct_io && !options.direct_io)
         || (context.immutable && !options.immutable);

@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use core::ops::Deref;
+
 use kernel::bindings;
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
-use kernel::sync::atomic::{Acquire, Atomic, Relaxed, Release};
 use kernel::sync::Arc;
+use kernel::sync::atomic::{Acquire, Atomic, Relaxed, Release};
+use voidport_transport::handshake::Server;
 
 use crate::dax::{DaxMount, DaxWindow};
+use crate::grants::kept::Kept;
 use crate::grants::{FillGate, MountCache};
-use crate::handshake::Server;
 use crate::inodes::Inodes;
 use crate::session::Session;
 
@@ -20,10 +23,37 @@ pub(crate) struct Options {
     pub(crate) immutable: bool,
 }
 
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct MountRef<'a>(&'a Mount);
+
+impl<'a> MountRef<'a> {
+    /// # Safety
+    ///
+    /// `sb` must be a live voidport superblock for `'a`, whose `s_fs_info` was
+    /// set by `fill_super` and has not yet been cleared.
+    pub(crate) unsafe fn from_sb(sb: *mut bindings::super_block) -> Self {
+        // SAFETY: the caller promises `sb` is a live voidport superblock for `'a`.
+        Self(unsafe { &*((*sb).s_fs_info as *const Mount) })
+    }
+
+    pub(crate) fn as_ref(self) -> &'a Mount {
+        self.0
+    }
+}
+
+impl Deref for MountRef<'_> {
+    type Target = Mount;
+
+    fn deref(&self) -> &Mount {
+        self.0
+    }
+}
+
 pub(crate) struct Mount {
-    pub(crate) session: Arc<Session>,
-    pub(crate) inodes: Arc<Inodes>,
-    pub(crate) grants: Arc<MountCache>,
+    session: Arc<Session>,
+    inodes: Arc<Inodes>,
+    grants: Arc<MountCache>,
     dax: Option<DaxWindow>,
     options: Options,
     writes: Atomic<u64>,
@@ -65,6 +95,53 @@ impl Mount {
                 }
             },
         })
+    }
+
+    pub(crate) fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub(crate) fn shared_session(&self) -> Arc<Session> {
+        self.session.clone()
+    }
+
+    pub(crate) fn inodes(&self) -> &Inodes {
+        &self.inodes
+    }
+
+    pub(crate) fn gate(&self) -> &FillGate {
+        self.grants.gate()
+    }
+
+    pub(crate) fn kept(&self) -> &Kept {
+        self.grants.kept()
+    }
+
+    pub(crate) fn may_fill_since(&self, node_id: u64, epoch: u64) -> bool {
+        self.grants.gate().may_fill_since(node_id, epoch)
+    }
+
+    pub(crate) fn start(&self) -> Result {
+        self.session.start_reading()?;
+        self.session.start_cleanup()?;
+        self.grants.start(&self.session)
+    }
+
+    pub(crate) fn stop_for_kill(&self) {
+        self.session.stop_reconnecting();
+        self.inodes.close(|| self.session.begin_close());
+    }
+
+    pub(crate) fn begin_close(&self) {
+        self.session.begin_close();
+    }
+
+    pub(crate) fn teardown(self) {
+        if let Some(dax) = self.dax() {
+            dax.unmount();
+        }
+        self.session.close();
+        drop(self);
     }
 
     pub(crate) fn options(&self) -> Options {

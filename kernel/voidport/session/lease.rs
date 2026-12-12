@@ -13,17 +13,17 @@ use voidport_session::cache::Pages;
 use voidport_session::reconnect::{Due, Phase};
 use voidport_session::time::{deadline_verdict, DeadlineVerdict, Instant};
 use voidport_session::window::Granted;
+use voidport_transport::clock::{boottime_now, timeout_of};
+use voidport_transport::thread::Thread;
+use voidport_transport::wire::Caller;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::{Attempt, Session};
-use crate::clock::{boottime_now, timeout_of};
 use crate::connection::{ConnectionIdentity, Notification, NOTIFICATION_LEN};
 use crate::diag::warn_limited;
 use crate::killable_condvar::{KillableCondVar, TimeoutWait};
 use crate::ops::lease::Subscription;
 use crate::ops::Request;
-use crate::thread::Thread;
-use crate::wire::Caller;
 
 const _: () = {
     assert!(!RecallBody::HAS_VARIABLE_PART);
@@ -185,7 +185,7 @@ impl Session {
     pub(super) fn lease_recalled(&self, notification: &Notification) -> Result {
         let body = notification
             .body::<RecallBody>()
-            .map_err(|_| crate::errno::eproto())?;
+            .map_err(|_| voidport_transport::errno::eproto())?;
         let Some(holder) = self.lease.holder() else {
             return Ok(());
         };
@@ -201,7 +201,7 @@ impl Session {
     pub(super) fn lease_window_recalled(&self, notification: &Notification) -> Result {
         let body = notification
             .body::<WindowRecallBody>()
-            .map_err(|_| crate::errno::eproto())?;
+            .map_err(|_| voidport_transport::errno::eproto())?;
         let Some(holder) = self.lease.holder() else {
             return Ok(());
         };
@@ -345,7 +345,7 @@ impl Session {
 }
 
 fn renew_windows(session: &Session, mut renewal: Renewal, mut pauses: Pauses) {
-    let _scope = crate::task::NoFsScope::enter();
+    let _scope = voidport_transport::task::NoFsScope::enter();
     while session.wait_until_due(renewal.renewed_in, renewal.next) {
         match session.renew_window(&mut pauses) {
             Some(next) => renewal = next,
@@ -355,7 +355,7 @@ fn renew_windows(session: &Session, mut renewal: Renewal, mut pauses: Pauses) {
 }
 
 fn subscribe_again(session: &Session) {
-    let _scope = crate::task::NoFsScope::enter();
+    let _scope = voidport_transport::task::NoFsScope::enter();
     let mut pauses = Pauses::seeded(crate::random::seed());
     while session.lease.wait_to_subscribe() {
         let serving = session.state.lock().machine.connected_generation();

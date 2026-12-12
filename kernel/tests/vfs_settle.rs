@@ -210,8 +210,8 @@ fn signalled_mkdir(withhold: &Withhold, state: &State) -> Result {
     withhold.sever(Opcode::Mkdir)?;
     withhold.wait(Opcode::Outcome, 1)?;
     assert!(
-        blocks(child, libc::SIGUSR1)?,
-        "the caller does not block SIGUSR1 while it asks"
+        !blocks(child, libc::SIGUSR1)?,
+        "the caller's SigBlk must stay unchanged during a TASK_KILLABLE settle wait"
     );
     assert_eq!(unsafe { libc::kill(child, libc::SIGUSR1) }, 0);
     withhold.flush()?;

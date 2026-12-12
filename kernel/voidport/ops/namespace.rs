@@ -8,6 +8,7 @@ use voidport_proto::ops::dir::{
     SymlinkRequest, SymlinkResponse, UnlinkRequest, UnlinkResponse,
 };
 use voidport_proto::ops::file::{CreateRequest, CreateResponse};
+use voidport_transport::wire::Caller;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::{
@@ -18,7 +19,6 @@ use crate::cleanup::DecodeId;
 use crate::connection::ReplyTail;
 use crate::session::{CallError, ExtractError, Session};
 use crate::vfs::current_umask;
-use crate::wire::Caller;
 
 entry_operations!(
     MkdirRequest => MkdirResponse,
@@ -33,13 +33,13 @@ acknowledged_operations!(
     RenameRequest => RenameResponse,
 );
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct CreateReply {
     entry: Entry,
     opened: OpenReply,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) struct Created {
     pub(crate) entry: Entry,
     pub(crate) opened: Opened,

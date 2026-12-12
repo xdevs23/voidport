@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use kernel::prelude::c_char;
-
 use kernel::bindings;
 use kernel::error::from_err_ptr;
 use kernel::prelude::*;
+use kernel::prelude::c_char;
 use voidport_proto::ops::recall::{Granted, Grants};
+use voidport_transport::wire::Caller;
 
 use crate::compat::Idmap;
-use crate::grants::kept::stamp_name;
+use crate::grants::kept::{stamp_name, AttrSnapshot};
 use crate::namespace;
-use crate::node::{iget, inode_mount, refresh, session_and_id, session_of};
+use crate::node::{iget, VoidportInode};
 use crate::ops::Entry;
 use crate::vfs::dentry_bytes;
 use crate::vtable::Table;
-use crate::wire::Caller;
 use crate::xattr;
 
 pub(crate) static DIR_INODE_OPS: Table<bindings::inode_operations> =
@@ -78,8 +77,9 @@ pub(crate) unsafe extern "C" fn lookup(
     dentry: *mut bindings::dentry,
     _flags: c_uint,
 ) -> *mut bindings::dentry {
-    // SAFETY: the VFS passes a live directory inode and a dentry to fill.
-    let result = unsafe { resolve(dir, dentry) };
+    // SAFETY: the VFS passes a live, initialised directory inode and a dentry
+    // to fill.
+    let result = unsafe { resolve(VoidportInode::from_raw(dir), dentry) };
     match result {
         Ok(Resolved {
             inode,
@@ -110,25 +110,21 @@ struct Resolved {
 
 /// # Safety
 ///
-/// `dir` is a live directory inode; `dentry` is the dentry being resolved.
-unsafe fn resolve(dir: *mut bindings::inode, dentry: *mut bindings::dentry) -> Result<Resolved> {
-    // SAFETY: `dir` is a live inode of a live voidport superblock.
-    let (session, parent) = unsafe { session_and_id(dir) };
+/// `dentry` is the live dentry being resolved in `dir`.
+unsafe fn resolve(dir: VoidportInode<'_>, dentry: *mut bindings::dentry) -> Result<Resolved> {
     let caller = Caller::current();
-    // SAFETY: as above.
-    let mount = unsafe { inode_mount(dir) };
-    let kept = mount.grants.kept();
+    let mount = dir.mount();
+    let kept = mount.kept();
     let epoch = kept.names_epoch();
-    let attr_epoch = kept.attributes_epoch();
+    let attr_snapshot = kept.attr_snapshot_for_lookup();
     let sent_at = mount.writes();
     // SAFETY: `dentry` is live, and its name is stable while it is resolved.
-    match session.lookup(caller, parent, unsafe { dentry_bytes(dentry) }) {
+    match dir.session().lookup(caller, dir.id(), unsafe { dentry_bytes(dentry) }) {
         Ok(Granted {
             value: Some(entry),
             grants,
         }) => Ok(Resolved {
-            // SAFETY: `dir` is a live inode of a live voidport superblock.
-            inode: unsafe { inode_of(dir, &entry, sent_at, caller, Some((grants, attr_epoch))) }?,
+            inode: inode_of(dir, &entry, sent_at, caller, Some((grants, attr_snapshot)))?,
             grants,
             epoch,
         }),
@@ -149,21 +145,18 @@ unsafe fn resolve(dir: *mut bindings::inode, dentry: *mut bindings::dentry) -> R
     }
 }
 
-/// # Safety
-///
-/// `dir` is a live inode of a live voidport superblock.
-pub(crate) unsafe fn inode_of(
-    dir: *mut bindings::inode,
+pub(crate) fn inode_of(
+    dir: VoidportInode<'_>,
     entry: &Entry,
     sent_at: u64,
     caller: Caller,
-    attr_grant: Option<(Grants, u64)>,
+    attr_grant: Option<(Grants, AttrSnapshot)>,
 ) -> Result<*mut bindings::inode> {
     let node_id = entry.node_id.get();
-    // SAFETY: `dir->i_sb` is the live superblock the inode belongs to.
+    // SAFETY: `dir`'s superblock is a live voidport superblock.
     unsafe {
         iget(
-            (*dir).i_sb,
+            (*dir.raw()).i_sb,
             node_id,
             entry.generation,
             &entry.attr,
@@ -171,10 +164,7 @@ pub(crate) unsafe fn inode_of(
             attr_grant,
         )
     }
-    .inspect_err(|_| {
-        // SAFETY: as above.
-        unsafe { session_of((*dir).i_sb) }.forget(caller, node_id, 1);
-    })
+    .inspect_err(|_| dir.session().forget(caller, node_id, 1))
 }
 
 unsafe extern "C" fn permission(idmap: Idmap, inode: *mut bindings::inode, mask: c_int) -> c_int {
@@ -183,16 +173,14 @@ unsafe extern "C" fn permission(idmap: Idmap, inode: *mut bindings::inode, mask:
     if mask & MODE_RIGHTS == 0 {
         return 0;
     }
+    // SAFETY: the VFS passes a live, initialised inode of this filesystem whose
+    // private state stays valid across RCU grace periods.
+    let v_inode = unsafe { VoidportInode::from_raw(inode) };
     if mask & bindings::MAY_NOT_BLOCK as c_int != 0 {
-        // SAFETY: the VFS passes a live, initialised inode of this filesystem
-        // whose private state stays valid across RCU grace periods; checking
-        // the kept attributes does not sleep.
-        let kept = unsafe {
-            inode_mount(inode)
-                .grants
-                .kept()
-                .keeps_attributes(crate::node::kept_attributes(inode))
-        };
+        let kept = v_inode
+            .mount()
+            .kept()
+            .keeps_attributes(v_inode.node().kept_attributes());
         if !kept {
             return ECHILD.to_errno();
         }
@@ -201,9 +189,7 @@ unsafe extern "C" fn permission(idmap: Idmap, inode: *mut bindings::inode, mask:
         // returns `-ECHILD` if a blocking check is needed.
         return unsafe { bindings::generic_permission(idmap, inode, mask) };
     }
-    // SAFETY: the VFS passes a live, initialised inode of this filesystem, and
-    // this context may sleep.
-    if let Err(error) = unsafe { refresh(inode, Caller::current()) } {
+    if let Err(error) = v_inode.refresh(Caller::current()) {
         return error.to_errno();
     }
     // SAFETY: the kernel's own check over the fields the refresh made current.
@@ -218,14 +204,14 @@ unsafe extern "C" fn get_link(
     if dentry.is_null() {
         return Error::from_errno(ECHILD.to_errno()).to_ptr();
     }
-    // SAFETY: `inode` is a live symlink inode of a live voidport superblock.
-    let (session, node_id) = unsafe { session_and_id(inode) };
-    match session.readlink(Caller::current(), node_id) {
+    // SAFETY: `inode` is a live, initialised symlink inode of this filesystem.
+    let inode = unsafe { VoidportInode::from_raw(inode) };
+    match inode.session().readlink(Caller::current(), inode.id()) {
         Ok(target) => match link_buffer(target) {
             Ok(buffer) => {
                 let ptr = buffer.link();
                 // SAFETY: `callback` is the delayed call the walk will run to
-                // free the link; `kfree_link` frees the boxed buffer, whose
+                // free the link; `free_link` frees the boxed buffer, whose
                 // raw pointer we hand it.
                 unsafe {
                     (*callback).fn_ = Some(free_link);
@@ -248,7 +234,7 @@ impl Link {
 }
 
 fn link_buffer(target: KVec<u8>) -> Result<KBox<Link>> {
-    let _scope = crate::task::NoFsScope::enter();
+    let _scope = voidport_transport::task::NoFsScope::enter();
     let mut target = target;
     target.push(0, GFP_KERNEL)?;
     Ok(KBox::new(Link(target), GFP_KERNEL)?)
@@ -266,15 +252,15 @@ unsafe extern "C" fn getattr(
     request_mask: u32,
     flags: c_uint,
 ) -> c_int {
-    // SAFETY: the VFS passes a live path whose dentry names a live inode.
-    let inode = unsafe { (*(*path).dentry).d_inode };
+    // SAFETY: the VFS passes a live path whose dentry names a live, initialised
+    // inode of this filesystem.
+    let inode = unsafe { VoidportInode::from_raw((*(*path).dentry).d_inode) };
     if flags & bindings::AT_STATX_DONT_SYNC == 0 {
-        // SAFETY: `inode` is a live, initialised inode of this filesystem.
-        if let Err(error) = unsafe { refresh(inode, Caller::current()) } {
+        if let Err(error) = inode.refresh(Caller::current()) {
             return error.to_errno();
         }
     }
     // SAFETY: `inode` is live and its attributes are current; fill the stat.
-    unsafe { bindings::generic_fillattr(idmap, request_mask, inode, stat) };
+    unsafe { bindings::generic_fillattr(idmap, request_mask, inode.raw(), stat) };
     0
 }

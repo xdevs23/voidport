@@ -6,10 +6,10 @@ use core::ops::ControlFlow;
 use kernel::bindings;
 use kernel::page::{Page, PAGE_SIZE};
 use kernel::prelude::*;
+use voidport_transport::part::{ended, step, Part};
+use voidport_transport::wire::{Behind, Source};
 
-use crate::part::{ended, step, Part};
 use crate::parts::within_pages;
-use crate::wire::{Behind, Source};
 
 pub(crate) struct Buffer {
     runs: KVec<Run>,
@@ -162,30 +162,43 @@ impl Buffer {
         Self::allocated(pages, length)
     }
 
+    pub(crate) fn bounce_fitting(wanted: usize) -> Result<Self> {
+        let mut size = wanted.max(1);
+        loop {
+            match Self::bounce(size) {
+                Ok(buffer) => return Ok(buffer),
+                Err(_) if size > PAGE_SIZE => {
+                    size = (size / 2).max(PAGE_SIZE);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// # Safety
     ///
     /// `from` is the live iterator of a write, and the caller holds no lock
     /// that a fault on its pages could need.
     pub(crate) unsafe fn bounce_from_iter(
         from: *mut bindings::iov_iter,
-        length: usize,
-    ) -> Result<Self> {
-        let length = length.min(PAGE_SIZE);
-        let mut buffer = Self::bounce(length)?;
-        let copied = buffer.copy_pages(0, length, &mut |page, offset, part_len| {
+        wanted: usize,
+    ) -> Result<(Self, bool)> {
+        let mut buffer = Self::bounce_fitting(wanted)?;
+        let capacity = buffer.len();
+        let copied = buffer.copy_pages(0, capacity, &mut |page, offset, part_len| {
             // SAFETY: the page was allocated for the buffer, nothing else
             // refers to it yet, the part lies inside it, and the caller
             // promises a live iterator.
             unsafe { bindings::copy_page_from_iter(page, offset, part_len, from) }
         });
-        if copied == 0 && length > 0 {
+        if copied == 0 && capacity > 0 {
             return Err(EFAULT);
         }
         buffer.len = copied;
         if let Some(run) = buffer.runs.first_mut() {
             run.len = copied;
         }
-        Ok(buffer)
+        Ok((buffer, copied == capacity))
     }
 
     fn allocated(pages: KVec<Page>, len: usize) -> Result<Self> {

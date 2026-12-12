@@ -16,6 +16,7 @@ use voidport_session::cleanup::{
 };
 use voidport_session::forgets::Count;
 use voidport_session::time::Instant;
+use voidport_transport::wire::{request_len, Caller};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::connection::{record_owed, Connection, Landing, Pieces, Reply};
@@ -23,7 +24,6 @@ use crate::diag::warn_limited;
 use crate::handle::Handle;
 use crate::ops::Through;
 use crate::stats::{self, Event, Reference};
-use crate::wire::{request_len, Caller};
 
 const fn max_usize(a: usize, b: usize) -> usize {
     if a > b {
@@ -556,7 +556,7 @@ impl Cleanup {
         let (Some(landing), Admission::Admitted(_)) = (&self.filled, self.admission) else {
             return Ok(());
         };
-        let frame = Frame::parse(landing.bytes(), &crate::wire::LIMITS)?;
+        let frame = Frame::parse(landing.bytes(), &voidport_transport::wire::LIMITS)?;
         match &mut self.ownership {
             Ownership::Node { scalar, .. } | Ownership::Handle { scalar, .. } => {
                 scalar.id = (scalar.decode)(&frame)?
@@ -590,7 +590,7 @@ impl Cleanup {
             reference(id);
         } else if let Ownership::Directory { visit, .. } = self.ownership {
             if let Some(landing) = &self.filled {
-                let frame = Frame::parse(landing.bytes(), &crate::wire::LIMITS)?;
+                let frame = Frame::parse(landing.bytes(), &voidport_transport::wire::LIMITS)?;
                 visit(&frame, landing.pieces.entries(), &mut reference)?;
             }
         }
@@ -675,7 +675,7 @@ impl Cleanup {
 }
 
 fn callerless_reply<R: ResponseBody>() -> Result<Arc<Reply>> {
-    Reply::new(crate::wire::reply_capacity::<R>(0), Pieces::None, None)
+    Reply::new(voidport_transport::wire::reply_capacity::<R>(0), Pieces::None, None)
 }
 
 #[derive(Clone, Copy)]
@@ -714,7 +714,7 @@ impl Callerless {
     }
 
     pub(crate) fn validate(&self, bytes: &[u8]) -> core::result::Result<(), FramingError> {
-        let frame = Frame::parse(bytes, &crate::wire::LIMITS)?;
+        let frame = Frame::parse(bytes, &voidport_transport::wire::LIMITS)?;
         match self.notice.body {
             NoticeBody::Release(_) => frame.response::<ReleaseResponse>().map(|_| ()),
             NoticeBody::Unlock(_) => frame.response::<SetlkResponse>().map(|_| ()),

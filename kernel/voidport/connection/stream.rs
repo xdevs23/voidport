@@ -5,6 +5,9 @@ use kernel::sync::{new_mutex, Mutex};
 use voidport_proto::opcode::Opcode;
 use voidport_session::cleanup::Forgot;
 use voidport_session::sending::{Sending, Shutdown, Start};
+use voidport_transport::part::Part;
+use voidport_transport::socket::{Continued, Stream};
+use voidport_transport::wire::PieceReader;
 
 use super::{
     ArmMode, ArmOutcome, CancelOutcome, ChannelEvent, Death, Ending, ForgetOutcome, FrameReceiver,
@@ -12,9 +15,6 @@ use super::{
     CANCEL_LEN, FORGET_LEN,
 };
 use crate::killable_condvar::KillableCondVar;
-use crate::part::Part;
-use crate::socket::{Continued, Stream};
-use crate::wire::PieceReader;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SendMode {
@@ -118,7 +118,7 @@ impl Link for StreamLink {
             }
         };
         let signalled = match interrupt {
-            Interrupt::Fatal => crate::task::fatal_signal_pending(),
+            Interrupt::Fatal => voidport_transport::task::fatal_signal_pending(),
             Interrupt::Any | Interrupt::CancelAndWait => kernel::current!().signal_pending(),
         };
         if signalled {

@@ -8,19 +8,19 @@ use voidport_proto::ops::connection::PingRequest;
 use voidport_session::cleanup::Disposition;
 use voidport_session::reconnect::{Cause, Lost, Phase, Refusals, Serve};
 use voidport_session::time::{deadline_verdict, DeadlineVerdict};
+use voidport_transport::clock::{now, timeout_of};
+use voidport_transport::handshake::{Dial, Dialed, Token};
+use voidport_transport::task::Killable;
+use voidport_transport::thread::Thread;
+use voidport_transport::wire::Caller;
 
 use super::{Attempt, Session, State};
-use crate::clock::{now, timeout_of};
 use crate::connection::{ClosedConnection, Connection, Death, Received};
 use crate::diag::warn_limited;
-use crate::handshake::{Dial, Dialed, Token};
 use crate::killable_condvar::TimeoutWait;
 use crate::ops::Request;
 use crate::pool::{Joiner, Member, Pool};
 use crate::stats;
-use crate::task::Killable;
-use crate::thread::Thread;
-use crate::wire::Caller;
 
 impl Session {
     pub(crate) fn start_reading(&self) -> Result {
@@ -56,6 +56,10 @@ impl Session {
 
     pub(crate) fn connected(&self, since: Refusals) -> Result<Arc<Pool>> {
         self.connected_unless(since, || Ok(()))
+    }
+
+    pub(crate) fn connected_killable(&self, since: Refusals) -> Result<Arc<Pool>> {
+        self.connected_killable_unless(since, || Ok(()))
     }
 
     pub(crate) fn connected_unless(
@@ -210,7 +214,7 @@ impl Session {
     }
 
     fn shut(&self, end: impl FnMut(Arc<Connection>)) {
-        let _scope = crate::task::NoFsScope::enter();
+        let _scope = voidport_transport::task::NoFsScope::enter();
         let mut state = self.state.lock();
         let installed = state.machine.close();
         state.bump();
@@ -227,7 +231,7 @@ impl Session {
     }
 
     pub(crate) fn close(&self) {
-        let _scope = crate::task::NoFsScope::enter();
+        let _scope = voidport_transport::task::NoFsScope::enter();
         self.lease.close();
         self.window.close();
         let threaded = self
@@ -235,7 +239,7 @@ impl Session {
             .lock()
             .as_ref()
             .is_some_and(|threads| !threads.is_empty());
-        match crate::task::current_killable() {
+        match voidport_transport::task::current_killable() {
             Some(killable) if threaded => {
                 let closed = self.close_cleanly();
                 self.join_threads(Some((&closed, &killable)));
@@ -339,7 +343,7 @@ impl Session {
 }
 
 pub(super) fn serve(session: Arc<Session>, pool: Arc<Pool>, member: Member) {
-    let _scope = crate::task::NoFsScope::enter();
+    let _scope = voidport_transport::task::NoFsScope::enter();
     let mut replied = false;
     let death = loop {
         let received = member.connection.receive();

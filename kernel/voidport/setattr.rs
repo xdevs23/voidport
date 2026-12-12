@@ -6,20 +6,15 @@ use kernel::prelude::*;
 use voidport_proto::attr::Timespec;
 use voidport_proto::ops::node::{setattr_valid, SetattrRequest};
 use voidport_session::metadata;
+use voidport_transport::task::NoFsScope;
+use voidport_transport::wire::Caller;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::compat::Idmap;
-use crate::grants::kept::keep_no_node_name;
 use crate::handle::handle_of;
-use crate::mount::Mount;
-use crate::node::{
-    apply_attr, drop_kept_attributes, inode_mount, session_and_id, write_back_all, SessionWrite,
-    WriteExtent,
-};
-use crate::rwsem::{Hold, Locked};
-use crate::task::NoFsScope;
+use crate::node::{Change, Truncation, VoidportInode};
+use crate::rwsem::{Exclusive, InodeLock};
 use crate::vfs::status;
-use crate::wire::Caller;
 
 pub(crate) unsafe extern "C" fn setattr(
     idmap: Idmap,
@@ -43,11 +38,12 @@ unsafe fn change(
     let _scope = NoFsScope::enter();
     // SAFETY: the promises of the caller hold.
     to_result(unsafe { bindings::setattr_prepare(idmap, dentry, attr) })?;
-    // SAFETY: as above. The inode of the dentry is a live inode of a live
-    // superblock.
-    let (inode, attr) = unsafe { ((*dentry).d_inode, &*attr) };
-    // SAFETY: as above.
-    let (session, node_id) = unsafe { session_and_id(inode) };
+    // SAFETY: as above. The inode of the dentry is a live, initialised
+    // voidport inode whose inode lock the VFS holds exclusively.
+    let (inode, attr, inode_lock) = unsafe {
+        let inode = VoidportInode::from_raw((*dentry).d_inode);
+        (inode, &*attr, InodeLock::<Exclusive>::held_by_vfs(inode))
+    };
     let caller = Caller::current();
     let mut given = attr.ia_valid;
     if given & bindings::ATTR_OPEN != 0 {
@@ -68,9 +64,7 @@ unsafe fn change(
     };
     if has(bindings::ATTR_MODE) {
         let requested = u32::from(attr.ia_mode) & !bindings::S_IFMT;
-        // SAFETY: the inode is live and initialised.
-        let mount = unsafe { inode_mount(inode) };
-        request.mode = U32::new(chmod_mode(mount, caller, node_id, requested)?);
+        request.mode = U32::new(chmod_mode(inode, caller, requested)?);
     }
     // SAFETY: the VFS sets the kernel ids of a change on a filesystem that
     // does not allow idmapped mounts, and the conversion only reads the
@@ -96,34 +90,22 @@ unsafe fn change(
         request.handle = U64::new(unsafe { handle_of(attr.ia_file) }.ok_or(EIO)?);
     }
     let send = |request| {
-        let reply = session.setattr(caller, node_id, request);
-        // SAFETY: the inode is live and initialised.
-        unsafe {
-            drop_kept_attributes(inode);
-            keep_no_node_name(inode);
-        }
+        let reply = inode.session().setattr(caller, inode.id(), request);
+        inode.apply_change(Change::Attributes);
+        inode.apply_change(Change::Name);
         reply
     };
     let (reply, placed_at) = if has(bindings::ATTR_SIZE) {
         request.size = U64::new(u64::try_from(attr.ia_size).map_err(|_| EINVAL)?);
-        // SAFETY: the inode is live, and the caller holds its inode lock.
-        let _invalidate = unsafe { Locked::invalidate(inode, Hold::Exclusive) }?;
-        // SAFETY: as above.
-        unsafe { write_back_all(inode) }?;
-        // SAFETY: as above, with the invalidate lock held exclusively.
-        unsafe { crate::dax::truncating(inode, request.size.get()) }?;
-        // SAFETY: as above.
-        let session_write = unsafe { SessionWrite::start(inode, WriteExtent::WholeFile) };
+        let invalidate = inode.invalidate_exclusive()?;
+        let truncation = Truncation::begin(inode, &inode_lock, &invalidate, attr.ia_size)?;
         let reply = send(request)?;
-        // SAFETY: as above, with the invalidate lock held exclusively.
-        (reply, unsafe { session_write.resized(attr.ia_size) })
+        (reply, truncation.commit())
     } else {
-        // SAFETY: the inode is live and initialised.
-        let sent_at = unsafe { inode_mount(inode) }.writes();
+        let sent_at = inode.mount().writes();
         (send(request)?, sent_at)
     };
-    // SAFETY: the inode is live and initialised.
-    unsafe { apply_attr(inode, &reply, placed_at) }
+    inode.apply_attr(&reply, placed_at)
 }
 
 fn wire_valid(given: c_uint) -> u32 {
@@ -151,13 +133,13 @@ fn wire_valid(given: c_uint) -> u32 {
     valid
 }
 
-fn chmod_mode(mount: &Mount, caller: Caller, node_id: u64, requested: u32) -> Result<u32> {
-    if !mount.mask_privileged() {
+fn chmod_mode(inode: VoidportInode<'_>, caller: Caller, requested: u32) -> Result<u32> {
+    if !inode.mount().mask_privileged() {
         return Ok(requested);
     }
     let chmod = metadata::chmod_mode(requested).ok_or(EPERM)?;
-    let attr = mount.session.getattr(caller, node_id, None)?.value;
-    Ok(chmod.mode(attr.mode.get()))
+    let attr = inode.session().getattr(caller, inode.id(), None)?.value;
+    Ok(chmod.mode(attr.raw_mode()))
 }
 
 fn timespec(time: bindings::timespec64) -> Result<Timespec> {

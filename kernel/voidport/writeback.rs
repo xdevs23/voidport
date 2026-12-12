@@ -5,16 +5,14 @@ use core::ops::{ControlFlow, Range};
 use kernel::bindings;
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
-use kernel::sync::atomic::{Atomic, Relaxed};
+use voidport_transport::part::{Part, Step};
+use voidport_transport::task::current_killable;
 
 use crate::connection::Data;
 use crate::folio::{extent, Folio};
 use crate::handle::Handle;
-use crate::inode::Inode;
-use crate::node::{session_and_id, writers, SessionWrite, WriteExtent};
+use crate::node::{SessionWrite, VoidportInode, WriteExtent};
 use crate::ops::Unserved;
-use crate::part::{Part, Step};
-use crate::task::{current_killable, FatalSignalsOnly};
 use crate::vfs::status;
 use crate::write::send_until_written;
 
@@ -22,10 +20,11 @@ pub(crate) unsafe extern "C" fn writepages(
     mapping: *mut bindings::address_space,
     wbc: *mut bindings::writeback_control,
 ) -> c_int {
-    // SAFETY: writeback passes a live mapping of a voidport inode.
-    let inode = unsafe { Inode::from_raw((*mapping).host) };
-    // SAFETY: the mapping and the control are live.
-    let limit = unsafe { run_limit(mapping, wbc) };
+    // SAFETY: writeback passes a live mapping of a live, initialised voidport
+    // inode.
+    let inode = unsafe { VoidportInode::from_raw((*mapping).host) };
+    // SAFETY: the control block is live.
+    let limit = unsafe { run_limit(inode, wbc) };
     let mut run: Option<Range<u64>> = None;
     let mut error = 0;
     let mut folio = core::ptr::null_mut();
@@ -67,16 +66,15 @@ pub(crate) unsafe extern "C" fn writepages(
             previous => {
                 if let Some(previous) = previous {
                     // SAFETY: the folios of the run are under writeback.
-                    error = unsafe { send_run(mapping, wbc, previous) };
+                    error = unsafe { send_run(inode, mapping, wbc, previous) };
                 }
                 run = Some(extent.start..end);
             }
         }
     }
     // SAFETY: as above.
-    let last = run.map_or(0, |run| unsafe { send_run(mapping, wbc, run) });
-    // SAFETY: the mapping and its host inode are live.
-    unsafe { writers((*mapping).host).release_if_clean(inode.mapping()) };
+    let last = run.map_or(0, |run| unsafe { send_run(inode, mapping, wbc, run) });
+    inode.writers().release_if_clean(inode.mapping());
     if error == 0 {
         last
     } else {
@@ -86,35 +84,12 @@ pub(crate) unsafe extern "C" fn writepages(
 
 /// # Safety
 ///
-/// `mapping` is a live mapping of a voidport inode, and `wbc` is the control
-/// of the writeback.
-unsafe fn run_limit(
-    mapping: *mut bindings::address_space,
-    wbc: *const bindings::writeback_control,
-) -> u64 {
-    // SAFETY: `mapping` is live, and its host inode and superblock live as
-    // long.
-    let (session, bdi) = unsafe {
-        let inode = (*mapping).host;
-        (session_and_id(inode).0, (*(*inode).i_sb).s_bdi)
-    };
-    let transport = session.write_run_limit().unwrap_or_else(|| {
-        let pages = if bdi.is_null() {
-            1
-        } else {
-            // SAFETY: `super_setup_bdi` installed `s_bdi` on the superblock.
-            let io_pages = unsafe { (*bdi).io_pages };
-            if io_pages != 0 {
-                io_pages
-            } else {
-                // SAFETY: `ra_pages` is read without a lock by the kernel.
-                unsafe { Atomic::from_ptr(&raw mut (*bdi).ra_pages) }
-                    .load(Relaxed)
-                    .max(1)
-            }
-        };
-        (pages as u64).saturating_mul(PAGE_SIZE as u64)
-    });
+/// `wbc` is the live control of the writeback.
+unsafe fn run_limit(inode: VoidportInode<'_>, wbc: *const bindings::writeback_control) -> u64 {
+    let transport = inode
+        .session()
+        .write_run_limit()
+        .unwrap_or_else(|| inode.bdi_io_bytes());
     // SAFETY: `wbc` is live, as the caller ensures.
     let nr_to_write = unsafe { (*wbc).nr_to_write };
     let budget = u64::try_from(nr_to_write)
@@ -126,15 +101,16 @@ unsafe fn run_limit(
 
 /// # Safety
 ///
-/// `mapping` is a live mapping of a voidport inode, `wbc` is the control of
-/// the writeback, and every folio of `run` is under writeback.
+/// `mapping` is the live mapping of `inode`, `wbc` is the control of the
+/// writeback, and every folio of `run` is under writeback.
 unsafe fn send_run(
+    inode: VoidportInode<'_>,
     mapping: *mut bindings::address_space,
     wbc: *mut bindings::writeback_control,
     run: Range<u64>,
 ) -> c_int {
     // SAFETY: the promises of the caller hold.
-    let sent = unsafe { write_back((*mapping).host, run.clone()) };
+    let sent = unsafe { write_back(inode, run.clone()) };
     let mut at = run.start;
     while at < run.end {
         // SAFETY: as above. Every folio of the run remains in the page cache
@@ -169,8 +145,8 @@ pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_
         if !bindings::folio_clear_dirty_for_io(folio) {
             return 0;
         }
-        let inode = (*bindings::folio_mapping(folio)).host;
-        let Ok(size) = u64::try_from(Inode::from_raw(inode).size()) else {
+        let inode = VoidportInode::from_raw((*bindings::folio_mapping(folio)).host);
+        let Ok(size) = u64::try_from(inode.size()) else {
             return EIO.to_errno();
         };
         let extent = extent(folio);
@@ -184,30 +160,27 @@ pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_
             }
             _ => 0,
         };
-        writers(inode).release_if_clean(Inode::from_raw(inode).mapping());
+        inode.writers().release_if_clean(inode.mapping());
         laundered
     }
 }
 
 /// # Safety
 ///
-/// `inode` is a live voidport inode, and every folio of `range` remains in its
-/// page cache: it is under writeback, or locked by this task.
-unsafe fn write_back(inode: *mut bindings::inode, range: Range<u64>) -> Result {
-    let _signals = FatalSignalsOnly::enter();
+/// Every folio of `range` remains in `inode`'s page cache: it is under
+/// writeback, or locked by this task.
+unsafe fn write_back(inode: VoidportInode<'_>, range: Range<u64>) -> Result {
     let unserved = match current_killable() {
         Some(_) => Unserved::Waits,
         None => Unserved::Fails,
     };
-    // SAFETY: `inode` is live, as the caller ensures.
-    let (presented_inode, writer) = unsafe { (Inode::from_raw(inode), writers(inode).first()) };
-    let sent = match writer {
-        // SAFETY: as above.
+    let sent = match inode.writers().first() {
+        // SAFETY: the caller promises every folio of `range` stays in cache.
         Some(writer) => unsafe { send_through(&writer, inode, range, unserved) },
         None => Err(EIO),
     };
     match sent {
-        Err(error) if !unsent(error) => presented_inode.mapping().set_error(error),
+        Err(error) if !unsent(error) => inode.mapping().set_error(error),
         _ => {}
     }
     sent
@@ -218,23 +191,20 @@ unsafe fn write_back(inode: *mut bindings::inode, range: Range<u64>) -> Result {
 /// As [`write_back`].
 unsafe fn send_through(
     writer: &Handle,
-    inode: *mut bindings::inode,
+    inode: VoidportInode<'_>,
     range: Range<u64>,
     unserved: Unserved,
 ) -> Result {
-    // SAFETY: the promises of the caller hold.
-    let (mapping, (_, node_id)) = unsafe { ((*inode).i_mapping, session_and_id(inode)) };
+    let mapping = inode.mapping().as_ptr();
+    let node_id = inode.id();
     let length = range.end - range.start;
-    // SAFETY: as above.
-    let session_write = unsafe {
-        SessionWrite::start(
-            inode,
-            WriteExtent::Bytes {
-                offset: range.start,
-                len: length,
-            },
-        )
-    };
+    let session_write = SessionWrite::start(
+        inode,
+        WriteExtent::Bytes {
+            offset: range.start,
+            len: length,
+        },
+    );
     let mut failure = EIO;
     let sent = send_until_written(length, |from| {
         let rest = Folios {

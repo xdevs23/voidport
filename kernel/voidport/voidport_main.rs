@@ -9,6 +9,7 @@ compile_error!("voidport supports 64-bit kernels only");
 
 mod ahead;
 mod aops;
+mod attr;
 mod buffer;
 mod cleanup;
 mod compat;
@@ -55,8 +56,6 @@ mod write;
 mod writeback;
 mod xattr;
 
-use voidport_transport::{clock, errno, handshake, part, socket, task, thread, virtio, wire};
-
 module! {
     type: Voidport,
     name: "voidport",
@@ -67,14 +66,14 @@ module! {
 
 struct Voidport {
     _stats: stats::Published,
-    _driver: virtio::Driver,
+    _driver: voidport_transport::virtio::Driver,
 }
 
 impl kernel::Module for Voidport {
     fn init(module: &'static ThisModule) -> Result<Self> {
         let published = stats::publish()?;
         // SAFETY: called once at module load, with the module being loaded.
-        let driver = unsafe { virtio::Driver::register(module.as_ptr())? };
+        let driver = unsafe { voidport_transport::virtio::Driver::register(module.as_ptr())? };
         // SAFETY: called once at module load, before any mount, with the
         // module being loaded, stored in the type's `owner` field.
         unsafe { fs::register(module.as_ptr())? };

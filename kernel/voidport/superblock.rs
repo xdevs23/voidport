@@ -5,15 +5,13 @@ use kernel::error::to_result;
 use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
 use voidport_proto::ops::recall::{Granted, Grants};
+use voidport_transport::wire::Caller;
 
 use crate::grants::kept::{keep_no_name, stamp_name};
-use crate::mount::Mount;
-use crate::node::{
-    evict as evict_node, iget, kept_attributes, mount_of, session_of, show_attr, ROOT_NODE_ID,
-};
+use crate::mount::{Mount, MountRef};
+use crate::node::{evict as evict_node, iget, VoidportInode, ROOT_NODE_ID};
 use crate::vfs::{lookup_rcu, qstr_bytes, statfs_fill, Statfs};
 use crate::vtable::Table;
-use crate::wire::Caller;
 
 const VOIDPORT_MAGIC: c_ulong = 0x766f_6964;
 
@@ -56,7 +54,7 @@ pub(crate) unsafe extern "C" fn fill_super(
 }
 
 fn build(sb: *mut bindings::super_block, mount: KBox<Mount>) -> Result {
-    let _scope = crate::task::NoFsScope::enter();
+    let _scope = voidport_transport::task::NoFsScope::enter();
     // SAFETY: `sb` is the fresh superblock this fill owns exclusively.
     unsafe {
         (*sb).s_fs_info = KBox::into_raw(mount).cast::<c_void>();
@@ -73,16 +71,13 @@ fn build(sb: *mut bindings::super_block, mount: KBox<Mount>) -> Result {
     // SAFETY: as above.
     to_result(unsafe { bindings::super_setup_bdi(sb) })?;
 
-    // SAFETY: `sb` has its `s_fs_info` set.
-    let mount = unsafe { mount_of(sb) };
-    let session = &mount.session;
-    session.start_reading()?;
-    session.start_cleanup()?;
-    mount.grants.start(session)?;
+    // SAFETY: `sb` has its `s_fs_info` set for the duration of `build`.
+    let mount = unsafe { MountRef::from_sb(sb) };
+    mount.start()?;
 
-    let attr_epoch = mount.grants.kept().attributes_epoch();
+    let attr_snapshot = mount.kept().attr_snapshot_for_lookup();
     let sent_at = mount.writes();
-    let granted = session.getattr(Caller::current(), ROOT_NODE_ID, None)?;
+    let granted = mount.session().getattr(Caller::current(), ROOT_NODE_ID, None)?;
     // SAFETY: `sb` is live with its `s_fs_info` set, so `iget` can refresh.
     let root = unsafe {
         iget(
@@ -91,7 +86,7 @@ fn build(sb: *mut bindings::super_block, mount: KBox<Mount>) -> Result {
             0,
             &granted.value,
             sent_at,
-            Some((granted.grants, attr_epoch)),
+            Some((granted.grants, attr_snapshot)),
         )?
     };
     // SAFETY: `root` is the referenced root inode; `d_make_root` consumes the
@@ -106,12 +101,9 @@ fn build(sb: *mut bindings::super_block, mount: KBox<Mount>) -> Result {
 }
 
 unsafe extern "C" fn statfs(dentry: *mut bindings::dentry, buf: *mut bindings::kstatfs) -> c_int {
-    // SAFETY: the VFS passes a live dentry naming a live inode, and a buffer.
-    let (session, node_id) = unsafe {
-        let inode = (*dentry).d_inode;
-        (session_of((*inode).i_sb), crate::node::id_of(inode))
-    };
-    let stat = match session.statfs(Caller::current(), node_id) {
+    // SAFETY: the VFS passes a live dentry naming a live, initialised inode.
+    let inode = unsafe { VoidportInode::from_raw((*dentry).d_inode) };
+    let stat = match inode.session().statfs(Caller::current(), inode.id()) {
         Ok(stat) => stat,
         Err(error) => return error.to_errno(),
     };
@@ -153,9 +145,7 @@ pub(crate) unsafe extern "C" fn kill_sb(sb: *mut bindings::super_block) {
     // when the fill did not get that far or failed and took the mount down.
     unsafe {
         if !(*sb).s_fs_info.is_null() {
-            let mount = mount_of(sb);
-            mount.session.stop_reconnecting();
-            mount.inodes.close(|| mount.session.begin_close());
+            MountRef::from_sb(sb).stop_for_kill();
         }
         bindings::kill_anon_super(sb);
     }
@@ -164,7 +154,7 @@ pub(crate) unsafe extern "C" fn kill_sb(sb: *mut bindings::super_block) {
 unsafe extern "C" fn umount_begin(sb: *mut bindings::super_block) {
     // SAFETY: the VFS passes a mounted superblock, whose `s_fs_info` is the
     // mount `build` stored.
-    unsafe { mount_of(sb) }.session.begin_close();
+    unsafe { MountRef::from_sb(sb) }.begin_close();
 }
 
 unsafe extern "C" fn put_super(sb: *mut bindings::super_block) {
@@ -185,12 +175,7 @@ unsafe fn teardown(sb: *mut bindings::super_block) {
             return;
         }
         (*sb).s_fs_info = core::ptr::null_mut();
-        let mount = KBox::from_raw(raw);
-        if let Some(dax) = mount.dax() {
-            dax.unmount();
-        }
-        mount.session.close();
-        drop(mount);
+        KBox::into_inner(KBox::from_raw(raw)).teardown();
     }
 }
 
@@ -206,9 +191,10 @@ unsafe extern "C" fn d_revalidate(
     dentry: *mut bindings::dentry,
     flags: c_uint,
 ) -> c_int {
-    // SAFETY: `dir` is the live parent inode of a live voidport superblock.
-    let mount = unsafe { mount_of((*dir).i_sb) };
-    let kept = mount.grants.kept();
+    // SAFETY: `dir` is a live, initialised parent inode of a voidport mount.
+    let dir = unsafe { VoidportInode::from_raw(dir) };
+    let mount = dir.mount();
+    let kept = mount.kept();
     // SAFETY: `dentry` is live. The check does not sleep, so the lock-free
     // walk phase takes a kept name too.
     if unsafe { kept.keeps_name(dentry) } {
@@ -217,55 +203,51 @@ unsafe extern "C" fn d_revalidate(
     if lookup_rcu(flags) {
         return ECHILD.to_errno();
     }
-    // SAFETY: `dentry` is live; a positive one names an inode, a negative one
-    // has none.
-    let inode = unsafe { (*dentry).d_inode };
-    // SAFETY: `dir` is the live parent inode of a live voidport superblock.
-    let parent = unsafe { crate::node::id_of(dir) };
-    let session = &mount.session;
+    // SAFETY: `dentry` is live; a positive one names an initialised inode, a
+    // negative one has none.
+    let raw_inode = unsafe { (*dentry).d_inode };
+    // SAFETY: when non-null, the dentry holds a live, initialised voidport inode.
+    let existing = (!raw_inode.is_null()).then(|| unsafe { VoidportInode::from_raw(raw_inode) });
+    let session = mount.session();
 
     // SAFETY: `name` is the live qstr the walk is resolving, stable for the
     // call.
     let bytes = unsafe { qstr_bytes(name) };
     let caller = Caller::current();
     let epoch = kept.names_epoch();
-    let attr_epoch = kept.attributes_epoch();
+    let attr_snapshot =
+        existing.map(|inode| kept.attr_snapshot_for_node(inode.node().kept_attributes()));
     let sent_at = mount.writes();
-    match session.lookup(caller, parent, bytes) {
+    match session.lookup(caller, dir.id(), bytes) {
         Ok(Granted {
             value: Some(entry),
             grants,
         }) => {
             session.forget(caller, entry.node_id.get(), 1);
-            // SAFETY: `dentry` is live, and has the inode.
-            unsafe {
-                if !inode.is_null()
-                    && crate::node::matches_entry(inode, entry.node_id.get(), entry.generation)
-                {
-                    match show_attr(inode, &entry.attr, sent_at) {
-                        Ok(shown) => {
-                            if shown {
-                                kept.keep_attributes(kept_attributes(inode), grants, attr_epoch);
-                            }
-                            stamp_name(dentry, grants, epoch);
-                            1
-                        }
-                        Err(error) => error.to_errno(),
-                    }
-                } else {
-                    0
+            let Some(inode) = existing.filter(|inode| {
+                inode.matches_entry(entry.node_id.get(), entry.generation)
+            }) else {
+                return 0;
+            };
+            match inode.show_attr(&entry.attr, sent_at) {
+                Ok(shown) => {
+                    inode.keep_attr(shown, attr_snapshot.map(|s| (grants, s)), false);
+                    // SAFETY: `dentry` is live, and has the initialised inode.
+                    unsafe { stamp_name(dentry, grants, epoch) };
+                    1
                 }
+                Err(error) => error.to_errno(),
             }
         }
         Ok(Granted {
             value: None,
             grants,
-        }) if inode.is_null() => {
+        }) if existing.is_none() => {
             // SAFETY: `dentry` is live, and negative.
             unsafe { stamp_name(dentry, grants, epoch) };
             1
         }
-        Err(error) if error == ENOENT && inode.is_null() => {
+        Err(error) if error == ENOENT && existing.is_none() => {
             // SAFETY: `dentry` is live, and negative.
             unsafe { stamp_name(dentry, Grants::NONE, epoch) };
             1

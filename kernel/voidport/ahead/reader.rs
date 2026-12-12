@@ -1,45 +1,52 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use kernel::bindings;
 use kernel::prelude::*;
 use voidport_session::ahead::{Positioned, Read as StreamRead};
+use voidport_transport::wire::Caller;
 
 use super::streams::Returned;
 use super::Streams;
 use crate::aops::Read;
 use crate::connection::ahead::{AheadStream, StreamHandoff, Taken};
 use crate::connection::{Filled, Left, ReadEnd, ReadRange};
-use crate::node::{session_and_id, streams};
+use crate::node::VoidportInode;
 use crate::ops::Through;
 use crate::session::{ExchangeError, Session};
-use crate::wire::Caller;
 
 pub(crate) struct Reader<'a> {
     session: &'a Session,
     streams: &'a Streams,
     through: Through,
+    fatal_only: bool,
 }
 
-impl Reader<'static> {
-    /// # Safety
-    ///
-    /// `inode` is a live, initialised inode of this filesystem.
-    pub(crate) unsafe fn new(inode: *mut bindings::inode, caller: Caller, handle: u64) -> Self {
-        // SAFETY: the caller upholds the contract of these functions.
-        let ((session, node_id), streams) = unsafe { (session_and_id(inode), streams(inode)) };
+impl<'a> Reader<'a> {
+    pub(crate) fn new(inode: VoidportInode<'a>, caller: Caller, handle: u64) -> Self {
+        Self::with_mode(inode, caller, handle, false)
+    }
+
+    pub(crate) fn new_killable(inode: VoidportInode<'a>, caller: Caller, handle: u64) -> Self {
+        Self::with_mode(inode, caller, handle, true)
+    }
+
+    fn with_mode(
+        inode: VoidportInode<'a>,
+        caller: Caller,
+        handle: u64,
+        fatal_only: bool,
+    ) -> Self {
         Self {
-            session,
-            streams,
+            session: inode.session(),
+            streams: inode.streams(),
             through: Through {
                 caller,
-                node_id,
+                node_id: inode.id(),
                 handle,
             },
+            fatal_only,
         }
     }
-}
 
-impl Reader<'_> {
     pub(crate) fn read(
         &self,
         offset: u64,
@@ -63,7 +70,8 @@ impl Reader<'_> {
         offset: u64,
         range: ReadRange,
     ) -> core::result::Result<Read, ExchangeError> {
-        self.session.read_into(self.through, offset, range)
+        self.session
+            .read_into(self.through, offset, range, self.fatal_only)
     }
 
     fn start(&self, offset: u64, range: ReadRange) -> core::result::Result<Read, ExchangeError> {
@@ -72,9 +80,9 @@ impl Reader<'_> {
         let Ok(handoff) = StreamHandoff::new() else {
             return self.read_plain(offset, range);
         };
-        let (read, stream) = self
-            .session
-            .read_ahead(self.through, offset, range, handoff)?;
+        let (read, stream) =
+            self.session
+                .read_ahead(self.through, offset, range, handoff, self.fatal_only)?;
         returning.returned = Returned::Stream(
             stream
                 .zip(next)

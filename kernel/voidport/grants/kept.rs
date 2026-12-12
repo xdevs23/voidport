@@ -9,12 +9,29 @@ use voidport_proto::ops::recall::Grants;
 
 use super::FillGate;
 use crate::inodes::{Inodes, Scope};
+use crate::node::{Change, VoidportInode};
 use crate::vfs::dentry_time;
+
+const NOT_KEPT: u64 = 0;
+const INITIAL_SEQ: u64 = 1;
+const UNSTAMPED: c_ulong = 0;
+
+#[derive(Clone, Copy)]
+pub(crate) struct AttrSnapshot {
+    session: u64,
+    target: AttrTarget,
+}
+
+#[derive(Clone, Copy)]
+enum AttrTarget {
+    KnownNode(u64),
+    Uncached { uncached_recall: u64 },
+}
 
 pub(crate) struct Kept {
     gate: Arc<FillGate>,
-    attributes: Atomic<u64>,
-    attributes_since: Atomic<u64>,
+    session_epoch: Atomic<u64>,
+    uncached_node_recall: Atomic<u64>,
     names: Atomic<c_ulong>,
     keeps_by_node_name: bool,
 }
@@ -23,32 +40,76 @@ impl Kept {
     pub(super) fn new(gate: Arc<FillGate>, keeps_by_node_name: bool) -> Self {
         Self {
             gate,
-            attributes: Atomic::new(NOT_KEPT + 1),
-            attributes_since: Atomic::new(NOT_KEPT + 1),
+            session_epoch: Atomic::new(INITIAL_SEQ),
+            uncached_node_recall: Atomic::new(INITIAL_SEQ),
             names: Atomic::new(UNSTAMPED + 1),
             keeps_by_node_name,
         }
     }
 
     pub(crate) fn keeps_attributes(&self, kept: &KeptAttributes) -> bool {
-        self.gate.window_holds() && {
-            let stamp = kept.0.load(Relaxed);
-            stamp != NOT_KEPT && stamp >= self.attributes_since.load(Relaxed)
+        if !self.gate.window_holds() {
+            return false;
+        }
+        let kept_seq = kept.kept_seq.load(Acquire);
+        if kept_seq == NOT_KEPT {
+            return false;
+        }
+        let kept_session = kept.kept_session.load(Relaxed);
+        kept_seq == kept.seq.load(Relaxed) && kept_session == self.session_epoch.load(Relaxed)
+    }
+
+    pub(crate) fn attr_snapshot_for_node(&self, kept: &KeptAttributes) -> AttrSnapshot {
+        AttrSnapshot {
+            session: self.session_epoch.load(Acquire),
+            target: AttrTarget::KnownNode(kept.seq.load(Acquire)),
         }
     }
 
-    pub(crate) fn attributes_epoch(&self) -> u64 {
-        self.attributes.load(Acquire)
+    pub(crate) fn attr_snapshot_for_lookup(&self) -> AttrSnapshot {
+        AttrSnapshot {
+            session: self.session_epoch.load(Acquire),
+            target: AttrTarget::Uncached {
+                uncached_recall: self.uncached_node_recall.load(Acquire),
+            },
+        }
     }
 
-    pub(crate) fn keep_attributes(&self, kept: &KeptAttributes, grants: Grants, epoch: u64) {
+    pub(crate) fn keep_attributes(
+        &self,
+        kept: &KeptAttributes,
+        grants: Grants,
+        snapshot: AttrSnapshot,
+        is_new: bool,
+    ) {
         if !grants.contains(Grants::ATTRIBUTES) {
             return;
         }
-        kept.0.store(epoch, Relaxed);
+        let expected_seq = match snapshot.target {
+            AttrTarget::KnownNode(node_seq) => node_seq,
+            AttrTarget::Uncached { .. } if is_new => INITIAL_SEQ,
+            AttrTarget::Uncached { .. } => return,
+        };
+        if self.session_epoch.load(Relaxed) != snapshot.session
+            || kept.seq.load(Relaxed) != expected_seq
+        {
+            return;
+        }
+        kept.kept_session.store(snapshot.session, Relaxed);
+        kept.kept_seq.store(expected_seq, Release);
         smp_mb(Full);
-        if self.attributes.load(Relaxed) != epoch {
-            let _replaced = kept.0.cmpxchg(epoch, NOT_KEPT, Relaxed);
+        let session_ok = self.session_epoch.load(Relaxed) == snapshot.session;
+        let seq_ok = kept.seq.load(Relaxed) == expected_seq;
+        let uncached_ok = match snapshot.target {
+            AttrTarget::KnownNode(_) => true,
+            AttrTarget::Uncached { uncached_recall } => {
+                self.uncached_node_recall.load(Relaxed) == uncached_recall
+            }
+        };
+        if !(session_ok && seq_ok && uncached_ok) {
+            match kept.kept_seq.cmpxchg(expected_seq, NOT_KEPT, Relaxed) {
+                Ok(_) | Err(_) => {}
+            }
         }
     }
 
@@ -66,7 +127,7 @@ impl Kept {
             let inode = core::ptr::read_volatile(&raw const (*dentry).d_inode);
             inode.is_null()
                 || (!core::ptr::read_volatile(&raw const (*inode).i_private).is_null()
-                    && self.names_node_at(crate::node::kept_name(inode), epoch))
+                    && self.names_node_at(VoidportInode::from_raw(inode).node().kept_name(), epoch))
         }
     }
 
@@ -82,17 +143,21 @@ impl Kept {
         self.names.load(Acquire)
     }
 
-    pub(crate) fn drop_inode_attributes(&self, kept: &KeptAttributes) {
-        self.attributes.fetch_add(1, Full);
-        kept.clear();
-    }
-
     pub(super) fn drop_attributes(&self, inodes: &Inodes, scope: Scope) {
-        self.attributes.fetch_add(1, Full);
-        inodes.each(scope, |inode| {
-            // SAFETY: `each` passes live inodes of the registry.
-            unsafe { crate::node::kept_attributes(inode) }.clear()
-        });
+        match scope {
+            Scope::Every => {
+                self.session_epoch.fetch_add(1, Full);
+            }
+            Scope::Node(_) => {
+                inodes.visit_or_empty(
+                    scope,
+                    |inode| inode.apply_change(Change::Attributes),
+                    || {
+                        self.uncached_node_recall.fetch_add(1, Full);
+                    },
+                );
+            }
+        }
     }
 
     pub(super) fn expire_names(&self) {
@@ -104,8 +169,7 @@ impl Kept {
     }
 
     pub(super) fn session_ended(&self) {
-        let ended = self.attributes.fetch_add(1, Full) + 1;
-        self.attributes_since.store(ended, Release);
+        self.session_epoch.fetch_add(1, Full);
         self.expire_names();
     }
 }
@@ -116,22 +180,36 @@ impl KeptName {
     pub(crate) fn new() -> Self {
         Self(Atomic::new(UNSTAMPED))
     }
+
+    pub(crate) fn clear(&self) {
+        self.0.store(UNSTAMPED, Relaxed);
+    }
+
+    fn set(&self, stamp: c_ulong) {
+        self.0.store(stamp, Relaxed);
+    }
 }
 
-pub(crate) struct KeptAttributes(Atomic<u64>);
+pub(crate) struct KeptAttributes {
+    seq: Atomic<u64>,
+    kept_seq: Atomic<u64>,
+    kept_session: Atomic<u64>,
+}
 
 impl KeptAttributes {
     pub(crate) fn new() -> Self {
-        Self(Atomic::new(NOT_KEPT))
+        Self {
+            seq: Atomic::new(INITIAL_SEQ),
+            kept_seq: Atomic::new(NOT_KEPT),
+            kept_session: Atomic::new(NOT_KEPT),
+        }
     }
 
-    pub(crate) fn clear(&self) {
-        self.0.store(NOT_KEPT, Relaxed);
+    pub(crate) fn invalidate(&self) {
+        self.seq.fetch_add(1, Full);
+        self.kept_seq.store(NOT_KEPT, Relaxed);
     }
 }
-
-const NOT_KEPT: u64 = 0;
-const UNSTAMPED: c_ulong = 0;
 
 /// # Safety
 ///
@@ -149,9 +227,10 @@ pub(crate) unsafe fn stamp_name(dentry: *mut bindings::dentry, grants: Grants, e
     if !inode.is_null() {
         // SAFETY: the caller promises that the inode of the dentry is
         // initialised, and the dentry keeps it live.
-        unsafe { crate::node::kept_name(inode) }
-            .0
-            .store(stamp, Relaxed);
+        unsafe { VoidportInode::from_raw(inode) }
+            .node()
+            .kept_name()
+            .set(stamp);
     }
 }
 
@@ -161,14 +240,4 @@ pub(crate) unsafe fn stamp_name(dentry: *mut bindings::dentry, grants: Grants, e
 pub(crate) unsafe fn keep_no_name(dentry: *mut bindings::dentry) {
     // SAFETY: the caller upholds the contract of this function.
     unsafe { dentry_time(dentry) }.store(UNSTAMPED, Relaxed);
-}
-
-/// # Safety
-///
-/// `inode` is a live, initialised voidport inode.
-pub(crate) unsafe fn keep_no_node_name(inode: *mut bindings::inode) {
-    // SAFETY: the caller upholds the contract of this function.
-    unsafe { crate::node::kept_name(inode) }
-        .0
-        .store(UNSTAMPED, Relaxed);
 }

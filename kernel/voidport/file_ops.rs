@@ -5,23 +5,19 @@ use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 use voidport_proto::ops::dir::DirEntryHeader;
 use voidport_session::cache::Pages;
+use voidport_transport::task::NoFsScope;
+use voidport_transport::wire::Caller;
 
 use crate::dax::DaxFallback;
 use crate::dir::LISTING_START;
 use crate::handle::{attach, detach, file_handle, handle_of, shared_handle, ServerHandle};
 use crate::listing::Listing;
-use crate::mapping::{Mapping, Tag};
-use crate::node::{
-    clear_pages_leased, doubt_size, id_of, inode_mount, invalidate_pages, mark_pages_leased,
-    placed_locks, refresh, session_and_id, shared_map_mode, size_doubted, take_flush,
-    write_back_all, SessionWrite, SharedMapMode, WriteExtent,
-};
+use crate::mapping::Tag;
+use crate::node::{IoPath, SharedMapMode, Truncation, VoidportInode};
 use crate::ops::{SyncScope, Through};
-use crate::rwsem::{Hold, Locked};
-use crate::task::{FatalSignalsOnly, NoFsScope};
+use crate::rwsem::{Exclusive, InvalidateLock};
 use crate::vfs::{length, status};
 use crate::vtable::Table;
-use crate::wire::Caller;
 
 const FILE_OPERATIONS: bindings::file_operations = bindings::file_operations {
     open: Some(open_file),
@@ -65,30 +61,19 @@ unsafe extern "C" fn open_file(inode: *mut bindings::inode, file: *mut bindings:
     }
     let _scope = NoFsScope::enter();
     // SAFETY: as above.
-    status(unsafe { open_truncating(inode, file) })
+    status(unsafe { open_truncating(VoidportInode::from_raw(inode), file) })
 }
 
 /// # Safety
 ///
-/// `inode` is a live, initialised regular file inode of this filesystem, and
-/// `file` the file being opened with `O_TRUNC`.
-unsafe fn open_truncating(inode: *mut bindings::inode, file: *mut bindings::file) -> Result {
-    // SAFETY: the promises of the caller hold.
-    let _lock = unsafe { Locked::take(&raw mut (*inode).i_rwsem, Hold::Exclusive) }?;
-    // SAFETY: as above.
-    let invalidate = unsafe { Locked::invalidate(inode, Hold::Exclusive) }?;
-    // SAFETY: as above. No store dirties a folio while the invalidate lock is
-    // held.
-    unsafe { write_back_all(inode) }?;
-    // SAFETY: as above.
-    unsafe { crate::dax::truncating(inode, 0) }?;
-    // SAFETY: as above.
-    let session_write = unsafe { SessionWrite::start(inode, WriteExtent::WholeFile) };
-    // SAFETY: as above, with the invalidate lock held exclusively.
+/// `file` is the file being opened with `O_TRUNC` on `inode`.
+unsafe fn open_truncating(inode: VoidportInode<'_>, file: *mut bindings::file) -> Result {
+    let inode_lock = inode.lock_exclusive()?;
+    let invalidate = inode.invalidate_exclusive()?;
+    let truncation = Truncation::begin(inode, &inode_lock, &invalidate, 0)?;
+    // SAFETY: the caller promises `file` is being opened on `inode`.
     unsafe { open_handle(inode, file, Some(&invalidate), Ok) }?;
-    // SAFETY: as above, with both locks held exclusively. The truncation is
-    // a write of the mount: the server set the modification time with it.
-    unsafe { session_write.resized(0) };
+    truncation.commit();
     Ok(())
 }
 
@@ -97,41 +82,39 @@ unsafe extern "C" fn read_iter(iocb: *mut bindings::kiocb, to: *mut bindings::io
     // destination.
     unsafe {
         let file = (*iocb).ki_filp;
-        if crate::direct::bypasses_cache(file, crate::vfs::direct(iocb)) {
-            length(crate::direct::read(iocb, to))
-        } else if inode_mount((*file).f_inode).dax().is_some() {
-            length(read_on_dax_mount(iocb, to))
-        } else {
-            length(refresh_size(file, false).map(|()| bindings::generic_file_read_iter(iocb, to)))
+        let inode = VoidportInode::from_file(file);
+        let handle = file_handle(file);
+        match inode.io_path(handle, crate::vfs::direct(iocb)) {
+            IoPath::Direct => length(crate::direct::read(iocb, to)),
+            IoPath::Dax => length(read_on_dax_mount(inode, file, iocb, to)),
+            IoPath::PageCache => length(
+                refresh_size(inode, file, false).map(|()| bindings::generic_file_read_iter(iocb, to)),
+            ),
         }
     }
 }
 
 /// # Safety
 ///
-/// `iocb` is a live request on a voidport file of a mount with a DAX window,
-/// and `to` its destination.
+/// `iocb` is a live request on `file` (a voidport file of `inode` on a mount
+/// with a DAX window), and `to` is its destination.
 unsafe fn read_on_dax_mount(
+    inode: VoidportInode<'_>,
+    file: *mut bindings::file,
     iocb: *mut bindings::kiocb,
     to: *mut bindings::iov_iter,
 ) -> Result<isize> {
-    // SAFETY: the caller promises a live request on a voidport file, whose
-    // inode lives as long.
-    let (file, inode) = unsafe { ((*iocb).ki_filp, (*(*iocb).ki_filp).f_inode) };
-    // SAFETY: as above.
-    unsafe { refresh_size(file, false) }?;
-    // SAFETY: as above.
-    if unsafe { shared_map_mode(inode) } == Some(SharedMapMode::PageCache) {
-        // SAFETY: as above.
+    // SAFETY: the caller promises a live file of `inode`.
+    unsafe { refresh_size(inode, file, false) }?;
+    if inode.shared_map_mode() == Some(SharedMapMode::PageCache) {
+        // SAFETY: the caller promises a live request and destination.
         return Ok(unsafe { bindings::generic_file_read_iter(iocb, to) });
     }
-    // SAFETY: as above.
-    if unsafe { Mapping::from_raw((*inode).i_mapping) }.is_tagged(Tag::Dirty) {
-        // SAFETY: as above.
-        unsafe { write_back_all(inode) }?;
+    if inode.mapping().is_tagged(Tag::Dirty) {
+        inode.write_back_all()?;
     }
-    // SAFETY: as above.
-    let through_window = unsafe { crate::dax::read_iter(iocb, to) }?;
+    // SAFETY: the caller promises a live request and destination.
+    let through_window = unsafe { crate::dax::read_iter(inode, iocb, to) }?;
     through_window.finish(|fallback| match fallback {
         DaxFallback::Tail => {
             // SAFETY: this range is past any DAX-mappable extent and the
@@ -158,15 +141,17 @@ unsafe extern "C" fn splice_read(
     // SAFETY: the VFS passes a live voidport file, the position in it and the
     // pipe that the splice fills.
     unsafe {
+        let inode = VoidportInode::from_file(file);
         let o_direct = (*file).f_flags & bindings::O_DIRECT != 0;
-        let dax = inode_mount((*file).f_inode).dax().is_some();
-        if dax || crate::direct::bypasses_cache(file, o_direct) {
-            bindings::copy_splice_read(file, position, pipe, len, flags)
-        } else {
-            length(
-                refresh_size(file, false)
+        let handle = file_handle(file);
+        match inode.io_path(handle, o_direct) {
+            IoPath::Direct | IoPath::Dax => {
+                bindings::copy_splice_read(file, position, pipe, len, flags)
+            }
+            IoPath::PageCache => length(
+                refresh_size(inode, file, false)
                     .map(|()| bindings::filemap_splice_read(file, position, pipe, len, flags)),
-            )
+            ),
         }
     }
 }
@@ -178,9 +163,14 @@ unsafe extern "C" fn llseek(
 ) -> bindings::loff_t {
     if whence != bindings::SEEK_SET as c_int && whence != bindings::SEEK_CUR as c_int {
         // SAFETY: the VFS passes a live voidport file.
-        let unleased = unsafe { file_handle(file) }.is_some_and(|handle| !handle.leased());
+        let (inode, unleased) = unsafe {
+            (
+                VoidportInode::from_file(file),
+                file_handle(file).is_some_and(|handle| !handle.leased()),
+            )
+        };
         // SAFETY: as above.
-        if let Err(error) = unsafe { refresh_size(file, unleased) } {
+        if let Err(error) = unsafe { refresh_size(inode, file, unleased) } {
             return error.to_errno().into();
         }
     }
@@ -190,25 +180,43 @@ unsafe extern "C" fn llseek(
 
 /// # Safety
 ///
-/// `file` is a live voidport file.
-pub(crate) unsafe fn refresh_size(file: *mut bindings::file, always: bool) -> Result {
-    // SAFETY: the caller upholds the contract of this function, and the
-    // inode of a live file is live.
-    let inode = unsafe { (*file).f_inode };
-    // SAFETY: as above.
-    if !always && !unsafe { size_doubted(inode) } {
+/// `file` is a live voidport file of `inode`.
+pub(crate) unsafe fn refresh_size(
+    inode: VoidportInode<'_>,
+    file: *mut bindings::file,
+    always: bool,
+) -> Result {
+    // SAFETY: the caller upholds the contract of this function.
+    unsafe { refresh_size_with(inode, file, always, false) }
+}
+
+/// # Safety
+///
+/// `file` is a live voidport file of `inode`.
+pub(crate) unsafe fn refresh_size_with(
+    inode: VoidportInode<'_>,
+    file: *mut bindings::file,
+    always: bool,
+    fatal_only: bool,
+) -> Result {
+    if !always && !inode.size_doubted() {
         return Ok(());
     }
     let _scope = NoFsScope::enter();
-    // SAFETY: as above.
-    unsafe { refresh(inode, Caller::of_file(file)) }
+    // SAFETY: the caller promises a live file.
+    let caller = unsafe { Caller::of_file(file) };
+    if fatal_only {
+        inode.refresh_killable(caller)
+    } else {
+        inode.refresh(caller)
+    }
 }
 
 unsafe extern "C" fn open(inode: *mut bindings::inode, file: *mut bindings::file) -> c_int {
     let _scope = NoFsScope::enter();
     // SAFETY: the VFS passes a live, initialised inode of this filesystem and
     // the file being opened, and holds no lock of its page cache.
-    status(unsafe { open_handle(inode, file, None, Ok) })
+    status(unsafe { open_handle(VoidportInode::from_raw(inode), file, None, Ok) })
 }
 
 unsafe extern "C" fn open_directory(
@@ -219,7 +227,8 @@ unsafe extern "C" fn open_directory(
     // SAFETY: the VFS passes a live, initialised directory inode of this
     // filesystem and the file being opened, and holds no lock of its page
     // cache.
-    let budget_pages = unsafe { inode_mount(inode) }.dir_budget_pages();
+    let inode = unsafe { VoidportInode::from_raw(inode) };
+    let budget_pages = inode.mount().dir_budget_pages();
     // SAFETY: as above.
     let opened = status(unsafe {
         open_handle(inode, file, None, |handle| {
@@ -232,92 +241,77 @@ unsafe extern "C" fn open_directory(
 
 /// # Safety
 ///
-/// `inode` is a live, initialised inode of this filesystem, `file` the file
-/// being opened, and `invalidate` as [`settle_cache`] needs it.
-unsafe fn open_handle(
-    inode: *mut bindings::inode,
+/// `file` is the file being opened on `inode`.
+unsafe fn open_handle<'a>(
+    inode: VoidportInode<'a>,
     file: *mut bindings::file,
-    invalidate: Option<&Locked>,
+    invalidate: Option<&InvalidateLock<'a, Exclusive>>,
     prepare: impl FnOnce(ServerHandle) -> Result<ServerHandle>,
 ) -> Result {
-    // SAFETY: the promises of the caller hold.
-    let (mount, node_id, flags) = unsafe { (inode_mount(inode), id_of(inode), (*file).f_flags) };
-    let lease_epoch = mount.grants.gate().epoch();
-    let opened = mount.session.open_handle(Caller::current(), node_id, flags)?;
+    let mount = inode.mount();
+    // SAFETY: `file` is live for the open.
+    let flags = unsafe { (*file).f_flags };
+    let lease_epoch = mount.gate().epoch();
+    let opened = mount
+        .session()
+        .open_handle(Caller::current(), inode.id(), flags)?;
     // SAFETY: as above.
     let handle = prepare(unsafe { ServerHandle::of_file(mount, file, flags, opened) })?;
     let leased = handle.leased();
+    settle_cache(inode, handle.pages(), invalidate)?;
     // SAFETY: as above.
-    unsafe {
-        settle_cache(inode, handle.pages(), invalidate)?;
-        attach(inode, file, handle)?;
-        if leased {
-            mark_pages_leased(inode, lease_epoch);
-        }
+    unsafe { attach(inode, file, handle) }?;
+    if leased {
+        inode.mark_pages_leased(lease_epoch);
     }
     Ok(())
 }
 
-/// # Safety
-///
-/// `inode` is a live, initialised inode of this filesystem. `invalidate` is
-/// its invalidate lock, held exclusively by this task, or `None` when this
-/// task holds neither that lock nor the lock of a folio of the inode.
-unsafe fn settle_cache(
-    inode: *mut bindings::inode,
+fn settle_cache<'a>(
+    inode: VoidportInode<'a>,
     pages: Pages,
-    invalidate: Option<&Locked>,
+    invalidate: Option<&InvalidateLock<'a, Exclusive>>,
 ) -> Result {
     if !pages.drops_cached_pages_at_open() && !pages.bypasses_page_cache() {
         return Ok(());
     }
-    let _taken = match invalidate {
-        Some(_) => None,
-        // SAFETY: the caller upholds the contract of this function.
-        None => Some(unsafe { Locked::invalidate(inode, Hold::Exclusive) }?),
+    let taken;
+    let lock = match invalidate {
+        Some(lock) => lock,
+        None => {
+            taken = inode.invalidate_exclusive()?;
+            &taken
+        }
     };
-    // SAFETY: as above.
-    unsafe {
-        clear_pages_leased(inode);
-        doubt_size(inode);
-        invalidate_pages(inode)
-    }
+    inode.invalidate_contents(lock)
 }
 
 unsafe extern "C" fn release(inode: *mut bindings::inode, file: *mut bindings::file) -> c_int {
-    // SAFETY: the VFS passes the file being released, of the live inode.
-    unsafe { detach(inode, file) };
+    // SAFETY: the VFS passes the file being released, of the live, initialised
+    // inode.
+    unsafe { detach(VoidportInode::from_raw(inode), file) };
     0
 }
 
 unsafe extern "C" fn flush(file: *mut bindings::file, owner: bindings::fl_owner_t) -> c_int {
     let _scope = NoFsScope::enter();
     // SAFETY: the VFS passes a live file this filesystem opened.
-    let (inode, handle) = unsafe { ((*file).f_inode, shared_handle(file)) };
+    let (inode, handle) = unsafe { (VoidportInode::from_file(file), shared_handle(file)) };
     let Some(handle) = handle else {
         return EIO.to_errno();
     };
-    // SAFETY: the inode of a live file is live.
-    let written = unsafe { write_back_all(inode) };
-    // SAFETY: the inode of a live file is live and initialised.
-    let (session, node_id) = unsafe { session_and_id(inode) };
-    // SAFETY: as above.
-    let lock_owner = unsafe { inode_mount(inode) }.lock_owner(owner);
-    // SAFETY: as above.
-    let flushed = if unsafe { placed_locks(inode, lock_owner) } {
+    let written = inode.write_back_all();
+    let session = inode.session();
+    let lock_owner = inode.mount().lock_owner(owner);
+    let flushed = if inode.placed_locks(lock_owner) {
         let through = Through {
             caller: Caller::current(),
-            node_id,
+            node_id: inode.id(),
             handle: handle.id(),
         };
-        let sent = {
-            let _signals = FatalSignalsOnly::enter();
-            session.flush(through, lock_owner)
-        };
-        match sent {
+        match session.flush(through, lock_owner) {
             Err(error) if error == ERESTARTSYS => {
-                // SAFETY: as above.
-                if let Some(reserved) = unsafe { take_flush(inode, lock_owner) } {
+                if let Some(reserved) = inode.take_flush(lock_owner) {
                     session.after_close(reserved, &handle);
                 }
                 Ok(())
@@ -343,15 +337,13 @@ unsafe extern "C" fn fsync(
         return written;
     }
     // SAFETY: as above.
-    let (inode, handle) = unsafe { ((*file).f_inode, handle_of(file)) };
+    let (inode, handle) = unsafe { (VoidportInode::from_file(file), handle_of(file)) };
     let Some(handle) = handle else {
         return EIO.to_errno();
     };
-    // SAFETY: the inode of a live file is live and initialised.
-    let (session, node_id) = unsafe { session_and_id(inode) };
     let through = Through {
         caller: Caller::current(),
-        node_id,
+        node_id: inode.id(),
         handle,
     };
     let scope = if datasync != 0 {
@@ -359,7 +351,7 @@ unsafe extern "C" fn fsync(
     } else {
         SyncScope::Full
     };
-    status(session.fsync(through, scope))
+    status(inode.session().fsync(through, scope))
 }
 
 unsafe extern "C" fn iterate(file: *mut bindings::file, ctx: *mut bindings::dir_context) -> c_int {
@@ -377,12 +369,10 @@ unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) 
     if !listing.emit_dots()? {
         return Ok(());
     }
-    // SAFETY: `file` is live for the call; its inode belongs to a live
-    // superblock and its private data holds the handle of the directory.
-    let (mount, node_id, handle) = unsafe {
-        let inode = (*file).f_inode;
-        (inode_mount(inode), id_of(inode), file_handle(file).ok_or(EIO)?)
-    };
+    // SAFETY: `file` is live for the call; its inode is live and initialised,
+    // and its private data holds the handle of the directory.
+    let (inode, handle) = unsafe { (VoidportInode::from_file(file), file_handle(file).ok_or(EIO)?) };
+    let mount = inode.mount();
     let cursors = handle.dir_cursors().ok_or(EIO)?;
     let caller = Caller::current();
     let Some(mut cursor) = cursors.cursor_at(listing.position(), rewound) else {
@@ -396,9 +386,9 @@ unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) 
             return Err(ERESTARTSYS);
         }
         let requested_pages = cursors.budget_pages();
-        let batch = mount.session.readdirplus(
+        let batch = mount.session().readdirplus(
             caller,
-            node_id,
+            inode.id(),
             handle.id(),
             cursor,
             requested_pages.saturating_mul(PAGE_SIZE),

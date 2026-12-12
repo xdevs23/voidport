@@ -4,15 +4,15 @@ use kernel::prelude::*;
 use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::{new_mutex, Arc, Mutex};
 use voidport_proto::ops::dax::{MapWindowRequest, UnmapWindowRequest, WindowAccess};
+use voidport_transport::task::NoFsScope;
+use voidport_transport::virtio::{ChannelWindow, ExtentSpan, LentExtent, WindowExtent};
+use voidport_transport::wire::Caller;
 
 use super::{Attempt, Session};
 use crate::connection::{Connection, ConnectionIdentity, Death};
 use crate::killable_condvar::KillableCondVar;
 use crate::ops::{Operation, Request};
 use crate::pool::{Member, Pool};
-use crate::task::NoFsScope;
-use crate::virtio::{ChannelWindow, ExtentSpan, LentExtent, WindowExtent};
-use crate::wire::Caller;
 
 struct Carrier {
     id: u64,
@@ -316,7 +316,9 @@ impl Session {
             while let Some(carrier) = state.carrier.as_mut() {
                 if !carrier.retiring && carrier.member.connection.death().is_none() {
                     let connection = carrier.member.connection.clone();
-                    let channel = connection.window().ok_or_else(crate::errno::eopnotsupp)?;
+                    let channel = connection
+                        .window()
+                        .ok_or_else(voidport_transport::errno::eopnotsupp)?;
                     let carrier_id = carrier.id;
                     carrier.in_flight += 1;
                     return Ok(Carrying {
@@ -364,7 +366,7 @@ impl Session {
             let member = lent.into_member();
             let Some(channel) = member.connection.window() else {
                 pool.give_back(&member);
-                return Err(crate::errno::eopnotsupp());
+                return Err(voidport_transport::errno::eopnotsupp());
             };
             let mut state = self.window.state.lock();
             if state.carrier.is_none() && member.connection.death().is_none() {

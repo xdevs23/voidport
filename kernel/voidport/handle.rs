@@ -3,24 +3,26 @@
 use kernel::bindings;
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
-use kernel::sync::{new_mutex, new_spinlock, Arc, ArcBorrow, Mutex, SpinLock};
+use kernel::sync::{new_spinlock, Arc, ArcBorrow, SpinLock};
 use voidport_proto::ops::dax::WindowAccess;
 use voidport_proto::ops::file::{LockDomain, SetlkRequest};
 use voidport_session::cache::Pages;
+use voidport_transport::task::current_is_kernel_thread;
+use voidport_transport::wire::Caller;
 
 use crate::cleanup::{Cleanup, Closing};
 use crate::connection::Data;
 use crate::dir::DirCursors;
+use crate::lock::owed::{DescriptionUnlocks, TakenUnlocks};
 use crate::mapping::{Mapping, Tag};
 use crate::mount::Mount;
+use crate::node::VoidportInode;
 use crate::ops::file::{whole_file_unlock_of, UnlockSent};
 use crate::ops::{Opened, Privileged, Through, Unserved};
 use crate::session::Session;
-use crate::task::{current_is_kernel_thread, FatalSignalsOnly};
-use crate::wire::Caller;
 
 pub(crate) struct ServerHandle {
-    session: &'static Session,
+    session: Arc<Session>,
     caller: Caller,
     id: u64,
     flags: u32,
@@ -35,13 +37,13 @@ impl ServerHandle {
     ///
     /// `file` is the file being opened.
     pub(crate) unsafe fn of_file(
-        mount: &'static Mount,
+        mount: &Mount,
         file: *mut bindings::file,
         flags: u32,
         opened: Opened,
     ) -> Self {
         Self {
-            session: &mount.session,
+            session: mount.shared_session(),
             // SAFETY: the file being opened has its credentials.
             caller: unsafe { Caller::of_file(file) },
             id: opened.handle,
@@ -87,7 +89,7 @@ impl Drop for ServerHandle {
 pub(crate) struct Handle {
     server: ServerHandle,
     #[pin]
-    description_unlocks: Mutex<DescriptionUnlocks>,
+    description_unlocks: DescriptionUnlocks,
 }
 
 impl Handle {
@@ -120,7 +122,7 @@ impl Handle {
         };
         self.server
             .session
-            .write(through, offset, data, Privileged::Keep, unserved)
+            .write(through, offset, data, Privileged::Keep, unserved, true)
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -152,55 +154,21 @@ impl Handle {
         through: Through,
         placing: &SetlkRequest,
     ) -> Result {
-        let domain = placing.domain();
-        if self.description_unlocks.lock().of(domain).is_some() {
-            return Ok(());
-        }
-        let unlock = Cleanup::lock(
-            through.caller,
-            through.node_id,
-            whole_file_unlock_of(placing),
-        )?;
-        let mut unlocks = self.description_unlocks.lock();
-        let reserved = unlocks.of(domain);
-        if reserved.is_none() {
-            *reserved = Some(unlock);
-        }
-        Ok(())
+        self.description_unlocks.reserve(placing.domain(), || {
+            Cleanup::lock(
+                through.caller,
+                through.node_id,
+                whole_file_unlock_of(placing),
+            )
+        })
     }
 
     pub(crate) fn mark_description_lock_placed(&self, domain: LockDomain) {
-        if let Some(unlock) = self.description_unlocks.lock().of(domain) {
-            unlock.mark_placed();
-        }
+        self.description_unlocks.mark_placed(domain);
     }
 
-    fn take_description_unlocks(&self) -> DescriptionUnlocks {
-        core::mem::take(&mut *self.description_unlocks.lock())
-    }
-}
-
-#[derive(Default)]
-struct DescriptionUnlocks {
-    flock: Option<KBox<Cleanup>>,
-    record: Option<KBox<Cleanup>>,
-}
-
-impl DescriptionUnlocks {
-    fn of(&mut self, domain: LockDomain) -> &mut Option<KBox<Cleanup>> {
-        match domain {
-            LockDomain::Flock => &mut self.flock,
-            LockDomain::Record => &mut self.record,
-        }
-    }
-}
-
-impl IntoIterator for DescriptionUnlocks {
-    type Item = KBox<Cleanup>;
-    type IntoIter = core::iter::Flatten<core::array::IntoIter<Option<KBox<Cleanup>>, 2>>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        [self.flock, self.record].into_iter().flatten()
+    fn take_description_unlocks(&self) -> TakenUnlocks {
+        self.description_unlocks.take_all()
     }
 }
 
@@ -291,29 +259,24 @@ fn has_pending_writeback(mapping: &Mapping) -> bool {
 
 /// # Safety
 ///
-/// `file` is the file being opened, and `inode` its live, initialised inode.
+/// `file` is the file being opened on `inode`.
 pub(crate) unsafe fn attach(
-    inode: *mut bindings::inode,
+    inode: VoidportInode<'_>,
     file: *mut bindings::file,
     server: ServerHandle,
 ) -> Result {
     let handle = Arc::pin_init(
         pin_init!(Handle {
             server,
-            description_unlocks <- new_mutex!(
-                DescriptionUnlocks::default(),
-                "voidport::description_unlocks"
-            ),
+            description_unlocks <- DescriptionUnlocks::new(),
         }),
         GFP_KERNEL,
     )?;
     if handle.writes_in_place() {
-        // SAFETY: the caller promises a live, initialised inode.
-        unsafe { crate::node::writers(inode) }.add(&handle)?;
+        inode.writers().add(&handle)?;
     }
     if handle.leased() {
-        // SAFETY: as above.
-        unsafe { crate::node::streams(inode) }.add_handle(handle.id());
+        inode.streams().add_handle(handle.id());
     }
     // SAFETY: `file` is the open file; its private data contains the reference
     // to the handle until release removes it.
@@ -323,9 +286,8 @@ pub(crate) unsafe fn attach(
 
 /// # Safety
 ///
-/// `file` is a file of the live, initialised `inode` that nothing uses any
-/// more.
-pub(crate) unsafe fn detach(inode: *mut bindings::inode, file: *mut bindings::file) {
+/// `file` is a file of `inode` that nothing uses any more.
+pub(crate) unsafe fn detach(inode: VoidportInode<'_>, file: *mut bindings::file) {
     // SAFETY: the private data of the file is the reference to the handle
     // `attach` stored, or null when it stored none.
     let handle = unsafe {
@@ -337,16 +299,12 @@ pub(crate) unsafe fn detach(inode: *mut bindings::inode, file: *mut bindings::fi
         Arc::from_raw(private.cast::<Handle>())
     };
     let unlocks = handle.take_description_unlocks();
-    // SAFETY: the inode of the file being released is live and initialised.
-    unsafe { crate::node::streams(inode) }.remove_handle(handle.id());
+    inode.streams().remove_handle(handle.id());
     if handle.writes_in_place() {
-        // SAFETY: the inode of the file being released is live and
-        // initialised.
-        unsafe {
-            let mapping = crate::inode::Inode::from_raw(inode).mapping();
-            bindings::filemap_fdatawrite(mapping.as_ptr());
-            crate::node::writers(inode).remove(handle.id(), mapping);
-        }
+        let mapping = inode.mapping();
+        // SAFETY: `mapping` is live for `inode`.
+        unsafe { bindings::filemap_fdatawrite(mapping.as_ptr()) };
+        inode.writers().remove(handle.id(), mapping);
     }
     for unlock in unlocks {
         send_unlock(&handle, unlock);
@@ -357,16 +315,12 @@ fn send_unlock(handle: &Arc<Handle>, unlock: KBox<Cleanup>) {
     let Some((through, body)) = unlock.unlock_request() else {
         return;
     };
-    let session = handle.server.session;
+    let session = &handle.server.session;
     if current_is_kernel_thread() {
         session.after_close(unlock, handle);
         return;
     }
-    let sent = {
-        let _signals = FatalSignalsOnly::enter();
-        session.unlock_in(handle.generation(), through, body)
-    };
-    match sent {
+    match session.unlock_in(handle.generation(), through, body) {
         UnlockSent::Answered | UnlockSent::SessionEnded => {}
         UnlockSent::Unanswered => session.after_close(unlock, handle),
     }

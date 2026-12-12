@@ -10,9 +10,9 @@ use kernel::prelude::*;
 use kernel::sync::atomic::Acquire;
 use kernel::sync::barrier::{smp_mb, Write};
 use voidport_transport::pages::{folio_page, page_flags, put_folio, test_flag, vm_bug_on};
+use voidport_transport::part::Part;
 
 use crate::mapping::Mapping;
-use crate::part::Part;
 use crate::parts::within_pages;
 use crate::readahead::Cursor;
 use crate::vfs::generated::{FGP_CREAT, FGP_LOCK};

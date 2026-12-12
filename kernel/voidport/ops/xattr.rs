@@ -6,13 +6,13 @@ use voidport_proto::ops::xattr::{
     RemovexattrRequest, RemovexattrResponse, SetxattrRequest, SetxattrResponse, XattrNameHeader,
     XattrNameIter,
 };
+use voidport_transport::wire::{reply_capacity, Caller, LIMITS};
 use zerocopy::byteorder::little_endian::U32;
 
 use super::{acknowledged_operations, copy, joined, len_of, Operation, Request};
 use crate::connection::ReplyTail;
 use crate::session::{ExtractError, Session};
 use crate::vfs;
-use crate::wire::{reply_capacity, Caller, LIMITS};
 
 acknowledged_operations!(
     SetxattrRequest => SetxattrResponse,

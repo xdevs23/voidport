@@ -5,15 +5,15 @@ use kernel::prelude::*;
 use kernel::sync::{Arc, MutexGuard};
 use kernel::workqueue::{self, impl_has_work, WorkItem};
 use voidport_session::dax_admission::FileExtent;
+use voidport_transport::clock::now;
+use voidport_transport::task::NoFsScope;
 
 use super::admission::nanos_since;
 use super::extents::{Extent, ExtentId, Phase, Scope, Walk};
 use super::{Cover, DaxMount, InodeMapping, State, Zap};
-use crate::clock::now;
 use crate::mapping::PrivateCopies;
 use crate::session::window::Mapped;
 use crate::stats::{self, Event};
-use crate::task::NoFsScope;
 
 impl_has_work! {
     impl HasWork<Self> for DaxMount { self.take_back_idle }
@@ -155,7 +155,7 @@ impl DaxMount {
             state = if idle {
                 self.take_back(state, id, zap)
             } else {
-                self.wait(state)?
+                self.wait(state, false)?
             };
         }
     }
@@ -216,7 +216,7 @@ impl DaxMount {
             }
             match idle {
                 Some(id) => state = self.take_back(state, id, Zap::FilePages),
-                None => self.changed.wait(&mut state),
+                None => state = self.changed.wait(state),
             }
         }
     }
@@ -239,7 +239,7 @@ impl DaxMount {
     pub(super) fn forget_file(&self, node_id: u64, mapping: InodeMapping) {
         let mut state = self.state.lock();
         while self.zapping(&mut state, node_id, mapping) {
-            self.changed.wait(&mut state);
+            state = self.changed.wait(state);
         }
         let mut walk = Walk::new(Scope::File(node_id));
         while let Some(id) = state.extents.next(&mut walk) {

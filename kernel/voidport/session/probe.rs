@@ -3,6 +3,7 @@
 use kernel::prelude::*;
 use kernel::sync::Arc;
 use voidport_session::probe::{Action as ProbeAction, Driver, Event};
+use voidport_transport::thread::Thread;
 
 use super::supervisor::serve;
 use super::{Session, State};
@@ -10,7 +11,6 @@ use crate::connection::Death;
 use crate::diag::{info_limited, warn_limited};
 use crate::pool::{Member, Pool};
 use crate::stats;
-use crate::thread::Thread;
 
 impl Session {
     fn start_probe(&self) -> Option<u64> {
@@ -105,7 +105,7 @@ impl Session {
 }
 
 fn probe_thread(session: Arc<Session>, probe: u64) {
-    let _scope = crate::task::NoFsScope::enter();
+    let _scope = voidport_transport::task::NoFsScope::enter();
     if let Some((pool, member)) = reconnect(&session, probe) {
         serve(session, pool, member);
     }

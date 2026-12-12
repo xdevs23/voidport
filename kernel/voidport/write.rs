@@ -8,25 +8,19 @@ use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
 use voidport_session::cache::{self, CacheChange, Placement};
 use voidport_session::write::{self, Next};
+use voidport_transport::part::{ended, Part, Step};
+use voidport_transport::task::{fatal_signal_pending, NoFsScope};
+use voidport_transport::wire::Caller;
 
 use crate::buffer::Buffer;
 use crate::connection::Data;
 use crate::diag::warn_limited;
 use crate::folio::Folio;
-use crate::grants::FillGate;
 use crate::handle::{file_handle, Handle};
-use crate::inode::Inode;
-use crate::node::{
-    bump_uncached_generation, has_uncached_mappings, inode_mount, session_and_id, SessionWrite,
-    WriteExtent,
-};
+use crate::node::{IoPath, SessionWrite, UncachedInvalidation, VoidportInode, WriteExtent};
 use crate::ops::{Privileged, Through, Unserved};
-use crate::part::{ended, Part, Step};
-use crate::rwsem::{Hold, Locked};
-use crate::session::Session;
-use crate::task::{fatal_signal_pending, NoFsScope};
+use crate::rwsem::{Exclusive, InodeLock, InvalidateLock, Shared};
 use crate::vfs::{length, write_sync};
-use crate::wire::Caller;
 
 pub(crate) unsafe extern "C" fn write_iter(
     iocb: *mut bindings::kiocb,
@@ -55,29 +49,38 @@ pub(crate) fn send_until_written(
     }
 }
 
+enum InodeHold<'i> {
+    Shared { _guard: InodeLock<'i, Shared> },
+    Exclusive { _guard: InodeLock<'i, Exclusive> },
+}
+
 /// # Safety
 ///
 /// `iocb` is a live request on a voidport file, and `from` is its source.
 unsafe fn write(iocb: *mut bindings::kiocb, from: *mut bindings::iov_iter) -> Result<isize> {
     let _scope = NoFsScope::enter();
-    // SAFETY: the request is on a live file, whose inode lives as long.
-    let (file, o_direct) = unsafe { ((*iocb).ki_filp, crate::vfs::direct(iocb)) };
-    // SAFETY: as above.
-    let (inode, handle, bypasses_cache) = unsafe {
+    // SAFETY: the request is on a live file, whose inode is live and
+    // initialised for this call.
+    let (inode, handle, o_direct) = unsafe {
+        let file = (*iocb).ki_filp;
         (
-            (*file).f_inode,
+            VoidportInode::from_file(file),
             file_handle(file).ok_or(EIO)?,
-            crate::direct::bypasses_cache(file, o_direct),
+            crate::vfs::direct(iocb),
         )
     };
-    let mut hold = if o_direct && !handle.appends() {
-        Hold::Shared
-    } else {
-        Hold::Exclusive
-    };
+    let bypasses_cache = inode.io_path(Some(handle), o_direct) == IoPath::Direct;
+    let mut want_shared = o_direct && !handle.appends();
     loop {
-        // SAFETY: as above.
-        let _lock = unsafe { Locked::take(&raw mut (*inode).i_rwsem, hold)? };
+        let hold = if want_shared {
+            InodeHold::Shared {
+                _guard: inode.lock_shared()?,
+            }
+        } else {
+            InodeHold::Exclusive {
+                _guard: inode.lock_exclusive()?,
+            }
+        };
         // SAFETY: the request and its source are live. The checks move a
         // write with `IOCB_APPEND` to the presented size and cut the source
         // at the limits of the file.
@@ -86,15 +89,17 @@ unsafe fn write(iocb: *mut bindings::kiocb, from: *mut bindings::iov_iter) -> Re
         if length == 0 {
             return Ok(0);
         }
-        // SAFETY: the request and the inode are live.
-        let (position, size) = unsafe { ((*iocb).ki_pos, Inode::from_raw(inode).size()) };
-        if matches!(hold, Hold::Shared) && position + length as bindings::loff_t > size {
-            hold = Hold::Exclusive;
+        // SAFETY: the request is live.
+        let position = unsafe { (*iocb).ki_pos };
+        if matches!(hold, InodeHold::Shared { .. })
+            && position + length as bindings::loff_t > inode.size()
+        {
+            drop(hold);
+            want_shared = false;
             continue;
         }
-        // SAFETY: the promises of the caller hold, and this task holds the
-        // inode lock of the file, exclusively unless the write has `O_DIRECT`
-        // and lies inside the file.
+        // SAFETY: the promises of the caller hold, and `hold` keeps the inode
+        // lock held for the write.
         return unsafe { write_locked(iocb, from, inode, handle, length, bypasses_cache) };
     }
 }
@@ -103,24 +108,21 @@ unsafe fn write(iocb: *mut bindings::kiocb, from: *mut bindings::iov_iter) -> Re
 ///
 /// As [`write`], `handle` is the handle of the file, the checks of the write
 /// have passed `length` bytes, `bypasses_cache` shows whether the write goes
-/// past the page cache, and the caller has the lock of `inode`, the inode of
-/// the file: shared only for a write with `O_DIRECT` inside the file.
+/// past the page cache, and the caller holds `inode`'s lock: shared only for a
+/// write with `O_DIRECT` inside the file.
 unsafe fn write_locked(
     iocb: *mut bindings::kiocb,
     from: *mut bindings::iov_iter,
-    inode: *mut bindings::inode,
+    inode: VoidportInode<'_>,
     handle: &Handle,
     length: usize,
     bypasses_cache: bool,
 ) -> Result<isize> {
     // SAFETY: the request is live.
     let offset = u64::try_from(unsafe { (*iocb).ki_pos }).map_err(|_| EINVAL)?;
-    // SAFETY: `inode` is the live inode of a voidport file.
-    let ((session, node_id), gate) =
-        unsafe { (session_and_id(inode), inode_mount(inode).grants.gate()) };
     let through = Through {
         caller: Caller::current(),
-        node_id,
+        node_id: inode.id(),
         handle: handle.id(),
     };
     // SAFETY: a check of the credentials of the current task.
@@ -138,9 +140,8 @@ unsafe fn write_locked(
             Placement::At { offset }
         };
         Write {
-            session,
-            gate,
-            epoch: gate.epoch(),
+            inode,
+            epoch: inode.mount().gate().epoch(),
             through,
             offset,
             placement,
@@ -154,7 +155,7 @@ unsafe fn write_locked(
     let written = match unsafe { Buffer::take(from, length) } {
         // SAFETY: the promises of the caller hold, and the buffer took the
         // bytes of the source from the position of the request on.
-        Ok(source) => unsafe { write_part(iocb, from, inode, write_at(offset, source))? },
+        Ok(source) => unsafe { write_part(iocb, from, write_at(offset, source))? },
         // SAFETY: as above. The failed extraction left the source as it was.
         Err(error) if error == EFAULT => unsafe {
             write_bounced(iocb, from, inode, offset, length, write_at)?
@@ -170,18 +171,19 @@ unsafe fn write_locked(
 unsafe fn write_bounced<'a>(
     iocb: *mut bindings::kiocb,
     from: *mut bindings::iov_iter,
-    inode: *mut bindings::inode,
+    inode: VoidportInode<'a>,
     offset: u64,
     length: usize,
     write_at: impl Fn(u64, Buffer) -> Write<'a>,
 ) -> Result<usize> {
+    let budget = inode.write_bounce_budget();
     let mut total = 0;
     while total < length {
-        let wanted = (length - total).min(PAGE_SIZE);
+        let wanted = (length - total).min(budget);
         // SAFETY: the source is live, and this task holds no lock that a
         // fault on its pages could need.
-        let source = match unsafe { Buffer::bounce_from_iter(from, wanted) } {
-            Ok(source) => source,
+        let (source, filled_all) = match unsafe { Buffer::bounce_from_iter(from, wanted) } {
+            Ok(bounced) => bounced,
             Err(error) if total == 0 => return Err(error),
             Err(_) => break,
         };
@@ -189,10 +191,10 @@ unsafe fn write_bounced<'a>(
         let write = write_at(offset + total as u64, source);
         // SAFETY: the promises of the caller hold, and the buffer copied the
         // bytes of the source from the position of the request on.
-        match unsafe { write_part(iocb, from, inode, write) } {
+        match unsafe { write_part(iocb, from, write) } {
             Ok(written) => {
                 total += written;
-                if copied < wanted || written < copied {
+                if !filled_all || written < copied {
                     break;
                 }
             }
@@ -210,27 +212,28 @@ unsafe fn write_bounced<'a>(
 unsafe fn write_part(
     iocb: *mut bindings::kiocb,
     from: *mut bindings::iov_iter,
-    inode: *mut bindings::inode,
     write: Write<'_>,
 ) -> Result<usize> {
-    let direct = write.direct;
-    let outcome = (|| {
-        if direct {
-            // SAFETY: the request is live. Stores through a mapping of the
-            // range are sent to the server before the write.
-            to_result(unsafe { bindings::kiocb_write_and_wait(iocb, write.source.len()) })?;
-        }
-        let hold = if direct {
-            Hold::Shared
-        } else {
-            Hold::Exclusive
-        };
-        // SAFETY: the inode is live.
-        let _invalidate = unsafe { Locked::invalidate(inode, hold)? };
-        // SAFETY: this task holds the invalidate lock, shared only for a
-        // direct write.
-        unsafe { write.perform(inode) }
-    })();
+    let outcome = if write.direct {
+        // SAFETY: the request is live. Stores through a mapping of the range
+        // are sent to the server before the write.
+        to_result(unsafe { bindings::kiocb_write_and_wait(iocb, write.source.len()) }).and_then(
+            |()| {
+                if write.inode.has_uncached_mappings() {
+                    let exclusive = write.inode.invalidate_exclusive()?;
+                    write.perform_direct_exclusive(&exclusive)
+                } else {
+                    let shared = write.inode.invalidate_shared()?;
+                    write.perform_direct_shared(shared)
+                }
+            },
+        )
+    } else {
+        write
+            .inode
+            .invalidate_exclusive()
+            .and_then(|exclusive| write.perform(&exclusive))
+    };
     let written = outcome.as_ref().map_or(0, |&written| written as usize);
     // SAFETY: the request and its source are live. The source still contains
     // the bytes the write did not send.
@@ -242,8 +245,7 @@ unsafe fn write_part(
 }
 
 struct Write<'a> {
-    session: &'a Session,
-    gate: &'a FillGate,
+    inode: VoidportInode<'a>,
     epoch: u64,
     through: Through,
     offset: u64,
@@ -253,19 +255,62 @@ struct Write<'a> {
     source: Buffer,
 }
 
-impl Write<'_> {
-    /// # Safety
-    ///
-    /// `inode` is the live inode of the write, and the caller holds its
-    /// invalidate lock, shared only for a direct write.
-    unsafe fn perform(&self, inode: *mut bindings::inode) -> Result<u64> {
-        // SAFETY: the promises of the caller hold.
-        let (mapping, size) = unsafe { ((*inode).i_mapping, Inode::from_raw(inode).size()) };
-        let size = u64::try_from(size).map_err(|_| EOVERFLOW)?;
-        if !self.direct {
-            // SAFETY: as above, and the invalidate lock is held exclusively.
-            unsafe { self.write_back_stores(mapping, size) }?;
+impl<'a> Write<'a> {
+    fn perform(&self, exclusive: &InvalidateLock<'a, Exclusive>) -> Result<u64> {
+        let size = u64::try_from(self.inode.size()).map_err(|_| EOVERFLOW)?;
+        self.write_back_stores(exclusive, size)?;
+        let (session_write, outcome, written) = self.send_bytes();
+        let mut change = cache::after_write(self.placement, written, size);
+        if let Placement::At { offset } = self.placement {
+            if !self.fill_cache(exclusive, offset, written) {
+                change.drop = offset..offset + written;
+            }
         }
+        let written_range = self.written_range(size, written);
+        let new_size = updated_size(size, change.size);
+        apply_cached(self.inode, exclusive, change, written_range);
+        session_write.applied_with_size(new_size);
+        outcome
+    }
+
+    fn perform_direct_exclusive(&self, exclusive: &InvalidateLock<'a, Exclusive>) -> Result<u64> {
+        let size = u64::try_from(self.inode.size()).map_err(|_| EOVERFLOW)?;
+        let (session_write, outcome, written) = self.send_bytes();
+        let change = cache::after_write(self.placement, written, size);
+        let written_range = self.written_range(size, written);
+        let new_size = updated_size(size, change.size);
+        drop_direct_pages(self.inode, change.drop);
+        if let Some((start, end)) = whole_pages(written_range) {
+            self.inode
+                .invalidate_uncached(exclusive, UncachedInvalidation::Pages { start, end });
+        }
+        session_write.applied_with_size(new_size);
+        outcome
+    }
+
+    fn perform_direct_shared(&self, shared: InvalidateLock<'a, Shared>) -> Result<u64> {
+        let size = u64::try_from(self.inode.size()).map_err(|_| EOVERFLOW)?;
+        let (session_write, outcome, written) = self.send_bytes();
+        let change = cache::after_write(self.placement, written, size);
+        let written_range = self.written_range(size, written);
+        let new_size = updated_size(size, change.size);
+        drop_direct_pages(self.inode, change.drop);
+        if self.inode.has_uncached_mappings() {
+            drop(shared);
+            if let Some((start, end)) = whole_pages(written_range) {
+                if let Ok(exclusive) = self.inode.invalidate_exclusive() {
+                    self.inode.invalidate_uncached(
+                        &exclusive,
+                        UncachedInvalidation::Pages { start, end },
+                    );
+                }
+            }
+        }
+        session_write.applied_with_size(new_size);
+        outcome
+    }
+
+    fn send_bytes(&self) -> (SessionWrite<'a>, Result<u64>, u64) {
         let affected = match self.placement {
             Placement::At { offset } | Placement::Direct { offset } => WriteExtent::Bytes {
                 offset,
@@ -273,50 +318,35 @@ impl Write<'_> {
             },
             Placement::End => WriteExtent::WholeFile,
         };
-        // SAFETY: the promises of the caller hold.
-        let session_write = unsafe { SessionWrite::start(inode, affected) };
+        let session_write = SessionWrite::start(self.inode, affected);
         let outcome = send_until_written(self.source.len() as u64, |from| {
             let rest = Rest {
                 source: &self.source,
                 from: from as usize,
             };
-            self.session.write(
+            self.inode.session().write(
                 self.through,
                 self.offset + from,
                 &rest,
                 self.privileged,
                 Unserved::Waits,
+                false,
             )
         });
         let written = *outcome.as_ref().unwrap_or(&0);
-        let mut change = cache::after_write(self.placement, written, size);
-        if let Placement::At { offset } = self.placement {
-            // SAFETY: as above, and the invalidate lock is held exclusively.
-            if !unsafe { self.fill_cache(mapping, offset, written) } {
-                change.drop = offset..offset + written;
-            }
-        }
-        let written_range = match self.placement {
+        (session_write, outcome, written)
+    }
+
+    fn written_range(&self, size: u64, written: u64) -> Range<u64> {
+        match self.placement {
             Placement::At { offset } | Placement::Direct { offset } => {
                 offset..offset.saturating_add(written)
             }
             Placement::End => size..u64::MAX,
-        };
-        let new_size = (change.size != size)
-            .then(|| bindings::loff_t::try_from(change.size).ok())
-            .flatten();
-        // SAFETY: the promises of the caller hold.
-        unsafe { apply(inode, change, written_range, self.direct) };
-        session_write.applied_with_size(new_size);
-        outcome
+        }
     }
 
-    /// # Safety
-    ///
-    /// `mapping` is the live mapping of the file of the write, presented as
-    /// `size` bytes long, and the caller holds its invalidate lock
-    /// exclusively.
-    unsafe fn write_back_stores(&self, mapping: *mut bindings::address_space, size: u64) -> Result {
+    fn write_back_stores(&self, _exclusive: &InvalidateLock<'a, Exclusive>, size: u64) -> Result {
         let (start, end) = match self.placement {
             Placement::End => (size, bindings::loff_t::MAX),
             _ => (
@@ -325,7 +355,9 @@ impl Write<'_> {
             ),
         };
         let start = bindings::loff_t::try_from(start).map_err(|_| EFBIG)?;
-        // SAFETY: the promises of the caller hold.
+        let mapping = self.inode.mapping().as_ptr();
+        // SAFETY: `mapping` is live for `self.inode`, and `_exclusive` holds
+        // its invalidate lock exclusively.
         unsafe {
             bindings::filemap_fdatawrite_range(mapping, start, end);
             bindings::filemap_fdatawait_range_keep_errors(mapping, start, end);
@@ -336,23 +368,21 @@ impl Write<'_> {
         Ok(())
     }
 
-    /// # Safety
-    ///
-    /// `mapping` is the live mapping of the file of the write, and the caller
-    /// holds its invalidate lock exclusively.
-    unsafe fn fill_cache(
+    fn fill_cache(
         &self,
-        mapping: *mut bindings::address_space,
+        _exclusive: &InvalidateLock<'a, Exclusive>,
         offset: u64,
         written: u64,
     ) -> bool {
+        let mapping = self.inode.mapping().as_ptr();
         let page = PAGE_SIZE as u64;
         let mut at = 0;
         while at < written {
             let position = offset + at;
             let left = written - at;
             let whole_page = position.is_multiple_of(page) && left >= page;
-            // SAFETY: the promises of the caller hold.
+            // SAFETY: `mapping` is live for `self.inode`, and `_exclusive`
+            // holds its invalidate lock exclusively.
             let Ok(folio) = (unsafe { Folio::locked(mapping, position, whole_page) }) else {
                 at += (page - position % page).min(left);
                 continue;
@@ -364,7 +394,7 @@ impl Write<'_> {
                 at += step;
                 continue;
             }
-            if !self.gate.may_fill_since(self.through.node_id, self.epoch) {
+            if !self.inode.may_fill_since(self.epoch) {
                 return false;
             }
             let mut copied = at as usize;
@@ -390,57 +420,52 @@ impl Write<'_> {
     }
 }
 
-/// # Safety
-///
-/// `inode` is a live, initialised voidport inode, and the caller holds its
-/// invalidate lock, shared only for a `direct` write.
-unsafe fn apply(
-    inode: *mut bindings::inode,
+fn updated_size(old_size: u64, new_size: u64) -> Option<bindings::loff_t> {
+    (new_size != old_size)
+        .then(|| bindings::loff_t::try_from(new_size).ok())
+        .flatten()
+}
+
+fn drop_direct_pages(inode: VoidportInode<'_>, drop_range: Range<u64>) {
+    let Some((start, end)) = whole_pages(drop_range) else {
+        return;
+    };
+    let mapping = inode.mapping();
+    // SAFETY: `mapping` is live for `inode`, and the indices are those of the
+    // first and last page (the last one past every page for a range to EOF).
+    let failed = unsafe {
+        bindings::invalidate_inode_pages2_range(
+            mapping.as_ptr(),
+            (start >> PAGE_SHIFT) as c_ulong,
+            (end >> PAGE_SHIFT) as c_ulong,
+        )
+    };
+    if failed != 0 && failed != ERESTARTSYS.to_errno() {
+        mapping.set_error(EIO);
+        warn_limited!(Cache, "a direct write left cached pages it could not drop");
+    }
+}
+
+fn apply_cached<'a>(
+    inode: VoidportInode<'a>,
+    exclusive: &InvalidateLock<'a, Exclusive>,
     change: CacheChange,
     written_range: Range<u64>,
-    direct: bool,
 ) {
-    // SAFETY: `inode` is live, as the caller ensures.
-    let presented_inode = unsafe { Inode::from_raw(inode) };
-    let mapping = presented_inode.mapping();
-    // SAFETY: `inode` is live and initialised, as the caller ensures.
-    let uncached_pages = unsafe { has_uncached_mappings(inode) }
-        .then(|| whole_pages(written_range))
-        .flatten();
-    if uncached_pages.is_some() {
-        // SAFETY: `inode` is live and initialised, and the caller holds its
-        // invalidate lock.
-        unsafe { bump_uncached_generation(inode) };
-    }
     let dropped_via_truncate = if let Some((start, end)) = whole_pages(change.drop) {
-        if direct {
-            // SAFETY: the promises of the caller hold, and the indices are
-            // those of the first and the last page, the last one past every
-            // page for a range to the end of the file.
-            let failed = unsafe {
-                bindings::invalidate_inode_pages2_range(
-                    mapping.as_ptr(),
-                    (start >> PAGE_SHIFT) as c_ulong,
-                    (end >> PAGE_SHIFT) as c_ulong,
-                )
-            };
-            if failed != 0 && failed != ERESTARTSYS.to_errno() {
-                mapping.set_error(EIO);
-                warn_limited!(Cache, "a direct write left cached pages it could not drop");
-            }
-            false
-        } else {
-            // SAFETY: the promises of the caller hold.
-            unsafe { bindings::truncate_pagecache_range(inode, start, end) };
-            true
-        }
+        // SAFETY: `inode` is live and `exclusive` holds its invalidate lock.
+        unsafe { bindings::truncate_pagecache_range(inode.raw(), start, end) };
+        true
     } else {
         false
     };
-    if let Some((start, end)) = uncached_pages {
-        if !dropped_via_truncate {
-            mapping.unmap_pages(start, end);
-        }
+    if let Some((start, end)) = whole_pages(written_range) {
+        let kind = if dropped_via_truncate {
+            UncachedInvalidation::GenerationOnly
+        } else {
+            UncachedInvalidation::Pages { start, end }
+        };
+        inode.invalidate_uncached(exclusive, kind);
     }
 }
 
