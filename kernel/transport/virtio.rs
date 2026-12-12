@@ -408,6 +408,9 @@ impl Device {
         )?;
         let reset = Chain::new(ChainId(0), ChannelNumber(0), ChainKind::Reset, &[], 0, None)?;
         let mut devices = DEVICES.lock();
+        if devices.iter().any(|existing| existing.tag == tag) {
+            return Err(EEXIST);
+        }
         devices.reserve(1, GFP_KERNEL)?;
         // SAFETY: the device is not ready, so no callback runs yet. From here
         // on, every path stops the device before it drops `device`, and the

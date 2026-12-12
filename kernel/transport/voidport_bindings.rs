@@ -5,4 +5,4 @@
 use kernel::bindings::*;
 use pin_init::{MaybeZeroable, Zeroable};
 
-include!(env!("VOIDPORT_TRANSPORT_BINDINGS"));
+include!(env!("VOIDPORT_BINDINGS"));

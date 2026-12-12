@@ -2,6 +2,7 @@
 
 use core::cell::Cell;
 use core::mem::ManuallyDrop;
+use core::ptr::NonNull;
 
 use kernel::bindings;
 use kernel::page::{Page, PAGE_SIZE};
@@ -402,8 +403,62 @@ pub(super) struct Mailbox {
     changed: CondVar,
 }
 
+struct ReturnedQueue {
+    head: Option<KBox<Flight>>,
+    tail: Option<NonNull<Flight>>,
+}
+
+// SAFETY: `ReturnedQueue` exclusively owns every `Flight` in the list,
+// `Flight` is `Send`, and `tail` only points to the last node owned by `head`.
+unsafe impl Send for ReturnedQueue {}
+
+impl ReturnedQueue {
+    fn new() -> Self {
+        Self {
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn push(&mut self, mut flight: KBox<Flight>) {
+        flight.next = None;
+        let next: &mut Flight = match self.tail {
+            Some(mut tail) => {
+                // SAFETY: `tail` points to the last `Flight` owned by
+                // `self.head`, and `&mut self` grants exclusive access.
+                unsafe { tail.as_mut() }.next.insert(flight)
+            }
+            None => self.head.insert(flight),
+        };
+        self.tail = Some(NonNull::from(next));
+    }
+
+    fn pop(&mut self) -> Option<KBox<Flight>> {
+        let mut flight = self.head.take()?;
+        self.head = flight.next.take();
+        match self.head.as_deref_mut() {
+            None => self.tail = None,
+            Some(head) if head.next.is_none() => {
+                self.tail = Some(NonNull::from(head));
+            }
+            Some(_) => {}
+        }
+        Some(flight)
+    }
+}
+
+impl Drop for ReturnedQueue {
+    fn drop(&mut self) {
+        self.tail = None;
+        let mut next = self.head.take();
+        while let Some(mut flight) = next {
+            next = flight.next.take();
+        }
+    }
+}
+
 struct Post {
-    returned: Option<KBox<Flight>>,
+    returned: ReturnedQueue,
     spare: Option<KBox<Flight>>,
     direct: Option<Arc<dyn DirectReturn>>,
     woken: bool,
@@ -432,15 +487,6 @@ impl Post {
     }
 }
 
-impl Drop for Post {
-    fn drop(&mut self) {
-        let mut next = self.returned.take();
-        while let Some(mut flight) = next {
-            next = flight.next.take();
-        }
-    }
-}
-
 impl Mailbox {
     pub(super) fn new(number: ChannelNumber, window: Option<Arc<ShmWindow>>) -> Result<Arc<Self>> {
         Arc::pin_init(
@@ -448,7 +494,7 @@ impl Mailbox {
                 number,
                 window,
                 post <- new_mutex!(Post {
-                    returned: None,
+                    returned: ReturnedQueue::new(),
                     spare: None,
                     direct: None,
                     woken: false,
@@ -528,7 +574,7 @@ impl Mailbox {
         due
     }
 
-    pub(super) fn deliver(self: &Arc<Self>, mut flight: KBox<Flight>) -> Option<Chain> {
+    pub(super) fn deliver(self: &Arc<Self>, flight: KBox<Flight>) -> Option<Chain> {
         if flight.closes() {
             let mut post = self.post.lock();
             post.closed = true;
@@ -548,8 +594,7 @@ impl Mailbox {
                     let unread = if flight.resets() {
                         Some(flight)
                     } else {
-                        flight.next = post.returned.take();
-                        post.returned = Some(flight);
+                        post.returned.push(flight);
                         None
                     };
                     let due = post.due();
@@ -571,9 +616,7 @@ impl Mailbox {
                 notify = true;
             }
             DirectOutcome::Defer(returned) => {
-                let mut flight = returned.into_flight();
-                flight.next = post.returned.take();
-                post.returned = Some(flight);
+                post.returned.push(returned.into_flight());
                 notify = true;
             }
         }
@@ -628,8 +671,7 @@ impl Mailbox {
         let mut post = self.post.lock();
         let mut signalled = false;
         loop {
-            if let Some(mut flight) = post.returned.take() {
-                post.returned = flight.next.take();
+            if let Some(flight) = post.returned.pop() {
                 return Ok(Next::Returned(Returned::new(flight, self.clone())));
             }
             if post.woken {

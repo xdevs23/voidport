@@ -323,7 +323,7 @@ impl Stream {
         self.shut(bindings::sock_shutdown_cmd_SHUT_WR);
     }
 
-    pub fn receive_buffer_size(&self) -> usize {
+    pub fn receive_buffer_size(&self) -> Result<usize> {
         let mut rcvbuf: c_int = 0;
         let mut len: c_int = size_of::<c_int>() as c_int;
         let kernel_ptr = |ptr: *mut c_int| {
@@ -337,7 +337,7 @@ impl Stream {
         };
         // SAFETY: `self.sock` is a live kernel socket, and `optval` and
         // `optlen` point to local kernel variables of `c_int` size.
-        let status = unsafe {
+        to_result(unsafe {
             generated::do_sock_getsockopt(
                 self.sock.as_ptr(),
                 false,
@@ -346,12 +346,8 @@ impl Stream {
                 kernel_ptr(&raw mut rcvbuf),
                 kernel_ptr(&raw mut len),
             )
-        };
-        if status == 0 {
-            usize::try_from(rcvbuf).unwrap_or(0)
-        } else {
-            0
-        }
+        })?;
+        usize::try_from(rcvbuf).map_err(|_| EINVAL)
     }
 
     fn shut(&self, how: bindings::sock_shutdown_cmd) {

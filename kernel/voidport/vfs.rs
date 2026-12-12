@@ -5,7 +5,7 @@ use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::atomic::{Atomic, Relaxed};
 use kernel::task::Task;
-pub(crate) use voidport_vfs_bindings as generated;
+pub(crate) use voidport_bindings as generated;
 
 use crate::inode::Inode;
 
@@ -214,7 +214,10 @@ pub(crate) unsafe fn fs_parse<const N: usize>(
     parameters: &'static Parameters<N>,
     value: *mut c_uint,
 ) -> c_int {
-    let mut result: generated::fs_parse_result = pin_init::zeroed();
+    // SAFETY: `fs_parse_result` holds a bool and a union of integers, for
+    // which all-zeroes is a valid representation.
+    let mut result =
+        unsafe { core::mem::MaybeUninit::<generated::fs_parse_result>::zeroed().assume_init() };
     // SAFETY: all storage is live and the parser table ends in its empty entry.
     unsafe {
         let option = generated::__fs_parse(
@@ -323,7 +326,7 @@ pub(crate) unsafe fn fc_error(fc: *mut bindings::fs_context, message: &core::ffi
 /// `fc` is live for this access.
 pub(crate) unsafe fn fc_net(fc: *const bindings::fs_context) -> *mut bindings::net {
     // SAFETY: layout generated from the exact kernel headers.
-    unsafe { (*fc.cast::<generated::fs_context>()).net_ns }
+    unsafe { (*fc.cast::<generated::fs_context>()).net_ns.cast() }
 }
 /// # Safety
 /// `fc` is live for this access.

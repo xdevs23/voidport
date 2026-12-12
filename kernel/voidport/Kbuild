@@ -4,8 +4,7 @@ include $(src)/../crates.mk
 include $(src)/../bindings.mk
 
 obj-m += voidport.o
-voidport-y := voidport_main.o $(voidport-crate-objs) voidport_vfs_bindings.o
+voidport-y := voidport_main.o $(voidport-crate-objs)
 
-RUSTFLAGS_voidport_main.o += -Amissing_docs $(voidport-crate-externs) \
-	--extern voidport_vfs_bindings=$(obj)/libvoidport_vfs_bindings.rlib
-$(obj)/voidport_main.o: $(obj)/voidport_transport.o $(obj)/voidport_session.o $(obj)/voidport_proto.o $(obj)/voidport_mount_abi.o $(obj)/voidport_vfs_bindings.o
+RUSTFLAGS_voidport_main.o += -Amissing_docs $(voidport-crate-externs)
+$(obj)/voidport_main.o: $(addprefix $(obj)/,$(voidport-crate-objs))

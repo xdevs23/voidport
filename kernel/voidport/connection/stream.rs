@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::frame::{FrameHeader, FrameKind, FRAME_HEADER_LEN};
@@ -138,7 +137,7 @@ impl Link for StreamLink {
     }
 
     fn entries_budget(&self, _frame_len: usize, max_reply: usize) -> Result<u32> {
-        let cap = self.stream.receive_buffer_size().max(PAGE_SIZE);
+        let cap = self.stream.receive_buffer_size()?;
         super::entries_budget(max_reply.min(cap))
     }
 
