@@ -9,7 +9,7 @@ use voidport_proto::ops::xattr::{
 use zerocopy::byteorder::little_endian::U32;
 
 use super::{acknowledged_operations, copy, joined, len_of, Operation, Request};
-use crate::connection::Landing;
+use crate::connection::ReplyTail;
 use crate::session::{ExtractError, Session};
 use crate::vfs;
 use crate::wire::{reply_capacity, Caller, LIMITS};
@@ -36,7 +36,7 @@ impl Operation for GetxattrRequest {
         &self,
         response: &GetxattrResponse,
         payload: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<Xattr, ExtractError> {
         Ok(Xattr {
             size: response.size.get().min(LIMITS.xattr_size_max),
@@ -58,7 +58,7 @@ impl Operation for ListxattrRequest {
         &self,
         response: &ListxattrResponse,
         payload: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<Xattr, ExtractError> {
         let mut list = KVVec::new();
         for name in XattrNameIter::new(payload) {

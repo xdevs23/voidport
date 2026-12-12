@@ -5,7 +5,7 @@ use voidport_proto::ops::dax::{
 };
 
 use super::{acknowledged_operations, Operation};
-use crate::connection::Landing;
+use crate::connection::ReplyTail;
 use crate::session::ExtractError;
 
 acknowledged_operations!(

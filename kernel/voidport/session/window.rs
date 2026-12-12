@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::prelude::*;
+use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::{new_mutex, Arc, Mutex};
 use voidport_proto::ops::dax::{MapWindowRequest, UnmapWindowRequest, WindowAccess};
 
 use super::{Attempt, Session};
-use crate::connection::{Connection, ConnectionIdentity};
+use crate::connection::{Connection, ConnectionIdentity, Death};
 use crate::killable_condvar::KillableCondVar;
 use crate::ops::{Operation, Request};
 use crate::pool::{Member, Pool};
-use crate::task::{FatalSignalsOnly, NoFsScope};
+use crate::task::NoFsScope;
 use crate::virtio::{ChannelWindow, ExtentSpan, LentExtent, WindowExtent};
 use crate::wire::Caller;
 
 struct Carrier {
+    id: u64,
     pool: Arc<Pool>,
     member: Member,
+    in_flight: usize,
+    retiring: bool,
+    left: bool,
 }
 
 impl Carrier {
@@ -30,30 +35,13 @@ pub(crate) trait WindowWatcher: Send + Sync {
 
 struct State {
     carrier: Option<Carrier>,
-    busy: bool,
-    unmaps_waiting: usize,
+    next_carrier_id: u64,
     watcher: Option<Arc<dyn WindowWatcher>>,
-}
-
-impl State {
-    fn watcher_of(&self, ended: Option<&Carrier>) -> Option<Arc<dyn WindowWatcher>> {
-        ended
-            .filter(|carrier| carrier.member.connection.death().is_some())
-            .and_then(|_| self.watcher.clone())
-    }
-
-    fn take_carrier_if(&mut self, ended: impl FnOnce(&Arc<Connection>) -> bool) -> Option<Carrier> {
-        let connection = &self.carrier.as_ref()?.member.connection;
-        if ended(connection) {
-            self.carrier.take()
-        } else {
-            None
-        }
-    }
 }
 
 #[pin_data]
 pub(crate) struct Window {
+    live_carrier: Atomic<u64>,
     #[pin]
     state: Mutex<State>,
     #[pin]
@@ -63,10 +51,10 @@ pub(crate) struct Window {
 impl Window {
     pub(crate) fn new() -> impl PinInit<Self> {
         pin_init!(Self {
+            live_carrier: Atomic::new(0),
             state <- new_mutex!(State {
                 carrier: None,
-                busy: false,
-                unmaps_waiting: 0,
+                next_carrier_id: 1,
                 watcher: None,
             }, "voidport::window"),
             idle <- KillableCondVar::new(
@@ -76,11 +64,53 @@ impl Window {
         })
     }
 
+    pub(super) fn is_carrier(&self, connection: &Arc<Connection>) -> bool {
+        self.state
+            .lock()
+            .carrier
+            .as_ref()
+            .is_some_and(|carrier| Arc::ptr_eq(&carrier.member.connection, connection))
+    }
+
+    pub(super) fn connection_ended(&self, connection: ConnectionIdentity) {
+        let mut state = self.state.lock();
+        let mut ended = None;
+        let mut watcher = None;
+        if let Some(carrier) = state.carrier.as_mut() {
+            if carrier.member.connection.identity() == connection {
+                carrier.retiring = true;
+                self.live_carrier.store(0, Release);
+                if carrier.in_flight == 0 {
+                    ended = state.carrier.take();
+                    watcher = state.watcher.clone();
+                }
+            }
+        }
+        drop(state);
+        if ended.is_some() {
+            self.idle.notify_all();
+        }
+        if let Some(ended) = ended {
+            ended.give_back();
+        }
+        if let Some(watcher) = watcher {
+            watcher.carrier_ended();
+        }
+    }
+
     pub(super) fn close(&self) {
         let mut state = self.state.lock();
-        let idle = !state.busy;
-        let carrier = state.take_carrier_if(|_| idle);
+        self.live_carrier.store(0, Release);
+        let carrier = if let Some(carrier) = state.carrier.as_mut() {
+            carrier.retiring = true;
+            (carrier.in_flight == 0)
+                .then(|| state.carrier.take())
+                .flatten()
+        } else {
+            None
+        };
         drop(state);
+        self.idle.notify_all();
         if let Some(carrier) = carrier {
             carrier.give_back();
         }
@@ -89,7 +119,7 @@ impl Window {
 
 pub(crate) struct Mapped {
     extent: LentExtent,
-    identity: ConnectionIdentity,
+    carrier_id: u64,
 }
 
 impl Mapped {
@@ -127,6 +157,7 @@ enum Carried<O> {
 }
 
 struct Carrying {
+    carrier_id: u64,
     connection: Arc<Connection>,
     channel: ChannelWindow,
 }
@@ -144,7 +175,6 @@ impl Drop for WindowWatch {
 
 impl Session {
     pub(crate) fn start_window(&self, watcher: Arc<dyn WindowWatcher>) -> Result<WindowWatch> {
-        self.on_connection_ended(ended)?;
         self.window.state.lock().watcher = Some(watcher);
         Ok(WindowWatch {
             session: self.shared(),
@@ -167,9 +197,8 @@ impl Session {
             span.length(),
             access,
         );
-        let request = Request::new(Caller::default(), node_id, body);
+        let request = Request::new(Caller::default(), node_id, body).fatal_interrupt();
         let _scope = NoFsScope::enter();
-        let _signals = FatalSignalsOnly::enter();
         let mut extent = extent;
         loop {
             if extent.span().is_revoked() {
@@ -188,10 +217,9 @@ impl Session {
             match self.send_on(&carrying.connection, &request) {
                 Carried::Dead => extent = lent.recall(),
                 Carried::Reached(Outcome::Known(Ok(()))) => {
-                    let identity = carrying.connection.identity();
                     return Ok(Mapped {
                         extent: lent,
-                        identity,
+                        carrier_id: carrying.carrier_id,
                     });
                 }
                 Carried::Reached(Outcome::Known(Err(error))) => {
@@ -210,13 +238,12 @@ impl Session {
     }
 
     pub(crate) fn unmap_window(&self, mapped: Mapped) {
-        let Mapped { extent, identity } = mapped;
+        let Mapped { extent, carrier_id } = mapped;
         let span = extent.span();
         let body = UnmapWindowRequest::new(span.window_offset(), span.length());
-        let request = Request::new(Caller::default(), 0, body);
+        let request = Request::new(Caller::default(), 0, body).fatal_interrupt();
         let _scope = NoFsScope::enter();
-        let _signals = FatalSignalsOnly::enter();
-        let unmapped = self.carrier_of(identity).is_some_and(|connection| {
+        let unmapped = self.carrier_of(carrier_id).is_some_and(|connection| {
             matches!(
                 self.send_on(&connection, &request),
                 Carried::Reached(Outcome::Known(Ok(())))
@@ -230,11 +257,7 @@ impl Session {
     }
 
     pub(crate) fn window_mapping_lives(&self, mapped: &Mapped) -> bool {
-        let state = self.window.state.lock();
-        state.carrier.as_ref().is_some_and(|carrier| {
-            let connection = &carrier.member.connection;
-            connection.identity() == mapped.identity && connection.death().is_none()
-        })
+        self.window.live_carrier.load(Acquire) == mapped.carrier_id
     }
 
     fn send_on<Q: Operation>(
@@ -250,119 +273,164 @@ impl Session {
             Attempt::Dead => Carried::Dead,
             Attempt::Lost(_settled_by_the_end_of_its_channel) => Carried::Reached(Outcome::Lost),
             Attempt::Left(error) => Carried::Reached(Outcome::Left(error)),
+            Attempt::Handed => Carried::Reached(Outcome::Left(ERESTARTSYS)),
         };
         let left = matches!(carried, Carried::Reached(Outcome::Left(_)));
         self.carried(connection, left);
         carried
     }
 
-    fn carrier_of(&self, identity: ConnectionIdentity) -> Option<Arc<Connection>> {
+    fn carrier_of(&self, carrier_id: u64) -> Option<Arc<Connection>> {
         let mut state = self.window.state.lock();
-        state.unmaps_waiting += 1;
-        let carrier = loop {
-            let Some(connection) = state
-                .carrier
-                .as_ref()
-                .map(|carrier| carrier.member.connection.clone())
-                .filter(|connection| {
-                    connection.identity() == identity && connection.death().is_none()
-                })
-            else {
-                break None;
-            };
-            if !state.busy {
-                state.busy = true;
-                break Some(connection);
-            }
-            state = self.window.idle.wait(state);
-        };
-        state.unmaps_waiting -= 1;
-        let maps_may_go = state.unmaps_waiting == 0;
-        drop(state);
-        if maps_may_go {
-            self.window.idle.notify_all();
+        let carrier = state.carrier.as_mut()?;
+        if carrier.id != carrier_id || carrier.retiring {
+            return None;
         }
-        carrier
+        if carrier.member.connection.death().is_some() {
+            carrier.retiring = true;
+            self.window.live_carrier.store(0, Release);
+            let ended = (carrier.in_flight == 0)
+                .then(|| state.carrier.take())
+                .flatten();
+            let watcher = ended.as_ref().and_then(|_| state.watcher.clone());
+            drop(state);
+            if ended.is_some() {
+                self.window.idle.notify_all();
+            }
+            if let Some(ended) = ended {
+                ended.give_back();
+            }
+            if let Some(watcher) = watcher {
+                watcher.carrier_ended();
+            }
+            return None;
+        }
+        carrier.in_flight += 1;
+        Some(carrier.member.connection.clone())
     }
 
     fn any_carrier(&self, extent: &ExtentSpan) -> Result<Carrying> {
         let since = self.refusals();
         loop {
             let mut state = self.window.state.lock();
-            while state.carrier.is_some() && (state.busy || state.unmaps_waiting > 0) {
-                state = self.window.idle.wait_killable(state)?;
-            }
-            if let Some(carrier) = &state.carrier {
-                let connection = carrier.member.connection.clone();
-                if connection.death().is_none() {
+            while let Some(carrier) = state.carrier.as_mut() {
+                if !carrier.retiring && carrier.member.connection.death().is_none() {
+                    let connection = carrier.member.connection.clone();
                     let channel = connection.window().ok_or_else(crate::errno::eopnotsupp)?;
-                    state.busy = true;
+                    let carrier_id = carrier.id;
+                    carrier.in_flight += 1;
                     return Ok(Carrying {
+                        carrier_id,
                         connection,
                         channel,
                     });
                 }
+                carrier.retiring = true;
+                self.window.live_carrier.store(0, Release);
+                if carrier.in_flight == 0 {
+                    let ended = state.carrier.take();
+                    let watcher = ended
+                        .as_ref()
+                        .filter(|c| c.left || c.member.connection.death().is_some())
+                        .and_then(|_| state.watcher.clone());
+                    drop(state);
+                    self.window.idle.notify_all();
+                    if let Some(ended) = ended {
+                        if ended.left {
+                            ended.member.connection.bury(Death::Closed);
+                        }
+                        ended.give_back();
+                    }
+                    if let Some(watcher) = watcher {
+                        watcher.carrier_ended();
+                    }
+                    state = self.window.state.lock();
+                    break;
+                }
+                state = self.window.idle.wait_killable(state)?;
             }
-            let ended = state.take_carrier_if(|connection| connection.death().is_some());
             drop(state);
-            if let Some(ended) = ended {
-                ended.give_back();
-            }
-            let pool = self.connected_unless(since, || {
+            let pool = self.connected_killable_unless(since, || {
                 if extent.is_revoked() {
                     Err(ENODEV)
                 } else {
                     Ok(())
                 }
             })?;
-            let Some(lent) = pool.take(self)? else {
-                self.replaced(&pool)?;
+            let Some(lent) = pool.take_killable(self)? else {
+                self.replaced_killable(&pool)?;
                 continue;
             };
             let member = lent.into_member();
-            let mut state = self.window.state.lock();
-            let spare = match state.carrier {
-                None => {
-                    state.carrier = Some(Carrier { pool, member });
-                    None
-                }
-                Some(_) => Some(Carrier { pool, member }),
+            let Some(channel) = member.connection.window() else {
+                pool.give_back(&member);
+                return Err(crate::errno::eopnotsupp());
             };
-            drop(state);
-            if let Some(spare) = spare {
-                spare.give_back();
+            let mut state = self.window.state.lock();
+            if state.carrier.is_none() && member.connection.death().is_none() {
+                let carrier_id = state.next_carrier_id;
+                state.next_carrier_id = carrier_id.wrapping_add(1).max(1);
+                let connection = member.connection.clone();
+                state.carrier = Some(Carrier {
+                    id: carrier_id,
+                    pool,
+                    member,
+                    in_flight: 1,
+                    retiring: false,
+                    left: false,
+                });
+                self.window.live_carrier.store(carrier_id, Release);
+                drop(state);
+                return Ok(Carrying {
+                    carrier_id,
+                    connection,
+                    channel,
+                });
             }
+            drop(state);
+            pool.give_back(&member);
         }
     }
 
     fn carried(&self, connection: &Arc<Connection>, left: bool) {
         let mut state = self.window.state.lock();
-        state.busy = false;
-        let ended = state.take_carrier_if(|carrier| {
-            Arc::ptr_eq(carrier, connection) && (left || carrier.death().is_some())
-        });
-        let watcher = state.watcher_of(ended.as_ref());
+        let mut retire_now = None;
+        let mut watcher = None;
+        if let Some(carrier) = state.carrier.as_mut() {
+            if Arc::ptr_eq(&carrier.member.connection, connection) {
+                carrier.in_flight -= 1;
+                if left {
+                    carrier.left = true;
+                    carrier.retiring = true;
+                } else if carrier.member.connection.death().is_some() {
+                    carrier.retiring = true;
+                }
+                if carrier.retiring {
+                    self.window.live_carrier.store(0, Release);
+                }
+                if carrier.retiring && carrier.in_flight == 0 {
+                    retire_now = state.carrier.take();
+                    if retire_now
+                        .as_ref()
+                        .is_some_and(|c| c.left || c.member.connection.death().is_some())
+                    {
+                        watcher = state.watcher.clone();
+                    }
+                }
+            }
+        }
         drop(state);
-        self.window.idle.notify_all();
-        if let Some(ended) = ended.filter(|_| !left) {
-            ended.give_back();
+        if retire_now.is_some() {
+            self.window.idle.notify_all();
+        }
+        if let Some(carrier) = retire_now {
+            if carrier.left {
+                carrier.member.connection.bury(Death::Closed);
+            }
+            carrier.give_back();
         }
         if let Some(watcher) = watcher {
             watcher.carrier_ended();
         }
-    }
-}
-
-fn ended(session: &Session, connection: ConnectionIdentity) {
-    let mut state = session.window.state.lock();
-    let idle = !state.busy;
-    let ended = state.take_carrier_if(|carrier| idle && carrier.identity() == connection);
-    let watcher = state.watcher_of(ended.as_ref());
-    drop(state);
-    if let Some(ended) = ended {
-        ended.give_back();
-    }
-    if let Some(watcher) = watcher {
-        watcher.carrier_ended();
     }
 }

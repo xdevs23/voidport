@@ -4,7 +4,8 @@ use kernel::prelude::*;
 use kernel::sync::Arc;
 use voidport_session::probe::{Action as ProbeAction, Driver, Event};
 
-use super::{serve, Session, State};
+use super::supervisor::serve;
+use super::{Session, State};
 use crate::connection::Death;
 use crate::diag::{info_limited, warn_limited};
 use crate::pool::{Member, Pool};
@@ -96,7 +97,9 @@ impl Session {
                 }
                 state.pauses.draw().pause
             };
-            self.wait_backoff(pause.duration());
+            if !self.wait_backoff(pause.duration()) {
+                return;
+            }
         }
     }
 }
@@ -178,7 +181,9 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
                     ),
                 }
                 if !network_may_help {
-                    session.wait_backoff(pause.duration());
+                    if !session.wait_backoff(pause.duration()) {
+                        return None;
+                    }
                 } else if session.wait_backoff_unless(pause.duration(), |state| {
                     state.network_changes != changes_at_dial
                 }) {
@@ -187,7 +192,9 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
                 event = Event::Continue;
             }
             ProbeAction::RepliedToNothing { pause } => {
-                session.wait_backoff(pause.duration());
+                if !session.wait_backoff(pause.duration()) {
+                    return None;
+                }
                 event = Event::Continue;
             }
             ProbeAction::Stop => return None,

@@ -221,7 +221,7 @@ fn fill_buffer(reader: &Reader<'_>, buffer: &Arc<Buffer>, start: usize, offset: 
         let range = ReadRange::new(ReadPages::Buffer(buffer.clone()), start + done);
         let read = match reader.read(offset + done as u64, range) {
             Ok(read) => read,
-            Err(error) => break FillEnd::Failed(error),
+            Err(error) => break FillEnd::Failed(error.into_error()),
         };
         done += read.filled;
         if read.exhausted {

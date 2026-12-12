@@ -8,10 +8,10 @@ use super::streams::Returned;
 use super::Streams;
 use crate::aops::Read;
 use crate::connection::ahead::{AheadStream, StreamHandoff, Taken};
-use crate::connection::{Filled, ReadEnd, ReadRange};
+use crate::connection::{Filled, Left, ReadEnd, ReadRange};
 use crate::node::{session_and_id, streams};
 use crate::ops::Through;
-use crate::session::Session;
+use crate::session::{ExchangeError, Session};
 use crate::wire::Caller;
 
 pub(crate) struct Reader<'a> {
@@ -40,7 +40,11 @@ impl Reader<'static> {
 }
 
 impl Reader<'_> {
-    pub(crate) fn read(&self, offset: u64, range: ReadRange) -> Result<Read> {
+    pub(crate) fn read(
+        &self,
+        offset: u64,
+        range: ReadRange,
+    ) -> core::result::Result<Read, ExchangeError> {
         match self
             .streams
             .plan_read(self.through.handle, offset, range.remaining())
@@ -54,11 +58,15 @@ impl Reader<'_> {
         }
     }
 
-    fn read_plain(&self, offset: u64, range: ReadRange) -> Result<Read> {
+    fn read_plain(
+        &self,
+        offset: u64,
+        range: ReadRange,
+    ) -> core::result::Result<Read, ExchangeError> {
         self.session.read_into(self.through, offset, range)
     }
 
-    fn start(&self, offset: u64, range: ReadRange) -> Result<Read> {
+    fn start(&self, offset: u64, range: ReadRange) -> core::result::Result<Read, ExchangeError> {
         let mut returning = self.returning();
         let next = offset.checked_add(range.remaining());
         let Ok(handoff) = StreamHandoff::new() else {
@@ -75,7 +83,12 @@ impl Reader<'_> {
         Ok(read)
     }
 
-    fn take(&self, offset: u64, range: ReadRange, stream: AheadStream) -> Result<Read> {
+    fn take(
+        &self,
+        offset: u64,
+        range: ReadRange,
+        stream: AheadStream,
+    ) -> core::result::Result<Read, ExchangeError> {
         let mut returning = self.returning();
         let next = offset.checked_add(range.remaining());
         match stream.take(range) {
@@ -108,11 +121,15 @@ impl Reader<'_> {
                     next: offset,
                     stream,
                 }));
-                Err(ERESTARTSYS)
+                Err(ExchangeError::Failed(ERESTARTSYS))
             }
-            Taken::Left(error) => {
+            Taken::Left(Left::Interrupted(error)) => {
                 returning.returned = Returned::Ended;
-                Err(error)
+                Err(ExchangeError::Failed(error))
+            }
+            Taken::Left(Left::Handed) => {
+                returning.returned = Returned::Ended;
+                Err(ExchangeError::Handed)
             }
         }
     }

@@ -68,18 +68,76 @@ impl KillableCondVar {
         Ok(guard)
     }
 
+    pub(crate) fn wait_interruptible<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+    ) -> Result<MutexGuard<'a, T>> {
+        let guard = self.sleep(guard, bindings::TASK_INTERRUPTIBLE);
+        if kernel::current!().signal_pending() {
+            return Err(ERESTARTSYS);
+        }
+        Ok(guard)
+    }
+
+    pub(crate) fn wait_signalled<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        fatal_only: bool,
+    ) -> (MutexGuard<'a, T>, bool) {
+        let state = if fatal_only {
+            bindings::TASK_KILLABLE
+        } else {
+            bindings::TASK_INTERRUPTIBLE
+        };
+        let guard = self.sleep(guard, state);
+        let signalled = if fatal_only {
+            fatal_signal_pending()
+        } else {
+            kernel::current!().signal_pending()
+        };
+        (guard, signalled)
+    }
+
     pub(crate) fn wait_killable_timeout<'a, T>(
         &self,
         guard: MutexGuard<'a, T>,
         timeout: Jiffies,
     ) -> TimeoutWait<'a, T> {
+        self.wait_timeout(guard, bindings::TASK_KILLABLE, timeout, fatal_signal_pending)
+    }
+
+    pub(crate) fn wait_interruptible_timeout<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        timeout: Jiffies,
+    ) -> TimeoutWait<'a, T> {
+        self.wait_timeout(guard, bindings::TASK_INTERRUPTIBLE, timeout, || {
+            kernel::current!().signal_pending()
+        })
+    }
+
+    pub(crate) fn wait_idle_timeout<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        timeout: Jiffies,
+    ) -> TimeoutWait<'a, T> {
+        self.wait_timeout(guard, bindings::TASK_IDLE, timeout, || false)
+    }
+
+    fn wait_timeout<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        state: c_uint,
+        timeout: Jiffies,
+        signalled: impl FnOnce() -> bool,
+    ) -> TimeoutWait<'a, T> {
         let jiffies = c_long::try_from(timeout).unwrap_or(MAX_SCHEDULE_TIMEOUT);
-        let (guard, remaining) = self.sleep_with(guard, bindings::TASK_KILLABLE, || {
+        let (guard, remaining) = self.sleep_with(guard, state, || {
             // SAFETY: the task sleeps in the state that `prepare_to_wait` set,
             // and holds no spin lock.
             unsafe { bindings::schedule_timeout(jiffies) }
         });
-        if fatal_signal_pending() {
+        if signalled() {
             return TimeoutWait::Signalled;
         }
         if remaining == 0 {
@@ -123,11 +181,15 @@ impl KillableCondVar {
         // `new` initialized.
         unsafe {
             bindings::init_wait(entry.get());
-            bindings::prepare_to_wait(self.queue.get(), entry.get(), state.cast_signed());
+            bindings::prepare_to_wait_exclusive(
+                self.queue.get(),
+                entry.get(),
+                state.cast_signed(),
+            );
         }
         drop(guard);
         let result = park();
-        // SAFETY: the entry is the one `prepare_to_wait` added to the queue.
+        // SAFETY: the entry is the one `prepare_to_wait_exclusive` added to the queue.
         unsafe { bindings::finish_wait(self.queue.get(), entry.get()) };
         (mutex.lock(), result)
     }

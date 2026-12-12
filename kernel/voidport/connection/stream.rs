@@ -1,27 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::prelude::*;
-use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
-use voidport_proto::frame::{FrameHeader, FrameKind, FRAME_HEADER_LEN};
+use kernel::sync::{new_mutex, Mutex};
+use voidport_proto::opcode::Opcode;
+use voidport_session::cleanup::Forgot;
 use voidport_session::sending::{Sending, Shutdown, Start};
-use voidport_session::table::Ticket;
 
-use super::ahead::{self, StreamHandoff};
 use super::{
-    death_of, fill, Arrival, Connection, Count, Death, Ending, Fault, Forgot, Link, Notification,
-    Outbound, PageData, Received, Removed, Reply, Transmit, CANCEL_LEN, FORGET_LEN,
-    NOTIFICATION_LEN,
+    ArmMode, ArmOutcome, CancelOutcome, ChannelEvent, Death, Ending, ForgetOutcome, FrameReceiver,
+    Interrupt, Link, Outbound, PageData, ReceiveStop, Received, RecordForget, SendOutcome,
+    CANCEL_LEN, FORGET_LEN,
 };
-use crate::diag::warn_limited;
+use crate::killable_condvar::KillableCondVar;
 use crate::part::Part;
 use crate::socket::{Continued, Stream};
-use crate::task::FatalSignalsOnly;
-use crate::wire::{read_header, read_message, Caller, Message, PieceReader};
+use crate::wire::PieceReader;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SendMode {
-    Foreground,
-    Cleanup,
+    Interruptible,
+    Killable,
 }
 
 #[pin_data]
@@ -30,7 +28,7 @@ pub(super) struct StreamLink {
     #[pin]
     send: Mutex<Sending>,
     #[pin]
-    send_ready: CondVar,
+    send_ready: KillableCondVar,
 }
 
 struct Sender<'a>(&'a StreamLink);
@@ -49,7 +47,10 @@ impl StreamLink {
         pin_init!(Self {
             stream,
             send <- new_mutex!(Sending::default(), "voidport::send"),
-            send_ready <- new_condvar!("voidport::send_ready"),
+            send_ready <- KillableCondVar::new(
+                kernel::optional_name!("voidport::send_ready"),
+                kernel::static_lock_class!(),
+            ),
         })
     }
 
@@ -66,12 +67,10 @@ impl StreamLink {
             match send.start() {
                 Start::Started => return Ok(Sender(self)),
                 Start::Ended => return Err(EIO),
-                Start::Busy => {
-                    let _signals = (mode == SendMode::Cleanup).then(FatalSignalsOnly::enter);
-                    if self.send_ready.wait_interruptible(&mut send) {
-                        return Err(ERESTARTSYS);
-                    }
-                }
+                Start::Busy => match mode {
+                    SendMode::Interruptible => send = self.send_ready.wait_interruptible(send)?,
+                    SendMode::Killable => send = self.send_ready.wait_killable(send)?,
+                },
             }
         }
     }
@@ -80,54 +79,9 @@ impl StreamLink {
         self.stream.send_interruptibly(frame).map(|_| ())
     }
 
-    fn cancel_stream(
-        &self,
-        connection: &Connection,
-        request_id: u64,
-    ) -> core::result::Result<(), Death> {
-        let _serialized = self.sender(SendMode::Cleanup).map_err(|error| {
-            if error == ERESTARTSYS {
-                Death::Transport(error)
-            } else {
-                connection
-                    .death()
-                    .unwrap_or(Death::Local("sending ended on a live connection"))
-            }
-        })?;
-        let mut buffer = [0u8; CANCEL_LEN];
-        let frame = connection.encode_cancel(request_id, &mut buffer)?;
-        self.stream
-            .send_killably(frame, Continued::Ends)
-            .map_err(Death::Transport)
-    }
-
-    fn feed_stream(
-        &self,
-        connection: &Connection,
-        request_id: u64,
-        source: &PieceReader<'_>,
-        (handoff, rest): (Arc<StreamHandoff>, u32),
-        received: Received,
-    ) -> core::result::Result<Received, Death> {
-        let cleanup = match received {
-            Received::Callerless(cleanup) => cleanup,
-            Received::Taken | Received::Dropped | Received::Notification(_) => None,
-        };
-        let cancel = || self.cancel_stream(connection, request_id);
-        ahead::feed(source, cancel, rest, &handoff)?;
-        caught_up(source)?;
-        connection.unpark();
-        Ok(Received::Callerless(cleanup))
-    }
-}
-
-fn caught_up(source: &PieceReader<'_>) -> core::result::Result<(), Death> {
-    if source.is_caught_up() {
-        Ok(())
-    } else {
-        Err(Death::Local(
-            "reply ended with unread lookahead bytes buffered",
-        ))
+    fn send_cancel_bytes(&self, frame: &[u8]) -> Result {
+        let _serialized = self.sender(SendMode::Killable)?;
+        self.stream.send_killably(frame, Continued::Ends)
     }
 }
 
@@ -143,38 +97,40 @@ impl Link for StreamLink {
 
     fn transmit(
         &self,
-        connection: &Connection,
-        ticket: &mut Ticket,
+        _opcode: Opcode,
+        _request_id: u64,
         request: &Outbound<'_>,
-        reply: Arc<Reply>,
-    ) -> Transmit {
-        let serialized = match self.sender(SendMode::Foreground) {
+        interrupt: Interrupt,
+        arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
+    ) -> SendOutcome {
+        let mode = match interrupt {
+            Interrupt::Fatal => SendMode::Killable,
+            Interrupt::Any | Interrupt::CancelAndWait => SendMode::Interruptible,
+        };
+        let serialized = match self.sender(mode) {
             Ok(sender) => sender,
             Err(error) => {
-                connection.abandon_claim(ticket);
                 return if error == ERESTARTSYS {
-                    Transmit::Cancelled
+                    SendOutcome::Cancelled
                 } else {
-                    Transmit::Dead
+                    SendOutcome::Dead
                 };
             }
         };
-        if kernel::current!().signal_pending() {
-            connection.abandon_claim(ticket);
-            return Transmit::Cancelled;
+        let signalled = match interrupt {
+            Interrupt::Fatal => crate::task::fatal_signal_pending(),
+            Interrupt::Any | Interrupt::CancelAndWait => kernel::current!().signal_pending(),
+        };
+        if signalled {
+            return SendOutcome::Cancelled;
         }
-        {
-            let mut state = connection.state.lock();
-            if state.death.is_some() {
-                return Transmit::Dead;
+        match arm(ArmMode::Wait) {
+            ArmOutcome::Armed => {}
+            ArmOutcome::Dead => return SendOutcome::Dead,
+            ArmOutcome::LocalFault(message) => return SendOutcome::LocalFault(message),
+            ArmOutcome::Carrying(_) => {
+                return SendOutcome::LocalFault("stream arming returned a channel carrier");
             }
-            if !state.arm(ticket, reply.clone()) {
-                drop(state);
-                connection.bury(Death::Local("a request lost its claim before transmission"));
-                reply.fail();
-                return Transmit::Dead;
-            }
-            state.carried = true;
         }
         let mut data_left = match request.data {
             PageData::Write(_) => request.data_len,
@@ -191,175 +147,115 @@ impl Link for StreamLink {
                 PageData::None | PageData::Read(_) => Ok(()),
             });
         if let Err(error) = written {
-            connection.bury(Death::Transport(error));
-            return if kernel::current!().signal_pending() {
-                Transmit::Cancelled
-            } else {
-                Transmit::Dead
-            };
+            return SendOutcome::Transport(error);
         }
         drop(serialized);
-        Transmit::Written
+        SendOutcome::Written
     }
 
     fn send_callerless(
         &self,
-        connection: &Connection,
-        mut ticket: Ticket,
+        _opcode: Opcode,
+        _request_id: u64,
         frame: &[u8],
-        reply: Arc<Reply>,
-    ) -> Result {
-        let _serialized = self.sender(SendMode::Cleanup).inspect_err(|_| {
-            connection.abandon_claim(&mut ticket);
-        })?;
-        {
-            let mut state = connection.state.lock();
-            if state.death.is_some() {
-                return Err(EIO);
+        _reply_area: usize,
+        arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
+    ) -> SendOutcome {
+        let _serialized = match self.sender(SendMode::Killable) {
+            Ok(sender) => sender,
+            Err(error) => return SendOutcome::Failed(error),
+        };
+        match arm(ArmMode::Wait) {
+            ArmOutcome::Armed => {}
+            ArmOutcome::Dead => return SendOutcome::Dead,
+            ArmOutcome::LocalFault(message) => return SendOutcome::LocalFault(message),
+            ArmOutcome::Carrying(_) => {
+                return SendOutcome::LocalFault("stream arming returned a channel carrier");
             }
-            if !state.arm(&mut ticket, reply) {
-                drop(state);
-                connection.bury(Death::Local("a request lost its claim before transmission"));
-                return Err(EIO);
-            }
-            state.carried = true;
         }
-        if let Err(error) = self.send_cleanup_frame(frame) {
-            connection.bury(Death::Transport(error));
-        }
-        Ok(())
-    }
-
-    fn forget(
-        &self,
-        connection: &Connection,
-        caller: Caller,
-        node_id: u64,
-        nlookup: u64,
-        count: Count,
-    ) -> Result<Forgot> {
-        let _serialized = self.sender(SendMode::Cleanup)?;
-        let mut frame = [0u8; FORGET_LEN];
-        let (request_id, frame) =
-            connection.record_forget(caller, node_id, nlookup, count, &mut frame)?;
         match self.send_cleanup_frame(frame) {
-            Ok(()) => Ok(connection.confirm_forget(request_id)),
-            Err(error) => connection.withdraw_forget_and_bury(request_id, Death::Transport(error)),
+            Ok(()) => SendOutcome::Written,
+            Err(error) => SendOutcome::Transport(error),
         }
     }
 
-    fn cancel(&self, connection: &Connection, request_id: u64) {
-        if let Err(death) = self.cancel_stream(connection, request_id) {
-            if connection.death().is_none() {
-                warn_limited!(
-                    Transport,
-                    "advisory cancel of request {request_id} was not sent: {death:?}"
-                );
+    fn send_forget(
+        &self,
+        record: RecordForget<'_>,
+        confirm: &mut dyn FnMut(u64) -> Forgot,
+        withdraw: &mut dyn FnMut(u64, Error) -> Result<Forgot>,
+    ) -> ForgetOutcome {
+        let serialized = match self.sender(SendMode::Killable) {
+            Ok(sender) => sender,
+            Err(error) => return ForgetOutcome::Done(Err(error)),
+        };
+        let mut frame = [0u8; FORGET_LEN];
+        let (request_id, len) = match record(&mut frame) {
+            Ok(recorded) => recorded,
+            Err(error) => return ForgetOutcome::Done(Err(error)),
+        };
+        match self.send_cleanup_frame(&frame[..len]) {
+            Ok(()) => ForgetOutcome::Done(Ok(confirm(request_id))),
+            Err(error) => {
+                let result = withdraw(request_id, EIO);
+                drop(serialized);
+                ForgetOutcome::Bury { result, error }
             }
         }
     }
 
-    fn receive(&self, connection: &Arc<Connection>) -> core::result::Result<Received, Death> {
-        let stream = &self.stream;
-        let mut header = [0u8; FRAME_HEADER_LEN];
-        match read_header(stream, &mut header) {
-            Ok(true) => {}
-            Ok(false) => return Err(Death::Transport(crate::errno::econnreset())),
-            Err(error) => return Err(death_of(error)),
-        }
-        let head =
-            FrameHeader::parse(&header).map_err(|fault| Death::Protocol(Fault::Framing(fault)))?;
-        head.validate()
-            .map_err(|fault| Death::Protocol(Fault::Framing(fault)))?;
-        match head.kind() {
-            FrameKind::Response => {}
-            FrameKind::Notification => {
-                let mut buffer = [0u8; NOTIFICATION_LEN];
-                let Message::Whole(message) =
-                    read_message(stream, &header, &mut buffer).map_err(death_of)?
-                else {
-                    return Ok(Received::Dropped);
+    fn cancel(
+        &self,
+        _request_id: u64,
+        encode: &mut dyn FnMut(&mut [u8; CANCEL_LEN]) -> core::result::Result<usize, Death>,
+    ) -> CancelOutcome {
+        let _serialized = match self.sender(SendMode::Killable) {
+            Ok(sender) => sender,
+            Err(error) => {
+                return if error == ERESTARTSYS {
+                    CancelOutcome::Failed(Death::Transport(error))
+                } else {
+                    CancelOutcome::Ended
                 };
-                let Some(notification) = Notification::of(message, connection.generation())
-                    .map_err(|fault| Death::Protocol(Fault::Framing(fault)))?
-                else {
-                    return Ok(Received::Dropped);
-                };
-                let notification = KBox::new(notification, GFP_KERNEL)
-                    .map_err(|_| Death::Local("a notification did not fit in memory"))?;
-                return Ok(Received::Notification(notification));
             }
-            FrameKind::Request => return Err(Death::Protocol(Fault::RequestFromServer)),
+        };
+        let mut buffer = [0u8; CANCEL_LEN];
+        let len = match encode(&mut buffer) {
+            Ok(len) => len,
+            Err(death) => return CancelOutcome::Failed(death),
+        };
+        match self.stream.send_killably(&buffer[..len], Continued::Ends) {
+            Ok(()) => CancelOutcome::Sent,
+            Err(error) => CancelOutcome::Failed(Death::Transport(error)),
         }
-        let request_id = head.request_id.get();
-        let raw_opcode = head.opcode.get();
-        let armed = match connection.route(request_id, raw_opcode) {
-            Ok(armed) => armed,
-            Err((death, Some(armed))) => {
-                let removed = Removed {
-                    request_id,
-                    opcode: armed.opcode,
-                    reply: armed.into_reply(),
-                    landing: None,
-                };
-                return Err(connection.lose(death, removed));
-            }
-            Err((death, None)) => return Err(death),
-        };
-        let opcode = armed.opcode;
-        let reply = armed.into_reply();
-        let Some(mut landing) = reply.begin_fill() else {
-            return Err(Death::Local("a response lost its waiting storage"));
-        };
-        let removed = |landing| Removed {
-            request_id,
-            opcode,
-            reply: reply.clone(),
-            landing: Some(landing),
-        };
-        let source = PieceReader::new(stream);
-        if let Err(death) = fill(&source, &header, &mut landing, &mut Arrival::Inline) {
-            return Err(connection.lose(death, removed(landing)));
-        }
-        if let Err(error) = reply.validate(landing.bytes()) {
-            let death = Death::Protocol(Fault::Framing(error));
-            return Err(connection.lose(death, removed(landing)));
-        }
-        let Some(streaming) = landing.stream_rest() else {
-            if let Err(death) = caught_up(&source) {
-                return Err(connection.lose(death, removed(landing)));
-            }
-            return Ok(reply.end_fill(landing));
-        };
-        connection.park(&streaming.0);
-        let received = reply.end_fill(landing);
-        self.feed_stream(connection, request_id, &source, streaming, received)
     }
 
-    fn drain(&self, _connection: &Connection) -> Result {
+    fn receive(
+        &self,
+        receiver: &mut dyn FrameReceiver,
+    ) -> core::result::Result<Received, ReceiveStop> {
+        let source = PieceReader::new(&self.stream);
+        let mut send_cancel = |frame: &[u8]| self.send_cancel_bytes(frame);
+        receiver
+            .on_stream_frame(&source, &mut send_cancel)
+            .map_err(ReceiveStop::Death)
+    }
+
+    fn drain(&self, _on_event: &mut dyn FnMut(ChannelEvent)) -> Result {
         self.stream.discard_to_end()
     }
 
-    fn end(&self, connection: &Connection, ending: Ending, death: Death) -> bool {
+    fn end(&self, on_end: &mut dyn FnMut() -> Ending) -> bool {
         let mut send = self.send.lock();
         if send.ended() {
             return false;
         }
-        match ending {
+        match on_end() {
             Ending::Abrupt => {
                 self.stream.shutdown();
-                connection.record(death);
                 send.shut();
             }
-            Ending::Clean => {
-                let streaming = connection.record(death);
-                if streaming {
-                    self.stream.shutdown();
-                    send.shut();
-                } else {
-                    self.shut_down(send.close());
-                }
-            }
+            Ending::Clean => self.shut_down(send.close()),
         }
         drop(send);
         self.send_ready.notify_all();
@@ -369,7 +265,7 @@ impl Link for StreamLink {
     fn wait_for_senders(&self) {
         let mut send = self.send.lock();
         while !send.sender_at_loss().lets_loss_take_forgets() {
-            self.send_ready.wait(&mut send);
+            send = self.send_ready.wait(send);
         }
     }
 

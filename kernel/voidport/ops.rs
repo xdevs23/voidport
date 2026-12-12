@@ -25,8 +25,10 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 use crate::aops::Read;
 use crate::cleanup::{Cleanup, Closing, DecodeId, Retiring};
 use crate::connection::ahead::{AheadStream, StreamHandoff};
-use crate::connection::{Connection, Data, Landing, PageData, ReadEnd, ReadPages, ReadRange};
-use crate::session::{peer_error, ExtractError, Session};
+use crate::connection::{
+    Connection, Data, Fault, PageData, ReadEnd, ReadPages, ReadRange, ReplyTail,
+};
+use crate::session::{peer_error, ExchangeError, ExtractError, Session};
 use crate::task::NoFsScope;
 use crate::wire::{reply_capacity, Caller, LIMITS};
 use voidport_proto::message::ResponseOutcome;
@@ -88,7 +90,7 @@ pub(crate) trait Operation: RequestBody + Copy {
         &self,
         response: &Self::Response,
         payload: &[u8],
-        landing: &Landing,
+        tail: ReplyTail<'_>,
     ) -> core::result::Result<Self::Output, ExtractError>;
 
     fn refused(&self, status: i32) -> core::result::Result<Self::Output, ExtractError> {
@@ -123,6 +125,7 @@ pub(crate) struct Request<'a, Q> {
     pub(crate) expect: Expect,
     pub(crate) cut: Option<fn(Q, usize) -> Q>,
     pub(crate) unserved: Unserved,
+    pub(crate) fatal_only: bool,
 }
 
 impl<'a, Q> Request<'a, Q> {
@@ -136,6 +139,14 @@ impl<'a, Q> Request<'a, Q> {
             expect: Expect::Nothing,
             cut: None,
             unserved: Unserved::Waits,
+            fatal_only: false,
+        }
+    }
+
+    pub(crate) fn fatal_interrupt(self) -> Self {
+        Self {
+            fatal_only: true,
+            ..self
         }
     }
 
@@ -267,7 +278,7 @@ macro_rules! entry_operations {
                 &self,
                 response: &$response,
                 _: &[u8],
-                _: &Landing,
+                _: ReplyTail<'_>,
             ) -> core::result::Result<Entry, ExtractError> {
                 Entry::of(&response.entry)
             }
@@ -292,7 +303,7 @@ impl Operation for LookupRequest {
         &self,
         response: &LookupResponse,
         _: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<Granted<Option<Entry>>, ExtractError> {
         let value = match response.looked_up() {
             LookedUp::Entry(entry) => Some(Entry::of(entry)?),
@@ -315,7 +326,7 @@ macro_rules! acknowledged_operations {
                 &self,
                 _: &$response,
                 _: &[u8],
-                _: &Landing,
+                _: ReplyTail<'_>,
             ) -> core::result::Result<(), ExtractError> {
                 Ok(())
             }
@@ -335,7 +346,7 @@ impl Operation for GetattrRequest {
         &self,
         response: &GetattrResponse,
         _: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<Granted<Attr>, ExtractError> {
         Ok(Granted {
             value: live_attr(&response.attr)?,
@@ -352,7 +363,7 @@ impl Operation for SetattrRequest {
         &self,
         response: &SetattrResponse,
         _: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<Attr, ExtractError> {
         live_attr(&response.attr)
     }
@@ -380,7 +391,7 @@ impl Operation for ReadlinkRequest {
         &self,
         _: &ReadlinkResponse,
         payload: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<KVec<u8>, ExtractError> {
         if payload.contains(&0) {
             return Err(voidport_proto::error::FramingError::InvalidLinkTarget.into());
@@ -397,7 +408,7 @@ impl Operation for StatfsRequest {
         &self,
         response: &StatfsResponse,
         _: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<StatfsResponse, ExtractError> {
         if statfs_is_consistent(response) {
             Ok(*response)
@@ -482,7 +493,7 @@ impl Operation for OpenRequest {
         &self,
         response: &OpenResponse,
         _: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<OpenReply, ExtractError> {
         Ok(OpenReply::of(response.handle.get(), response.flags.get()))
     }
@@ -504,19 +515,18 @@ impl Operation for ReadRequest {
         &self,
         _: &ReadResponse,
         _: &[u8],
-        landing: &Landing,
+        tail: ReplyTail<'_>,
     ) -> core::result::Result<Self::Output, ExtractError> {
-        let filled = match &landing.pieces {
-            crate::connection::Pieces::Read(range) => range.filled(),
-            _ => return Err(voidport_proto::error::FramingError::LengthOverflow.into()),
+        let ReplyTail::Read { filled, end } = tail else {
+            return Err(ExtractError::Local(EIO));
         };
-        let exhausted = match landing.filled().of_read(filled) {
+        let exhausted = match end {
             ReadEnd::EndOfFile => true,
             ReadEnd::Full | ReadEnd::Stopped => false,
             ReadEnd::Refused(status) => {
                 return Err(ExtractError::Local(crate::session::peer_error(status)))
             }
-            ReadEnd::Lost => return Err(voidport_proto::error::FramingError::LengthOverflow.into()),
+            ReadEnd::Lost => return Err(ExtractError::Protocol(Fault::MissingTail)),
         };
         Ok(Read { filled, exhausted })
     }
@@ -546,17 +556,21 @@ impl Operation for ReaddirplusRequest {
         &self,
         _: &ReaddirplusResponse,
         _: &[u8],
-        landing: &Landing,
+        tail: ReplyTail<'_>,
     ) -> core::result::Result<Self::Output, ExtractError> {
-        let closing = landing
-            .closing()
-            .ok_or(voidport_proto::error::FramingError::LengthOverflow)?;
+        let ReplyTail::Entries {
+            closing,
+            entries,
+            kept_bound,
+        } = tail
+        else {
+            return Err(ExtractError::Protocol(Fault::MissingTail));
+        };
         if closing.status != 0 {
             return Err(ExtractError::Local(crate::session::peer_error(
                 closing.status,
             )));
         }
-        let entries = landing.pieces.entries();
         let mut items = KVVec::new();
         for item in DirEntryIter::new(entries) {
             let item = item?;
@@ -597,7 +611,7 @@ impl Operation for ReaddirplusRequest {
             items,
             exhausted: closing.exhausted,
             bytes: entries.len(),
-            limit_pages: landing.kept_bound().div_ceil(PAGE_SIZE).max(1),
+            limit_pages: kept_bound.div_ceil(PAGE_SIZE).max(1),
         })
     }
 }
@@ -665,9 +679,9 @@ impl Session {
         through: Through,
         offset: u64,
         range: ReadRange,
-    ) -> Result<Read> {
+    ) -> core::result::Result<Read, ExchangeError> {
         let body = read_request(through.handle, offset, &range)?;
-        self.call(Request::new(through.caller, through.node_id, body).reading(range))
+        self.call_read(Request::new(through.caller, through.node_id, body).reading(range))
     }
 
     pub(crate) fn read_ahead(
@@ -676,7 +690,7 @@ impl Session {
         offset: u64,
         range: ReadRange,
         handoff: Arc<StreamHandoff>,
-    ) -> Result<(Read, Option<AheadStream>)> {
+    ) -> core::result::Result<(Read, Option<AheadStream>), ExchangeError> {
         let range = range.reading_ahead(handoff);
         let body = read_request(through.handle, offset, &range)?;
         self.call_ahead(Request::new(through.caller, through.node_id, body).reading(range))

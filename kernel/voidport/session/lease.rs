@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::prelude::*;
-use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
+use kernel::sync::{new_mutex, Arc, Mutex};
+use voidport_proto::frame::FrameWriter;
+use voidport_proto::message::WirePayload;
 use voidport_proto::ops::recall::{
     Grants, Recall as RecallBody, RecalledRequest, RenewRequest, WindowRecall as WindowRecallBody,
 };
@@ -9,18 +11,26 @@ use voidport_proto::ops::subscribe::SubscribeRequest;
 use voidport_session::backoff::Pauses;
 use voidport_session::cache::Pages;
 use voidport_session::reconnect::{Due, Phase};
-use voidport_session::time::{DeadlineVerdict, Instant};
+use voidport_session::time::{deadline_verdict, DeadlineVerdict, Instant};
 use voidport_session::window::Granted;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::{Attempt, Session};
-use crate::clock::{boottime_now, wait_until};
-use crate::connection::{ConnectionIdentity, Notification};
+use crate::clock::{boottime_now, timeout_of};
+use crate::connection::{ConnectionIdentity, Notification, NOTIFICATION_LEN};
 use crate::diag::warn_limited;
+use crate::killable_condvar::{KillableCondVar, TimeoutWait};
 use crate::ops::lease::Subscription;
 use crate::ops::Request;
 use crate::thread::Thread;
 use crate::wire::Caller;
+
+const _: () = {
+    assert!(!RecallBody::HAS_VARIABLE_PART);
+    assert!(FrameWriter::notification_len::<RecallBody>(0) <= NOTIFICATION_LEN);
+    assert!(!WindowRecallBody::HAS_VARIABLE_PART);
+    assert!(FrameWriter::notification_len::<WindowRecallBody>(0) <= NOTIFICATION_LEN);
+};
 
 pub(crate) trait LeaseHolder: Send + Sync {
     fn granted(&self, granted: Granted, sent: Instant);
@@ -81,7 +91,7 @@ pub(crate) struct Lease {
     #[pin]
     state: Mutex<State>,
     #[pin]
-    changed: CondVar,
+    changed: KillableCondVar,
 }
 
 impl Lease {
@@ -93,7 +103,10 @@ impl Lease {
                 refused: false,
                 withheld: false,
             }, "voidport::lease"),
-            changed <- new_condvar!("voidport::lease_changed"),
+            changed <- KillableCondVar::new(
+                kernel::optional_name!("voidport::lease_changed"),
+                kernel::static_lock_class!(),
+            ),
         })
     }
 
@@ -120,9 +133,18 @@ impl Lease {
             if state.subscription.is_none() {
                 return true;
             }
-            let _signalled = self.changed.wait_interruptible(&mut state);
+            state = self.changed.wait_idle(state);
         }
         false
+    }
+
+    pub(super) fn connection_ended(&self, connection: ConnectionIdentity) {
+        let mut state = self.state.lock();
+        if state.subscription == Some(connection) {
+            state.subscription = None;
+            drop(state);
+            self.changed.notify_all();
+        }
     }
 
     pub(super) fn session_ended(&self, generation: u64) {
@@ -141,9 +163,6 @@ impl Lease {
 impl Session {
     pub(crate) fn start_lease(&self, holder: Arc<dyn LeaseHolder>) -> Result<bool> {
         self.lease.state.lock().holder = Some(holder);
-        self.listen::<RecallBody>(recalled)?;
-        self.listen::<WindowRecallBody>(window_recalled)?;
-        self.on_connection_ended(ended)?;
         if self.subscribe()? == Subscription::Refused {
             return Ok(false);
         }
@@ -161,6 +180,38 @@ impl Session {
             self.lease_cancel(),
         )?;
         Ok(true)
+    }
+
+    pub(super) fn lease_recalled(&self, notification: &Notification) -> Result {
+        let body = notification
+            .body::<RecallBody>()
+            .map_err(|_| crate::errno::eproto())?;
+        let Some(holder) = self.lease.holder() else {
+            return Ok(());
+        };
+        let node_id = body.node_id.get();
+        let recall = Recall {
+            node_id,
+            covers: Grants::from_wire(body.covers),
+            reply: RecallReply::of(notification, node_id, body.recall.get()),
+        };
+        holder.recalled(self, recall)
+    }
+
+    pub(super) fn lease_window_recalled(&self, notification: &Notification) -> Result {
+        let body = notification
+            .body::<WindowRecallBody>()
+            .map_err(|_| crate::errno::eproto())?;
+        let Some(holder) = self.lease.holder() else {
+            return Ok(());
+        };
+        let node_id = body.node_id.get();
+        let recall = WindowRecall {
+            node_id,
+            from: body.from.get(),
+            reply: RecallReply::of(notification, node_id, body.recall.get()),
+        };
+        holder.window_recalled(self, recall)
     }
 
     fn lease_cancel(&self) -> impl Fn() + Send + 'static {
@@ -191,6 +242,7 @@ impl Session {
                     return Err(error);
                 }
                 Attempt::Left(error) => return Err(error),
+                Attempt::Handed => return Err(ERESTARTSYS),
             };
             let subscription = self.interpret(&owned, &body);
             if let Ok(Subscription::Made) = subscription {
@@ -258,15 +310,19 @@ impl Session {
         while !Thread::should_stop() && !matches!(state.machine.phase(), Phase::Closed) {
             match state.machine.due(sent_in, at) {
                 Due::Now => return true,
-                Due::At(at) => {
-                    if wait_until(&self.changes, &mut state, at, boottime_now())
-                        == DeadlineVerdict::Proceed
-                    {
-                        return true;
+                Due::At(at) => match deadline_verdict(at, boottime_now()) {
+                    DeadlineVerdict::Proceed => return true,
+                    DeadlineVerdict::Wait(remaining) => {
+                        match self.changes.wait_idle_timeout(state, timeout_of(remaining)) {
+                            TimeoutWait::Woken(guard) | TimeoutWait::TimedOut(guard) => {
+                                state = guard
+                            }
+                            TimeoutWait::Signalled => return false,
+                        }
                     }
-                }
+                },
                 Due::OnceServed => {
-                    let _signalled = self.changes.wait_interruptible(&mut state);
+                    state = self.changes.wait_idle(state);
                 }
             }
         }
@@ -278,51 +334,13 @@ impl Session {
             recall: U64::new(reply.recall_id),
         };
         let request = Request::new(Caller::default(), reply.node_id, body);
-        match self.exchange_in(Some(reply.generation), &request)? {
+        match self
+            .exchange_in(Some(reply.generation), &request)
+            .map_err(|error| error.into_error())?
+        {
             Some((owned, body)) => self.interpret(&owned, &body),
             None => Ok(()),
         }
-    }
-}
-
-fn recalled(session: &Session, notification: &Notification) -> Result {
-    let body = notification
-        .body::<RecallBody>()
-        .map_err(|_| crate::errno::eproto())?;
-    let Some(holder) = session.lease.holder() else {
-        return Ok(());
-    };
-    let node_id = body.node_id.get();
-    let recall = Recall {
-        node_id,
-        covers: Grants::from_wire(body.covers),
-        reply: RecallReply::of(notification, node_id, body.recall.get()),
-    };
-    holder.recalled(session, recall)
-}
-
-fn window_recalled(session: &Session, notification: &Notification) -> Result {
-    let body = notification
-        .body::<WindowRecallBody>()
-        .map_err(|_| crate::errno::eproto())?;
-    let Some(holder) = session.lease.holder() else {
-        return Ok(());
-    };
-    let node_id = body.node_id.get();
-    let recall = WindowRecall {
-        node_id,
-        from: body.from.get(),
-        reply: RecallReply::of(notification, node_id, body.recall.get()),
-    };
-    holder.window_recalled(session, recall)
-}
-
-fn ended(session: &Session, connection: ConnectionIdentity) {
-    let mut state = session.lease.state.lock();
-    if state.subscription == Some(connection) {
-        state.subscription = None;
-        drop(state);
-        session.lease.changed.notify_all();
     }
 }
 

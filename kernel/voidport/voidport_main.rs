@@ -24,6 +24,7 @@ mod file_ops;
 mod folio;
 mod fs;
 mod grants;
+mod grow_vec;
 mod handle;
 mod inode;
 mod inode_kind;

@@ -15,7 +15,7 @@ use super::{
     Opened, Operation, Request,
 };
 use crate::cleanup::DecodeId;
-use crate::connection::Landing;
+use crate::connection::ReplyTail;
 use crate::session::{CallError, ExtractError, Session};
 use crate::vfs::current_umask;
 use crate::wire::Caller;
@@ -55,7 +55,7 @@ impl Operation for CreateRequest {
         &self,
         response: &CreateResponse,
         _: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<CreateReply, ExtractError> {
         Ok(CreateReply {
             entry: Entry::of(&response.entry)?,

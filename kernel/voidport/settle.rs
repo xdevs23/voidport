@@ -18,8 +18,9 @@ use zerocopy::byteorder::little_endian::U64;
 
 use crate::cleanup::{Callerless, Connections};
 use crate::connection::{
-    record_owed, Connection, Death, Forgotten, Landing, Owed, Pending, Pieces, Reply,
+    record_owed, Connection, Death, Forgotten, Landing, Owed, Pending, Pieces, Reply, ReplyTail,
 };
+use crate::diag::warn_limited;
 use crate::ops::{Expect, Operation, Request};
 use crate::pool::{Member, Pool};
 use crate::session::{Attempt, ExtractError, Owned, Session};
@@ -33,11 +34,11 @@ impl Operation for OutcomeRequest {
         &self,
         response: &OutcomeResponse,
         _: &[u8],
-        landing: &Landing,
+        tail: ReplyTail<'_>,
     ) -> core::result::Result<OutcomeAnswer, ExtractError> {
         Ok(OutcomeAnswer::of_state(
             response.state.get(),
-            landing.closing(),
+            tail.closing(),
             stale(),
         )?)
     }
@@ -55,7 +56,7 @@ impl Operation for RetireRequest {
         &self,
         _: &RetireResponse,
         _: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<(), ExtractError> {
         Ok(())
     }
@@ -112,21 +113,34 @@ impl Session {
         }
     }
 
+    fn retry_with_backoff<T>(&self, mut step: impl FnMut() -> Option<T>) -> Option<T> {
+        let mut pauses = Pauses::seeded(crate::random::seed());
+        loop {
+            if let Some(done) = step() {
+                return Some(done);
+            }
+            if !self.wait_backoff(pauses.draw().pause.duration()) {
+                return None;
+            }
+        }
+    }
+
     fn send_retire(&self, pool: &Arc<Pool>, retire: Retire) {
         let body = RetireRequest {
             connection_id: U64::new(retire.connection_id),
         };
         let retire = request(body, Expect::Nothing);
-        let mut pauses = Pauses::seeded(crate::random::seed());
-        loop {
-            match self.on_pool(pool, &retire) {
-                Ok(Some((owned, body))) => {
-                    let _ = self.interpret(&owned, &body);
-                    return;
+        match self.retry_with_backoff(|| match self.on_pool(pool, &retire) {
+            Ok(Some((owned, body))) => {
+                if let Err(error) = self.interpret(&owned, &body) {
+                    warn_limited!(Transport, "retire reply failed: {error:?}");
                 }
-                Ok(None) => return,
-                Err(_) => self.wait_backoff(pauses.draw().pause.duration()),
+                Some(())
             }
+            Ok(None) => Some(()),
+            Err(_) => None,
+        }) {
+            Some(()) | None => {}
         }
     }
 
@@ -137,15 +151,24 @@ impl Session {
         match forget_settled(&fate).discharge() {
             Some(by) => record_owed(forgotten.count(), forgotten.forget.nlookup, by),
             None => {
-                self.write_until_settled(&mut || {
-                    self.write_forget(
-                        pool.generation(),
-                        forgotten.forget.caller,
-                        forgotten.forget.node_id,
-                        forgotten.forget.nlookup,
+                if self
+                    .write_until_settled(&mut || {
+                        self.write_forget(
+                            pool.generation(),
+                            forgotten.forget.caller,
+                            forgotten.forget.node_id,
+                            forgotten.forget.nlookup,
+                            forgotten.count(),
+                        )
+                    })
+                    .is_none()
+                {
+                    record_owed(
                         forgotten.count(),
-                    )
-                });
+                        forgotten.forget.nlookup,
+                        Discharge::Teardown,
+                    );
+                }
             }
         }
     }
@@ -181,7 +204,7 @@ impl Session {
                 Settled::Answered(_) | Settled::Failed(_) => completion.finish(true),
                 Settled::Ended => completion.finish(false),
             },
-            Some(Pending::Other) | None => {}
+            Some(Pending::Other(_)) | None => {}
         }
     }
 
@@ -199,21 +222,18 @@ impl Session {
                 notice.send(connection, reply.clone()).map(|()| true)
             })
         });
-        if written == Written::Ended {
+        if matches!(written, None | Some(Written::Ended)) {
             if let Some(completion) = reply.withdraw_callerless() {
                 completion.finish(false);
             }
         }
     }
 
-    fn write_until_settled(&self, write: &mut dyn FnMut() -> Written) -> Written {
-        let mut pauses = Pauses::seeded(crate::random::seed());
-        loop {
-            match write() {
-                Written::Later => self.wait_backoff(pauses.draw().pause.duration()),
-                written => return written,
-            }
-        }
+    fn write_until_settled(&self, write: &mut dyn FnMut() -> Written) -> Option<Written> {
+        self.retry_with_backoff(|| match write() {
+            Written::Later => None,
+            written => Some(written),
+        })
     }
 
     fn on_pool<Q: Operation>(
@@ -226,7 +246,7 @@ impl Session {
                 return Ok(None);
             };
             let attempt = self.attempt(lent.connection(), request);
-            if let Attempt::Left(_) = attempt {
+            if matches!(attempt, Attempt::Left(_) | Attempt::Handed) {
                 lent.leave_to_thread();
             }
             if let Attempted::Answered(answered) = attempted(answer_of(attempt)?) {
@@ -282,6 +302,7 @@ fn answer_of<Q>(attempt: Attempt<Q>) -> Result<core::result::Result<(Owned, Q), 
         Attempt::Dead => Ok(Err(Decision::Resend)),
         Attempt::Lost(lost) => Ok(Err(lost.decision)),
         Attempt::Failed(error) | Attempt::Left(error) => Err(error),
+        Attempt::Handed => Err(ERESTARTSYS),
     }
 }
 

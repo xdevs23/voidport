@@ -5,12 +5,6 @@ use kernel::rbtree::{RBTree, RBTreeNodeReservation};
 use kernel::sync::{new_mutex, Arc, Mutex};
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::Frame;
-
-use crate::connection::{record_owed, Connection, Landing, Pieces, Reply};
-use crate::handle::Handle;
-use crate::ops::Through;
-use crate::stats::{self, Event, Reference};
-use crate::wire::Caller;
 use voidport_proto::message::{ResponseBody, ResponseOutcome};
 use voidport_proto::ops::file::{
     release_flags, FlushRequest, FlushResponse, ReleaseRequest, ReleaseResponse, SetlkRequest,
@@ -23,6 +17,29 @@ use voidport_session::cleanup::{
 use voidport_session::forgets::Count;
 use voidport_session::time::Instant;
 use zerocopy::byteorder::little_endian::{U32, U64};
+
+use crate::connection::{record_owed, Connection, Landing, Pieces, Reply};
+use crate::diag::warn_limited;
+use crate::handle::Handle;
+use crate::ops::Through;
+use crate::stats::{self, Event, Reference};
+use crate::wire::{request_len, Caller};
+
+const fn max_usize(a: usize, b: usize) -> usize {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+pub(crate) const CALLERLESS_LEN: usize = max_usize(
+    request_len::<ReleaseRequest>(0),
+    max_usize(
+        request_len::<SetlkRequest>(0),
+        request_len::<FlushRequest>(0),
+    ),
+);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Closing {
@@ -69,6 +86,45 @@ type References = Option<KBox<Cleanup>>;
 type BySession = RBTree<u64, Arc<Group>>;
 type ByIdentity = RBTree<(Kind, u64), Arc<Group>>;
 
+#[derive(Default)]
+struct RetainedWork(References);
+
+impl RetainedWork {
+    fn push_front(&mut self, mut cleanup: KBox<Cleanup>) {
+        cleanup.retained_next = self.0.take();
+        self.0 = Some(cleanup);
+    }
+
+    fn pop_front(&mut self) -> Option<KBox<Cleanup>> {
+        let mut cleanup = self.0.take()?;
+        self.0 = cleanup.retained_next.take();
+        Some(cleanup)
+    }
+
+    fn replace(&mut self, mut cleanup: KBox<Cleanup>) {
+        cleanup.retained_next = None;
+        self.0 = Some(cleanup);
+    }
+
+    fn head_mut(&mut self) -> Option<&mut Cleanup> {
+        self.0.as_deref_mut()
+    }
+
+    fn for_each_mut(&mut self, mut visit: impl FnMut(&mut Cleanup)) {
+        let mut next = self.0.as_mut();
+        while let Some(work) = next {
+            visit(work);
+            next = work.retained_next.as_mut();
+        }
+    }
+}
+
+impl Drop for RetainedWork {
+    fn drop(&mut self) {
+        while self.pop_front().is_some() {}
+    }
+}
+
 struct IndexReservation {
     identity: RBTreeNodeReservation<(Kind, u64), BySession>,
     session: RBTreeNodeReservation<u64, ByIdentity>,
@@ -88,7 +144,7 @@ impl IndexReservation {
                 pin_init!(Group {
                     state <- new_mutex!(Retained {
                         count,
-                        work: None,
+                        work: RetainedWork::default(),
                         id: 0,
                     }, "voidport::retained"),
                 }),
@@ -106,15 +162,101 @@ struct Group {
 
 struct Retained {
     count: ReferenceCount,
-    work: References,
+    work: RetainedWork,
     id: u64,
 }
 
-impl Drop for Retained {
-    fn drop(&mut self) {
-        while let Some(mut work) = self.work.take() {
-            self.work = work.next.take();
+#[derive(Default)]
+struct RecordIndex {
+    live: RBTree<(Kind, u64), BySession>,
+    sessions: RBTree<u64, ByIdentity>,
+}
+
+impl RecordIndex {
+    fn get(&self, key: (Kind, u64), generation: u64) -> Option<Arc<Group>> {
+        self.live
+            .get(&key)
+            .and_then(|sessions| sessions.get(&generation))
+            .cloned()
+    }
+
+    fn has_active(&self, generation: u64, key: (Kind, u64)) -> bool {
+        self.sessions
+            .get(&generation)
+            .is_some_and(|identities| identities.get(&key).is_some())
+    }
+
+    fn generations_of(&self, key: (Kind, u64)) -> impl Iterator<Item = u64> + '_ {
+        self.live
+            .get(&key)
+            .into_iter()
+            .flat_map(|sessions| sessions.iter().map(|(generation, _)| *generation))
+    }
+
+    fn insert(
+        &mut self,
+        key: (Kind, u64),
+        generation: u64,
+        reservation: IndexReservation,
+    ) -> Arc<Group> {
+        let IndexReservation {
+            identity,
+            session,
+            in_identity,
+            in_session,
+            group,
+        } = reservation;
+        if self.live.get(&key).is_none() {
+            drop(self.live.insert(identity.into_node(key, BySession::new())));
         }
+        if let Some(sessions) = self.live.get_mut(&key) {
+            drop(sessions.insert(in_identity.into_node(generation, group.clone())));
+        }
+        if self.sessions.get(&generation).is_none() {
+            drop(
+                self.sessions
+                    .insert(session.into_node(generation, ByIdentity::new())),
+            );
+        }
+        if let Some(identities) = self.sessions.get_mut(&generation) {
+            drop(identities.insert(in_session.into_node(key, group.clone())));
+        }
+        group
+    }
+
+    fn remove(&mut self, key: (Kind, u64), generation: u64) {
+        let emptied = self.live.get_mut(&key).is_some_and(|sessions| {
+            drop(sessions.remove(&generation));
+            sessions.is_empty()
+        });
+        if emptied {
+            drop(self.live.remove(&key));
+        }
+        let session_emptied = self.sessions.get_mut(&generation).is_some_and(|identities| {
+            drop(identities.remove(&key));
+            identities.is_empty()
+        });
+        if session_emptied {
+            drop(self.sessions.remove(&generation));
+        }
+    }
+
+    fn take_session(&mut self, generation: u64) -> EndedSession {
+        self.sessions
+            .remove(&generation)
+            .map(EndedSession)
+            .unwrap_or_default()
+    }
+
+    fn drain_all(&mut self, mut visit: impl FnMut(Arc<Group>)) {
+        while let Some(front) = self.live.cursor_front_mut() {
+            let (_, mut sessions) = front.remove_current().1.to_key_value();
+            while let Some(front) = sessions.cursor_front_mut() {
+                let (_, group) = front.remove_current().1.to_key_value();
+                visit(group);
+            }
+        }
+        self.sessions = RBTree::new();
     }
 }
 
@@ -135,15 +277,11 @@ impl EndedSession {
                     count,
                     by: Discharge::Teardown,
                 });
-                if let Some(work) = &mut state.work {
+                if let Some(work) = state.work.head_mut() {
                     work.detach_session();
                 }
             } else {
-                let mut next = state.work.as_mut();
-                while let Some(work) = next {
-                    work.session_ended();
-                    next = work.next.as_mut();
-                }
+                state.work.for_each_mut(Cleanup::session_ended);
             }
         }
     }
@@ -218,7 +356,8 @@ pub(crate) struct Cleanup {
     caller: Caller,
     ownership: Ownership,
     admission: Admission,
-    next: References,
+    retained_next: References,
+    queued_next: References,
     filled: Option<Landing>,
     paired: References,
 }
@@ -330,7 +469,8 @@ impl Cleanup {
                 caller,
                 ownership,
                 admission: Admission::Reserved,
-                next: None,
+                retained_next: None,
+                queued_next: None,
                 filled: None,
                 paired: None,
             },
@@ -488,7 +628,7 @@ impl Cleanup {
     }
 
     fn session_ended(&mut self) {
-        let _ = self.visit_unforgotten(|_| {
+        if let Err(error) = self.visit_unforgotten(|_| {
             if let Some(reference) = self.reference() {
                 stats::record(Event::Discharged {
                     reference,
@@ -496,7 +636,12 @@ impl Cleanup {
                     by: Discharge::Teardown,
                 })
             }
-        });
+        }) {
+            warn_limited!(
+                Cleanup,
+                "cleanup could not count unforgotten references at session end: {error:?}"
+            );
+        }
         self.detach_session();
     }
 
@@ -594,16 +739,14 @@ impl Callerless {
 }
 
 pub(crate) struct Records {
-    live: RBTree<(Kind, u64), BySession>,
-    sessions: RBTree<u64, ByIdentity>,
+    index: RecordIndex,
     backlog: Backlog<Batch>,
 }
 
 impl Default for Records {
     fn default() -> Self {
         Self {
-            live: RBTree::new(),
-            sessions: RBTree::new(),
+            index: RecordIndex::default(),
             backlog: Backlog::seeded(crate::random::seed()),
         }
     }
@@ -633,7 +776,7 @@ impl Records {
                 if state.count.session() == SessionState::Ended {
                     cleanup.detach_session();
                 }
-                state.work = Some(cleanup);
+                state.work.replace(cleanup);
             }
             AfterPass::Again => {
                 cleanup.owe_for(group.clone());
@@ -660,39 +803,15 @@ impl Records {
             return true;
         };
         let id = key.1;
-        let indexed = self
-            .live
-            .get(&key)
-            .and_then(|sessions| sessions.get(&generation))
-            .cloned();
-        let (group, first) = match indexed {
+        let (group, first) = match self.index.get(key, generation) {
             Some(group) => (group, false),
             None => {
-                let Some(IndexReservation {
-                    identity,
-                    session,
-                    in_identity,
-                    in_session,
-                    group: reserved_group,
-                }) = cleanup.scalar_mut().and_then(|scalar| scalar.index.take())
+                let Some(reservation) = cleanup.scalar_mut().and_then(|scalar| scalar.index.take())
                 else {
                     self.backlog.arrive(cleanup);
                     return true;
                 };
-                if self.live.get(&key).is_none() {
-                    self.live.insert(identity.into_node(key, BySession::new()));
-                }
-                if let Some(sessions) = self.live.get_mut(&key) {
-                    sessions.insert(in_identity.into_node(generation, reserved_group.clone()));
-                }
-                if self.sessions.get(&generation).is_none() {
-                    self.sessions
-                        .insert(session.into_node(generation, ByIdentity::new()));
-                }
-                if let Some(identities) = self.sessions.get_mut(&generation) {
-                    identities.insert(in_session.into_node(key, reserved_group.clone()));
-                }
-                (reserved_group, true)
+                (self.index.insert(key, generation, reservation), true)
             }
         };
         let mut state = group.state.lock();
@@ -703,8 +822,7 @@ impl Records {
             SessionState::Ended => cleanup.session_ended(),
             SessionState::Lasting => {
                 if first || !state.count.aggregates() {
-                    cleanup.next = state.work.take();
-                    state.work = Some(cleanup);
+                    state.work.push_front(cleanup);
                 }
             }
         }
@@ -715,47 +833,24 @@ impl Records {
         let (key, count) = retiring.key_and_count();
         let mut retirement = Retirement::new(count);
         loop {
-            let generations = self
-                .live
-                .get(&key)
-                .into_iter()
-                .flat_map(|sessions| sessions.iter().map(|(generation, _)| *generation));
-            let generation = match retirement.next_charge(generations) {
+            let generation = match retirement.next_charge(self.index.generations_of(key)) {
                 Charge::Session(generation) => generation,
                 Charge::Done => return true,
                 Charge::Unmatched => return false,
             };
-            let Some(group) = self
-                .live
-                .get(&key)
-                .and_then(|sessions| sessions.get(&generation))
-                .cloned()
-            else {
+            let Some(group) = self.index.get(key, generation) else {
                 return false;
             };
             let mut state = group.state.lock();
             let retired = retirement.charge(&mut state.count);
             if retired.emptied {
-                let emptied = self.live.get_mut(&key).is_some_and(|sessions| {
-                    sessions.remove(&generation);
-                    sessions.is_empty()
-                });
-                if emptied {
-                    self.live.remove(&key);
-                }
-                if let Some(identities) = self.sessions.get_mut(&generation) {
-                    identities.remove(&key);
-                    if identities.is_empty() {
-                        self.sessions.remove(&generation);
-                    }
-                }
+                self.index.remove(key, generation);
             }
             if retired.session == SessionState::Lasting {
-                if let Some(mut work) = state.work.take() {
+                if let Some(mut work) = state.work.pop_front() {
                     if state.count.aggregates() {
                         work.owe_for(group.clone());
                     } else {
-                        state.work = work.next.take();
                         work.caller = caller;
                     }
                     if let (
@@ -777,11 +872,7 @@ impl Records {
         handle: u64,
         generation: u64,
     ) -> Option<KBox<Cleanup>> {
-        let live = self
-            .sessions
-            .get(&generation)
-            .is_some_and(|identities| identities.get(&(Kind::Handle, handle)).is_some());
-        if !live {
+        if !self.index.has_active(generation, (Kind::Handle, handle)) {
             return Some(record);
         }
         record.admission = Admission::Admitted(generation);
@@ -790,31 +881,22 @@ impl Records {
     }
 
     pub(crate) fn session_ended(&mut self, generation: u64) -> EndedSession {
-        self.sessions
-            .remove(&generation)
-            .map(EndedSession)
-            .unwrap_or_default()
+        self.index.take_session(generation)
     }
 
     pub(crate) fn close(&mut self) {
         self.backlog.close();
-        while let Some(front) = self.live.cursor_front_mut() {
-            let (_, mut sessions) = front.remove_current().1.to_key_value();
-            while let Some(front) = sessions.cursor_front_mut() {
-                let (_, group) = front.remove_current().1.to_key_value();
-                let mut state = group.state.lock();
-                if state.count.mount_closed() == SessionState::Lasting {
-                    while let Some(mut work) = state.work.take() {
-                        state.work = work.next.take();
-                        if state.count.aggregates() {
-                            work.owe_for(group.clone());
-                        }
-                        self.backlog.arrive(work);
+        self.index.drain_all(|group| {
+            let mut state = group.state.lock();
+            if state.count.mount_closed() == SessionState::Lasting {
+                while let Some(mut work) = state.work.pop_front() {
+                    if state.count.aggregates() {
+                        work.owe_for(group.clone());
                     }
+                    self.backlog.arrive(work);
                 }
             }
-        }
-        self.sessions = RBTree::new();
+        });
     }
 }
 
@@ -823,13 +905,13 @@ struct RecordChain(References);
 
 impl RecordChain {
     fn push_front(&mut self, mut cleanup: KBox<Cleanup>) {
-        cleanup.next = self.0.take();
+        cleanup.queued_next = self.0.take();
         self.0 = Some(cleanup);
     }
 
     fn pop_front(&mut self) -> Option<KBox<Cleanup>> {
         let mut cleanup = self.0.take()?;
-        self.0 = cleanup.next.take();
+        self.0 = cleanup.queued_next.take();
         Some(cleanup)
     }
 
@@ -1014,7 +1096,7 @@ fn discharge_handle(
         return None;
     };
     let Some(reply) = reply.take() else {
-        crate::diag::warn_limited!(Cleanup, "handle cleanup is missing its reserved reply");
+        warn_limited!(Cleanup, "handle cleanup is missing its reserved reply");
         return if connections.lasts(generation) {
             Some(cleanup)
         } else {

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::prelude::*;
-use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
+use kernel::sync::{new_mutex, Arc, Mutex};
 
 use super::{
-    death_of, fill_range, Connection, Death, End, Filled, Interrupt, PastRange, Pieces, ReadRange,
-    Tail,
+    death_of, fill_range, Connection, Death, End, Filled, Interrupt, Left, PastRange, Pieces,
+    ReadRange, Tail,
 };
-use crate::task::FatalSignalsOnly;
+use crate::killable_condvar::KillableCondVar;
 use crate::wire::{drain_pieces, read_piece, Piece, Source};
 
 pub(crate) struct AheadStream {
@@ -25,7 +25,7 @@ pub(crate) enum Taken {
     },
     Reclaimed(ReadRange),
     Withdrawn(AheadStream),
-    Left(Error),
+    Left(Left),
 }
 
 #[pin_data]
@@ -33,7 +33,7 @@ pub(crate) struct StreamHandoff {
     #[pin]
     state: Mutex<HandoffState>,
     #[pin]
-    changed: CondVar,
+    changed: KillableCondVar,
 }
 
 struct HandoffState {
@@ -70,7 +70,10 @@ impl StreamHandoff {
                     buried: None,
                     reclaimed: false,
                 }, "voidport::stream_handoff"),
-                changed <- new_condvar!("voidport::stream_handoff_changed"),
+                changed <- KillableCondVar::new(
+                    kernel::optional_name!("voidport::stream_handoff_changed"),
+                    kernel::static_lock_class!(),
+                ),
             }),
             GFP_KERNEL,
         )
@@ -113,7 +116,7 @@ impl StreamHandoff {
             if let Phase::Ending = state.phase {
                 return Next::End;
             }
-            let _signalled = self.changed.wait_interruptible(&mut state);
+            state = self.changed.wait_idle(state);
         }
     }
 
@@ -149,8 +152,7 @@ impl AheadStream {
 
     pub(crate) fn take(self, range: ReadRange) -> Taken {
         let left = range.pages().left();
-        let _signals =
-            matches!(range.pages().interrupt(), Interrupt::Fatal).then(FatalSignalsOnly::enter);
+        let fatal_only = matches!(range.pages().interrupt(), Interrupt::Fatal);
         let mut state = self.handoff.state.lock();
         if state.reclaimed {
             drop(state);
@@ -179,7 +181,9 @@ impl AheadStream {
                 }
                 phase => state.phase = phase,
             }
-            if !self.handoff.changed.wait_interruptible(&mut state) {
+            let signalled;
+            (state, signalled) = self.handoff.changed.wait_signalled(state, fatal_only);
+            if !signalled {
                 continue;
             }
             match core::mem::replace(&mut state.phase, Phase::Live(Lent::Nothing)) {

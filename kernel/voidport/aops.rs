@@ -12,7 +12,7 @@ use crate::folio::{FolioRun, ReadFolio, ReadFolios, Readahead};
 use crate::mount::Mount;
 use crate::node::inode_mount;
 use crate::part::Part;
-use crate::session::handed;
+use crate::session::ExchangeError;
 use crate::task::NoFsScope;
 use crate::vtable::Table;
 use crate::wire::{Behind, Caller, Source};
@@ -125,8 +125,8 @@ unsafe fn fill(
         let range = ReadRange::new(pages.clone(), *filled);
         let read = match reader.read(offset, range) {
             Ok(read) => read,
-            Err(error) if error == handed() => return Err(Unfilled::Handed),
-            Err(error) => return Err(error.into()),
+            Err(ExchangeError::Handed) => return Err(Unfilled::Handed),
+            Err(ExchangeError::Failed(error)) => return Err(error.into()),
         };
         if read.filled == 0 && !read.exhausted {
             return Err(EIO.into());

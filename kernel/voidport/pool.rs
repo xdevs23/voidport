@@ -2,52 +2,25 @@
 
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
-use kernel::sync::aref::ARef;
-use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, CondVarTimeoutResult, Mutex, MutexGuard};
-use kernel::task::Task;
+use kernel::sync::{new_mutex, Arc, Mutex};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::handshake::Pings;
 use voidport_session::handshake::Failure;
 use voidport_session::pool::{
-    self, Cell, DialFailed, GrowCells, Install, Joined, Loss, Next, Open, Place, Pooled, Remaining,
-    Renewal, Retire, Subscription, Take, Taking, Unsubscribed,
+    self, Cell, DialFailed, Install, Joined, Loss, Next, Open, Place, Pooled, Renewal, Retire,
+    Subscription, Take, Taking, Unsubscribed,
 };
 use voidport_session::settling::AfterLoss;
-use voidport_session::table::{AllocationRefused, InvariantError};
+use voidport_session::table::InvariantError;
 use voidport_session::time::{deadline_verdict, DeadlineVerdict};
 
 use crate::clock::{now, timeout_of};
 use crate::connection::{Connection, Death};
 use crate::diag::warn_limited;
+use crate::grow_vec::GrowVec;
 use crate::handshake::{Dial, Dialed, Link, Token};
-use crate::thread::Thread;
-
-struct Cells(KVec<Cell<Arc<Connection>>>);
-
-impl pool::Cells<Arc<Connection>> for Cells {
-    fn cells(&self) -> &[Cell<Arc<Connection>>] {
-        &self.0
-    }
-
-    fn cells_mut(&mut self) -> &mut [Cell<Arc<Connection>>] {
-        &mut self.0
-    }
-}
-
-impl GrowCells<Arc<Connection>> for Cells {
-    fn grow(&mut self, len: usize) -> core::result::Result<(), AllocationRefused> {
-        let more = len.saturating_sub(self.0.len());
-        self.0
-            .reserve(more, GFP_KERNEL)
-            .map_err(|_| AllocationRefused)?;
-        while self.0.len() < len {
-            self.0
-                .push(Cell::vacant(), GFP_KERNEL)
-                .map_err(|_| AllocationRefused)?;
-        }
-        Ok(())
-    }
-}
+use crate::killable_condvar::{KillableCondVar, TimeoutWait};
+use crate::thread::{CancelRun, CancelSlot};
 
 impl Pooled for Connection {
     fn lives(&self) -> bool {
@@ -63,70 +36,24 @@ impl Pooled for Connection {
     }
 }
 
-type Core = pool::Pool<Arc<Connection>, Cells>;
+type Core = pool::Pool<Arc<Connection>, GrowVec<Cell<Arc<Connection>>>>;
 
 struct Shared {
     core: Core,
-    retires: KVec<Retire>,
-    unretired: usize,
-    members: KVec<Arc<Connection>>,
     reclaiming: usize,
     fault: Option<Death>,
     replied: bool,
-    closing: Option<Death>,
-}
-
-impl Shared {
-    fn make_room(&mut self) -> Result {
-        let room = (self.unretired + 1).saturating_sub(self.retires.len());
-        self.retires.reserve(room, GFP_KERNEL)?;
-        Ok(self.members.reserve(1, GFP_KERNEL)?)
-    }
-
-    fn add_member(
-        &mut self,
-        connection: Arc<Connection>,
-    ) -> core::result::Result<(), InvariantError> {
-        self.members
-            .push_within_capacity(connection)
-            .map_err(|_| InvariantError)
-    }
-
-    fn store(&mut self, retire: Retire) -> core::result::Result<(), InvariantError> {
-        self.retires
-            .push_within_capacity(retire)
-            .map_err(|_| InvariantError)
-    }
-}
-
-struct PoolGuard<'a> {
-    guard: MutexGuard<'a, Shared>,
-    burial: Burial<'a>,
-}
-
-impl core::ops::Deref for PoolGuard<'_> {
-    type Target = Shared;
-
-    fn deref(&self) -> &Shared {
-        &self.guard
-    }
-}
-
-impl core::ops::DerefMut for PoolGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Shared {
-        &mut self.guard
-    }
-}
-
-impl Drop for PoolGuard<'_> {
-    fn drop(&mut self) {
-        self.burial.death = self.guard.closing.take();
-    }
 }
 
 struct Burial<'a> {
     pool: &'a Pool,
     death: Option<Death>,
+}
+
+impl<'a> Burial<'a> {
+    fn new(pool: &'a Pool) -> Self {
+        Self { pool, death: None }
+    }
 }
 
 impl Drop for Burial<'_> {
@@ -169,10 +96,20 @@ impl From<Open<'_, Arc<Connection>>> for Member {
     }
 }
 
-pub(crate) struct Lent<'a> {
+struct ReturnOnDrop<'a> {
     pool: &'a Pool,
+    place: Place,
+}
+
+impl Drop for ReturnOnDrop<'_> {
+    fn drop(&mut self) {
+        self.pool.give_back_place(self.place);
+    }
+}
+
+pub(crate) struct Lent<'a> {
     member: Member,
-    left: bool,
+    return_on_drop: ReturnOnDrop<'a>,
 }
 
 impl Lent<'_> {
@@ -180,30 +117,37 @@ impl Lent<'_> {
         &self.member.connection
     }
 
-    pub(crate) fn leave_to_thread(mut self) {
-        self.left = true;
+    pub(crate) fn leave_to_thread(self) {
+        let Self {
+            member,
+            return_on_drop,
+        } = self;
+        core::mem::forget(return_on_drop);
+        drop(member);
     }
 
-    pub(crate) fn leave_to_stream(mut self) -> StreamConnection {
-        self.left = true;
-        if self.pool.shared.lock().reclaiming == 0 {
+    pub(crate) fn leave_to_stream(self) -> StreamConnection {
+        let Self {
+            member,
+            return_on_drop,
+        } = self;
+        let reclaiming = return_on_drop.pool.shared.lock().reclaiming;
+        core::mem::forget(return_on_drop);
+        drop(member);
+        if reclaiming == 0 {
             StreamConnection::Kept
         } else {
             StreamConnection::Reclaimed
         }
     }
 
-    pub(crate) fn into_member(mut self) -> Member {
-        self.left = true;
-        self.member.clone()
-    }
-}
-
-impl Drop for Lent<'_> {
-    fn drop(&mut self) {
-        if !self.left {
-            self.pool.give_back(&self.member);
-        }
+    pub(crate) fn into_member(self) -> Member {
+        let Self {
+            member,
+            return_on_drop,
+        } = self;
+        core::mem::forget(return_on_drop);
+        member
     }
 }
 
@@ -214,9 +158,10 @@ struct Taker<'a> {
 
 impl Drop for Taker<'_> {
     fn drop(&mut self) {
-        let mut shared = self.pool.lock();
+        let mut burial = Burial::new(self.pool);
+        let mut shared = self.pool.shared.lock();
         let stopped = shared.core.stop_taking(&mut self.taking);
-        self.pool.sound(&mut shared, stopped);
+        self.pool.sound(&mut burial, &mut shared, stopped);
     }
 }
 
@@ -233,8 +178,8 @@ struct Reclaim<'a> {
 impl<'a> Reclaim<'a> {
     fn start(pool: &'a Pool, shared: &mut Shared) -> Self {
         shared.reclaiming += 1;
-        for member in shared.members.iter() {
-            member.reclaim_stream();
+        for open in shared.core.open_connections() {
+            open.connection.reclaim_stream();
         }
         Self { pool }
     }
@@ -246,6 +191,12 @@ impl Drop for Reclaim<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TakeWait {
+    Interruptible,
+    Killable,
+}
+
 #[pin_data]
 pub(crate) struct Pool {
     generation: u64,
@@ -253,7 +204,7 @@ pub(crate) struct Pool {
     #[pin]
     shared: Mutex<Shared>,
     #[pin]
-    changed: CondVar,
+    changed: KillableCondVar,
 }
 
 enum Added {
@@ -265,7 +216,7 @@ enum Added {
 enum Outcome {
     Joined(Member),
     Again,
-    Refused,
+    LocallyRefused,
 }
 
 enum Afterwards {
@@ -277,25 +228,24 @@ enum Afterwards {
 #[pin_data]
 struct Dialing {
     #[pin]
+    cancel: CancelSlot,
+    #[pin]
     state: Mutex<DialState>,
     #[pin]
-    done: CondVar,
+    done: KillableCondVar,
 }
 
 struct DialState {
     taking: Taking,
-    task: Option<ARef<Task>>,
     outcome: Option<Outcome>,
-    left: bool,
+    caller_left: bool,
 }
 
 impl Dialing {
     fn cancel(&self) {
+        self.cancel.cancel();
         let mut state = self.state.lock();
-        state.left = true;
-        if let Some(task) = &state.task {
-            Thread::signal(task);
-        }
+        state.caller_left = true;
         drop(state);
         self.done.notify_all();
     }
@@ -309,27 +259,22 @@ impl Pool {
         };
         let connection = Connection::new(dialed.link, dialed.negotiated, generation)?;
         let (mut core, place) =
-            Core::first(Cells(KVec::new()), connection.id(), connection.clone())
-                .map_err(|_| ENOMEM)?;
+            Core::first(GrowVec::new(), connection.id(), connection.clone()).map_err(|_| ENOMEM)?;
         core.set_max_connections(max_connections);
-        let retires = KVec::with_capacity(1, GFP_KERNEL)?;
-        let mut members = KVec::new();
-        members.push(connection.clone(), GFP_KERNEL)?;
         let pool = Arc::pin_init(
             pin_init!(Self {
                 generation,
                 token: dialed.token,
                 shared <- new_mutex!(Shared {
                     core,
-                    retires,
-                    unretired: 1,
-                    members,
                     reclaiming: 0,
                     fault: None,
                     replied: false,
-                    closing: None,
                 }, "voidport::pool"),
-                changed <- new_condvar!("voidport::pool_changed"),
+                changed <- KillableCondVar::new(
+                    kernel::optional_name!("voidport::pool_changed"),
+                    kernel::static_lock_class!(),
+                ),
             }),
             GFP_KERNEL,
         )?;
@@ -341,7 +286,14 @@ impl Pool {
     }
 
     pub(crate) fn write_run_limit(&self, frame_len: usize, reply_len: usize) -> Option<u64> {
-        let connection = self.shared.lock().members.first().cloned()?;
+        let connection = self
+            .shared
+            .lock()
+            .core
+            .open_connections()
+            .next()?
+            .connection
+            .clone();
         let pages = connection.data_room(frame_len, reply_len).ok()??;
         let bytes = pages.max(1).saturating_mul(PAGE_SIZE);
         Some(u64::try_from(bytes).unwrap_or(u64::MAX))
@@ -365,13 +317,29 @@ impl Pool {
     }
 
     pub(crate) fn take<J: Joiner>(self: &Arc<Self>, joiner: &J) -> Result<Option<Lent<'_>>> {
+        self.take_with(joiner, TakeWait::Interruptible)
+    }
+
+    pub(crate) fn take_killable<J: Joiner>(
+        self: &Arc<Self>,
+        joiner: &J,
+    ) -> Result<Option<Lent<'_>>> {
+        self.take_with(joiner, TakeWait::Killable)
+    }
+
+    fn take_with<J: Joiner>(
+        self: &Arc<Self>,
+        joiner: &J,
+        wait: TakeWait,
+    ) -> Result<Option<Lent<'_>>> {
         let mut taker = Taker {
             pool: self,
             taking: Taking::default(),
         };
         let mut reclaim = None;
         loop {
-            let mut shared = self.lock();
+            let mut burial = Burial::new(self);
+            let mut shared = self.shared.lock();
             let taken = shared
                 .core
                 .take(&mut taker.taking, now())
@@ -379,7 +347,7 @@ impl Pool {
                     Take::Idle(open) => Ok(open.into()),
                     Take::Next(next) => Err(next),
                 });
-            let next = match self.sound(&mut shared, taken) {
+            let next = match self.sound(&mut burial, &mut shared, taken) {
                 Some(Ok(member)) => return Ok(Some(self.lend(member))),
                 Some(Err(next)) => next,
                 None => return Ok(None),
@@ -387,11 +355,14 @@ impl Pool {
             match next {
                 Next::Dial => {
                     drop(shared);
-                    match self.dial(joiner, &mut taker.taking)? {
+                    drop(burial);
+                    match self.dial(joiner, &mut taker.taking, wait)? {
                         Outcome::Joined(member) => return Ok(Some(self.lend(member))),
                         Outcome::Again => {}
-                        Outcome::Refused => {
-                            taker.taking.dial_refused(now(), crate::random::seed());
+                        Outcome::LocallyRefused => {
+                            taker
+                                .taking
+                                .dial_locally_refused(now(), crate::random::seed());
                         }
                     }
                 }
@@ -399,17 +370,27 @@ impl Pool {
                     reclaim = Some(Reclaim::start(self, &mut shared));
                 }
                 Next::Wait => {
-                    if self.changed.wait_interruptible(&mut shared.guard) {
-                        return Err(ERESTARTSYS);
-                    }
+                    shared = match wait {
+                        TakeWait::Interruptible => self.changed.wait_interruptible(shared)?,
+                        TakeWait::Killable => self.changed.wait_killable(shared)?,
+                    };
+                    drop(shared);
                 }
                 Next::WaitForThePoolUntil(at) | Next::WaitUntil(at) => {
                     if let DeadlineVerdict::Wait(remaining) = deadline_verdict(at, now()) {
-                        let woke = self
-                            .changed
-                            .wait_interruptible_timeout(&mut shared.guard, timeout_of(remaining));
-                        if matches!(woke, CondVarTimeoutResult::Signal { .. }) {
-                            return Err(ERESTARTSYS);
+                        let woke = match wait {
+                            TakeWait::Interruptible => self
+                                .changed
+                                .wait_interruptible_timeout(shared, timeout_of(remaining)),
+                            TakeWait::Killable => self
+                                .changed
+                                .wait_killable_timeout(shared, timeout_of(remaining)),
+                        };
+                        match woke {
+                            TimeoutWait::Woken(guard) | TimeoutWait::TimedOut(guard) => {
+                                drop(guard);
+                            }
+                            TimeoutWait::Signalled => return Err(ERESTARTSYS),
                         }
                     }
                 }
@@ -419,23 +400,31 @@ impl Pool {
     }
 
     pub(crate) fn lend(&self, member: Member) -> Lent<'_> {
+        let place = member.place;
         Lent {
-            pool: self,
             member,
-            left: false,
+            return_on_drop: ReturnOnDrop { pool: self, place },
         }
     }
 
-    fn dial<J: Joiner>(self: &Arc<Self>, joiner: &J, taking: &mut Taking) -> Result<Outcome> {
+    fn dial<J: Joiner>(
+        self: &Arc<Self>,
+        joiner: &J,
+        taking: &mut Taking,
+        wait: TakeWait,
+    ) -> Result<Outcome> {
         let dialing = Arc::pin_init(
             pin_init!(Dialing {
+                cancel <- CancelSlot::init(),
                 state <- new_mutex!(DialState {
                     taking: Taking::default(),
-                    task: None,
                     outcome: None,
-                    left: false,
+                    caller_left: false,
                 }, "voidport::dialing"),
-                done <- new_condvar!("voidport::dialed"),
+                done <- KillableCondVar::new(
+                    kernel::optional_name!("voidport::dialed"),
+                    kernel::static_lock_class!(),
+                ),
             }),
             GFP_KERNEL,
         );
@@ -457,18 +446,21 @@ impl Pool {
             self.dial_ended();
             return unstarted(error);
         }
+        let fatal_only = matches!(wait, TakeWait::Killable);
         let mut state = dialing.state.lock();
         loop {
             if let Some(outcome) = state.outcome.take() {
                 *taking = core::mem::take(&mut state.taking);
                 return Ok(outcome);
             }
-            if state.left {
+            if state.caller_left {
                 *taking = core::mem::take(&mut state.taking);
                 return Ok(Outcome::Again);
             }
-            if dialing.done.wait_interruptible(&mut state) && state.outcome.is_none() {
-                state.left = true;
+            let signalled;
+            (state, signalled) = dialing.done.wait_signalled(state, fatal_only);
+            if signalled && state.outcome.is_none() {
+                state.caller_left = true;
                 *taking = core::mem::take(&mut state.taking);
                 return Err(ERESTARTSYS);
             }
@@ -476,35 +468,25 @@ impl Pool {
     }
 
     fn add(&self, connection: &Arc<Connection>) -> Added {
-        let mut shared = self.lock();
-        let added = match shared.make_room() {
-            Ok(()) => {
-                let joined = shared.core.join(connection.id(), connection.clone());
-                match self.sound(&mut shared, joined) {
-                    Some(Joined::Added(place)) => Added::Lent(place),
-                    Some(Joined::NoRoom { .. }) => Added::NoRoom,
-                    Some(Joined::Ended) | None => Added::Ended,
-                }
-            }
-            Err(_) => Added::NoRoom,
+        let mut burial = Burial::new(self);
+        let mut shared = self.shared.lock();
+        let joined = shared.core.join(connection.id(), connection.clone());
+        let added = match self.sound(&mut burial, &mut shared, joined) {
+            Some(Joined::Added(place)) => Added::Lent(place),
+            Some(Joined::NoRoom { .. }) => Added::NoRoom,
+            Some(Joined::Ended) | None => Added::Ended,
         };
-        match added {
-            Added::Lent(_) => {
-                shared.unretired += 1;
-                let recorded = shared.add_member(connection.clone());
-                self.sound(&mut shared, recorded);
-                drop(shared);
-            }
-            Added::NoRoom | Added::Ended => {
-                drop(shared);
-                connection.bury(Death::Closed);
-            }
+        drop(shared);
+        drop(burial);
+        if matches!(added, Added::NoRoom | Added::Ended) {
+            connection.bury(Death::Closed);
         }
         added
     }
 
     fn dial_failed(&self, taking: &mut Taking, failure: Failure) -> Option<Member> {
-        let mut shared = self.lock();
+        let mut burial = Burial::new(self);
+        let mut shared = self.shared.lock();
         let failed = shared
             .core
             .dial_failed(taking, failure, now(), crate::random::seed());
@@ -512,75 +494,79 @@ impl Pool {
             Ok(DialFailed::TakeAgain) => Ok(None),
             Ok(DialFailed::Ping(open)) => Ok(Some(Member::from(open))),
             Ok(DialFailed::SessionEnds) => {
-                self.close(&mut shared, Death::Closed);
+                self.close(&mut burial, &mut shared, Death::Closed);
                 Ok(None)
             }
             Err(broken) => Err(broken),
         };
-        self.sound(&mut shared, failed).flatten()
+        self.sound(&mut burial, &mut shared, failed).flatten()
     }
 
     fn dial_ended(&self) {
-        let mut shared = self.lock();
+        let mut burial = Burial::new(self);
+        let mut shared = self.shared.lock();
         let ended = shared.core.dial_ended();
-        self.sound(&mut shared, ended);
+        self.sound(&mut burial, &mut shared, ended);
         drop(shared);
+        drop(burial);
         self.changed.notify_all();
     }
 
     pub(crate) fn renewed(&self, renewal: Renewal) {
-        self.lock().core.renewed(renewal);
+        self.shared.lock().core.renewed(renewal);
         self.close_idle();
     }
 
     fn close_idle(&self) {
         loop {
-            let mut shared = self.lock();
+            let mut burial = Burial::new(self);
+            let mut shared = self.shared.lock();
             let idle = shared
                 .core
                 .idle_to_close()
                 .map(|open| open.map(|open| open.connection.clone()));
-            let Some(Some(connection)) = self.sound(&mut shared, idle) else {
+            let Some(Some(connection)) = self.sound(&mut burial, &mut shared, idle) else {
                 return;
             };
             drop(shared);
+            drop(burial);
             connection.bury(Death::Closed);
         }
     }
 
     fn pinged(&self, member: &Member) {
-        let mut shared = self.lock();
+        let mut burial = Burial::new(self);
+        let mut shared = self.shared.lock();
         let pinged = shared.core.pinged(member.place);
-        if let Some(retire) = self.sound(&mut shared, pinged).flatten() {
-            let stored = shared.store(retire);
-            self.sound(&mut shared, stored);
-        }
+        self.sound(&mut burial, &mut shared, pinged);
         drop(shared);
+        drop(burial);
         self.changed.notify_all();
     }
 
     pub(crate) fn subscription<J: Joiner>(self: &Arc<Self>, joiner: &J) -> Result<Option<Member>> {
         loop {
-            let mut shared = self.lock();
-            loop {
-                match shared.core.subscription() {
-                    Subscription::Held(open) => return Ok(Some(open.into())),
-                    Subscription::Dead(_) => {
-                        if self.changed.wait_interruptible(&mut shared.guard) {
-                            return Err(ERESTARTSYS);
+            {
+                let mut shared = self.shared.lock();
+                loop {
+                    match shared.core.subscription() {
+                        Subscription::Held(open) => return Ok(Some(open.into())),
+                        Subscription::Dead(_) => {
+                            shared = self.changed.wait_interruptible(shared)?;
                         }
+                        Subscription::Vacant => break,
                     }
-                    Subscription::Vacant => break,
                 }
             }
-            drop(shared);
             let Some(lent) = self.take(joiner)? else {
                 return Ok(None);
             };
-            let mut shared = self.lock();
-            let installed = shared.core.install(lent.member.place);
-            let installed = self.sound(&mut shared, installed);
-            drop(shared);
+            let installed = {
+                let mut burial = Burial::new(self);
+                let mut shared = self.shared.lock();
+                let installed = shared.core.install(lent.member.place);
+                self.sound(&mut burial, &mut shared, installed)
+            };
             match installed {
                 Some(Install::Installed) => return Ok(Some(lent.into_member())),
                 Some(Install::Again) => {}
@@ -590,34 +576,37 @@ impl Pool {
     }
 
     pub(crate) fn unsubscribed(&self, member: &Member) {
-        let mut shared = self.lock();
+        let mut burial = Burial::new(self);
+        let mut shared = self.shared.lock();
         let unsubscribed = shared.core.unsubscribed(member.place);
         if let Some(Unsubscribed::Returned | Unsubscribed::Leaving) =
-            self.sound(&mut shared, unsubscribed)
+            self.sound(&mut burial, &mut shared, unsubscribed)
         {
             drop(shared);
+            drop(burial);
             self.changed.notify_all();
         }
     }
 
     pub(crate) fn give_back(&self, member: &Member) {
-        let mut shared = self.lock();
-        let retire = shared.core.give_back(member.place);
-        if let Some(retire) = self.sound(&mut shared, retire).flatten() {
-            let stored = shared.store(retire);
-            self.sound(&mut shared, stored);
+        self.give_back_place(member.place);
+    }
+
+    fn give_back_place(&self, place: Place) {
+        {
+            let mut burial = Burial::new(self);
+            let mut shared = self.shared.lock();
+            let gave = shared.core.give_back(place);
+            self.sound(&mut burial, &mut shared, gave);
         }
-        drop(shared);
         self.changed.notify_all();
         self.close_idle();
     }
 
     pub(crate) fn lost(&self, member: &Member, forgets: usize) -> Loss {
         let death = member.connection.death();
-        let mut shared = self.lock();
-        shared
-            .members
-            .retain(|joined| !Arc::ptr_eq(joined, &member.connection));
+        let mut burial = Burial::new(self);
+        let mut shared = self.shared.lock();
         let loss = if let Some(fault @ Death::Protocol(_)) = death {
             if !shared.core.is_ended() {
                 shared.fault.get_or_insert(fault);
@@ -625,15 +614,12 @@ impl Pool {
             Loss::SessionEnds
         } else {
             let loss = shared.core.lost(member.place, forgets);
-            self.sound(&mut shared, loss).unwrap_or(Loss::Handled)
+            self.sound(&mut burial, &mut shared, loss)
+                .unwrap_or(Loss::Handled)
         };
         match loss {
-            Loss::SessionEnds => self.close(&mut shared, Death::Closed),
-            Loss::Left { remaining } | Loss::SubscriptionEnded { remaining } => {
-                if let Remaining::Retire(retire) = remaining {
-                    let stored = shared.store(retire);
-                    self.sound(&mut shared, stored);
-                }
+            Loss::SessionEnds => self.close(&mut burial, &mut shared, Death::Closed),
+            Loss::Left { .. } | Loss::SubscriptionEnded { .. } => {
                 self.changed.notify_all();
             }
             Loss::Handled => {}
@@ -642,12 +628,13 @@ impl Pool {
     }
 
     pub(crate) fn forgets_settled(&self, member: &Member) {
-        let mut shared = self.lock();
-        let retire = shared.core.forgets_settled(member.place);
-        if let Some(retire) = self.sound(&mut shared, retire).flatten() {
-            let stored = shared.store(retire);
-            self.sound(&mut shared, stored);
+        {
+            let mut burial = Burial::new(self);
+            let mut shared = self.shared.lock();
+            let settled = shared.core.forgets_settled(member.place);
+            self.sound(&mut burial, &mut shared, settled);
         }
+        self.changed.notify_all();
     }
 
     pub(crate) fn after_loss(&self, opcode: Opcode) -> AfterLoss {
@@ -655,22 +642,13 @@ impl Pool {
     }
 
     pub(crate) fn retire_of(&self, member: &Member) -> Option<Retire> {
+        let mut burial = Burial::new(self);
         let mut shared = self.shared.lock();
         while shared.core.settling(member.place) {
-            let _signalled = self.changed.wait_interruptible(&mut shared);
+            shared = self.changed.wait_idle(shared);
         }
-        shared.unretired = shared.unretired.saturating_sub(1);
-        if shared.core.is_ended() {
-            return None;
-        }
-        let id = member.connection.id();
-        let retire = shared
-            .retires
-            .iter()
-            .find(|retire| retire.connection_id == id)
-            .copied();
-        shared.retires.retain(|retire| retire.connection_id != id);
-        retire
+        let retire = shared.core.take_retire_at(member.place);
+        self.sound(&mut burial, &mut shared, retire).flatten()
     }
 
     pub(crate) fn end(&self, end: impl FnMut(Arc<Connection>)) {
@@ -678,14 +656,13 @@ impl Pool {
         self.end_open_connections(end);
     }
 
-    fn close(&self, shared: &mut Shared, death: Death) {
+    fn close(&self, burial: &mut Burial<'_>, shared: &mut Shared, death: Death) {
         self.stop(shared);
-        shared.closing.get_or_insert(death);
+        burial.death.get_or_insert(death);
     }
 
     fn stop(&self, shared: &mut Shared) {
         shared.core.end();
-        shared.members.truncate(0);
         self.changed.notify_all();
     }
 
@@ -699,25 +676,16 @@ impl Pool {
         }
     }
 
-    fn lock(&self) -> PoolGuard<'_> {
-        PoolGuard {
-            guard: self.shared.lock(),
-            burial: Burial {
-                pool: self,
-                death: None,
-            },
-        }
-    }
-
     fn sound<T>(
         &self,
+        burial: &mut Burial<'_>,
         shared: &mut Shared,
         result: core::result::Result<T, InvariantError>,
     ) -> Option<T> {
         match result {
             Ok(value) => Some(value),
             Err(InvariantError) => {
-                self.close(shared, Death::Local("inconsistent connection pool"));
+                self.close(burial, shared, Death::Local("inconsistent connection pool"));
                 None
             }
         }
@@ -730,7 +698,7 @@ fn unstarted(error: Error) -> Result<Outcome> {
             Transport,
             "dial thread start refused ({error:?}); waiting for a pooled connection before retrying"
         );
-        return Ok(Outcome::Refused);
+        return Ok(Outcome::LocallyRefused);
     }
     if error != ERESTARTSYS && error != EINTR && error != EIO {
         warn_limited!(
@@ -743,31 +711,25 @@ fn unstarted(error: Error) -> Result<Outcome> {
 
 fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
     let _scope = crate::task::NoFsScope::enter();
-    Thread::allow_cancel();
-    {
-        let mut state = dialing.state.lock();
-        if state.left {
-            drop(state);
+    let dialed = match dialing.cancel.run_current(|| joiner.dial_joining(&pool.token)) {
+        CancelRun::Completed(dialed) => dialed,
+        CancelRun::Cancelled => {
             pool.dial_ended();
+            dialing.done.notify_all();
             return;
         }
-        state.task = Some(ARef::from(&**kernel::current!()));
-    }
-    let joined = joiner.dial_joining(&pool.token).and_then(|dialed| {
+    };
+    let joined = dialed.and_then(|dialed| {
         Connection::new(dialed.link, dialed.negotiated, pool.generation).map_err(Dial::Transport)
     });
-    let mut taking = {
-        let mut state = dialing.state.lock();
-        state.task = None;
-        core::mem::take(&mut state.taking)
-    };
+    let mut taking = core::mem::take(&mut dialing.state.lock().taking);
     let (outcome, afterwards) = match joined {
         Ok(connection) => match pool.add(&connection) {
             Added::Lent(place) => {
                 let member = Member { connection, place };
                 (Outcome::Joined(member.clone()), Afterwards::Serve(member))
             }
-            Added::NoRoom => (Outcome::Refused, Afterwards::Done),
+            Added::NoRoom => (Outcome::LocallyRefused, Afterwards::Done),
             Added::Ended => (Outcome::Again, Afterwards::Done),
         },
         Err(dial) => {
@@ -779,7 +741,7 @@ fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
     };
     let give_back = {
         let mut state = dialing.state.lock();
-        if state.left {
+        if state.caller_left {
             match &afterwards {
                 Afterwards::Serve(member) => Some(member.clone()),
                 Afterwards::Ping(_) | Afterwards::Done => None,
@@ -800,9 +762,9 @@ fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
             joiner.joined();
             J::serve(joiner, pool, member);
         }
-        Afterwards::Ping(subscribed) => {
-            joiner.ping(&subscribed);
-            pool.pinged(&subscribed);
+        Afterwards::Ping(member) => {
+            joiner.ping(&member);
+            pool.pinged(&member);
         }
         Afterwards::Done => {}
     }

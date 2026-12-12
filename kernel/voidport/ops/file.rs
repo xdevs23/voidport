@@ -14,7 +14,7 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::{acknowledged_operations, Operation, Paged, Request, Unserved};
 use crate::cleanup::Cleanup;
-use crate::connection::{Data, Landing};
+use crate::connection::{Data, ReplyTail};
 use crate::session::{CallError, ExtractError, Session};
 use crate::wire::Caller;
 
@@ -108,7 +108,7 @@ impl Operation for WriteRequest {
         &self,
         response: &WriteResponse,
         _: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<u32, ExtractError> {
         Ok(response.written.get())
     }
@@ -122,7 +122,7 @@ impl Operation for GetlkRequest {
         &self,
         response: &GetlkResponse,
         _: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<FileLock, ExtractError> {
         Ok(response.lock)
     }
@@ -153,7 +153,7 @@ impl Operation for SetlkRequest {
         &self,
         _: &SetlkResponse,
         _: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<(), ExtractError> {
         Ok(())
     }

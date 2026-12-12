@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use kernel::bindings;
 use kernel::prelude::*;
 use kernel::sync::{new_mutex, Arc, Mutex};
@@ -12,7 +14,6 @@ use voidport_proto::message::{Follows, NotificationBody, RequestBody};
 use voidport_proto::opcode::{NotificationOpcode, Opcode};
 use voidport_proto::ops::connection::{CancelRequest, OutcomeResponse};
 use voidport_proto::ops::dir::{listing_reply_bound, DirEntryHeader};
-use voidport_proto::ops::file::SetlkRequest;
 use voidport_proto::ops::handshake::Pings;
 use voidport_proto::ops::node::ForgetRequest;
 use voidport_proto::ops::recall::Recall;
@@ -21,23 +22,26 @@ use voidport_session::cleanup::{Discharge, Forgot};
 use voidport_session::forgets::{self, Count, Recorded};
 use voidport_session::handshake::Negotiated;
 use voidport_session::replay::{OpenFlags, Replay, Sent};
-use voidport_session::table::{
-    AllocationRefused, GrowSlots, InvariantError, LifecycleError, Requests, RoutingFault, Slot,
-    Slots, Ticket,
+use voidport_session::reply::{
+    AbandonOutcome, AbortFill, EndFill, Fail, ReplyState, Unsettled, WaitPoll,
 };
-
+use voidport_session::table::{
+    InvariantError, LifecycleError, Requests, RoutingFault, Slot, Ticket,
+};
 use zerocopy::byteorder::little_endian::U64;
 
 use crate::aops::FolioPages;
 use crate::buffer::Buffer;
-use crate::cleanup::{Callerless, Cleanup};
+use crate::cleanup::{Callerless, Cleanup, CALLERLESS_LEN};
+use crate::diag::warn_limited;
+use crate::grow_vec::GrowVec;
 use crate::handshake;
 use crate::part::{ended, for_first_bytes, Part, Step};
 use crate::stats::{self, Counted, Event, Gauge, Reference};
-use crate::virtio::{ChannelWindow, DirectOutcome, Returned};
+use crate::virtio::{ChannelWindow, DirectOutcome, DirectReturn, Returned};
 use crate::wire::{
-    encode, read_header, read_piece, read_rest, reply_capacity, request_len, Behind, Caller, Kept,
-    Piece, ReadError, ReadFrame, Source, LIMITS,
+    encode, read_header, read_message, read_piece, read_rest, reply_capacity, request_len, Behind,
+    Caller, Kept, Message, Piece, PieceReader, ReadError, ReadFrame, Source, LIMITS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +58,7 @@ pub(crate) enum Fault {
     Routing(RoutingFault),
     RequestFromServer,
     Unrequested,
+    MissingTail,
     ReplyTooLong {
         declared: usize,
         allowed: usize,
@@ -93,41 +98,8 @@ impl Armed {
     }
 }
 
-struct Storage {
-    slots: KVec<Slot<Armed>>,
-}
-
-impl Slots<Armed> for Storage {
-    fn slots(&self) -> &[Slot<Armed>] {
-        &self.slots
-    }
-
-    fn slots_mut(&mut self) -> &mut [Slot<Armed>] {
-        &mut self.slots
-    }
-}
-
-impl GrowSlots<Armed> for Storage {
-    fn grow(&mut self, len: usize) -> core::result::Result<(), AllocationRefused> {
-        if len <= self.slots.len() {
-            return Ok(());
-        }
-        let old = self.slots.len();
-        self.slots
-            .reserve(len - old, GFP_KERNEL)
-            .map_err(|_| AllocationRefused)?;
-        for _ in old..len {
-            if self.slots.push(Slot::vacant(), GFP_KERNEL).is_err() {
-                self.slots.truncate(old);
-                return Err(AllocationRefused);
-            }
-        }
-        Ok(())
-    }
-}
-
 struct State {
-    requests: Requests<Armed, Storage>,
+    requests: Requests<Armed, GrowVec<Slot<Armed>>>,
     death: Option<Death>,
     carried: bool,
     forgets: KVVec<Forgotten>,
@@ -150,6 +122,12 @@ impl State {
             .arm(ticket, || Armed::new(reply, opcode))
             .is_ok()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Left {
+    Interrupted(Error),
+    Handed,
 }
 
 #[derive(Clone)]
@@ -249,10 +227,10 @@ impl ReadPages {
         }
     }
 
-    pub(crate) fn left(&self) -> Error {
+    pub(crate) fn left(&self) -> Left {
         match self {
-            Self::Folio(_) => crate::session::handed(),
-            Self::Buffer(_) => ERESTARTSYS,
+            Self::Folio(_) => Left::Handed,
+            Self::Buffer(_) => Left::Interrupted(ERESTARTSYS),
         }
     }
 }
@@ -370,6 +348,29 @@ impl Pieces {
     }
 }
 
+pub(crate) enum ReplyTail<'a> {
+    None,
+    Closing(Closing),
+    Read {
+        filled: usize,
+        end: ReadEnd,
+    },
+    Entries {
+        closing: Closing,
+        entries: &'a [u8],
+        kept_bound: usize,
+    },
+}
+
+impl ReplyTail<'_> {
+    pub(crate) fn closing(&self) -> Option<Closing> {
+        match *self {
+            Self::Closing(closing) | Self::Entries { closing, .. } => Some(closing),
+            Self::None | Self::Read { .. } => None,
+        }
+    }
+}
+
 pub(crate) struct Landing {
     pub(crate) frame: KVVec<u8>,
     pub(crate) len: usize,
@@ -396,14 +397,40 @@ impl Landing {
         })
     }
 
-    pub(crate) fn closing(&self) -> Option<Closing> {
+    pub(crate) fn tail(&self) -> ReplyTail<'_> {
+        match &self.pieces {
+            Pieces::Read(range) => {
+                let filled = range.filled();
+                ReplyTail::Read {
+                    filled,
+                    end: self.filled().of_read(filled),
+                }
+            }
+            Pieces::Entries { buffer, .. } => match self.closing() {
+                Some(closing) => ReplyTail::Entries {
+                    closing,
+                    entries: buffer.as_slice(),
+                    kept_bound: self.kept_bound(),
+                },
+                None => ReplyTail::None,
+            },
+            Pieces::None | Pieces::Drained { .. } | Pieces::Bytes { .. } | Pieces::Failed { .. } => {
+                match self.closing() {
+                    Some(closing) => ReplyTail::Closing(closing),
+                    None => ReplyTail::None,
+                }
+            }
+        }
+    }
+
+    fn closing(&self) -> Option<Closing> {
         match self.tail {
             Tail::Closed(closing) => Some(closing),
             Tail::Unclosed | Tail::Streaming { .. } => None,
         }
     }
 
-    pub(crate) fn filled(&self) -> Filled {
+    fn filled(&self) -> Filled {
         match self.tail {
             Tail::Unclosed => Filled::Ended(End::Lost),
             Tail::Closed(closing) => Filled::Ended(End::Closed(closing)),
@@ -445,6 +472,29 @@ impl Landing {
 
     fn reply_area(&self) -> usize {
         reply_area(self.frame.len(), &self.pieces)
+    }
+
+    fn left(&self) -> Left {
+        match &self.pieces {
+            Pieces::Read(range) => range.pages().left(),
+            _ => Left::Interrupted(ERESTARTSYS),
+        }
+    }
+
+    fn drain_pieces(&mut self) {
+        if let Some(drained) = self.pieces.drained() {
+            self.pieces = drained;
+        }
+    }
+
+    fn take_folio_read(&mut self) -> Option<ReadRange> {
+        match core::mem::replace(&mut self.pieces, Pieces::None) {
+            Pieces::Read(range) => Some(range),
+            other => {
+                self.pieces = other;
+                None
+            }
+        }
     }
 
     pub(crate) fn kept_bound(&self) -> usize {
@@ -510,8 +560,6 @@ pub(crate) fn record_owed(count: Count, nlookup: u64, by: Discharge) {
 const FORGET_LEN: usize = request_len::<ForgetRequest>(0);
 const CANCEL_LEN: usize = request_len::<CancelRequest>(0);
 
-const CALLERLESS_LEN: usize = request_len::<SetlkRequest>(0);
-
 impl Forget {
     fn frame<'a>(&self, request_id: u64, frame: &'a mut [u8; FORGET_LEN]) -> Result<&'a [u8]> {
         let body = ForgetRequest {
@@ -529,56 +577,17 @@ pub(crate) struct Owed {
 
 impl Owed {
     pub(crate) fn end(self) {
-        if let Some(Pending::Callerless { completion, .. }) = self.reply.take_unsettled() {
+        if let Some(Unsettled::Callerless { completion, .. }) = self.reply.take_unsettled() {
             completion.finish(false);
         }
     }
 }
 
-pub(crate) enum Pending {
-    Admitting {
-        landing: Landing,
-        orphan: KBox<Cleanup>,
-    },
-    Callerless {
-        landing: Landing,
-        completion: Callerless,
-    },
-    Other,
-}
+pub(crate) type Pending = Unsettled<Landing, KBox<Cleanup>, Callerless>;
 
 pub(crate) enum Failed {
     Caller,
     Thread,
-}
-
-enum ReplyState {
-    Waiting {
-        landing: Landing,
-        orphan: Option<KBox<Cleanup>>,
-    },
-    Filling {
-        abandoned: bool,
-        left: Error,
-        orphan: Option<KBox<Cleanup>>,
-    },
-    Delivered {
-        landing: Landing,
-        orphan: Option<KBox<Cleanup>>,
-    },
-    Failed {
-        landing: Landing,
-        orphan: Option<KBox<Cleanup>>,
-    },
-    Abandoned {
-        landing: Landing,
-        orphan: Option<KBox<Cleanup>>,
-    },
-    Unsettled {
-        landing: Landing,
-        orphan: Option<KBox<Cleanup>>,
-    },
-    Done,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -630,15 +639,12 @@ unsafe impl Send for Wakeup {}
 // SAFETY: as above.
 unsafe impl Sync for Wakeup {}
 
-struct ReplyInner {
-    state: ReplyState,
-    cleanup: Option<Callerless>,
-}
+type CoreReply = ReplyState<Landing, KBox<Cleanup>, Callerless, Left>;
 
 #[pin_data]
 pub(crate) struct Reply {
     #[pin]
-    inner: Mutex<ReplyInner>,
+    state: Mutex<CoreReply>,
     #[pin]
     ready: Wakeup,
     live: Counted,
@@ -653,7 +659,7 @@ pub(crate) enum Wait {
         landing: Landing,
         orphan: Option<KBox<Cleanup>>,
     },
-    Interrupted(Error),
+    Left(Left),
 }
 
 impl Reply {
@@ -663,275 +669,132 @@ impl Reply {
         orphan: Option<KBox<Cleanup>>,
     ) -> Result<Arc<Self>> {
         let landing = Landing::new(capacity, pieces)?;
-        let reply = Arc::pin_init(
+        Arc::pin_init(
             pin_init!(Reply {
-                inner <- new_mutex!(ReplyInner {
-                    state: ReplyState::Waiting { landing, orphan },
-                    cleanup: None,
-                }, "voidport::reply"),
+                state <- new_mutex!(CoreReply::new(landing, orphan), "voidport::reply"),
                 ready <- Wakeup::new(),
                 live: Counted::new(Gauge::Replies),
             }),
             GFP_KERNEL,
-        )?;
-        Ok(reply)
+        )
     }
 
     pub(crate) fn complete_cleanup(&self, completion: Callerless) {
-        let previous = self.inner.lock().cleanup.replace(completion);
-        drop(previous);
+        let rejected = self.state.lock().set_callerless(completion).err();
+        drop(rejected);
     }
 
     pub(crate) fn wait(&self, mut interrupt: Interrupt, mut on_cancel: impl FnMut()) -> Wait {
-        let mut inner = self.inner.lock();
+        let mut state = self.state.lock();
         loop {
-            match &inner.state {
-                ReplyState::Delivered { .. } => {
-                    if let ReplyState::Delivered { landing, orphan } =
-                        core::mem::replace(&mut inner.state, ReplyState::Done)
-                    {
-                        return Wait::Answered { landing, orphan };
-                    }
+            match state.poll_wait() {
+                WaitPoll::Answered { landing, orphan } => {
+                    return Wait::Answered { landing, orphan };
                 }
-                ReplyState::Failed { .. } => {
-                    if let ReplyState::Failed { landing, orphan } =
-                        core::mem::replace(&mut inner.state, ReplyState::Done)
-                    {
-                        return Wait::Lost { landing, orphan };
-                    }
-                }
-                ReplyState::Waiting { .. } | ReplyState::Filling { .. } => {}
-                ReplyState::Abandoned { .. } | ReplyState::Unsettled { .. } | ReplyState::Done => {
-                    return Wait::Interrupted(ERESTARTSYS);
-                }
+                WaitPoll::Lost { landing, orphan } => return Wait::Lost { landing, orphan },
+                WaitPoll::Pending => {}
+                WaitPoll::Closed => return Wait::Left(Left::Interrupted(ERESTARTSYS)),
             }
-            drop(inner);
+            drop(state);
             let signalled = self.ready.sleep(interrupt);
-            inner = self.inner.lock();
-            if signalled {
-                if interrupt == Interrupt::CancelAndWait
-                    && matches!(
-                        inner.state,
-                        ReplyState::Waiting { .. } | ReplyState::Filling { .. }
-                    )
-                    && !crate::task::fatal_signal_pending()
-                {
-                    drop(inner);
-                    on_cancel();
-                    interrupt = Interrupt::Fatal;
-                    inner = self.inner.lock();
-                    continue;
+            state = self.state.lock();
+            if !signalled {
+                continue;
+            }
+            if interrupt == Interrupt::CancelAndWait
+                && state.is_active()
+                && !crate::task::fatal_signal_pending()
+            {
+                drop(state);
+                on_cancel();
+                interrupt = Interrupt::Fatal;
+                state = self.state.lock();
+                continue;
+            }
+            match state.abandon(Left::Interrupted(ERESTARTSYS), Landing::drain_pieces) {
+                AbandonOutcome::Answered { landing, orphan } => {
+                    return Wait::Answered { landing, orphan };
                 }
-                match core::mem::replace(&mut inner.state, ReplyState::Done) {
-                    ReplyState::Waiting {
-                        mut landing,
-                        orphan,
-                    } => {
-                        if let Some(drained) = landing.pieces.drained() {
-                            landing.pieces = drained;
-                        }
-                        inner.state = ReplyState::Abandoned { landing, orphan };
-                        drop(inner);
-                        if interrupt == Interrupt::CancelAndWait {
-                            on_cancel();
-                        }
-                        return Wait::Interrupted(ERESTARTSYS);
-                    }
-                    ReplyState::Filling { left, orphan, .. } => {
-                        inner.state = ReplyState::Filling {
-                            abandoned: true,
-                            left,
-                            orphan,
-                        };
-                        drop(inner);
-                        if interrupt == Interrupt::CancelAndWait {
-                            on_cancel();
-                        }
-                        return Wait::Interrupted(left);
-                    }
-                    arrived => inner.state = arrived,
+                AbandonOutcome::Lost { landing, orphan } => {
+                    return Wait::Lost { landing, orphan };
                 }
+                AbandonOutcome::Left(left) => {
+                    drop(state);
+                    if interrupt == Interrupt::CancelAndWait {
+                        on_cancel();
+                    }
+                    return Wait::Left(left);
+                }
+                AbandonOutcome::Closed(left) => return Wait::Left(left),
             }
         }
     }
 
     pub(crate) fn fail(&self) -> Failed {
-        let mut inner = self.inner.lock();
-        let unsettled = match core::mem::replace(&mut inner.state, ReplyState::Done) {
-            ReplyState::Waiting { landing, orphan } if inner.cleanup.is_some() => {
-                ReplyState::Unsettled { landing, orphan }
-            }
-            ReplyState::Waiting { landing, orphan } => {
-                inner.state = ReplyState::Failed { landing, orphan };
-                drop(inner);
+        let mut state = self.state.lock();
+        let outcome = state.fail();
+        drop(state);
+        match outcome {
+            Fail::Wake => {
                 self.ready.wake();
-                return Failed::Caller;
+                Failed::Caller
             }
-            ReplyState::Abandoned { landing, orphan } => ReplyState::Unsettled { landing, orphan },
-            other => {
-                inner.state = other;
-                return Failed::Caller;
-            }
-        };
-        inner.state = unsettled;
-        Failed::Thread
+            Fail::Unsettled => Failed::Thread,
+            Fail::Unchanged => Failed::Caller,
+        }
     }
 
     pub(crate) fn leave_unsettled(&self, landing: Landing, orphan: Option<KBox<Cleanup>>) {
-        self.inner.lock().state = ReplyState::Unsettled { landing, orphan };
+        self.state.lock().leave_unsettled(landing, orphan);
     }
 
     pub(crate) fn take_unsettled(&self) -> Option<Pending> {
-        let mut inner = self.inner.lock();
-        let (landing, orphan) = match core::mem::replace(&mut inner.state, ReplyState::Done) {
-            ReplyState::Unsettled { landing, orphan } => (landing, orphan),
-            other => {
-                inner.state = other;
-                return None;
-            }
-        };
-        Some(match (inner.cleanup.take(), orphan) {
-            (Some(completion), _) => Pending::Callerless {
-                landing,
-                completion,
-            },
-            (None, Some(orphan)) => Pending::Admitting { landing, orphan },
-            (None, None) => Pending::Other,
-        })
+        self.state.lock().take_unsettled()
     }
 
     pub(crate) fn rearm(&self, landing: Landing, completion: Callerless) {
-        let previous = {
-            let mut inner = self.inner.lock();
-            inner.state = ReplyState::Waiting {
-                landing,
-                orphan: None,
-            };
-            inner.cleanup.replace(completion)
-        };
+        let previous = self.state.lock().rearm(landing, None, Some(completion));
         drop(previous);
     }
 
     pub(crate) fn withdraw_callerless(&self) -> Option<Callerless> {
-        self.inner.lock().cleanup.take()
+        self.state.lock().withdraw_callerless()
     }
 
     fn reply_area(&self) -> Result<usize> {
-        match &self.inner.lock().state {
-            ReplyState::Waiting { landing, .. } => Ok(landing.reply_area()),
-            _ => Err(EIO),
-        }
+        self.state
+            .lock()
+            .waiting_landing()
+            .map(Landing::reply_area)
+            .ok_or(EIO)
     }
 
     fn begin_fill(&self) -> Option<Landing> {
-        let mut inner = self.inner.lock();
-        match core::mem::replace(&mut inner.state, ReplyState::Done) {
-            ReplyState::Waiting { landing, orphan } => {
-                inner.state = ReplyState::Filling {
-                    abandoned: false,
-                    left: match &landing.pieces {
-                        Pieces::Read(range) => range.pages().left(),
-                        _ => ERESTARTSYS,
-                    },
-                    orphan,
-                };
-                Some(landing)
-            }
-            ReplyState::Abandoned { landing, orphan } => {
-                inner.state = ReplyState::Filling {
-                    abandoned: true,
-                    left: ERESTARTSYS,
-                    orphan,
-                };
-                Some(landing)
-            }
-            other => {
-                inner.state = other;
-                None
-            }
-        }
+        self.state.lock().begin_fill(Landing::left)
     }
 
     fn validate(&self, bytes: &[u8]) -> core::result::Result<(), FramingError> {
-        if let Some(completion) = self.inner.lock().cleanup.as_ref() {
+        if let Some(completion) = self.state.lock().callerless() {
             completion.validate(bytes)?;
         }
         Ok(())
     }
 
-    fn end_fill(&self, landing: Landing) -> Received {
-        let mut inner = self.inner.lock();
-        let mut finished = None;
-        let received = match core::mem::replace(&mut inner.state, ReplyState::Done) {
-            ReplyState::Filling {
-                abandoned: false,
-                orphan,
-                ..
-            } => {
-                if let Some(completion) = inner.cleanup.take() {
-                    finished = Some(completion);
-                    Received::Callerless(None)
-                } else {
-                    inner.state = ReplyState::Delivered { landing, orphan };
-                    Received::Taken
-                }
-            }
-            ReplyState::Filling {
-                abandoned: true,
-                orphan,
-                ..
-            } => {
-                stats::record(Event::Orphaned);
-                match orphan {
-                    Some(mut cleanup) => {
-                        cleanup.carry(landing);
-                        Received::Callerless(Some(cleanup))
-                    }
-                    None => {
-                        landing.complete_folio();
-                        Received::Callerless(None)
-                    }
-                }
-            }
-            other => {
-                inner.state = other;
-                Received::Taken
-            }
-        };
-        drop(inner);
+    fn end_fill(&self, landing: Landing) -> EndFill<Landing, KBox<Cleanup>, Callerless> {
+        let outcome = self.state.lock().end_fill(landing);
         self.ready.wake();
-        if let Some(completion) = finished {
-            completion.finish(true);
-        }
-        received
+        outcome
     }
 
-    fn abort_fill(&self, landing: Option<Landing>) {
-        let mut inner = self.inner.lock();
-        inner.state = match (landing, core::mem::replace(&mut inner.state, ReplyState::Done)) {
-            (
-                Some(mut landing),
-                ReplyState::Filling {
-                    abandoned: true,
-                    orphan,
-                    ..
-                },
-            ) => {
-                if let Pieces::Read(range) = core::mem::replace(&mut landing.pieces, Pieces::None) {
-                    range.end_folio_read(Filled::Ended(End::Lost));
-                }
-                ReplyState::Abandoned { landing, orphan }
-            }
-            (
-                Some(landing),
-                ReplyState::Filling {
-                    abandoned: false,
-                    orphan,
-                    ..
-                },
-            ) => ReplyState::Waiting { landing, orphan },
-            (_, other) => other,
-        };
+    fn abort_fill(&self, landing: Landing) -> Option<ReadRange> {
+        let mut abandoned_folio = None;
+        let outcome = self.state.lock().abort_fill(landing, |landing| {
+            abandoned_folio = landing.take_folio_read();
+        });
+        if let AbortFill::Unexpected(unexpected) = outcome {
+            drop(unexpected);
+        }
+        abandoned_folio
     }
 }
 
@@ -969,8 +832,9 @@ impl Notification {
         };
         let mut copy = [0u8; NOTIFICATION_LEN];
         let len = message.len();
+        let found = copy.len();
         copy.get_mut(..len)
-            .ok_or(FramingError::LengthOverflow)?
+            .ok_or(FramingError::BufferTooSmall { needed: len, found })?
             .copy_from_slice(message);
         Ok(Some(Self {
             message: copy,
@@ -1005,6 +869,25 @@ struct Removed {
     opcode: Opcode,
     reply: Arc<Reply>,
     landing: Option<Landing>,
+}
+
+struct Carrying {
+    request_id: u64,
+    opcode: Opcode,
+    reply: Arc<Reply>,
+    landing: Landing,
+    direct: bool,
+}
+
+impl Carrying {
+    fn into_removed(self) -> Removed {
+        Removed {
+            request_id: self.request_id,
+            opcode: self.opcode,
+            reply: self.reply,
+            landing: Some(self.landing),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1065,6 +948,85 @@ enum Ending {
     Clean,
 }
 
+enum ArmMode {
+    Wait,
+    Fill { direct: bool },
+}
+
+enum ArmOutcome {
+    Armed,
+    Carrying(Carrying),
+    Dead,
+    LocalFault(&'static str),
+}
+
+enum SendOutcome {
+    Written,
+    Dead,
+    Cancelled,
+    Failed(Error),
+    Transport(Error),
+    LocalFault(&'static str),
+    NotAvailable {
+        carrying: Option<Carrying>,
+        ended: bool,
+        error: Error,
+    },
+}
+
+enum ForgetOutcome {
+    Done(Result<Forgot>),
+    Bury {
+        result: Result<Forgot>,
+        error: Error,
+    },
+}
+
+enum CancelOutcome {
+    Sent,
+    Skipped,
+    Ended,
+    Unsent(&'static str),
+    Failed(Death),
+}
+
+enum ChannelEvent {
+    Notification(Returned),
+    Reply {
+        returned: Returned,
+        carrying: Carrying,
+        ended: bool,
+    },
+    UnexpectedChain,
+    ListenFailed(Error),
+}
+
+enum ReceiveStop {
+    Death(Death),
+    Closed,
+}
+
+enum DirectClaim {
+    Handled,
+    Defer(Returned),
+    Complete {
+        returned: Returned,
+        carrying: Carrying,
+    },
+}
+
+trait FrameReceiver {
+    fn on_stream_frame(
+        &mut self,
+        source: &PieceReader<'_>,
+        send_cancel: &mut dyn FnMut(&[u8]) -> Result,
+    ) -> core::result::Result<Received, Death>;
+
+    fn on_channel_event(&mut self, event: ChannelEvent) -> Option<Received>;
+}
+
+type RecordForget<'a> = &'a mut dyn FnMut(&mut [u8; FORGET_LEN]) -> Result<(u64, usize)>;
+
 trait Link: Send + Sync {
     fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<Option<usize>>;
 
@@ -1072,40 +1034,56 @@ trait Link: Send + Sync {
 
     fn transmit(
         &self,
-        connection: &Connection,
-        ticket: &mut Ticket,
+        opcode: Opcode,
+        request_id: u64,
         request: &Outbound<'_>,
-        reply: Arc<Reply>,
-    ) -> Transmit;
+        interrupt: Interrupt,
+        arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
+    ) -> SendOutcome;
 
     fn send_callerless(
         &self,
-        connection: &Connection,
-        ticket: Ticket,
+        opcode: Opcode,
+        request_id: u64,
         frame: &[u8],
-        reply: Arc<Reply>,
-    ) -> Result;
+        reply_area: usize,
+        arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
+    ) -> SendOutcome;
 
-    fn forget(
+    fn send_forget(
         &self,
-        connection: &Connection,
-        caller: Caller,
-        node_id: u64,
-        nlookup: u64,
-        count: Count,
-    ) -> Result<Forgot>;
+        record: RecordForget<'_>,
+        confirm: &mut dyn FnMut(u64) -> Forgot,
+        withdraw: &mut dyn FnMut(u64, Error) -> Result<Forgot>,
+    ) -> ForgetOutcome;
 
-    fn cancel(&self, connection: &Connection, request_id: u64);
+    fn cancel(
+        &self,
+        request_id: u64,
+        encode: &mut dyn FnMut(&mut [u8; CANCEL_LEN]) -> core::result::Result<usize, Death>,
+    ) -> CancelOutcome;
 
-    fn receive(&self, connection: &Arc<Connection>) -> core::result::Result<Received, Death>;
-
-    fn try_complete(&self, _connection: &Connection, returned: Returned) -> DirectOutcome {
-        DirectOutcome::Defer(returned)
+    fn install_direct(
+        &self,
+        _handler: &mut dyn FnMut() -> Result<Arc<dyn DirectReturn>>,
+    ) -> Result {
+        Ok(())
     }
 
-    fn drain(&self, connection: &Connection) -> Result;
+    fn claim_direct(&self, returned: Returned) -> DirectClaim {
+        DirectClaim::Defer(returned)
+    }
 
-    fn end(&self, connection: &Connection, ending: Ending, death: Death) -> bool;
+    fn stash_pending(&self, _received: Received) {}
+
+    fn receive(
+        &self,
+        receiver: &mut dyn FrameReceiver,
+    ) -> core::result::Result<Received, ReceiveStop>;
+
+    fn drain(&self, on_event: &mut dyn FnMut(ChannelEvent)) -> Result;
+
+    fn end(&self, on_end: &mut dyn FnMut() -> Ending) -> bool;
 
     fn wait_for_senders(&self);
 
@@ -1113,6 +1091,30 @@ trait Link: Send + Sync {
 
     fn window(&self) -> Option<ChannelWindow> {
         None
+    }
+}
+
+struct ConnectionReturn(Arc<Connection>);
+
+impl DirectReturn for ConnectionReturn {
+    fn try_complete(&self, returned: Returned) -> DirectOutcome {
+        self.0.try_complete(returned)
+    }
+}
+
+struct ConnectionReceiver<'a>(&'a Connection);
+
+impl FrameReceiver for ConnectionReceiver<'_> {
+    fn on_stream_frame(
+        &mut self,
+        source: &PieceReader<'_>,
+        send_cancel: &mut dyn FnMut(&[u8]) -> Result,
+    ) -> core::result::Result<Received, Death> {
+        self.0.accept_stream_frame(source, send_cancel)
+    }
+
+    fn on_channel_event(&mut self, event: ChannelEvent) -> Option<Received> {
+        self.0.handle_channel_event(event)
     }
 }
 
@@ -1141,6 +1143,7 @@ pub(crate) struct Connection {
     generation: u64,
     pings: Pings,
     link: Arc<dyn Link>,
+    replied: AtomicBool,
     #[pin]
     state: Mutex<State>,
     live: Counted,
@@ -1158,17 +1161,15 @@ impl Connection {
                 Arc::pin_init(ChannelLink::new(channel), GFP_KERNEL)?
             }
         };
-        let mut slots = KVec::with_capacity(INITIAL_SLOTS, GFP_KERNEL)?;
-        for _ in 0..INITIAL_SLOTS {
-            slots.push(Slot::vacant(), GFP_KERNEL)?;
-        }
-        let requests = Requests::new(Storage { slots }).map_err(|_| EINVAL)?;
-        let connection = Arc::pin_init(
+        let slots = GrowVec::with_initial(INITIAL_SLOTS)?;
+        let requests = Requests::new(slots).map_err(|_| EINVAL)?;
+        Arc::pin_init(
             pin_init!(Connection {
                 id: negotiated.connection_id,
                 generation,
                 pings: negotiated.pings,
                 link,
+                replied: AtomicBool::new(false),
                 state <- new_mutex!(State {
                     requests,
                     death: None,
@@ -1181,8 +1182,7 @@ impl Connection {
                 live: Counted::new(Gauge::Connections),
             }),
             GFP_KERNEL,
-        )?;
-        Ok(connection)
+        )
     }
 
     pub(crate) fn id(&self) -> u64 {
@@ -1289,13 +1289,119 @@ impl Connection {
         }
     }
 
+    fn arm_request(&self, ticket: &mut Ticket, reply: &Arc<Reply>, mode: ArmMode) -> ArmOutcome {
+        let mut state = self.state.lock();
+        if state.death.is_some() {
+            return ArmOutcome::Dead;
+        }
+        if !state.arm(ticket, reply.clone()) {
+            return ArmOutcome::LocalFault("a request lost its claim before transmission");
+        }
+        let outcome = match mode {
+            ArmMode::Wait => ArmOutcome::Armed,
+            ArmMode::Fill { direct } => {
+                let Some(landing) = reply.begin_fill() else {
+                    return ArmOutcome::LocalFault("a request lost its waiting storage");
+                };
+                ArmOutcome::Carrying(Carrying {
+                    request_id: ticket.request_id(),
+                    opcode: ticket.opcode(),
+                    reply: reply.clone(),
+                    landing,
+                    direct,
+                })
+            }
+        };
+        state.carried = true;
+        outcome
+    }
+
+    fn handle_not_available(&self, carrying: Option<Carrying>, ended: bool, error: Error) {
+        match carrying {
+            Some(carrying) if ended => self.settle_removed(carrying.into_removed()),
+            Some(carrying) => {
+                self.abort_reply_fill(&carrying.reply, carrying.landing);
+                self.bury(Death::Transport(error));
+            }
+            None => self.bury(Death::Local(
+                "the record of a chain the device never got went missing",
+            )),
+        }
+    }
+
     pub(crate) fn transmit(
         &self,
         ticket: &mut Ticket,
         request: &Outbound<'_>,
+        interrupt: Interrupt,
         reply: Arc<Reply>,
     ) -> Transmit {
-        self.link.transmit(self, ticket, request, reply)
+        let opcode = ticket.opcode();
+        let request_id = ticket.request_id();
+        let mut armed = false;
+        let outcome = self.link.transmit(opcode, request_id, request, interrupt, &mut |mode| {
+            let outcome = self.arm_request(ticket, &reply, mode);
+            if matches!(outcome, ArmOutcome::Armed | ArmOutcome::Carrying(_)) {
+                armed = true;
+            }
+            outcome
+        });
+        match outcome {
+            SendOutcome::Written => Transmit::Written,
+            SendOutcome::Cancelled => {
+                if !armed {
+                    self.abandon_claim(ticket);
+                }
+                Transmit::Cancelled
+            }
+            SendOutcome::Failed(error) => {
+                if !armed {
+                    self.abandon_claim(ticket);
+                }
+                Transmit::Failed(error)
+            }
+            SendOutcome::Dead => {
+                if !armed {
+                    self.abandon_claim(ticket);
+                }
+                Transmit::Dead
+            }
+            SendOutcome::Transport(error) => {
+                if !armed {
+                    self.abandon_claim(ticket);
+                }
+                self.bury(Death::Transport(error));
+                let signalled = match interrupt {
+                    Interrupt::Fatal => crate::task::fatal_signal_pending(),
+                    Interrupt::Any | Interrupt::CancelAndWait => {
+                        kernel::current!().signal_pending()
+                    }
+                };
+                if armed && signalled {
+                    Transmit::Cancelled
+                } else {
+                    Transmit::Dead
+                }
+            }
+            SendOutcome::LocalFault(message) => {
+                if !armed {
+                    self.abandon_claim(ticket);
+                }
+                self.bury(Death::Local(message));
+                match reply.fail() {
+                    Failed::Caller | Failed::Thread => {}
+                }
+                Transmit::Dead
+            }
+            SendOutcome::NotAvailable {
+                carrying,
+                ended,
+                error,
+            } => {
+                self.handle_not_available(carrying, ended, error);
+                Transmit::Dead
+            }
+        }
     }
 
     pub(crate) fn forget(
@@ -1305,11 +1411,51 @@ impl Connection {
         nlookup: u64,
         count: Count,
     ) -> Result<Forgot> {
-        self.link.forget(self, caller, node_id, nlookup, count)
+        let outcome = self.link.send_forget(
+            &mut |frame| self.record_forget(caller, node_id, nlookup, count, frame),
+            &mut |request_id| self.confirm_forget(request_id),
+            &mut |request_id, error| self.withdraw_unsent_forget(request_id, error),
+        );
+        match outcome {
+            ForgetOutcome::Done(result) => result,
+            ForgetOutcome::Bury { result, error } => {
+                self.bury(Death::Transport(error));
+                result
+            }
+        }
     }
 
     pub(crate) fn cancel(&self, request_id: u64) {
-        self.link.cancel(self, request_id);
+        let outcome = self.link.cancel(request_id, &mut |buffer| {
+            self.encode_cancel(request_id, buffer).map(|frame| frame.len())
+        });
+        match outcome {
+            CancelOutcome::Sent | CancelOutcome::Skipped => {}
+            CancelOutcome::Ended => {
+                if self.death().is_none() {
+                    warn_limited!(
+                        Transport,
+                        "advisory cancel of request {request_id} was not sent: sending ended on a live connection"
+                    );
+                }
+            }
+            CancelOutcome::Unsent(reason) => {
+                if self.death().is_none() {
+                    warn_limited!(
+                        Transport,
+                        "advisory cancel of request {request_id} was not sent: {reason}"
+                    );
+                }
+            }
+            CancelOutcome::Failed(death) => {
+                if self.death().is_none() {
+                    warn_limited!(
+                        Transport,
+                        "advisory cancel of request {request_id} was not sent: {death:?}"
+                    );
+                }
+            }
+        }
     }
 
     fn encode_cancel<'f>(
@@ -1325,14 +1471,14 @@ impl Connection {
             .map_err(|_| Death::Local("a cancel did not fit its frame"))
     }
 
-    fn record_forget<'f>(
+    fn record_forget(
         &self,
         caller: Caller,
         node_id: u64,
         nlookup: u64,
         count: Count,
-        frame: &'f mut [u8; FORGET_LEN],
-    ) -> Result<(u64, &'f [u8])> {
+        frame: &mut [u8; FORGET_LEN],
+    ) -> Result<(u64, usize)> {
         let mut state = self.state.lock();
         if state.death.is_some() {
             return Err(EIO);
@@ -1348,11 +1494,11 @@ impl Connection {
             node_id,
             nlookup,
         };
-        let frame = forget.frame(request_id, frame)?;
+        let len = forget.frame(request_id, frame)?.len();
         let forgotten = Forgotten::new(forget, request_id, count);
         state.forgets.push(forgotten, GFP_KERNEL)?;
         state.carried = true;
-        Ok((request_id, frame))
+        Ok((request_id, len))
     }
 
     fn withdraw_unsent_forget(&self, request_id: u64, error: Error) -> Result<Forgot> {
@@ -1361,12 +1507,6 @@ impl Connection {
         } else {
             Ok(Forgot::Settling)
         }
-    }
-
-    fn withdraw_forget_and_bury(&self, request_id: u64, death: Death) -> Result<Forgot> {
-        let withdrawn = self.withdraw_unsent_forget(request_id, EIO);
-        self.bury(death);
-        withdrawn
     }
 
     fn confirm_forget(&self, request_id: u64) -> Forgot {
@@ -1391,7 +1531,7 @@ impl Connection {
     ) -> Result {
         const { assert!(request_len::<Q>(0) <= CALLERLESS_LEN) };
         let replay = voidport_session::replay::of(Q::OPCODE, OpenFlags::NONE);
-        let ticket = self.claim(Q::OPCODE, replay).map_err(|error| match error {
+        let mut ticket = self.claim(Q::OPCODE, replay).map_err(|error| match error {
             Claim::Dead => EIO,
             Claim::Allocation => ENOMEM,
         })?;
@@ -1400,21 +1540,91 @@ impl Connection {
             self.abandon(ticket);
             return Err(EOVERFLOW);
         };
-        self.link.send_callerless(self, ticket, frame, reply)
+        let reply_area = match reply.reply_area() {
+            Ok(area) => area,
+            Err(error) => {
+                self.abandon(ticket);
+                return Err(error);
+            }
+        };
+        let opcode = ticket.opcode();
+        let request_id = ticket.request_id();
+        let mut armed = false;
+        let outcome =
+            self.link
+                .send_callerless(opcode, request_id, frame, reply_area, &mut |mode| {
+                    let outcome = self.arm_request(&mut ticket, &reply, mode);
+                    if matches!(outcome, ArmOutcome::Armed | ArmOutcome::Carrying(_)) {
+                        armed = true;
+                    }
+                    outcome
+                });
+        match outcome {
+            SendOutcome::Written => Ok(()),
+            SendOutcome::Failed(error) => {
+                if !armed {
+                    self.abandon(ticket);
+                }
+                Err(error)
+            }
+            SendOutcome::Dead | SendOutcome::Cancelled => {
+                if !armed {
+                    self.abandon(ticket);
+                }
+                Err(EIO)
+            }
+            SendOutcome::Transport(error) => {
+                if !armed {
+                    self.abandon(ticket);
+                }
+                self.bury(Death::Transport(error));
+                if armed {
+                    Ok(())
+                } else {
+                    Err(EIO)
+                }
+            }
+            SendOutcome::LocalFault(message) => {
+                self.bury(Death::Local(message));
+                Err(EIO)
+            }
+            SendOutcome::NotAvailable {
+                carrying,
+                ended,
+                error,
+            } => {
+                self.handle_not_available(carrying, ended, error);
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn bury(&self, death: Death) {
-        self.link.end(self, Ending::Abrupt, death);
+        self.end(Ending::Abrupt, death);
     }
 
     pub(crate) fn close(self: &Arc<Self>) -> Option<ClosedConnection> {
-        self.link
-            .end(self, Ending::Clean, Death::Closed)
+        self.end(Ending::Clean, Death::Closed)
             .then(|| ClosedConnection(self.clone()))
     }
 
+    fn end(&self, ending: Ending, death: Death) -> bool {
+        self.link.end(&mut || {
+            let streaming = self.record(death);
+            if matches!(ending, Ending::Clean) && !streaming {
+                Ending::Clean
+            } else {
+                Ending::Abrupt
+            }
+        })
+    }
+
     pub(crate) fn drain(&self) {
-        if self.link.drain(self).is_err() {
+        if self
+            .link
+            .drain(&mut |event| drop(self.handle_channel_event(event)))
+            .is_err()
+        {
             self.link.abort();
         }
     }
@@ -1451,11 +1661,342 @@ impl Connection {
     }
 
     pub(crate) fn receive(self: &Arc<Self>) -> core::result::Result<Received, Death> {
-        self.link.receive(self)
+        if let Err(error) = self.link.install_direct(&mut || {
+            Ok(Arc::new(ConnectionReturn(self.clone()), GFP_KERNEL)? as Arc<dyn DirectReturn>)
+        }) {
+            warn_limited!(
+                Transport,
+                "direct completion handler was not installed: {error:?}"
+            );
+        }
+        let mut receiver = ConnectionReceiver(self);
+        match self.link.receive(&mut receiver) {
+            Ok(received) => {
+                if matches!(received, Received::Taken | Received::Callerless(_)) {
+                    self.replied.store(true, Ordering::Release);
+                }
+                Ok(received)
+            }
+            Err(ReceiveStop::Death(death)) => Err(death),
+            Err(ReceiveStop::Closed) => Err(self.death().unwrap_or(Death::Closed)),
+        }
     }
 
     fn try_complete(&self, returned: Returned) -> DirectOutcome {
-        self.link.try_complete(self, returned)
+        let (returned, carrying) = match self.link.claim_direct(returned) {
+            DirectClaim::Handled => return DirectOutcome::Handled,
+            DirectClaim::Defer(returned) => return DirectOutcome::Defer(returned),
+            DirectClaim::Complete { returned, carrying } => (returned, carrying),
+        };
+        match self.accept_chain_reply(returned, carrying) {
+            None => DirectOutcome::Handled,
+            Some(received) => {
+                let first_reply = matches!(received, Received::Taken | Received::Callerless(_))
+                    && !self.replied.swap(true, Ordering::AcqRel);
+                match received {
+                    Received::Taken | Received::Dropped if !first_reply => DirectOutcome::Handled,
+                    received => {
+                        self.link.stash_pending(received);
+                        DirectOutcome::Wake
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_channel_event(&self, event: ChannelEvent) -> Option<Received> {
+        match event {
+            ChannelEvent::Notification(returned) => self
+                .accept_chain_notification(&returned)
+                .inspect_err(|&death| self.bury(death))
+                .ok(),
+            ChannelEvent::Reply {
+                returned,
+                carrying,
+                ended,
+            } => {
+                if ended {
+                    self.settle_removed(carrying.into_removed());
+                    None
+                } else {
+                    self.accept_chain_reply(returned, carrying)
+                }
+            }
+            ChannelEvent::UnexpectedChain => {
+                self.bury(Death::Local(
+                    "a chain returned that no request made available",
+                ));
+                None
+            }
+            ChannelEvent::ListenFailed(error) => {
+                self.bury(Death::Transport(error));
+                None
+            }
+        }
+    }
+
+    fn accept_frame<S: Source>(
+        &self,
+        source: &S,
+        expected: Option<FrameKind>,
+    ) -> core::result::Result<([u8; FRAME_HEADER_LEN], FrameHeader), Death> {
+        let mut header = [0u8; FRAME_HEADER_LEN];
+        match read_header(source, &mut header) {
+            Ok(true) => {}
+            Ok(false) => return Err(Death::Transport(crate::errno::econnreset())),
+            Err(error) => return Err(death_of(error)),
+        }
+        let head = FrameHeader::parse(&header)
+            .and_then(|head| head.validate().map(|()| head))
+            .map_err(|fault| Death::Protocol(Fault::Framing(fault)))?;
+        if let Some(expected) = expected {
+            if head.kind() != expected {
+                let message = match expected {
+                    FrameKind::Notification => {
+                        "a listen chain returned with a message that is not a notification"
+                    }
+                    FrameKind::Response => {
+                        "a chain returned with a message that is not the reply to its request"
+                    }
+                    FrameKind::Request => "unexpected frame kind",
+                };
+                return Err(Death::Protocol(Fault::Link(message)));
+            }
+        }
+        Ok((header, *head))
+    }
+
+    fn accept_notification<S: Source>(
+        &self,
+        source: &S,
+        header: &[u8; FRAME_HEADER_LEN],
+        check_complete: impl FnOnce() -> core::result::Result<(), Death>,
+    ) -> core::result::Result<Received, Death> {
+        let mut buffer = [0u8; NOTIFICATION_LEN];
+        let Message::Whole(message) =
+            read_message(source, header, &mut buffer).map_err(death_of)?
+        else {
+            return Ok(Received::Dropped);
+        };
+        check_complete()?;
+        let Some(notification) = Notification::of(message, self.generation())
+            .map_err(|fault| Death::Protocol(Fault::Framing(fault)))?
+        else {
+            return Ok(Received::Dropped);
+        };
+        let notification = KBox::new(notification, GFP_KERNEL)
+            .map_err(|_| Death::Local("a notification did not fit in memory"))?;
+        Ok(Received::Notification(notification))
+    }
+
+    fn accept_stream_frame(
+        &self,
+        source: &PieceReader<'_>,
+        send_cancel: &mut dyn FnMut(&[u8]) -> Result,
+    ) -> core::result::Result<Received, Death> {
+        let (header, head) = self.accept_frame(source, None)?;
+        match head.kind() {
+            FrameKind::Response => {}
+            FrameKind::Notification => {
+                return self.accept_notification(source, &header, || Ok(()));
+            }
+            FrameKind::Request => return Err(Death::Protocol(Fault::RequestFromServer)),
+        }
+        let request_id = head.request_id.get();
+        let raw_opcode = head.opcode.get();
+        let armed = match self.route(request_id, raw_opcode) {
+            Ok(armed) => armed,
+            Err((death, Some(armed))) => {
+                let removed = Removed {
+                    request_id,
+                    opcode: armed.opcode,
+                    reply: armed.into_reply(),
+                    landing: None,
+                };
+                return Err(self.lose(death, removed));
+            }
+            Err((death, None)) => return Err(death),
+        };
+        let opcode = armed.opcode;
+        let reply = armed.into_reply();
+        let Some(mut landing) = reply.begin_fill() else {
+            return Err(Death::Local("a response lost its waiting storage"));
+        };
+        let removed = |landing| Removed {
+            request_id,
+            opcode,
+            reply: reply.clone(),
+            landing: Some(landing),
+        };
+        if let Err(death) = fill(source, &header, &mut landing, &mut Arrival::Inline) {
+            return Err(self.lose(death, removed(landing)));
+        }
+        if let Err(error) = reply.validate(landing.bytes()) {
+            let death = Death::Protocol(Fault::Framing(error));
+            return Err(self.lose(death, removed(landing)));
+        }
+        let Some((handoff, rest)) = landing.stream_rest() else {
+            if let Err(death) = caught_up(source) {
+                return Err(self.lose(death, removed(landing)));
+            }
+            return Ok(self.finish_fill(&reply, landing));
+        };
+        self.park(&handoff);
+        let received = self.finish_fill(&reply, landing);
+        let cleanup = match received {
+            Received::Callerless(cleanup) => cleanup,
+            Received::Taken | Received::Dropped | Received::Notification(_) => None,
+        };
+        let cancel = || {
+            let mut buffer = [0u8; CANCEL_LEN];
+            let frame = self.encode_cancel(request_id, &mut buffer)?;
+            send_cancel(frame).map_err(|error| {
+                if error == EIO {
+                    self.death()
+                        .unwrap_or(Death::Local("sending ended on a live connection"))
+                } else {
+                    Death::Transport(error)
+                }
+            })
+        };
+        ahead::feed(source, cancel, rest, &handoff)?;
+        caught_up(source)?;
+        self.unpark();
+        Ok(Received::Callerless(cleanup))
+    }
+
+    fn accept_chain_notification(
+        &self,
+        returned: &Returned,
+    ) -> core::result::Result<Received, Death> {
+        if returned.written() == 0 {
+            return Err(Death::Transport(crate::errno::econnreset()));
+        }
+        let source = returned.reply();
+        let (header, _) = self.accept_frame(&source, Some(FrameKind::Notification))?;
+        self.accept_notification(&source, &header, || {
+            if source.is_empty() {
+                Ok(())
+            } else {
+                Err(Death::Protocol(Fault::Link(
+                    "the device wrote more into a listen chain than its notification",
+                )))
+            }
+        })
+    }
+
+    fn accept_chain_reply(&self, returned: Returned, carrying: Carrying) -> Option<Received> {
+        if returned.written() == 0 {
+            let death = Death::Transport(crate::errno::econnreset());
+            return self.end_unanswered(death, carrying);
+        }
+        let written = returned.written();
+        let data_area_len = returned.data_area_len();
+        let source = returned.reply();
+        let (header, head) = match self.accept_frame(&source, Some(FrameKind::Response)) {
+            Ok(parsed) => parsed,
+            Err(death) => return self.end_unanswered(death, carrying),
+        };
+        if head.request_id.get() != carrying.request_id {
+            let death = Death::Protocol(Fault::Link(
+                "a chain returned with a message that is not the reply to its request",
+            ));
+            return self.end_unanswered(death, carrying);
+        }
+        if let Err((death, _)) = self.route(carrying.request_id, head.opcode.get()) {
+            self.lose_removed(death, carrying.into_removed());
+            return None;
+        }
+        let Carrying {
+            request_id,
+            opcode,
+            reply,
+            mut landing,
+            ..
+        } = carrying;
+        let mut arrival = Arrival::InPlace {
+            room: data_area_len,
+            placed: 0,
+        };
+        let filled = fill(&source, &header, &mut landing, &mut arrival).and_then(|()| {
+            let read = source.consumed() + arrival.placed();
+            if read != written {
+                Err(Death::Protocol(Fault::Link(
+                    "the device wrote another count of bytes into a chain than its reply accounts for",
+                )))
+            } else {
+                Ok(())
+            }
+        });
+        drop(returned);
+        let filled = filled.and_then(|()| {
+            reply
+                .validate(landing.bytes())
+                .map_err(|fault| Death::Protocol(Fault::Framing(fault)))
+        });
+        if let Err(death) = filled {
+            let removed = Removed {
+                request_id,
+                opcode,
+                reply,
+                landing: Some(landing),
+            };
+            self.lose_removed(death, removed);
+            return None;
+        }
+        Some(self.finish_fill(&reply, landing))
+    }
+
+    fn end_unanswered(&self, death: Death, carrying: Carrying) -> Option<Received> {
+        let state = self.state.lock();
+        if state.death.is_some() {
+            drop(state);
+            self.settle_removed(carrying.into_removed());
+            return None;
+        }
+        let abandoned_folio = carrying.reply.abort_fill(carrying.landing);
+        drop(state);
+        if let Some(range) = abandoned_folio {
+            range.end_folio_read(Filled::Ended(End::Lost));
+        }
+        self.bury(death);
+        None
+    }
+
+    fn finish_fill(&self, reply: &Reply, landing: Landing) -> Received {
+        match reply.end_fill(landing) {
+            EndFill::Delivered => Received::Taken,
+            EndFill::Callerless {
+                landing: _,
+                completion,
+            } => {
+                completion.finish(true);
+                Received::Callerless(None)
+            }
+            EndFill::Abandoned { landing, orphan } => {
+                stats::record(Event::Orphaned);
+                match orphan {
+                    Some(mut cleanup) => {
+                        cleanup.carry(landing);
+                        Received::Callerless(Some(cleanup))
+                    }
+                    None => {
+                        landing.complete_folio();
+                        Received::Callerless(None)
+                    }
+                }
+            }
+            EndFill::Unexpected(landing) => {
+                drop(landing);
+                Received::Taken
+            }
+        }
+    }
+
+    fn abort_reply_fill(&self, reply: &Reply, landing: Landing) {
+        if let Some(range) = reply.abort_fill(landing) {
+            range.end_folio_read(Filled::Ended(End::Lost));
+        }
     }
 
     fn route(
@@ -1477,13 +2018,19 @@ impl Connection {
     }
 
     fn lose(&self, death: Death, removed: Removed) -> Death {
-        self.bury(death);
-        self.settle_removed(removed);
+        self.lose_removed(death, removed);
         death
     }
 
+    fn lose_removed(&self, death: Death, removed: Removed) {
+        self.bury(death);
+        self.settle_removed(removed);
+    }
+
     fn settle_removed(&self, removed: Removed) {
-        removed.reply.abort_fill(removed.landing);
+        if let Some(landing) = removed.landing {
+            self.abort_reply_fill(&removed.reply, landing);
+        }
         if let Failed::Thread = removed.reply.fail() {
             let mut state = self.state.lock();
             if let Some(earlier) = &state.owed {
@@ -1499,7 +2046,21 @@ impl Connection {
     }
 
     pub(crate) fn poison(&self, fault: FramingError) {
-        self.bury(Death::Protocol(Fault::Framing(fault)));
+        self.poison_fault(Fault::Framing(fault));
+    }
+
+    pub(crate) fn poison_fault(&self, fault: Fault) {
+        self.bury(Death::Protocol(fault));
+    }
+}
+
+fn caught_up(source: &PieceReader<'_>) -> core::result::Result<(), Death> {
+    if source.is_caught_up() {
+        Ok(())
+    } else {
+        Err(Death::Local(
+            "reply ended with unread lookahead bytes buffered",
+        ))
     }
 }
 

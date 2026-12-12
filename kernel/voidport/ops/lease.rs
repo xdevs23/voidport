@@ -5,7 +5,7 @@ use voidport_proto::ops::subscribe::{SubscribeRequest, SubscribeResponse};
 use voidport_session::Window;
 
 use super::{acknowledged_operations, Operation};
-use crate::connection::Landing;
+use crate::connection::ReplyTail;
 use crate::session::{peer_error, ExtractError};
 
 acknowledged_operations!(RecalledRequest => RecalledResponse);
@@ -24,7 +24,7 @@ impl Operation for SubscribeRequest {
         &self,
         _: &SubscribeResponse,
         _: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<Subscription, ExtractError> {
         Ok(Subscription::Made)
     }
@@ -47,7 +47,7 @@ impl Operation for RenewRequest {
         &self,
         response: &RenewResponse,
         _: &[u8],
-        _: &Landing,
+        _: ReplyTail<'_>,
     ) -> core::result::Result<Option<Window>, ExtractError> {
         Ok(Window::from_nanos(
             response.window_ns.get(),
