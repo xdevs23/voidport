@@ -417,7 +417,7 @@ fn a_dial_the_kernel_refused_dials_again_after_each_pause_whatever_the_pool_has(
 #[test]
 fn a_dial_the_kernel_refused_waits_for_the_pool_only_while_the_pool_has_a_connection() {
     let (mut pool, _, _) = opened(8);
-    let _subscription = subscribed(&mut pool, 2, "subscribed");
+    assert_eq!(subscribed(&mut pool, 2, "subscribed").1.name, "subscribed");
     let (one, _) = take_idle(&mut pool);
     let mut taking = Taking::default();
     assert_eq!(next(&mut pool, &mut taking, NOW), Next::Dial);
@@ -468,7 +468,16 @@ fn a_ping_that_ended_lets_the_next_failed_dial_ping_again() {
 fn a_new_subscription_is_pinged_whatever_the_one_before_it_was() {
     let (mut pool, two, subscription) = only_subscribed_left();
     subscription.pings.set(Pings::Answered);
-    let _taking = first_pinged(&mut pool, two, subscription);
+    assert_eq!(
+        failed_dial(
+            &mut pool,
+            &mut Taking::default(),
+            Failure::Transport,
+            NOW,
+            SEED
+        ),
+        DialFailed::Ping(open(two, &subscription))
+    );
     let (three, again) = joined(&mut pool, 3, "three");
     again.pings.set(Pings::Answered);
     assert_eq!(
@@ -506,7 +515,7 @@ fn a_subscription_whose_server_answers_no_ping_is_never_pinged() {
 #[test]
 fn a_waiting_request_whose_pool_loses_its_last_connection_dials_at_once() {
     let (mut pool, _, _) = opened(8);
-    let _subscription = subscribed(&mut pool, 2, "subscribed");
+    assert_eq!(subscribed(&mut pool, 2, "subscribed").1.name, "subscribed");
     let (one, _) = take_idle(&mut pool);
     let mut taking = first_dial_failed(&mut pool, NOW);
     assert_eq!(next(&mut pool, &mut taking, NOW), Next::Wait);
@@ -602,7 +611,7 @@ fn a_dial_that_fails_after_the_session_ended_leaves_the_session_ended() {
 fn a_joined_connection_is_busy_and_one_that_joins_an_ended_session_is_not_added() {
     let (mut pool, _, _) = opened(8);
     assert_eq!(take_idle(&mut pool).1, "one");
-    let _busy = joined(&mut pool, 2, "two");
+    assert_eq!(joined(&mut pool, 2, "two").1.name, "two");
     assert_eq!(pool.connections(), 2);
     assert_eq!(fresh(&mut pool), Next::Dial, "nothing idle");
     pool.end();
@@ -1082,7 +1091,7 @@ fn a_subscription_is_used_only_while_its_connection_lives() {
     assert_eq!(take_retire(&mut pool), Some(Retire { connection_id: 2 }));
     assert_eq!(pool.subscription(), Subscription::Vacant);
 
-    let _subscription = subscribed(&mut pool, 3, "again");
+    assert_eq!(subscribed(&mut pool, 3, "again").1.name, "again");
     pool.end();
     assert_eq!(
         pool.subscription(),
@@ -1159,7 +1168,16 @@ fn a_connection_that_is_not_busy_is_never_installed() {
 fn an_unsubscribed_connection_is_not_lent_until_its_ping_ended() {
     let (mut pool, two, subscription) = only_subscribed_left();
     subscription.pings.set(Pings::Answered);
-    let _taking = first_pinged(&mut pool, two, subscription);
+    assert_eq!(
+        failed_dial(
+            &mut pool,
+            &mut Taking::default(),
+            Failure::Transport,
+            NOW,
+            SEED
+        ),
+        DialFailed::Ping(open(two, &subscription))
+    );
     assert_eq!(unsubscribed(&mut pool, two), Unsubscribed::Returned);
     assert_eq!(pool.connections(), 1);
     assert!(
@@ -1223,9 +1241,9 @@ fn an_ended_subscription_whose_connection_died_leaves_it_out_of_the_pool() {
 #[test]
 fn ending_the_session_hands_every_open_connection_over_once() {
     let (mut pool, _, _) = opened(8);
-    let _idle = idle(&mut pool, 2, "idle");
+    assert_eq!(idle(&mut pool, 2, "idle").1.name, "idle");
     let (subscribed_at, _) = subscribed(&mut pool, 3, "subscribed");
-    let _busy = joined(&mut pool, 4, "busy");
+    assert_eq!(joined(&mut pool, 4, "busy").1.name, "busy");
     let (resting, rested) = joined(&mut pool, 5, "resting");
     rested.died.set(true);
     assert_eq!(given_back(&mut pool, resting), None);
@@ -1308,9 +1326,9 @@ fn a_pool_with_no_pooled_connections_still_dials_regardless_of_limit() {
 #[test]
 fn open_connections_lists_only_live_open_cells_and_none_after_end() {
     let (mut pool, _, _) = opened(8);
-    let _idle = idle(&mut pool, 2, "idle");
-    let _subscribed = subscribed(&mut pool, 3, "subscribed");
-    let _busy = joined(&mut pool, 4, "busy");
+    assert_eq!(idle(&mut pool, 2, "idle").1.name, "idle");
+    assert_eq!(subscribed(&mut pool, 3, "subscribed").1.name, "subscribed");
+    assert_eq!(joined(&mut pool, 4, "busy").1.name, "busy");
     let (resting, rested) = joined(&mut pool, 5, "resting");
     rested.died.set(true);
     assert_eq!(given_back(&mut pool, resting), None);
@@ -1405,15 +1423,29 @@ fn ending_the_pool_drops_queued_retires() {
 }
 
 #[test]
-fn a_dial_locally_refused_spaces_retries_without_ending_the_session() {
+fn a_dial_locally_refused_waits_for_pooled_connections_and_spaces_when_empty() {
     let (mut pool, one, first) = opened(8);
     assert_eq!(take_idle(&mut pool), (one, "one"));
+    let mut taking = Taking::default();
+    assert_eq!(next(&mut pool, &mut taking, NOW), Next::Dial);
+    taking.dial_locally_refused(NOW, SEED);
+    let at = NOW.saturating_add(Pauses::seeded(SEED).draw().pause.duration());
+    assert_eq!(next(&mut pool, &mut taking, NOW), Next::Wait);
+    assert_eq!(next(&mut pool, &mut taking, at), Next::Wait);
+    assert_eq!(given_back(&mut pool, one), None);
+    assert_eq!(
+        pool.take(&mut taking, at),
+        Ok(Take::Idle(open(one, &first)))
+    );
+    assert!(!pool.is_ended());
+
+    let (mut empty_pool, _, _) = only_subscribed_left();
     let mut schedule = Pauses::seeded(SEED);
     let mut taking = Taking::default();
     let mut now = NOW;
     for refused in 1..=3 {
         assert_eq!(
-            next(&mut pool, &mut taking, now),
+            next(&mut empty_pool, &mut taking, now),
             Next::Dial,
             "dial {refused}"
         );
@@ -1421,16 +1453,12 @@ fn a_dial_locally_refused_spaces_retries_without_ending_the_session() {
         let at = now.saturating_add(schedule.draw().pause.duration());
         let before = Instant::from_nanos(at.as_nanos() - 1);
         assert_eq!(
-            next(&mut pool, &mut taking, before),
-            Next::WaitForThePoolUntil(at),
+            next(&mut empty_pool, &mut taking, before),
+            Next::WaitUntil(at),
             "dial {refused}"
         );
         now = at;
     }
-    assert_eq!(given_back(&mut pool, one), None);
-    assert_eq!(
-        pool.take(&mut taking, now),
-        Ok(Take::Idle(open(one, &first)))
-    );
-    assert!(!pool.is_ended());
+    assert_eq!(next(&mut empty_pool, &mut taking, now), Next::Dial);
+    assert!(!empty_pool.is_ended());
 }

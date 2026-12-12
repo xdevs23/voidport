@@ -105,16 +105,15 @@ impl Spacing {
 impl Taking {
     pub(super) fn next(&self, pooled: usize, now: Instant) -> Next {
         match &self.dials {
-            Dials::Undialed => Next::Dial,
-            Dials::Refused(spacing) | Dials::LocallyRefused(spacing) if pooled != 0 => {
-                spacing.next(now, Next::WaitForThePoolUntil)
+            Dials::Refused(spacing) if pooled != 0 => spacing.next(now, Next::WaitForThePoolUntil),
+            Dials::Refused(spacing) => spacing.next(now, Next::WaitUntil),
+            Dials::LocallyRefused(_) | Dials::Failed | Dials::Spaced(_) if pooled != 0 => {
+                Next::Wait
             }
-            Dials::Refused(spacing) | Dials::LocallyRefused(spacing) => {
+            Dials::LocallyRefused(spacing) | Dials::Spaced(spacing) => {
                 spacing.next(now, Next::WaitUntil)
             }
-            _ if pooled != 0 => Next::Wait,
-            Dials::Failed => Next::Dial,
-            Dials::Spaced(spacing) => spacing.next(now, Next::WaitUntil),
+            Dials::Undialed | Dials::Failed => Next::Dial,
         }
     }
 
@@ -144,7 +143,7 @@ mod tests {
     const SEED: u64 = 0x5EED;
 
     #[test]
-    fn dial_locally_refused_is_distinct_from_server_refusal_and_spaces_retries() {
+    fn dial_locally_refused_waits_when_pooled_and_spaces_when_empty() {
         let mut local = Taking::default();
         local.dial_locally_refused(NOW, SEED);
         assert!(matches!(local.dials, Dials::LocallyRefused(_)));
@@ -154,9 +153,14 @@ mod tests {
         assert!(matches!(server.dials, Dials::Refused(_)));
 
         let at = NOW.saturating_add(Pauses::seeded(SEED).draw().pause.duration());
-        assert_eq!(local.next(1, NOW), Next::WaitForThePoolUntil(at));
+        assert_eq!(local.next(1, NOW), Next::Wait);
+        assert_eq!(local.next(1, at), Next::Wait);
+        assert_eq!(server.next(1, NOW), Next::WaitForThePoolUntil(at));
+        assert_eq!(server.next(1, at), Next::Dial);
+
         assert_eq!(local.next(0, NOW), Next::WaitUntil(at));
-        assert_eq!(local.next(1, at), Next::Dial);
         assert_eq!(local.next(0, at), Next::Dial);
+        assert_eq!(server.next(0, NOW), Next::WaitUntil(at));
+        assert_eq!(server.next(0, at), Next::Dial);
     }
 }

@@ -12,6 +12,7 @@ pub struct FlightSlot<R> {
 struct InFlight<R> {
     chain_id: u64,
     request: R,
+    generation: bool,
 }
 
 impl<R> FlightSlot<R> {
@@ -94,6 +95,8 @@ pub enum ListenReturn {
 pub struct Flights<R, S, D = ()> {
     storage: S,
     active: usize,
+    generation: bool,
+    drain_cursor: usize,
     forget: Option<ForgetFlight>,
     listening: usize,
     replied: bool,
@@ -108,6 +111,8 @@ impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
         Self {
             storage,
             active: 0,
+            generation: false,
+            drain_cursor: 0,
             forget: None,
             listening: 0,
             replied: false,
@@ -123,9 +128,7 @@ impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
     }
 
     pub fn requests(&self) -> impl Iterator<Item = (u64, &R)> {
-        let slots = self.storage.slots();
-        let bound = self.active.min(slots.len());
-        slots[..bound].iter().filter_map(|slot| {
+        self.storage.slots().iter().filter_map(|slot| {
             slot.entry
                 .as_ref()
                 .map(|entry| (entry.chain_id, &entry.request))
@@ -140,19 +143,29 @@ impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
             return Ok(ReserveRequest::Ended);
         }
         let len = self.storage.slots().len();
-        if self.active < len {
+        if self.active > len || (len != 0 && !len.is_power_of_two()) {
+            return Err(InvariantError);
+        }
+        let needs_growth = len == 0 || self.active.saturating_add(1).saturating_mul(2) > len;
+        if !needs_growth {
             return Ok(ReserveRequest::Ready);
         }
-        if self.active > len {
-            return Err(InvariantError);
-        }
-        let grown = len.checked_mul(2).ok_or(InvariantError)?.max(1);
+        let grown = if len == 0 {
+            1
+        } else {
+            len.checked_mul(2).ok_or(InvariantError)?
+        };
         if grow(&mut self.storage, grown).is_err() {
+            if self.active < len {
+                return Ok(ReserveRequest::Ready);
+            }
             return Ok(ReserveRequest::NoRoom { wanted: grown });
         }
-        if self.storage.slots().len() <= self.active {
+        let new_len = self.storage.slots().len();
+        if new_len <= len || !new_len.is_power_of_two() {
             return Err(InvariantError);
         }
+        self.rehash();
         Ok(ReserveRequest::Ready)
     }
 
@@ -165,7 +178,7 @@ impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
         if self.ended.is_some() {
             return Ok(StartRequest::Ended(request));
         }
-        if self.requests().any(|(id, _)| id == chain_id) {
+        if self.find_index(chain_id).is_some() {
             return Ok(StartRequest::Duplicate(request));
         }
         match self.reserve_request_with(grow)? {
@@ -175,17 +188,27 @@ impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
             }
             ReserveRequest::Ended => return Ok(StartRequest::Ended(request)),
         }
-        let slot = self
-            .storage
-            .slots_mut()
-            .get_mut(self.active)
-            .ok_or(InvariantError)?;
-        if slot.entry.is_some() {
+        let generation = self.generation;
+        let slots = self.storage.slots_mut();
+        let len = slots.len();
+        if len == 0 || !len.is_power_of_two() {
             return Err(InvariantError);
         }
-        slot.entry = Some(InFlight { chain_id, request });
-        self.active += 1;
-        Ok(StartRequest::Started)
+        let mask = len - 1;
+        let start = slot_index(chain_id, mask);
+        for step in 0..len {
+            let index = (start + step) & mask;
+            if slots[index].entry.is_none() {
+                slots[index].entry = Some(InFlight {
+                    chain_id,
+                    request,
+                    generation,
+                });
+                self.active += 1;
+                return Ok(StartRequest::Started);
+            }
+        }
+        Err(InvariantError)
     }
 
     #[must_use]
@@ -199,15 +222,7 @@ impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
         chain_id: u64,
         predicate: impl FnOnce(&R) -> bool,
     ) -> Option<R> {
-        let index = {
-            let slots = self.storage.slots();
-            let bound = self.active.min(slots.len());
-            slots[..bound].iter().position(|slot| {
-                slot.entry
-                    .as_ref()
-                    .is_some_and(|entry| entry.chain_id == chain_id)
-            })?
-        };
+        let index = self.find_index(chain_id)?;
         let matches = self
             .storage
             .slots()
@@ -222,8 +237,20 @@ impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
 
     #[must_use]
     pub fn take_any_request(&mut self) -> Option<(u64, R)> {
-        let last = self.active.checked_sub(1)?;
-        self.remove_at(last)
+        if self.active == 0 {
+            return None;
+        }
+        let slots = self.storage.slots();
+        let len = slots.len();
+        if len == 0 {
+            return None;
+        }
+        let start = self.drain_cursor % len;
+        let index = (0..len)
+            .map(|step| (start + step) % len)
+            .find(|&index| slots[index].entry.is_some())?;
+        self.drain_cursor = index;
+        self.remove_at(index)
             .map(|entry| (entry.chain_id, entry.request))
     }
 
@@ -364,19 +391,90 @@ impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
         self.ended.is_some()
     }
 
-    fn remove_at(&mut self, index: usize) -> Option<InFlight<R>> {
-        let last = self.active.checked_sub(1)?;
-        let slots = self.storage.slots_mut();
-        let entry = slots.get_mut(index)?.entry.take()?;
-        if index != last {
-            let moved = slots.get_mut(last).and_then(|slot| slot.entry.take());
-            if let Some(slot) = slots.get_mut(index) {
-                slot.entry = moved;
+    fn find_index(&self, chain_id: u64) -> Option<usize> {
+        let slots = self.storage.slots();
+        let len = slots.len();
+        if len == 0 || self.active == 0 || !len.is_power_of_two() {
+            return None;
+        }
+        let mask = len - 1;
+        let start = slot_index(chain_id, mask);
+        for step in 0..len {
+            let index = (start + step) & mask;
+            match slots[index].entry.as_ref() {
+                Some(entry) if entry.chain_id == chain_id => return Some(index),
+                Some(_) => {}
+                None => return None,
             }
         }
-        self.active = last;
-        Some(entry)
+        None
     }
+
+    fn rehash(&mut self) {
+        let new_gen = !self.generation;
+        self.generation = new_gen;
+        let slots = self.storage.slots_mut();
+        let len = slots.len();
+        if len == 0 || self.active == 0 || !len.is_power_of_two() {
+            return;
+        }
+        let mask = len - 1;
+        for start in 0..len {
+            while slots[start]
+                .entry
+                .as_ref()
+                .is_some_and(|entry| entry.generation != new_gen)
+            {
+                let mut moving = slots[start].entry.take();
+                while let Some(mut entry) = moving {
+                    entry.generation = new_gen;
+                    let mut index = slot_index(entry.chain_id, mask);
+                    while slots[index]
+                        .entry
+                        .as_ref()
+                        .is_some_and(|placed| placed.generation == new_gen)
+                    {
+                        index = (index + 1) & mask;
+                    }
+                    moving = slots[index].entry.replace(entry);
+                }
+            }
+        }
+    }
+
+    fn remove_at(&mut self, index: usize) -> Option<InFlight<R>> {
+        let next_active = self.active.checked_sub(1)?;
+        let slots = self.storage.slots_mut();
+        let len = slots.len();
+        if len == 0 || !len.is_power_of_two() {
+            return None;
+        }
+        let mask = len - 1;
+        let removed = slots.get_mut(index)?.entry.take()?;
+        let mut vacant = index;
+        let mut probe = (index + 1) & mask;
+        while probe != index {
+            let Some(entry) = slots[probe].entry.as_ref() else {
+                break;
+            };
+            let home = slot_index(entry.chain_id, mask);
+            if (vacant.wrapping_sub(home) & mask) < (probe.wrapping_sub(home) & mask) {
+                slots[vacant].entry = slots[probe].entry.take();
+                vacant = probe;
+            }
+            probe = (probe + 1) & mask;
+        }
+        self.active = next_active;
+        Some(removed)
+    }
+}
+
+fn slot_index(chain_id: u64, mask: usize) -> usize {
+    let mut mixed = chain_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    mixed ^= mixed >> 33;
+    mixed = mixed.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    mixed ^= mixed >> 33;
+    u64::try_from(mask).map_or(0, |mask| usize::try_from(mixed & mask).unwrap_or(0))
 }
 
 impl<R, S: GrowFlightSlots<R>, D> Flights<R, S, D> {
@@ -603,5 +701,48 @@ mod tests {
         assert_eq!(flights.listening_returned(), Ok(ListenReturn::Ended));
         assert_eq!(flights.reserve_request(), Ok(ReserveRequest::Ended));
         assert_eq!(flights.start_request(1, 42), Ok(StartRequest::Ended(42)));
+    }
+
+    #[test]
+    fn hash_table_grows_rehashes_and_backward_shifts_under_churn() {
+        let mut flights: Flights<u64, Limited<u64>, &'static str> =
+            Flights::new(Limited::new(2048));
+        for id in 1..=512u64 {
+            assert_eq!(
+                flights.start_request(id, id * 10),
+                Ok(StartRequest::Started)
+            );
+        }
+        assert_eq!(flights.in_flight_requests(), 512);
+        assert!(flights.storage.slots().len() >= 1024);
+
+        for id in (1..=512u64).step_by(2) {
+            assert_eq!(flights.take_request(id), Some(id * 10));
+            assert_eq!(flights.take_request(id), None);
+        }
+        assert_eq!(flights.in_flight_requests(), 256);
+
+        for id in (2..=512u64).step_by(2) {
+            assert_eq!(flights.start_request(id, 0), Ok(StartRequest::Duplicate(0)));
+        }
+        for id in 513..=768u64 {
+            assert_eq!(
+                flights.start_request(id, id * 10),
+                Ok(StartRequest::Started)
+            );
+        }
+        assert_eq!(flights.in_flight_requests(), 512);
+
+        for id in (2..=512u64).step_by(2) {
+            assert_eq!(flights.take_request(id), Some(id * 10));
+        }
+        let mut drained = Vec::new();
+        while let Some((chain_id, value)) = flights.take_any_request() {
+            assert_eq!(value, chain_id * 10);
+            drained.push(chain_id);
+        }
+        drained.sort_unstable();
+        assert_eq!(drained, (513..=768u64).collect::<Vec<_>>());
+        assert_eq!(flights.in_flight_requests(), 0);
     }
 }
