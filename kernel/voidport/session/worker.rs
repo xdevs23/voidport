@@ -38,6 +38,7 @@ impl Session {
     }
 
     pub(super) fn end_cleanup(&self) {
+        self.lease.drain();
         self.records.lock().close();
         self.cleanup_ready.notify_all();
         let thread = self.cleanup.lock().take();

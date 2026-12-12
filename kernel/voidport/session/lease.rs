@@ -37,9 +37,13 @@ pub(crate) trait LeaseHolder: Send + Sync {
 
     fn session_ended(&self, generation: u64);
 
-    fn recalled(&self, session: &Session, recall: Recall) -> Result;
+    fn recalled(&self, session: Arc<Session>, recall: Recall) -> Result;
 
-    fn window_recalled(&self, session: &Session, recall: WindowRecall) -> Result;
+    fn window_recalled(&self, session: Arc<Session>, recall: WindowRecall) -> Result;
+
+    fn close(&self);
+
+    fn drain(&self);
 }
 
 #[derive(Clone, Copy)]
@@ -79,8 +83,50 @@ impl RecallReply {
     }
 }
 
+enum HolderSlot {
+    Empty,
+    Active(Arc<dyn LeaseHolder>),
+    Closing(Arc<dyn LeaseHolder>),
+}
+
+impl HolderSlot {
+    fn active(&self) -> Option<Arc<dyn LeaseHolder>> {
+        match self {
+            Self::Active(holder) => Some(holder.clone()),
+            Self::Empty | Self::Closing(_) => None,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    fn close(&mut self) -> Option<Arc<dyn LeaseHolder>> {
+        match core::mem::replace(self, Self::Empty) {
+            Self::Active(holder) => {
+                *self = Self::Closing(holder.clone());
+                Some(holder)
+            }
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    fn take_closing(&mut self) -> Option<Arc<dyn LeaseHolder>> {
+        match core::mem::replace(self, Self::Empty) {
+            Self::Closing(holder) => Some(holder),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
 struct State {
-    holder: Option<Arc<dyn LeaseHolder>>,
+    holder: HolderSlot,
     subscription: Option<ConnectionIdentity>,
     refused: bool,
     withheld: bool,
@@ -98,7 +144,7 @@ impl Lease {
     pub(crate) fn new() -> impl PinInit<Self> {
         pin_init!(Self {
             state <- new_mutex!(State {
-                holder: None,
+                holder: HolderSlot::Empty,
                 subscription: None,
                 refused: false,
                 withheld: false,
@@ -120,16 +166,16 @@ impl Lease {
 
     pub(crate) fn receives_recalls(&self) -> bool {
         let state = self.state.lock();
-        state.holder.is_some() && !state.refused && !state.withheld
+        state.holder.is_active() && !state.refused && !state.withheld
     }
 
     fn holder(&self) -> Option<Arc<dyn LeaseHolder>> {
-        self.state.lock().holder.clone()
+        self.state.lock().holder.active()
     }
 
     fn wait_to_subscribe(&self) -> bool {
         let mut state = self.state.lock();
-        while !Thread::should_stop() && state.holder.is_some() {
+        while !Thread::should_stop() && state.holder.is_active() {
             if state.subscription.is_none() {
                 return true;
             }
@@ -154,15 +200,24 @@ impl Lease {
     }
 
     pub(super) fn close(&self) {
-        let holder = self.state.lock().holder.take();
-        drop(holder);
+        let holder = self.state.lock().holder.close();
+        if let Some(holder) = holder {
+            holder.close();
+        }
         self.changed.notify_all();
+    }
+
+    pub(super) fn drain(&self) {
+        let holder = self.state.lock().holder.take_closing();
+        if let Some(holder) = holder {
+            holder.drain();
+        }
     }
 }
 
 impl Session {
     pub(crate) fn start_lease(&self, holder: Arc<dyn LeaseHolder>) -> Result<bool> {
-        self.lease.state.lock().holder = Some(holder);
+        self.lease.state.lock().holder = HolderSlot::Active(holder);
         if self.subscribe()? == Subscription::Refused {
             return Ok(false);
         }
@@ -195,7 +250,7 @@ impl Session {
             covers: Grants::from_wire(body.covers),
             reply: RecallReply::of(notification, node_id, body.recall.get()),
         };
-        holder.recalled(self, recall)
+        holder.recalled(self.shared(), recall)
     }
 
     pub(super) fn lease_window_recalled(&self, notification: &Notification) -> Result {
@@ -211,7 +266,7 @@ impl Session {
             from: body.from.get(),
             reply: RecallReply::of(notification, node_id, body.recall.get()),
         };
-        holder.window_recalled(self, recall)
+        holder.window_recalled(self.shared(), recall)
     }
 
     fn lease_cancel(&self) -> impl Fn() + Send + 'static {

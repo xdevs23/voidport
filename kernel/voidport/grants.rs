@@ -2,11 +2,15 @@
 
 pub(crate) mod kept;
 
+use core::ptr::NonNull;
+
+use kernel::bindings;
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
 use kernel::sync::barrier::smp_mb;
-use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
+use kernel::sync::{new_mutex, Arc, Mutex};
+use kernel::workqueue::{impl_has_work, new_work, Queue, Work, WorkItem};
 use voidport_proto::ops::recall::Grants;
 use voidport_session::backoff::Pauses;
 use voidport_session::time::{deadline_verdict, DeadlineVerdict, Instant};
@@ -250,26 +254,223 @@ fn before(fills_until: u64, now: Instant) -> bool {
         || deadline_verdict(Instant::from_nanos(fills_until), now) != DeadlineVerdict::Proceed
 }
 
+const DEFAULT_MAX_ACTIVE: c_int = 0;
+
+struct RecallWorkqueue(NonNull<bindings::workqueue_struct>);
+
+// SAFETY: kernel workqueues are thread-safe to enqueue onto, drain, and destroy
+// once drained and no work items remain.
+unsafe impl Send for RecallWorkqueue {}
+// SAFETY: as above.
+unsafe impl Sync for RecallWorkqueue {}
+
+impl RecallWorkqueue {
+    fn new() -> Result<Self> {
+        // SAFETY: allocates an unbound memory-reclaim workqueue, or returns null.
+        let workqueue = unsafe {
+            bindings::alloc_workqueue_noprof(
+                c"voidport-recall".as_ptr().cast(),
+                bindings::wq_flags_WQ_UNBOUND | bindings::wq_flags_WQ_MEM_RECLAIM,
+                DEFAULT_MAX_ACTIVE,
+            )
+        };
+        NonNull::new(workqueue).map(Self).ok_or(ENOMEM)
+    }
+
+    fn queue(&self) -> &Queue {
+        // SAFETY: `self.0` is a live workqueue owned by `RecallWorkqueue` for
+        // at least as long as `&self`.
+        unsafe { Queue::from_raw(self.0.as_ptr()) }
+    }
+
+    fn drain(&self) {
+        // SAFETY: `self.0` is a live workqueue owned by `RecallWorkqueue`.
+        unsafe { bindings::drain_workqueue(self.0.as_ptr()) };
+    }
+}
+
+impl Drop for RecallWorkqueue {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `alloc_workqueue_noprof`, and
+        // `RecallWorkqueue` drops only after `drain` completed or before any
+        // work was ever enqueued.
+        unsafe { bindings::destroy_workqueue(self.0.as_ptr()) };
+    }
+}
+
 enum PendingRecall {
     Grant { recall: Recall, pages: bool },
     Window(WindowRecall),
 }
 
-struct RecallQueue {
-    pending: KVec<PendingRecall>,
+impl PendingRecall {
+    fn node_id(&self) -> u64 {
+        match *self {
+            Self::Grant { recall, .. } => recall.node_id,
+            Self::Window(recall) => recall.node_id,
+        }
+    }
+}
+
+struct QueuedRecall {
+    session: Arc<Session>,
+    recall: PendingRecall,
+}
+
+struct NodeQueue {
+    pending: KVec<QueuedRecall>,
+}
+
+impl NodeQueue {
+    fn new() -> Self {
+        Self {
+            pending: KVec::new(),
+        }
+    }
+
+    fn push(&mut self, item: QueuedRecall) -> Result {
+        self.pending.push(item, GFP_KERNEL)?;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<QueuedRecall> {
+        self.pending.remove(0).ok()
+    }
+}
+
+struct RecallNodes {
+    active: RBTree<u64, NodeQueue>,
     closed: bool,
 }
 
 #[pin_data]
-pub(crate) struct MountCache {
+struct RecallDispatcher {
     gate: Arc<FillGate>,
     inodes: Arc<Inodes>,
     kept: Arc<Kept>,
     dax: Option<Arc<DaxMount>>,
+    workqueue: RecallWorkqueue,
     #[pin]
-    recalls: Mutex<RecallQueue>,
+    nodes: Mutex<RecallNodes>,
+}
+
+#[pin_data]
+struct NodeRecallWork {
+    node_id: u64,
+    dispatcher: Arc<RecallDispatcher>,
     #[pin]
-    recall_ready: CondVar,
+    work: Work<NodeRecallWork>,
+}
+
+impl_has_work! {
+    impl HasWork<Self> for NodeRecallWork { self.work }
+}
+
+impl RecallDispatcher {
+    fn new(
+        gate: Arc<FillGate>,
+        inodes: Arc<Inodes>,
+        kept: Arc<Kept>,
+        dax: Option<Arc<DaxMount>>,
+    ) -> Result<Arc<Self>> {
+        let workqueue = RecallWorkqueue::new()?;
+        Arc::pin_init(
+            pin_init!(Self {
+                gate,
+                inodes,
+                kept,
+                dax,
+                workqueue,
+                nodes <- new_mutex!(RecallNodes {
+                    active: RBTree::new(),
+                    closed: false,
+                }, "voidport::recall_nodes"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    fn enqueue(self: &Arc<Self>, session: Arc<Session>, recall: PendingRecall) -> Result {
+        let node_id = recall.node_id();
+        let mut nodes = self.nodes.lock();
+        if nodes.closed {
+            return Err(EIO);
+        }
+        if let Some(queue) = nodes.active.get_mut(&node_id) {
+            return queue.push(QueuedRecall { session, recall });
+        }
+        let work = Arc::pin_init(
+            pin_init!(NodeRecallWork {
+                node_id,
+                dispatcher: self.clone(),
+                work <- new_work!("voidport::node_recall"),
+            }),
+            GFP_KERNEL,
+        )?;
+        let mut queue = NodeQueue::new();
+        queue.push(QueuedRecall { session, recall })?;
+        let node = RBTreeNode::new(node_id, queue, GFP_KERNEL)?;
+        drop(nodes.active.insert(node));
+        if self.workqueue.queue().enqueue(work).is_err() {
+            drop(nodes.active.remove(&node_id));
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        self.nodes.lock().closed = true;
+    }
+
+    fn drain(&self) {
+        self.workqueue.drain();
+    }
+}
+
+impl WorkItem for NodeRecallWork {
+    type Pointer = Arc<NodeRecallWork>;
+
+    fn run(work: Arc<NodeRecallWork>) {
+        let _scope = voidport_transport::task::NoFsScope::enter();
+        let dispatcher = &work.dispatcher;
+        loop {
+            let next = {
+                let mut nodes = dispatcher.nodes.lock();
+                let closed = nodes.closed;
+                let Some(queue) = nodes.active.get_mut(&work.node_id) else {
+                    return;
+                };
+                match queue.pop() {
+                    Some(item) => (item, closed),
+                    None => {
+                        drop(nodes.active.remove(&work.node_id));
+                        return;
+                    }
+                }
+            };
+            let (QueuedRecall { session, recall }, closed) = next;
+            match recall {
+                PendingRecall::Grant { recall, pages } => {
+                    if closed {
+                        if pages {
+                            dispatcher.gate.recall_ended(recall.node_id);
+                        }
+                    } else {
+                        drop_for_recall(&session, dispatcher, recall, pages);
+                    }
+                }
+                PendingRecall::Window(recall) => {
+                    if !closed {
+                        take_back_for_window_recall(&session, dispatcher, recall);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct MountCache {
+    dispatcher: Arc<RecallDispatcher>,
 }
 
 impl MountCache {
@@ -280,62 +481,27 @@ impl MountCache {
         keeps_by_node_name: bool,
     ) -> Result<Arc<Self>> {
         let kept = Arc::new(Kept::new(gate.clone(), keeps_by_node_name), GFP_KERNEL)?;
-        Arc::pin_init(
-            pin_init!(Self {
-                gate,
-                inodes,
-                kept,
-                dax,
-                recalls <- new_mutex!(RecallQueue {
-                    pending: KVec::new(),
-                    closed: false,
-                }, "voidport::recalls"),
-                recall_ready <- new_condvar!("voidport::recall_ready"),
-            }),
-            GFP_KERNEL,
-        )
+        let dispatcher = RecallDispatcher::new(gate, inodes, kept, dax)?;
+        Ok(Arc::new(Self { dispatcher }, GFP_KERNEL)?)
     }
 
     pub(crate) fn gate(&self) -> &FillGate {
-        &self.gate
+        &self.dispatcher.gate
     }
 
     pub(crate) fn kept(&self) -> &Kept {
-        &self.kept
-    }
-
-    fn enqueue_recall(&self, item: PendingRecall) -> Result {
-        let mut recalls = self.recalls.lock();
-        if recalls.closed {
-            return Err(EIO);
-        }
-        recalls.pending.push(item, GFP_KERNEL)?;
-        drop(recalls);
-        self.recall_ready.notify_one();
-        Ok(())
-    }
-
-    fn close_recalls(&self) {
-        self.recalls.lock().closed = true;
-        self.recall_ready.notify_all();
+        &self.dispatcher.kept
     }
 
     pub(crate) fn start(self: &Arc<Self>, session: &Session) -> Result {
         if !session.start_lease(self.clone())? {
             return Ok(());
         }
-        let cache_for_recalls = self.clone();
-        let cancel_recalls = self.clone();
-        session.spawn(
-            c"voidport-recall",
-            move |session| process_recalls(&session, &cache_for_recalls),
-            move || cancel_recalls.close_recalls(),
-        )?;
-        let cache = self.clone();
-        let gate_for_cancel = self.gate.clone();
+        let dispatcher = self.dispatcher.clone();
+        let gate_for_cancel = self.dispatcher.gate.clone();
         session.spawn(
             c"voidport-lapse",
-            move |session| lapse(&session, &cache),
+            move |session| lapse(&session, &dispatcher),
             move || gate_for_cancel.close(),
         )
     }
@@ -343,72 +509,56 @@ impl MountCache {
 
 impl LeaseHolder for MountCache {
     fn granted(&self, granted: Granted, sent: Instant) {
-        self.gate.granted(granted, sent);
+        self.dispatcher.gate.granted(granted, sent);
     }
 
     fn session_ended(&self, generation: u64) {
-        self.kept.session_ended();
-        self.gate.session_ended(generation);
-        if let Some(dax) = &self.dax {
+        self.dispatcher.kept.session_ended();
+        self.dispatcher.gate.session_ended(generation);
+        if let Some(dax) = &self.dispatcher.dax {
             dax.session_ended();
         }
     }
 
-    fn recalled(&self, _session: &Session, recall: Recall) -> Result {
+    fn recalled(&self, session: Arc<Session>, recall: Recall) -> Result {
         let pages = recall.covers.contains(Grants::PAGES);
         if pages {
-            self.gate.recall_arrived(recall.node_id)?;
+            self.dispatcher.gate.recall_arrived(recall.node_id)?;
         }
-        let queued = self.enqueue_recall(PendingRecall::Grant { recall, pages });
+        let queued = self
+            .dispatcher
+            .enqueue(session, PendingRecall::Grant { recall, pages });
         if queued.is_err() && pages {
-            self.gate.recall_ended(recall.node_id);
+            self.dispatcher.gate.recall_ended(recall.node_id);
         }
         queued
     }
 
-    fn window_recalled(&self, _session: &Session, recall: WindowRecall) -> Result {
-        self.enqueue_recall(PendingRecall::Window(recall))
+    fn window_recalled(&self, session: Arc<Session>, recall: WindowRecall) -> Result {
+        self.dispatcher
+            .enqueue(session, PendingRecall::Window(recall))
+    }
+
+    fn close(&self) {
+        self.dispatcher.close();
+    }
+
+    fn drain(&self) {
+        self.dispatcher.drain();
     }
 }
 
-fn process_recalls(session: &Session, cache: &MountCache) {
+fn take_back_for_window_recall(
+    session: &Session,
+    dispatcher: &RecallDispatcher,
+    recall: WindowRecall,
+) {
     let _scope = voidport_transport::task::NoFsScope::enter();
-    let mut signalled = false;
-    loop {
-        let batch = {
-            let mut recalls = cache.recalls.lock();
-            while recalls.pending.is_empty() && !recalls.closed {
-                if signalled {
-                    cache.recall_ready.wait(&mut recalls);
-                } else {
-                    signalled = cache.recall_ready.wait_interruptible(&mut recalls);
-                }
-            }
-            if recalls.pending.is_empty() {
-                return;
-            }
-            core::mem::take(&mut recalls.pending)
-        };
-        for item in batch {
-            match item {
-                PendingRecall::Grant { recall, pages } => {
-                    drop_for_recall(session, cache, recall, pages);
-                }
-                PendingRecall::Window(recall) => {
-                    take_back_for_window_recall(session, cache, recall);
-                }
-            }
-        }
-    }
-}
-
-fn take_back_for_window_recall(session: &Session, cache: &MountCache, recall: WindowRecall) {
-    let _scope = voidport_transport::task::NoFsScope::enter();
-    cache.inodes.each(Scope::Node(recall.node_id), |inode| {
+    dispatcher.inodes.each(Scope::Node(recall.node_id), |inode| {
         inode.apply_change(Change::Size);
         inode.bump_dax_truncations();
     });
-    if let Some(dax) = &cache.dax {
+    if let Some(dax) = &dispatcher.dax {
         dax.invalidate_for_window_recall(recall.node_id, recall.from);
     }
     if let Err(error) = session.recalled(recall.reply) {
@@ -419,15 +569,20 @@ fn take_back_for_window_recall(session: &Session, cache: &MountCache, recall: Wi
     }
 }
 
-fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages: bool) {
+fn drop_for_recall(
+    session: &Session,
+    dispatcher: &RecallDispatcher,
+    recall: Recall,
+    pages: bool,
+) {
     let _scope = voidport_transport::task::NoFsScope::enter();
-    let MountCache {
+    let RecallDispatcher {
         gate,
         inodes,
         kept,
         dax,
         ..
-    } = cache;
+    } = dispatcher;
     let scope = Scope::Node(recall.node_id);
     if recall.covers.contains(Grants::ATTRIBUTES) {
         kept.drop_attributes(inodes, scope);
@@ -456,15 +611,15 @@ fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages:
     }
 }
 
-fn lapse(session: &Session, cache: &MountCache) {
+fn lapse(session: &Session, dispatcher: &RecallDispatcher) {
     let _scope = voidport_transport::task::NoFsScope::enter();
-    let MountCache {
+    let RecallDispatcher {
         gate,
         inodes,
         kept,
         dax,
         ..
-    } = cache;
+    } = dispatcher;
     while gate.wait_for_lapse() {
         if let Some(dax) = dax {
             dax.invalidate_all();
