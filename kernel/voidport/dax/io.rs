@@ -136,7 +136,7 @@ unsafe fn reach<'a>(
         if !dax.maps(offset, end) {
             return Ok(Reached::Tail);
         }
-        if let Some(pinned) = dax.pin_ready(dax_file, offset, end, access) {
+        if let Some(pinned) = dax.pin_ready(inode, dax_file, offset, end, access) {
             return Ok(Reached::Extent(pinned));
         }
         if wait != Wait::ForMap {
@@ -340,7 +340,7 @@ fn claim_pending<'a>(
     }
     target
         .dax
-        .claim_pending(pending, &target.file, offset, end, target.access)
+        .claim_pending(inode, pending, &target.file, offset, end, target.access)
 }
 
 fn is_tail_locked(inode: VoidportInode<'_>, target: &Target<'_>, offset: u64) -> bool {

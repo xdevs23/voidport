@@ -5,26 +5,38 @@ use core::ops::{ControlFlow, Range};
 use kernel::bindings;
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
+use kernel::sync::Arc;
+use voidport_proto::ops::file::WriteRequest;
 use voidport_transport::part::{Part, Step};
-use voidport_transport::task::current_killable;
+use voidport_transport::task::{current_killable, fatal_signal_pending, NoFsScope};
 
 use crate::connection::Data;
 use crate::folio::{extent, Folio};
 use crate::handle::Handle;
 use crate::node::{SessionWrite, VoidportInode, WriteExtent};
 use crate::ops::Unserved;
+use crate::session::{PendingCall, PendingCallError, PipelineSubmit};
 use crate::vfs::status;
 use crate::write::send_until_written;
+
+struct InFlightWrite<'a> {
+    run: Range<u64>,
+    writer: Arc<Handle>,
+    session_write: SessionWrite<'a>,
+    pending: PendingCall<WriteRequest>,
+}
 
 pub(crate) unsafe extern "C" fn writepages(
     mapping: *mut bindings::address_space,
     wbc: *mut bindings::writeback_control,
 ) -> c_int {
+    let _scope = NoFsScope::enter();
     // SAFETY: writeback passes a live mapping of a live, initialised voidport
     // inode.
     let inode = unsafe { VoidportInode::from_raw((*mapping).host) };
     // SAFETY: the control block is live.
     let limit = unsafe { run_limit(inode, wbc) };
+    let mut in_flight: KVec<InFlightWrite<'_>> = KVec::new();
     let mut run: Option<Range<u64>> = None;
     let mut error = 0;
     let mut folio = core::ptr::null_mut();
@@ -65,21 +77,212 @@ pub(crate) unsafe extern "C" fn writepages(
             }
             previous => {
                 if let Some(previous) = previous {
-                    // SAFETY: the folios of the run are under writeback.
-                    error = unsafe { send_run(inode, mapping, wbc, previous) };
+                    // SAFETY: the folios of `previous` are under writeback,
+                    // and `writepages` drains `in_flight` before returning.
+                    error = unsafe { submit_run(inode, mapping, wbc, &mut in_flight, previous) };
                 }
                 run = Some(extent.start..end);
             }
         }
     }
-    // SAFETY: as above.
-    let last = run.map_or(0, |run| unsafe { send_run(inode, mapping, wbc, run) });
-    inode.writers().release_if_clean(inode.mapping());
-    if error == 0 {
-        last
-    } else {
-        error
+    if let Some(last) = run {
+        let last_error = if in_flight.is_empty() {
+            // SAFETY: the folios of the final run are under writeback.
+            unsafe { send_run(inode, mapping, wbc, last) }
+        } else if fatal_signal_pending() {
+            // SAFETY: as above.
+            unsafe { finish_run_folios(mapping, last, Err(ERESTARTSYS), wbc) };
+            ERESTARTSYS.to_errno()
+        } else {
+            // SAFETY: as above, and `in_flight` is drained right below.
+            unsafe { submit_run(inode, mapping, wbc, &mut in_flight, last) }
+        };
+        error = first_nonzero(error, last_error);
     }
+    // SAFETY: every folio in `in_flight` is under writeback.
+    error = first_nonzero(error, unsafe {
+        drain_all(&mut in_flight, inode, mapping, wbc)
+    });
+    inode.writers().release_if_clean(inode.mapping());
+    error
+}
+
+fn first_nonzero(first: c_int, second: c_int) -> c_int {
+    if first == 0 {
+        second
+    } else {
+        first
+    }
+}
+
+/// # Safety
+///
+/// `mapping` is the live mapping of `inode`, `wbc` is the live control of the
+/// writeback, every folio of `run` is under writeback, and the caller drains
+/// `in_flight` before `writepages` returns.
+unsafe fn submit_run<'a>(
+    inode: VoidportInode<'a>,
+    mapping: *mut bindings::address_space,
+    wbc: *mut bindings::writeback_control,
+    in_flight: &mut KVec<InFlightWrite<'a>>,
+    run: Range<u64>,
+) -> c_int {
+    let Some(writer) = inode.writers().first() else {
+        // SAFETY: the promises of the caller hold.
+        return unsafe { send_run(inode, mapping, wbc, run) };
+    };
+    let mut error = 0;
+    loop {
+        let session_write = SessionWrite::start(
+            inode,
+            WriteExtent::Bytes {
+                offset: run.start,
+                len: run.end - run.start,
+            },
+        );
+        let folios = Folios {
+            mapping,
+            range: run.clone(),
+        };
+        match inode.session().try_submit_write(
+            writer.through(inode.id()),
+            run.start,
+            &folios,
+            !in_flight.is_empty(),
+        ) {
+            PipelineSubmit::Submitted(pending) => {
+                let item = InFlightWrite {
+                    run,
+                    writer,
+                    session_write,
+                    pending,
+                };
+                let pushed = match in_flight.reserve(1, GFP_KERNEL) {
+                    Ok(()) => in_flight
+                        .push_within_capacity(item)
+                        .map_err(|overflow| overflow.0),
+                    Err(_) => Err(item),
+                };
+                if let Err(item) = pushed {
+                    // SAFETY: the promises of the caller hold.
+                    let finished = unsafe { finish_in_flight(item, inode, mapping, wbc) };
+                    return first_nonzero(error, finished);
+                }
+                return error;
+            }
+            PipelineSubmit::NeedDrain if !in_flight.is_empty() => {
+                drop(session_write);
+                in_flight.rotate_left(1);
+                if let Some(oldest) = in_flight.pop() {
+                    // SAFETY: every folio of `oldest.run` is under writeback.
+                    let drained = unsafe { finish_in_flight(oldest, inode, mapping, wbc) };
+                    error = first_nonzero(error, drained);
+                }
+                if fatal_signal_pending() {
+                    // SAFETY: the promises of the caller hold.
+                    unsafe { finish_run_folios(mapping, run, Err(ERESTARTSYS), wbc) };
+                    return first_nonzero(error, ERESTARTSYS.to_errno());
+                }
+            }
+            PipelineSubmit::Failed(submit_error) => {
+                drop(session_write);
+                // SAFETY: every folio in `in_flight` is under writeback.
+                error = first_nonzero(error, unsafe {
+                    drain_all(in_flight, inode, mapping, wbc)
+                });
+                record_writeback_error(inode, Err(submit_error));
+                // SAFETY: the promises of the caller hold.
+                unsafe { finish_run_folios(mapping, run, Err(submit_error), wbc) };
+                return first_nonzero(error, run_status(Err(submit_error)));
+            }
+            PipelineSubmit::Fallback | PipelineSubmit::NeedDrain => {
+                drop(session_write);
+                // SAFETY: every folio in `in_flight` is under writeback.
+                error = first_nonzero(error, unsafe {
+                    drain_all(in_flight, inode, mapping, wbc)
+                });
+                if fatal_signal_pending() {
+                    // SAFETY: the promises of the caller hold.
+                    unsafe { finish_run_folios(mapping, run, Err(ERESTARTSYS), wbc) };
+                    return first_nonzero(error, ERESTARTSYS.to_errno());
+                }
+                // SAFETY: the promises of the caller hold, and `in_flight` is
+                // now empty so `send_run` cannot block on a connection we hold.
+                return first_nonzero(error, unsafe { send_run(inode, mapping, wbc, run) });
+            }
+        }
+    }
+}
+
+/// # Safety
+///
+/// `mapping` is the live mapping of `inode`, `wbc` is the live control of the
+/// writeback, and every folio of every item in `in_flight` is under writeback.
+unsafe fn drain_all(
+    in_flight: &mut KVec<InFlightWrite<'_>>,
+    inode: VoidportInode<'_>,
+    mapping: *mut bindings::address_space,
+    wbc: *mut bindings::writeback_control,
+) -> c_int {
+    let mut error = 0;
+    for item in core::mem::take(in_flight) {
+        // SAFETY: the promises of the caller hold.
+        let drained = unsafe { finish_in_flight(item, inode, mapping, wbc) };
+        error = first_nonzero(error, drained);
+    }
+    error
+}
+
+/// # Safety
+///
+/// `mapping` is the live mapping of `inode`, `wbc` is the live control of the
+/// writeback, and every folio of `item.run` is under writeback.
+unsafe fn finish_in_flight(
+    item: InFlightWrite<'_>,
+    inode: VoidportInode<'_>,
+    mapping: *mut bindings::address_space,
+    wbc: *mut bindings::writeback_control,
+) -> c_int {
+    let InFlightWrite {
+        run,
+        writer,
+        session_write,
+        pending,
+    } = item;
+    let length = run.end - run.start;
+    let sent = match pending.wait(inode.session()) {
+        Ok(written) if u64::from(written) == length => {
+            session_write.applied();
+            Ok(())
+        }
+        Ok(written) if written > 0 && u64::from(written) < length => {
+            let rest = run.start + u64::from(written)..run.end;
+            // SAFETY: every folio of `rest` remains under writeback.
+            let tail = unsafe {
+                send_through_in(&writer, inode, rest, writeback_unserved(), session_write)
+            };
+            record_writeback_error(inode, tail);
+            tail
+        }
+        Ok(_) => {
+            session_write.applied();
+            record_writeback_error(inode, Err(EIO));
+            Err(EIO)
+        }
+        Err(PendingCallError::Retry) => {
+            drop(session_write);
+            // SAFETY: every folio of `run` remains under writeback.
+            unsafe { write_back(inode, run.clone()) }
+        }
+        Err(PendingCallError::Failed(error)) => {
+            session_write.applied();
+            record_writeback_error(inode, Err(error));
+            Err(error)
+        }
+    };
+    // SAFETY: every folio of `run` is under writeback, ended once here.
+    unsafe { finish_run_folios(mapping, run, sent, wbc) };
+    run_status(sent)
 }
 
 /// # Safety
@@ -111,6 +314,21 @@ unsafe fn send_run(
 ) -> c_int {
     // SAFETY: the promises of the caller hold.
     let sent = unsafe { write_back(inode, run.clone()) };
+    // SAFETY: as above.
+    unsafe { finish_run_folios(mapping, run, sent, wbc) };
+    run_status(sent)
+}
+
+/// # Safety
+///
+/// `mapping` is live, `wbc` is the live control of the current task's
+/// writeback, and every folio of `run` is under writeback.
+unsafe fn finish_run_folios(
+    mapping: *mut bindings::address_space,
+    run: Range<u64>,
+    sent: Result,
+    wbc: *mut bindings::writeback_control,
+) {
     let mut at = run.start;
     while at < run.end {
         // SAFETY: as above. Every folio of the run remains in the page cache
@@ -128,6 +346,9 @@ unsafe fn send_run(
         }
         at = folio.extent().end;
     }
+}
+
+fn run_status(sent: Result) -> c_int {
     match sent {
         Err(error) if error == EAGAIN => 0,
         sent => status(sent),
@@ -136,6 +357,21 @@ unsafe fn send_run(
 
 fn unsent(error: Error) -> bool {
     error == ERESTARTSYS || error == EAGAIN
+}
+
+fn writeback_unserved() -> Unserved {
+    match current_killable() {
+        Some(_) => Unserved::Waits,
+        None => Unserved::Fails,
+    }
+}
+
+fn record_writeback_error(inode: VoidportInode<'_>, sent: Result) {
+    if let Err(error) = sent {
+        if !unsent(error) {
+            inode.mapping().set_error(error);
+        }
+    }
 }
 
 pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_int {
@@ -170,19 +406,13 @@ pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_
 /// Every folio of `range` remains in `inode`'s page cache: it is under
 /// writeback, or locked by this task.
 unsafe fn write_back(inode: VoidportInode<'_>, range: Range<u64>) -> Result {
-    let unserved = match current_killable() {
-        Some(_) => Unserved::Waits,
-        None => Unserved::Fails,
-    };
+    let unserved = writeback_unserved();
     let sent = match inode.writers().first() {
         // SAFETY: the caller promises every folio of `range` stays in cache.
         Some(writer) => unsafe { send_through(&writer, inode, range, unserved) },
         None => Err(EIO),
     };
-    match sent {
-        Err(error) if !unsent(error) => inode.mapping().set_error(error),
-        _ => {}
-    }
+    record_writeback_error(inode, sent);
     sent
 }
 
@@ -195,16 +425,30 @@ unsafe fn send_through(
     range: Range<u64>,
     unserved: Unserved,
 ) -> Result {
-    let mapping = inode.mapping().as_ptr();
-    let node_id = inode.id();
-    let length = range.end - range.start;
     let session_write = SessionWrite::start(
         inode,
         WriteExtent::Bytes {
             offset: range.start,
-            len: length,
+            len: range.end - range.start,
         },
     );
+    // SAFETY: the promises of the caller hold.
+    unsafe { send_through_in(writer, inode, range, unserved, session_write) }
+}
+
+/// # Safety
+///
+/// As [`write_back`].
+unsafe fn send_through_in(
+    writer: &Handle,
+    inode: VoidportInode<'_>,
+    range: Range<u64>,
+    unserved: Unserved,
+    session_write: SessionWrite<'_>,
+) -> Result {
+    let mapping = inode.mapping().as_ptr();
+    let node_id = inode.id();
+    let length = range.end - range.start;
     let mut failure = EIO;
     let sent = send_until_written(length, |from| {
         let rest = Folios {

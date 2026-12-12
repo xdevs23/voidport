@@ -102,6 +102,7 @@ impl DaxMount {
     fn record_rented(&self, node_id: u64, miss: Miss) {
         let mut guard = self.state.lock();
         let state = &mut *guard;
+        self.flush_copy_price(state);
         state.rents.record_rented(node_id, &state.price, miss);
     }
 

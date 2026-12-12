@@ -28,7 +28,9 @@ mod supervisor;
 pub(crate) mod window;
 mod worker;
 
-pub(crate) use exchange::{Attempt, ExchangeError, Owned};
+pub(crate) use exchange::{
+    Attempt, ExchangeError, Owned, PendingCall, PendingCallError, PipelineSubmit,
+};
 
 pub(crate) fn peer_error(status: i32) -> Error {
     Error::from_errno(status)

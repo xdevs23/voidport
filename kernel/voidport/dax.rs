@@ -6,6 +6,7 @@ mod io;
 mod pin;
 mod reclaim;
 
+pub(crate) use extents::DaxExtentCache;
 pub(crate) use io::{attach_shared_mapping, read_iter, shared_offer, DaxFallback};
 
 use core::ops::Range;
@@ -15,12 +16,12 @@ use kernel::bindings;
 use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
 use kernel::sync::atomic::{Acquire, Atomic, Release};
-use kernel::sync::{new_mutex, Arc, Mutex};
+use kernel::sync::{new_mutex, new_spinlock, Arc, Mutex, SpinLock};
 use kernel::workqueue::{new_work, Work};
 use voidport_proto::ops::dax::WindowAccess;
-use voidport_session::dax_admission::{FileExtent, Price, TileGeometry};
+use voidport_session::dax_admission::{Price, TileGeometry};
 use voidport_transport::task::NoFsScope;
-use voidport_transport::virtio::{ExtentHolder, ExtentSpan, HolderRegistration, ShmWindow};
+use voidport_transport::virtio::{ExtentHolder, HolderRegistration, ShmWindow};
 
 use crate::grants::FillGate;
 use crate::killable_condvar::KillableCondVar;
@@ -32,7 +33,7 @@ use crate::session::window::{WindowWatch, WindowWatcher};
 use crate::session::Session;
 use crate::vfs::generated::PMD_SHIFT;
 use admission::RentLedger;
-use extents::{Extent, ExtentId, ExtentTable, Scope, Walk};
+use extents::{Extent, ExtentId, ExtentTable, LiveExtent, Scope, Walk};
 
 const PMD_SIZE: u64 = 1 << PMD_SHIFT;
 
@@ -141,6 +142,30 @@ impl InodeMapping {
         unsafe { VoidportInode::from_raw((*self.0.as_ptr()).host) }.shared_map_mode()
             == Some(SharedMapMode::Dax)
     }
+
+    /// # Safety
+    ///
+    /// The inode of the mapping is live and initialised.
+    unsafe fn remove_dax_extent(self, id: ExtentId, offset: u64) {
+        // SAFETY: the caller promises a live, initialised inode, which owns
+        // the mapping.
+        unsafe { VoidportInode::from_raw((*self.0.as_ptr()).host) }
+            .node()
+            .dax_extents()
+            .remove(id, offset);
+    }
+
+    /// # Safety
+    ///
+    /// The inode of the mapping is live and initialised.
+    unsafe fn clear_dax_extents(self) {
+        // SAFETY: the caller promises a live, initialised inode, which owns
+        // the mapping.
+        unsafe { VoidportInode::from_raw((*self.0.as_ptr()).host) }
+            .node()
+            .dax_extents()
+            .clear();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,7 +210,6 @@ struct State {
     extents: ExtentTable,
     read_only_maps: ReadOnlyMaps,
     sessions_ended: u64,
-    revoked: bool,
     revoking: usize,
     reattaching: bool,
     unmounted: bool,
@@ -194,10 +218,19 @@ struct State {
     rents: RentLedger,
 }
 
+struct CopyAccum {
+    bytes: u64,
+    nanos: u64,
+}
+
 #[pin_data]
 pub(crate) struct DaxMount {
     session: Arc<Session>,
     gate: Arc<FillGate>,
+    revoked: Atomic<u32>,
+    page_size: Atomic<u64>,
+    #[pin]
+    copy_accum: SpinLock<CopyAccum>,
     writable_vma_extents: Atomic<usize>,
     #[pin]
     state: Mutex<State>,
@@ -215,21 +248,20 @@ struct CopyMeasured {
 
 pub(crate) struct Pinned<'a> {
     dax: &'a Arc<DaxMount>,
-    id: ExtentId,
-    file: FileExtent,
+    slot: Option<Arc<LiveExtent>>,
     file_end: u64,
-    span: ExtentSpan,
     copy: Option<CopyMeasured>,
-    active: bool,
 }
 
 impl Pinned<'_> {
     pub(crate) fn pfn_at(&self, offset: u64) -> Option<c_ulong> {
-        self.span.pfn_at(self.in_range(offset)?)
+        let slot = self.slot.as_ref()?;
+        slot.span().pfn_at(self.in_range(slot, offset)?)
     }
 
     pub(crate) fn bytes_at(&self, offset: u64) -> Option<(*const u8, usize)> {
-        let (bytes, in_extent) = self.span.bytes_at(self.in_range(offset)?)?;
+        let slot = self.slot.as_ref()?;
+        let (bytes, in_extent) = slot.span().bytes_at(self.in_range(slot, offset)?)?;
         let in_file = usize::try_from(self.file_end.checked_sub(offset)?).unwrap_or(usize::MAX);
         Some((bytes.cast_const(), in_extent.min(in_file)))
     }
@@ -239,20 +271,21 @@ impl Pinned<'_> {
     }
 
     pub(crate) fn into_pending(mut self) -> Option<PendingExtent> {
-        self.active = false;
-        self.dax.move_pin_to_pending(self.id, self.copy.take())
+        let slot = self.slot.take()?;
+        self.dax.move_pin_to_pending(slot, self.copy.take())
     }
 
-    fn in_range(&self, offset: u64) -> Option<u64> {
-        let at = offset.checked_sub(self.file.offset())?;
-        (at < self.file.length()).then_some(at)
+    fn in_range(&self, slot: &LiveExtent, offset: u64) -> Option<u64> {
+        let file = slot.file();
+        let at = offset.checked_sub(file.offset())?;
+        (at < file.length()).then_some(at)
     }
 }
 
 impl Drop for Pinned<'_> {
     fn drop(&mut self) {
-        if self.active {
-            self.dax.unpin(self.id, self.copy.take());
+        if let Some(slot) = self.slot.take() {
+            self.dax.unpin(slot, self.copy.take());
         }
     }
 }
@@ -288,11 +321,21 @@ impl DaxWindow {
         gate: Arc<FillGate>,
     ) -> Result<Self> {
         let geometry = tile_geometry(&window)?;
+        let page_size = geometry.layout().page_size();
         let owned_window = window.clone();
         let mount = Arc::pin_init(
             pin_init!(DaxMount {
                 session,
                 gate,
+                revoked: Atomic::new(0),
+                page_size: Atomic::new(page_size),
+                copy_accum <- new_spinlock!(
+                    CopyAccum {
+                        bytes: 0,
+                        nanos: 0,
+                    },
+                    "voidport::dax_copy_accum"
+                ),
                 writable_vma_extents: Atomic::new(0),
                 state <- new_mutex!(State {
                     window: owned_window,
@@ -301,7 +344,6 @@ impl DaxWindow {
                     extents: ExtentTable::new(),
                     read_only_maps: ReadOnlyMaps::Untried,
                     sessions_ended: 0,
-                    revoked: false,
                     revoking: 0,
                     reattaching: false,
                     unmounted: false,
@@ -346,7 +388,7 @@ impl ExtentHolder for DaxMount {
         let Some(id) = state.extents.clock_victim() else {
             return false;
         };
-        drop(self.take_back(state, id, Zap::FilePages));
+        drop(self.take_back_closed(state, id, Zap::FilePages));
         true
     }
 
@@ -354,7 +396,7 @@ impl ExtentHolder for DaxMount {
         let _scope = NoFsScope::enter();
         self.session.wake_waiters();
         let mut state = self.state.lock();
-        state.revoked = true;
+        self.revoked.store(1, Release);
         state.revoking += 1;
         let old_registration = state.registration.take();
         self.changed.notify_all();
@@ -375,17 +417,36 @@ impl WindowWatcher for DaxMount {
 
 impl DaxMount {
     pub(crate) fn maps(&self, offset: u64, file_end: u64) -> bool {
-        Self::maps_in(&self.state.lock(), offset, file_end)
+        let page_size = self.page_size.load(Acquire);
+        offset < file_end - file_end % page_size
     }
 
     pub(crate) fn maps_or_covers(&self, node_id: u64, offset: u64, file_end: u64) -> bool {
-        let mut state = self.state.lock();
-        Self::maps_in(&state, offset, file_end)
-            || state.extents.covering(node_id, offset).is_some()
+        self.maps(offset, file_end)
+            || self.state.lock().extents.covering(node_id, offset).is_some()
     }
 
-    fn maps_in(state: &State, offset: u64, file_end: u64) -> bool {
-        offset < state.geometry.layout().round_down_to_page(file_end)
+    fn is_revoked(&self) -> bool {
+        self.revoked.load(Acquire) != 0
+    }
+
+    fn record_copy_fast(&self, copy: CopyMeasured) {
+        let mut accum = self.copy_accum.lock();
+        accum.bytes = accum.bytes.saturating_add(copy.bytes);
+        accum.nanos = accum.nanos.saturating_add(copy.nanos);
+    }
+
+    fn flush_copy_price(&self, state: &mut State) {
+        let (bytes, nanos) = {
+            let mut accum = self.copy_accum.lock();
+            (
+                core::mem::replace(&mut accum.bytes, 0),
+                core::mem::replace(&mut accum.nanos, 0),
+            )
+        };
+        if bytes > 0 {
+            state.price.record_copy(bytes, nanos);
+        }
     }
 
     pub(crate) fn maps_for(&self, access: WindowAccess) -> bool {
@@ -402,7 +463,7 @@ impl DaxMount {
             if state
                 .extents
                 .get(id)
-                .is_some_and(|extent| extent.writable_vma)
+                .is_some_and(Extent::is_writable_vma)
             {
                 return true;
             }
@@ -412,7 +473,7 @@ impl DaxMount {
 
     fn remove_extent(&self, state: &mut State, id: ExtentId) -> Option<Extent> {
         let removed = state.extents.remove(id)?;
-        if removed.writable_vma {
+        if removed.is_writable_vma() {
             self.writable_vma_extents.fetch_sub(1, Release);
         }
         Some(removed)
@@ -424,7 +485,7 @@ impl DaxMount {
             while state.reattaching {
                 state = self.changed.wait(state);
             }
-            if !state.revoked {
+            if !self.is_revoked() {
                 return true;
             }
             if state.unmounted || state.revoking != 0 || !state.extents.is_empty() {
@@ -450,7 +511,7 @@ impl DaxMount {
         let attached = match registered {
             Some((new_window, geometry, registration))
                 if !state.unmounted
-                    && state.revoked
+                    && self.is_revoked()
                     && state.revoking == 0
                     && state.extents.is_empty()
                     && !new_window.is_revoked() =>
@@ -458,14 +519,15 @@ impl DaxMount {
                 let old_registration = state.registration.replace(registration);
                 state.window = new_window;
                 state.geometry = geometry;
-                state.revoked = false;
+                self.page_size.store(geometry.layout().page_size(), Release);
+                self.revoked.store(0, Release);
                 state.read_only_maps = ReadOnlyMaps::Untried;
                 drop(state);
                 drop(old_registration);
                 true
             }
             other => {
-                let live = !state.revoked;
+                let live = !self.is_revoked();
                 drop(state);
                 drop(other);
                 live
@@ -504,8 +566,15 @@ impl DaxMount {
         let mut extents = core::mem::replace(&mut self.state.lock().extents, ExtentTable::new());
         self.writable_vma_extents.store(0, Release);
         while let Some(extent) = extents.pop_first() {
-            if let Some(mapped) = extent.mapped {
-                mapped.abandon();
+            if let Some(slot) = extent.slot {
+                // SAFETY: `Mount::teardown` closed `Session` first (draining
+                // recalls, carrier watchers, and all session threads), all
+                // inodes were evicted, `detach_holder` unregistered from the
+                // window, and `take_back_idle` flushed, so no pin or reclaimer
+                // can access `slot.mapped`.
+                if let Some(mapped) = unsafe { slot.take_for_unmount() } {
+                    mapped.abandon();
+                }
             }
         }
     }

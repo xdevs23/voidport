@@ -137,10 +137,10 @@ impl Mount {
     }
 
     pub(crate) fn teardown(self) {
+        self.session.close();
         if let Some(dax) = self.dax() {
             dax.unmount();
         }
-        self.session.close();
         drop(self);
     }
 

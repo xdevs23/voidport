@@ -41,8 +41,17 @@ type Core = pool::Pool<Arc<Connection>, GrowVec<Cell<Arc<Connection>>>>;
 struct Shared {
     core: Core,
     reclaiming: usize,
+    waiters: usize,
     fault: Option<Death>,
     replied: bool,
+}
+
+struct PoolWaiter<'a>(&'a Pool);
+
+impl Drop for PoolWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.shared.lock().waiters -= 1;
+    }
 }
 
 struct Burial<'a> {
@@ -151,6 +160,48 @@ impl Lent<'_> {
     }
 }
 
+pub(crate) struct OwnedLent {
+    pool: Arc<Pool>,
+    connection: Arc<Connection>,
+    place: Option<Place>,
+}
+
+impl OwnedLent {
+    fn new(pool: Arc<Pool>, member: Member) -> Self {
+        Self {
+            pool,
+            connection: member.connection,
+            place: Some(member.place),
+        }
+    }
+
+    pub(crate) fn pool(&self) -> &Arc<Pool> {
+        &self.pool
+    }
+
+    pub(crate) fn connection(&self) -> &Arc<Connection> {
+        &self.connection
+    }
+
+    pub(crate) fn leave_to_thread(mut self) {
+        self.place = None;
+    }
+}
+
+impl Drop for OwnedLent {
+    fn drop(&mut self) {
+        if let Some(place) = self.place.take() {
+            self.pool.give_back_place(place);
+        }
+    }
+}
+
+pub(crate) enum PipelineTake {
+    Lent(OwnedLent),
+    Wait,
+    Ended,
+}
+
 struct Taker<'a> {
     pool: &'a Pool,
     taking: Taking,
@@ -201,6 +252,7 @@ enum TakeWait {
 pub(crate) struct Pool {
     generation: u64,
     token: Token,
+    is_channel: bool,
     #[pin]
     shared: Mutex<Shared>,
     #[pin]
@@ -253,9 +305,9 @@ impl Dialing {
 
 impl Pool {
     pub(crate) fn open(generation: u64, dialed: Dialed) -> Result<(Arc<Self>, Member)> {
-        let max_connections = match &dialed.link {
-            Link::Stream(_) => None,
-            Link::Channel(channel) => Some(channel.request_queue_capacity()),
+        let (is_channel, max_connections) = match &dialed.link {
+            Link::Stream(_) => (false, None),
+            Link::Channel(channel) => (true, Some(channel.request_queue_capacity())),
         };
         let connection = Connection::new(dialed.link, dialed.negotiated, generation)?;
         let (mut core, place) =
@@ -265,9 +317,11 @@ impl Pool {
             pin_init!(Self {
                 generation,
                 token: dialed.token,
+                is_channel,
                 shared <- new_mutex!(Shared {
                     core,
                     reclaiming: 0,
+                    waiters: 0,
                     fault: None,
                     replied: false,
                 }, "voidport::pool"),
@@ -337,6 +391,65 @@ impl Pool {
         self.take_with(joiner, TakeWait::Killable)
     }
 
+    pub(crate) fn take_for_pipeline<J: Joiner>(
+        self: &Arc<Self>,
+        joiner: &J,
+        has_in_flight: bool,
+    ) -> Result<PipelineTake> {
+        if !has_in_flight {
+            return Ok(match self.take_killable(joiner)? {
+                Some(lent) => PipelineTake::Lent(OwnedLent::new(self.clone(), lent.into_member())),
+                None => PipelineTake::Ended,
+            });
+        }
+        let mut taker = Taker {
+            pool: self,
+            taking: Taking::default(),
+        };
+        let mut burial = Burial::new(self);
+        let mut shared = self.shared.lock();
+        if shared.core.is_ended() {
+            return Ok(PipelineTake::Ended);
+        }
+        if shared.waiters > 0 {
+            return Ok(PipelineTake::Wait);
+        }
+        match self.try_take_locked(&mut burial, &mut shared, &mut taker.taking) {
+            Some(Ok(member)) => Ok(PipelineTake::Lent(OwnedLent::new(self.clone(), member))),
+            Some(Err(Next::Dial)) if self.is_channel => {
+                drop(shared);
+                drop(burial);
+                match self.dial(joiner, &mut taker.taking, TakeWait::Killable)? {
+                    Outcome::Joined(member) => {
+                        Ok(PipelineTake::Lent(OwnedLent::new(self.clone(), member)))
+                    }
+                    Outcome::Again | Outcome::LocallyRefused => Ok(PipelineTake::Wait),
+                }
+            }
+            Some(Err(Next::Dial)) => {
+                drop(shared);
+                drop(burial);
+                self.dial_ended();
+                Ok(PipelineTake::Wait)
+            }
+            Some(Err(Next::Ended)) | None => Ok(PipelineTake::Ended),
+            Some(Err(_)) => Ok(PipelineTake::Wait),
+        }
+    }
+
+    fn try_take_locked(
+        &self,
+        burial: &mut Burial<'_>,
+        shared: &mut Shared,
+        taking: &mut Taking,
+    ) -> Option<core::result::Result<Member, Next>> {
+        let taken = shared.core.take(taking, now()).map(|take| match take {
+            Take::Idle(open) => Ok(Member::from(open)),
+            Take::Next(next) => Err(next),
+        });
+        self.sound(burial, shared, taken)
+    }
+
     fn take_with<J: Joiner>(
         self: &Arc<Self>,
         joiner: &J,
@@ -347,21 +460,19 @@ impl Pool {
             taking: Taking::default(),
         };
         let mut reclaim = None;
+        let mut waiter = None;
         loop {
             let mut burial = Burial::new(self);
             let mut shared = self.shared.lock();
-            let taken = shared
-                .core
-                .take(&mut taker.taking, now())
-                .map(|take| match take {
-                    Take::Idle(open) => Ok(open.into()),
-                    Take::Next(next) => Err(next),
-                });
-            let next = match self.sound(&mut burial, &mut shared, taken) {
+            let next = match self.try_take_locked(&mut burial, &mut shared, &mut taker.taking) {
                 Some(Ok(member)) => return Ok(Some(self.lend(member))),
                 Some(Err(next)) => next,
                 None => return Ok(None),
             };
+            if next != Next::Ended && waiter.is_none() {
+                shared.waiters += 1;
+                waiter = Some(PoolWaiter(self));
+            }
             match next {
                 Next::Dial => {
                     drop(shared);

@@ -108,6 +108,14 @@ impl Handle {
         ) && !self.appends()
     }
 
+    pub(crate) fn through(&self, node_id: u64) -> Through {
+        Through {
+            caller: self.server.caller,
+            node_id,
+            handle: self.server.id,
+        }
+    }
+
     pub(crate) fn write(
         &self,
         node_id: u64,
@@ -115,14 +123,14 @@ impl Handle {
         data: &dyn Data,
         unserved: Unserved,
     ) -> Result<u32> {
-        let through = Through {
-            caller: self.server.caller,
-            node_id,
-            handle: self.server.id,
-        };
-        self.server
-            .session
-            .write(through, offset, data, Privileged::Keep, unserved, true)
+        self.server.session.write(
+            self.through(node_id),
+            offset,
+            data,
+            Privileged::Keep,
+            unserved,
+            true,
+        )
     }
 
     pub(crate) fn id(&self) -> u64 {

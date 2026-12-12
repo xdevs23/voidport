@@ -16,7 +16,7 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 use super::{acknowledged_operations, Operation, Paged, Request, Unserved};
 use crate::cleanup::Cleanup;
 use crate::connection::{Data, ReplyTail};
-use crate::session::{CallError, ExtractError, Session};
+use crate::session::{CallError, ExtractError, PipelineSubmit, Session};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Through {
@@ -159,6 +159,25 @@ impl Operation for SetlkRequest {
     }
 }
 
+fn write_request(
+    through: Through,
+    offset: u64,
+    data_len: usize,
+    privileged: Privileged,
+) -> Result<WriteRequest> {
+    Ok(WriteRequest {
+        handle: U64::new(through.handle),
+        offset: U64::new(offset),
+        data_len: U32::new(u32::try_from(data_len).map_err(|_| EINVAL)?),
+        flags: U32::ZERO,
+        write_flags: U32::new(match privileged {
+            Privileged::Keep => 0,
+            Privileged::Strip => write_flags::PRIVILEGED_STRIP,
+        }),
+        reserved: U32::ZERO,
+    })
+}
+
 impl Session {
     pub(crate) fn write(
         &self,
@@ -169,17 +188,7 @@ impl Session {
         unserved: Unserved,
         fatal_only: bool,
     ) -> Result<u32> {
-        let body = WriteRequest {
-            handle: U64::new(through.handle),
-            offset: U64::new(offset),
-            data_len: U32::new(u32::try_from(data.len()).map_err(|_| EINVAL)?),
-            flags: U32::ZERO,
-            write_flags: U32::new(match privileged {
-                Privileged::Keep => 0,
-                Privileged::Strip => write_flags::PRIVILEGED_STRIP,
-            }),
-            reserved: U32::ZERO,
-        };
+        let body = write_request(through, offset, data.len(), privileged)?;
         let mut request = Request::new(through.caller, through.node_id, body)
             .data(data)
             .unserved(unserved);
@@ -187,6 +196,23 @@ impl Session {
             request = request.fatal_interrupt();
         }
         self.call(request)
+    }
+
+    pub(crate) fn try_submit_write(
+        &self,
+        through: Through,
+        offset: u64,
+        data: &dyn Data,
+        has_in_flight: bool,
+    ) -> PipelineSubmit<WriteRequest> {
+        let body = match write_request(through, offset, data.len(), Privileged::Keep) {
+            Ok(body) => body,
+            Err(error) => return PipelineSubmit::Failed(error),
+        };
+        let request = Request::new(through.caller, through.node_id, body)
+            .data(data)
+            .fatal_interrupt();
+        self.try_submit_pipeline(&request, has_in_flight)
     }
 
     pub(crate) fn flush(&self, through: Through, lock_owner: u64) -> Result {

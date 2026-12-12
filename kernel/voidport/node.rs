@@ -23,6 +23,7 @@ use voidport_transport::wire::Caller;
 
 use crate::ahead::Streams;
 use crate::cleanup::Cleanup;
+use crate::dax::DaxExtentCache;
 use crate::grants::kept::{KeptAttributes, KeptName};
 use crate::handle::Writers;
 use crate::inode::Inode;
@@ -60,6 +61,8 @@ pub(crate) struct Node {
     pub(super) size_confirmed_at: Atomic<u64>,
     dax_truncations: Atomic<u64>,
     #[pin]
+    dax_extents: DaxExtentCache,
+    #[pin]
     pub(super) mappings: NodeMappings,
     attributes: KeptAttributes,
     #[pin]
@@ -87,6 +90,7 @@ impl Node {
             size_doubted_at: Atomic::new(0),
             size_confirmed_at: Atomic::new(0),
             dax_truncations: Atomic::new(0),
+            dax_extents <- DaxExtentCache::new(),
             mappings <- NodeMappings::new(),
             attributes: KeptAttributes::new(),
             attr_lock <- new_spinlock!((), "voidport::attr_lock"),
@@ -116,6 +120,10 @@ impl Node {
 
     pub(crate) fn clear_pages_leased(&self) {
         self.pages_leased_epoch.store(0, Release);
+    }
+
+    pub(crate) fn dax_extents(&self) -> &DaxExtentCache {
+        &self.dax_extents
     }
 }
 

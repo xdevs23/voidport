@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use core::mem::ManuallyDrop;
+
 use kernel::prelude::*;
 use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::{new_mutex, Arc, Mutex};
 use voidport_proto::ops::dax::{MapWindowRequest, UnmapWindowRequest, WindowAccess};
+use voidport_session::Instant;
+use voidport_transport::clock::now;
 use voidport_transport::task::NoFsScope;
 use voidport_transport::virtio::{ChannelWindow, ExtentSpan, LentExtent, WindowExtent};
 use voidport_transport::wire::Caller;
 
+use super::exchange::{InFlightAttempt, Submitted};
 use super::{Attempt, Session};
 use crate::connection::{Connection, ConnectionIdentity, Death};
 use crate::killable_condvar::KillableCondVar;
@@ -173,6 +178,65 @@ impl Drop for WindowWatch {
     }
 }
 
+pub(crate) struct PendingUnmap<'a> {
+    session: &'a Session,
+    connection: ManuallyDrop<Arc<Connection>>,
+    in_flight: ManuallyDrop<InFlightAttempt<UnmapWindowRequest>>,
+    extent: ManuallyDrop<LentExtent>,
+    started: Instant,
+}
+
+impl PendingUnmap<'_> {
+    pub(crate) fn wait(self) -> Option<u64> {
+        let started = self.started;
+        if self.complete() {
+            Some(now().as_nanos().saturating_sub(started.as_nanos()))
+        } else {
+            None
+        }
+    }
+
+    fn complete(self) -> bool {
+        let _scope = NoFsScope::enter();
+        let mut this = ManuallyDrop::new(self);
+        let session = this.session;
+        // SAFETY: `this` is wrapped in `ManuallyDrop`, so `Drop` will not run
+        // and each field is taken out once.
+        let (connection, in_flight, extent) = unsafe {
+            (
+                ManuallyDrop::take(&mut this.connection),
+                ManuallyDrop::take(&mut this.in_flight),
+                ManuallyDrop::take(&mut this.extent),
+            )
+        };
+        let carried = session.finish_carried(&connection, in_flight.wait().into());
+        let unmapped = matches!(carried, Carried::Reached(Outcome::Known(Ok(()))));
+        if unmapped {
+            drop(extent);
+        } else {
+            extent.park();
+        }
+        unmapped
+    }
+}
+
+impl Drop for PendingUnmap<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `complete` suppresses `Drop` via `ManuallyDrop`, so each
+        // field is still initialized and taken out once here.
+        let (connection, in_flight, extent) = unsafe {
+            (
+                ManuallyDrop::take(&mut self.connection),
+                ManuallyDrop::take(&mut self.in_flight),
+                ManuallyDrop::take(&mut self.extent),
+            )
+        };
+        drop(in_flight);
+        extent.park();
+        self.session.carried(&connection, true);
+    }
+}
+
 impl Session {
     pub(crate) fn start_window(&self, watcher: Arc<dyn WindowWatcher>) -> Result<WindowWatch> {
         self.window.state.lock().watcher = Some(watcher);
@@ -238,22 +302,44 @@ impl Session {
         }
     }
 
-    pub(crate) fn unmap_window(&self, mapped: Mapped) {
+    pub(crate) fn submit_unmap(&self, mapped: Mapped) -> Option<PendingUnmap<'_>> {
         let Mapped { extent, carrier_id } = mapped;
+        let _scope = NoFsScope::enter();
+        let Some(connection) = self.carrier_of(carrier_id) else {
+            extent.park();
+            return None;
+        };
         let span = extent.span();
         let body = UnmapWindowRequest::new(span.window_offset(), span.length());
         let request = Request::new(Caller::default(), 0, body).fatal_interrupt();
-        let _scope = NoFsScope::enter();
-        let unmapped = self.carrier_of(carrier_id).is_some_and(|connection| {
-            matches!(
-                self.send_on(&connection, &request),
-                Carried::Reached(Outcome::Known(Ok(())))
-            )
-        });
-        if unmapped {
-            drop(extent);
-        } else {
-            extent.park();
+        let started = now();
+        match self.submit_attempt(&connection, &request) {
+            Submitted::InFlight(in_flight) => Some(PendingUnmap {
+                session: self,
+                connection: ManuallyDrop::new(connection),
+                in_flight: ManuallyDrop::new(in_flight),
+                extent: ManuallyDrop::new(extent),
+                started,
+            }),
+            Submitted::Dead => {
+                self.carried(&connection, false);
+                extent.park();
+                None
+            }
+            Submitted::Failed(error) => {
+                pr_debug!("DAX unmap_window submit failed ({error:?}); parking extent\n");
+                self.carried(&connection, false);
+                extent.park();
+                None
+            }
+        }
+    }
+
+    pub(crate) fn unmap_window(&self, mapped: Mapped) {
+        if let Some(pending) = self.submit_unmap(mapped) {
+            if !pending.complete() {
+                pr_debug!("DAX unmap_window: extent parked\n");
+            }
         }
     }
 
@@ -266,7 +352,16 @@ impl Session {
         connection: &Arc<Connection>,
         request: &Request<'_, Q>,
     ) -> Carried<Q::Output> {
-        let carried = match self.attempt(connection, request) {
+        let attempt = self.attempt(connection, request);
+        self.finish_carried(connection, attempt)
+    }
+
+    fn finish_carried<Q: Operation>(
+        &self,
+        connection: &Arc<Connection>,
+        attempt: Attempt<Q>,
+    ) -> Carried<Q::Output> {
+        let carried = match attempt {
             Attempt::Answered(owned, body) => {
                 Carried::Reached(Outcome::Known(self.interpret(&owned, &body)))
             }
