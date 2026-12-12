@@ -12,14 +12,14 @@ use voidport_session::backoff::Pauses;
 use voidport_session::time::{deadline_verdict, DeadlineVerdict, Instant};
 use voidport_session::window::{Granted, Validity};
 
-use crate::clock::{boottime_now, wait_until};
+use crate::clock::{boottime_now, timeout_of};
 use crate::dax::DaxMount;
 use crate::diag::warn_limited;
 use crate::inodes::{Inodes, Scope};
+use crate::killable_condvar::{KillableCondVar, TimeoutWait};
 use crate::node::{doubt_size, drop_contents};
 use crate::session::lease::{LeaseHolder, Recall, WindowRecall};
 use crate::session::Session;
-use crate::task::FatalSignalsOnly;
 use kept::Kept;
 
 struct GateState {
@@ -47,7 +47,7 @@ pub(crate) struct FillGate {
     #[pin]
     state: Mutex<GateState>,
     #[pin]
-    changed: CondVar,
+    changed: KillableCondVar,
 }
 
 impl FillGate {
@@ -62,7 +62,10 @@ impl FillGate {
                 closed: false,
                 sessions_ended: 0,
             }, "voidport::fill_gate"),
-            changed <- new_condvar!("voidport::fill_gate_changed"),
+            changed <- KillableCondVar::new(
+                kernel::optional_name!("voidport::fill_gate_changed"),
+                kernel::static_lock_class!(),
+            ),
         })
     }
 
@@ -98,7 +101,6 @@ impl FillGate {
         session: &Session,
         delays: impl Fn(&GateState, Instant) -> bool,
     ) -> Result {
-        let _signals = FatalSignalsOnly::enter();
         let since = session.refusals();
         let mut state = self.state.lock();
         let mut served_since = None;
@@ -121,14 +123,11 @@ impl FillGate {
             if state.validity.deadline().is_some() && state.validity.delays_fills(now) {
                 self.changed.notify_all();
             }
-            if self.changed.wait_interruptible(&mut state) {
-                return Err(ERESTARTSYS);
-            }
+            state = self.changed.wait_killable(state)?;
         }
     }
 
     pub(crate) fn wait_for_recall(&self, node_id: u64, epoch: u64) -> Result {
-        let _signals = FatalSignalsOnly::enter();
         let mut state = self.state.lock();
         loop {
             if self.epoch.load(Acquire) != epoch || state.delays(node_id, boottime_now()) {
@@ -137,9 +136,7 @@ impl FillGate {
             if state.closed {
                 return Err(EIO);
             }
-            if self.changed.wait_interruptible(&mut state) {
-                return Err(ERESTARTSYS);
-            }
+            state = self.changed.wait_killable(state)?;
         }
     }
 
@@ -203,7 +200,6 @@ impl FillGate {
 
     fn wait_for_lapse(&self) -> bool {
         let mut state = self.state.lock();
-        let mut signalled = false;
         while !state.closed {
             let now = boottime_now();
             if state.validity.drop_due(now) {
@@ -211,13 +207,19 @@ impl FillGate {
                 self.epoch.fetch_add(1, Full);
                 return true;
             }
-            match state.validity.deadline() {
-                Some(ends) => match wait_until(&self.changed, &mut state, ends, now) {
-                    DeadlineVerdict::Proceed | DeadlineVerdict::Wait(_) => {}
+            state = match state.validity.deadline() {
+                Some(ends) => match deadline_verdict(ends, now) {
+                    DeadlineVerdict::Proceed => state,
+                    DeadlineVerdict::Wait(remaining) => match self
+                        .changed
+                        .wait_killable_timeout(state, timeout_of(remaining))
+                    {
+                        TimeoutWait::Woken(state) | TimeoutWait::TimedOut(state) => state,
+                        TimeoutWait::Signalled => self.state.lock(),
+                    },
                 },
-                None if signalled => self.changed.wait(&mut state),
-                None => signalled = self.changed.wait_interruptible(&mut state),
-            }
+                None => self.changed.wait_idle(state),
+            };
         }
         false
     }

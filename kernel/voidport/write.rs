@@ -302,9 +302,12 @@ impl Write<'_> {
             }
             Placement::End => size..u64::MAX,
         };
+        let new_size = (change.size != size)
+            .then(|| bindings::loff_t::try_from(change.size).ok())
+            .flatten();
         // SAFETY: the promises of the caller hold.
-        unsafe { apply(inode, change, written_range, size, self.direct) };
-        session_write.applied();
+        unsafe { apply(inode, change, written_range, self.direct) };
+        session_write.applied_with_size(new_size);
         outcome
     }
 
@@ -390,13 +393,11 @@ impl Write<'_> {
 /// # Safety
 ///
 /// `inode` is a live, initialised voidport inode, and the caller holds its
-/// invalidate lock, shared only for a `direct` write. The caller holds the
-/// inode lock exclusively for a write that changes the size.
+/// invalidate lock, shared only for a `direct` write.
 unsafe fn apply(
     inode: *mut bindings::inode,
     change: CacheChange,
     written_range: Range<u64>,
-    size: u64,
     direct: bool,
 ) {
     // SAFETY: `inode` is live, as the caller ensures.
@@ -439,11 +440,6 @@ unsafe fn apply(
     if let Some((start, end)) = uncached_pages {
         if !dropped_via_truncate {
             mapping.unmap_pages(start, end);
-        }
-    }
-    if change.size != size {
-        if let Ok(size) = bindings::loff_t::try_from(change.size) {
-            presented_inode.set_size(size);
         }
     }
 }

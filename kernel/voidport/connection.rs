@@ -21,7 +21,6 @@ use voidport_session::cleanup::{Discharge, Forgot};
 use voidport_session::forgets::{self, Count, Recorded};
 use voidport_session::handshake::Negotiated;
 use voidport_session::replay::{OpenFlags, Replay, Sent};
-use voidport_session::settling::{forget_sent, ForgetSent};
 use voidport_session::table::{
     AllocationRefused, GrowSlots, InvariantError, LifecycleError, Requests, RoutingFault, Slot,
     Slots, Ticket,
@@ -631,14 +630,17 @@ unsafe impl Send for Wakeup {}
 // SAFETY: as above.
 unsafe impl Sync for Wakeup {}
 
+struct ReplyInner {
+    state: ReplyState,
+    cleanup: Option<Callerless>,
+}
+
 #[pin_data]
 pub(crate) struct Reply {
     #[pin]
-    state: Mutex<ReplyState>,
+    inner: Mutex<ReplyInner>,
     #[pin]
     ready: Wakeup,
-    #[pin]
-    cleanup: Mutex<Option<Callerless>>,
     live: Counted,
 }
 
@@ -663,9 +665,11 @@ impl Reply {
         let landing = Landing::new(capacity, pieces)?;
         let reply = Arc::pin_init(
             pin_init!(Reply {
-                state <- new_mutex!(ReplyState::Waiting { landing, orphan }, "voidport::reply"),
+                inner <- new_mutex!(ReplyInner {
+                    state: ReplyState::Waiting { landing, orphan },
+                    cleanup: None,
+                }, "voidport::reply"),
                 ready <- Wakeup::new(),
-                cleanup <- new_mutex!(None, "voidport::callerless"),
                 live: Counted::new(Gauge::Replies),
             }),
             GFP_KERNEL,
@@ -674,23 +678,24 @@ impl Reply {
     }
 
     pub(crate) fn complete_cleanup(&self, completion: Callerless) {
-        *self.cleanup.lock() = Some(completion);
+        let previous = self.inner.lock().cleanup.replace(completion);
+        drop(previous);
     }
 
     pub(crate) fn wait(&self, mut interrupt: Interrupt, mut on_cancel: impl FnMut()) -> Wait {
-        let mut state = self.state.lock();
+        let mut inner = self.inner.lock();
         loop {
-            match &*state {
+            match &inner.state {
                 ReplyState::Delivered { .. } => {
                     if let ReplyState::Delivered { landing, orphan } =
-                        core::mem::replace(&mut *state, ReplyState::Done)
+                        core::mem::replace(&mut inner.state, ReplyState::Done)
                     {
                         return Wait::Answered { landing, orphan };
                     }
                 }
                 ReplyState::Failed { .. } => {
                     if let ReplyState::Failed { landing, orphan } =
-                        core::mem::replace(&mut *state, ReplyState::Done)
+                        core::mem::replace(&mut inner.state, ReplyState::Done)
                     {
                         return Wait::Lost { landing, orphan };
                     }
@@ -700,24 +705,24 @@ impl Reply {
                     return Wait::Interrupted(ERESTARTSYS);
                 }
             }
-            drop(state);
+            drop(inner);
             let signalled = self.ready.sleep(interrupt);
-            state = self.state.lock();
+            inner = self.inner.lock();
             if signalled {
                 if interrupt == Interrupt::CancelAndWait
                     && matches!(
-                        *state,
+                        inner.state,
                         ReplyState::Waiting { .. } | ReplyState::Filling { .. }
                     )
                     && !crate::task::fatal_signal_pending()
                 {
-                    drop(state);
+                    drop(inner);
                     on_cancel();
                     interrupt = Interrupt::Fatal;
-                    state = self.state.lock();
+                    inner = self.inner.lock();
                     continue;
                 }
-                match core::mem::replace(&mut *state, ReplyState::Done) {
+                match core::mem::replace(&mut inner.state, ReplyState::Done) {
                     ReplyState::Waiting {
                         mut landing,
                         orphan,
@@ -725,67 +730,67 @@ impl Reply {
                         if let Some(drained) = landing.pieces.drained() {
                             landing.pieces = drained;
                         }
-                        *state = ReplyState::Abandoned { landing, orphan };
-                        drop(state);
+                        inner.state = ReplyState::Abandoned { landing, orphan };
+                        drop(inner);
                         if interrupt == Interrupt::CancelAndWait {
                             on_cancel();
                         }
                         return Wait::Interrupted(ERESTARTSYS);
                     }
                     ReplyState::Filling { left, orphan, .. } => {
-                        *state = ReplyState::Filling {
+                        inner.state = ReplyState::Filling {
                             abandoned: true,
                             left,
                             orphan,
                         };
-                        drop(state);
+                        drop(inner);
                         if interrupt == Interrupt::CancelAndWait {
                             on_cancel();
                         }
                         return Wait::Interrupted(left);
                     }
-                    arrived => *state = arrived,
+                    arrived => inner.state = arrived,
                 }
             }
         }
     }
 
     pub(crate) fn fail(&self) -> Failed {
-        let mut state = self.state.lock();
-        let unsettled = match core::mem::replace(&mut *state, ReplyState::Done) {
-            ReplyState::Waiting { landing, orphan } if self.cleanup.lock().is_some() => {
+        let mut inner = self.inner.lock();
+        let unsettled = match core::mem::replace(&mut inner.state, ReplyState::Done) {
+            ReplyState::Waiting { landing, orphan } if inner.cleanup.is_some() => {
                 ReplyState::Unsettled { landing, orphan }
             }
             ReplyState::Waiting { landing, orphan } => {
-                *state = ReplyState::Failed { landing, orphan };
-                drop(state);
+                inner.state = ReplyState::Failed { landing, orphan };
+                drop(inner);
                 self.ready.wake();
                 return Failed::Caller;
             }
             ReplyState::Abandoned { landing, orphan } => ReplyState::Unsettled { landing, orphan },
             other => {
-                *state = other;
+                inner.state = other;
                 return Failed::Caller;
             }
         };
-        *state = unsettled;
+        inner.state = unsettled;
         Failed::Thread
     }
 
     pub(crate) fn leave_unsettled(&self, landing: Landing, orphan: Option<KBox<Cleanup>>) {
-        *self.state.lock() = ReplyState::Unsettled { landing, orphan };
+        self.inner.lock().state = ReplyState::Unsettled { landing, orphan };
     }
 
     pub(crate) fn take_unsettled(&self) -> Option<Pending> {
-        let mut state = self.state.lock();
-        let (landing, orphan) = match core::mem::replace(&mut *state, ReplyState::Done) {
+        let mut inner = self.inner.lock();
+        let (landing, orphan) = match core::mem::replace(&mut inner.state, ReplyState::Done) {
             ReplyState::Unsettled { landing, orphan } => (landing, orphan),
             other => {
-                *state = other;
+                inner.state = other;
                 return None;
             }
         };
-        Some(match (self.cleanup.lock().take(), orphan) {
+        Some(match (inner.cleanup.take(), orphan) {
             (Some(completion), _) => Pending::Callerless {
                 landing,
                 completion,
@@ -796,29 +801,33 @@ impl Reply {
     }
 
     pub(crate) fn rearm(&self, landing: Landing, completion: Callerless) {
-        *self.cleanup.lock() = Some(completion);
-        *self.state.lock() = ReplyState::Waiting {
-            landing,
-            orphan: None,
+        let previous = {
+            let mut inner = self.inner.lock();
+            inner.state = ReplyState::Waiting {
+                landing,
+                orphan: None,
+            };
+            inner.cleanup.replace(completion)
         };
+        drop(previous);
     }
 
     pub(crate) fn withdraw_callerless(&self) -> Option<Callerless> {
-        self.cleanup.lock().take()
+        self.inner.lock().cleanup.take()
     }
 
     fn reply_area(&self) -> Result<usize> {
-        match &*self.state.lock() {
+        match &self.inner.lock().state {
             ReplyState::Waiting { landing, .. } => Ok(landing.reply_area()),
             _ => Err(EIO),
         }
     }
 
     fn begin_fill(&self) -> Option<Landing> {
-        let mut state = self.state.lock();
-        match core::mem::replace(&mut *state, ReplyState::Done) {
+        let mut inner = self.inner.lock();
+        match core::mem::replace(&mut inner.state, ReplyState::Done) {
             ReplyState::Waiting { landing, orphan } => {
-                *state = ReplyState::Filling {
+                inner.state = ReplyState::Filling {
                     abandoned: false,
                     left: match &landing.pieces {
                         Pieces::Read(range) => range.pages().left(),
@@ -829,7 +838,7 @@ impl Reply {
                 Some(landing)
             }
             ReplyState::Abandoned { landing, orphan } => {
-                *state = ReplyState::Filling {
+                inner.state = ReplyState::Filling {
                     abandoned: true,
                     left: ERESTARTSYS,
                     orphan,
@@ -837,33 +846,33 @@ impl Reply {
                 Some(landing)
             }
             other => {
-                *state = other;
+                inner.state = other;
                 None
             }
         }
     }
 
     fn validate(&self, bytes: &[u8]) -> core::result::Result<(), FramingError> {
-        if let Some(completion) = self.cleanup.lock().as_ref() {
+        if let Some(completion) = self.inner.lock().cleanup.as_ref() {
             completion.validate(bytes)?;
         }
         Ok(())
     }
 
     fn end_fill(&self, landing: Landing) -> Received {
-        let mut state = self.state.lock();
+        let mut inner = self.inner.lock();
         let mut finished = None;
-        let received = match core::mem::replace(&mut *state, ReplyState::Done) {
+        let received = match core::mem::replace(&mut inner.state, ReplyState::Done) {
             ReplyState::Filling {
                 abandoned: false,
                 orphan,
                 ..
             } => {
-                if let Some(completion) = self.cleanup.lock().take() {
+                if let Some(completion) = inner.cleanup.take() {
                     finished = Some(completion);
                     Received::Callerless(None)
                 } else {
-                    *state = ReplyState::Delivered { landing, orphan };
+                    inner.state = ReplyState::Delivered { landing, orphan };
                     Received::Taken
                 }
             }
@@ -885,11 +894,11 @@ impl Reply {
                 }
             }
             other => {
-                *state = other;
+                inner.state = other;
                 Received::Taken
             }
         };
-        drop(state);
+        drop(inner);
         self.ready.wake();
         if let Some(completion) = finished {
             completion.finish(true);
@@ -898,8 +907,8 @@ impl Reply {
     }
 
     fn abort_fill(&self, landing: Option<Landing>) {
-        let mut state = self.state.lock();
-        *state = match (landing, core::mem::replace(&mut *state, ReplyState::Done)) {
+        let mut inner = self.inner.lock();
+        inner.state = match (landing, core::mem::replace(&mut inner.state, ReplyState::Done)) {
             (
                 Some(mut landing),
                 ReplyState::Filling {
@@ -1347,9 +1356,10 @@ impl Connection {
     }
 
     fn withdraw_unsent_forget(&self, request_id: u64, error: Error) -> Result<Forgot> {
-        match forget_sent(Sent::Queued) {
-            ForgetSent::Lost if self.withdraw_forget(request_id) => Err(error),
-            ForgetSent::Lost | ForgetSent::Written => Ok(Forgot::Settling),
+        if self.withdraw_forget(request_id) {
+            Err(error)
+        } else {
+            Ok(Forgot::Settling)
         }
     }
 

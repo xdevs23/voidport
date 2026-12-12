@@ -535,7 +535,7 @@ pub(crate) unsafe fn show_attr(
                     mtime_sec: (*inode).i_mtime_sec,
                     mtime_nsec: (*inode).i_mtime_nsec,
                 },
-                written_at: node.written_at.load(Relaxed),
+                written_at: node.written_at.load(Acquire),
                 writing: presented_inode.mapping().is_tagged(Tag::Writeback),
             })
         };
@@ -855,6 +855,24 @@ impl SessionWrite {
         count
     }
 
+    pub(crate) fn applied_with_size(self, size: Option<bindings::loff_t>) {
+        // SAFETY: `start` requires a live, initialised inode.
+        let (mount, node, presented_inode) = unsafe {
+            (
+                inode_mount(self.inode),
+                node_of(self.inode),
+                Inode::from_raw(self.inode),
+            )
+        };
+        let attr = node.attr_lock.lock();
+        let count = mount.count_write();
+        raise(&node.written_at, count);
+        if let Some(size) = size {
+            presented_inode.set_size(size);
+        }
+        drop(attr);
+    }
+
     /// # Safety
     ///
     /// The caller holds the inode lock and the invalidate lock of the inode
@@ -886,14 +904,6 @@ pub(crate) unsafe fn write_back_all(inode: *mut bindings::inode) -> Result {
     to_result(unsafe {
         bindings::filemap_write_and_wait_range((*inode).i_mapping, 0, bindings::loff_t::MAX)
     })
-}
-
-/// # Safety
-///
-/// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn written_at(inode: *mut bindings::inode) -> u64 {
-    // SAFETY: the caller promises a live, initialised inode.
-    unsafe { node_of(inode) }.written_at.load(Acquire)
 }
 
 /// # Safety

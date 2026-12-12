@@ -8,7 +8,7 @@ use voidport_proto::frame::FrameWriter;
 use voidport_proto::message::{NotificationBody, ResponseOutcome};
 use voidport_proto::opcode::NotificationOpcode;
 use voidport_proto::ops::connection::PingRequest;
-use voidport_proto::ops::file::ReadRequest;
+use voidport_proto::ops::file::{ReadRequest, WriteRequest, WriteResponse};
 use voidport_proto::ops::handshake::Mutability;
 use voidport_session::backoff::Pauses;
 use voidport_session::cleanup::Disposition;
@@ -38,7 +38,7 @@ use crate::stats;
 use crate::task::{FatalSignalsOnly, Killable};
 use crate::thread::Thread;
 use crate::virtio::ShmWindow;
-use crate::wire::{encode, request_len, Caller, LIMITS};
+use crate::wire::{encode, reply_capacity, request_len, Caller, LIMITS};
 
 pub(crate) mod lease;
 mod probe;
@@ -459,9 +459,14 @@ impl Session {
     }
 
     fn connection_ended(&self, connection: ConnectionIdentity) {
-        let listeners = self.listeners.lock();
-        for ended in listeners.ended.iter() {
+        let mut index = 0;
+        loop {
+            let ended = self.listeners.lock().ended.get(index).copied();
+            let Some(ended) = ended else {
+                break;
+            };
             ended(self, connection);
+            index += 1;
         }
     }
 
@@ -558,6 +563,14 @@ impl Session {
 
     fn current(&self) -> Option<Arc<Pool>> {
         self.state.lock().machine.installed().cloned()
+    }
+
+    pub(crate) fn write_run_limit(&self) -> Option<u64> {
+        let pool = self.current()?;
+        pool.write_run_limit(
+            request_len::<WriteRequest>(0),
+            reply_capacity::<WriteResponse>(0),
+        )
     }
 
     fn serving(&self, generation: u64) -> Option<Arc<Pool>> {
@@ -868,13 +881,14 @@ impl Session {
             Death::Protocol(_) => Cause::Protocol,
             Death::Closed | Death::Transport(_) | Death::Local(_) => Cause::Connection,
         };
+        let generation = pool.generation();
         let mut state = self.state.lock();
-        let lost = state.machine.lost(pool.generation(), cause);
+        let lost = state.machine.lost(generation, cause);
         if lost == Lost::Ignored {
             return;
         }
-        self.lease.session_ended(pool.generation());
-        let ended = self.records.lock().session_ended(pool.generation());
+        state.bump();
+        drop(state);
         stats::record(stats::Event::ConnectionLost);
         match reason {
             Death::Protocol(_) => {
@@ -891,8 +905,8 @@ impl Session {
                 "the server connection ended; requests wait until it is back"
             ),
         }
-        state.bump();
-        drop(state);
+        self.lease.session_ended(generation);
+        let ended = self.records.lock().session_ended(generation);
         self.changes.notify_all();
         ended.complete();
         self.retry_refused_cleanup();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, CondVarTimeoutResult, Mutex, MutexGuard};
@@ -337,6 +338,13 @@ impl Pool {
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn write_run_limit(&self, frame_len: usize, reply_len: usize) -> Option<u64> {
+        let connection = self.shared.lock().members.first().cloned()?;
+        let pages = connection.data_room(frame_len, reply_len).ok()??;
+        let bytes = pages.max(1).saturating_mul(PAGE_SIZE);
+        Some(u64::try_from(bytes).unwrap_or(u64::MAX))
     }
 
     pub(crate) fn record_reply(&self) -> bool {
@@ -748,8 +756,11 @@ fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
     let joined = joiner.dial_joining(&pool.token).and_then(|dialed| {
         Connection::new(dialed.link, dialed.negotiated, pool.generation).map_err(Dial::Transport)
     });
-    let mut state = dialing.state.lock();
-    state.task = None;
+    let mut taking = {
+        let mut state = dialing.state.lock();
+        state.task = None;
+        core::mem::take(&mut state.taking)
+    };
     let (outcome, afterwards) = match joined {
         Ok(connection) => match pool.add(&connection) {
             Added::Lent(place) => {
@@ -761,17 +772,27 @@ fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
         },
         Err(dial) => {
             let afterwards = pool
-                .dial_failed(&mut state.taking, dial.failure())
+                .dial_failed(&mut taking, dial.failure())
                 .map_or(Afterwards::Done, Afterwards::Ping);
             (Outcome::Again, afterwards)
         }
     };
-    if !state.left {
-        state.outcome = Some(outcome);
-    } else if let Afterwards::Serve(member) = &afterwards {
-        pool.give_back(member);
+    let give_back = {
+        let mut state = dialing.state.lock();
+        if state.left {
+            match &afterwards {
+                Afterwards::Serve(member) => Some(member.clone()),
+                Afterwards::Ping(_) | Afterwards::Done => None,
+            }
+        } else {
+            state.taking = taking;
+            state.outcome = Some(outcome);
+            None
+        }
+    };
+    if let Some(member) = give_back {
+        pool.give_back(&member);
     }
-    drop(state);
     pool.dial_ended();
     dialing.done.notify_all();
     match afterwards {

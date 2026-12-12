@@ -4,9 +4,17 @@ use kernel::bindings;
 use kernel::prelude::*;
 use kernel::str::CStr;
 use kernel::sync::{LockClassKey, MutexGuard};
+use kernel::task::MAX_SCHEDULE_TIMEOUT;
+use kernel::time::Jiffies;
 use kernel::types::Opaque;
 
 use crate::task::fatal_signal_pending;
+
+pub(crate) enum TimeoutWait<'a, T> {
+    Woken(MutexGuard<'a, T>),
+    TimedOut(MutexGuard<'a, T>),
+    Signalled,
+}
 
 #[pin_data]
 pub(crate) struct KillableCondVar {
@@ -45,6 +53,10 @@ impl KillableCondVar {
         self.sleep(guard, bindings::TASK_UNINTERRUPTIBLE)
     }
 
+    pub(crate) fn wait_idle<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+        self.sleep(guard, bindings::TASK_IDLE)
+    }
+
     pub(crate) fn wait_killable<'a, T>(
         &self,
         guard: MutexGuard<'a, T>,
@@ -54,6 +66,27 @@ impl KillableCondVar {
             return Err(ERESTARTSYS);
         }
         Ok(guard)
+    }
+
+    pub(crate) fn wait_killable_timeout<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        timeout: Jiffies,
+    ) -> TimeoutWait<'a, T> {
+        let jiffies = c_long::try_from(timeout).unwrap_or(MAX_SCHEDULE_TIMEOUT);
+        let (guard, remaining) = self.sleep_with(guard, bindings::TASK_KILLABLE, || {
+            // SAFETY: the task sleeps in the state that `prepare_to_wait` set,
+            // and holds no spin lock.
+            unsafe { bindings::schedule_timeout(jiffies) }
+        });
+        if fatal_signal_pending() {
+            return TimeoutWait::Signalled;
+        }
+        if remaining == 0 {
+            TimeoutWait::TimedOut(guard)
+        } else {
+            TimeoutWait::Woken(guard)
+        }
     }
 
     pub(crate) fn notify_all(&self) {
@@ -69,6 +102,20 @@ impl KillableCondVar {
     }
 
     fn sleep<'a, T>(&self, guard: MutexGuard<'a, T>, state: c_uint) -> MutexGuard<'a, T> {
+        self.sleep_with(guard, state, || {
+            // SAFETY: the task sleeps in the state that `prepare_to_wait` set,
+            // and holds no spin lock.
+            unsafe { bindings::schedule() };
+        })
+        .0
+    }
+
+    fn sleep_with<'a, T, R>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        state: c_uint,
+        park: impl FnOnce() -> R,
+    ) -> (MutexGuard<'a, T>, R) {
         let mutex = guard.lock_ref();
         let entry = Opaque::<bindings::wait_queue_entry>::uninit();
         // SAFETY: `init_wait` initializes the entry, which stays on this
@@ -79,11 +126,9 @@ impl KillableCondVar {
             bindings::prepare_to_wait(self.queue.get(), entry.get(), state.cast_signed());
         }
         drop(guard);
-        // SAFETY: the task sleeps in the state that `prepare_to_wait` set,
-        // and holds no spin lock.
-        unsafe { bindings::schedule() };
+        let result = park();
         // SAFETY: the entry is the one `prepare_to_wait` added to the queue.
         unsafe { bindings::finish_wait(self.queue.get(), entry.get()) };
-        mutex.lock()
+        (mutex.lock(), result)
     }
 }

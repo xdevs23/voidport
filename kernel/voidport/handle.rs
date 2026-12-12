@@ -11,6 +11,7 @@ use voidport_session::cache::Pages;
 use crate::cleanup::{Cleanup, Closing};
 use crate::connection::Data;
 use crate::dir::DirCursors;
+use crate::mapping::{Mapping, Tag};
 use crate::mount::Mount;
 use crate::ops::file::{whole_file_unlock_of, UnlockSent};
 use crate::ops::{Opened, Privileged, Through, Unserved};
@@ -203,49 +204,89 @@ impl IntoIterator for DescriptionUnlocks {
     }
 }
 
+struct WriterSet {
+    open: RBTree<u64, Arc<Handle>>,
+    retained: Option<Arc<Handle>>,
+}
+
 #[pin_data]
 pub(crate) struct Writers {
     #[pin]
-    handles: SpinLock<RBTree<u64, Arc<Handle>>>,
+    state: SpinLock<WriterSet>,
 }
 
 impl Writers {
     pub(crate) fn new() -> impl PinInit<Self> {
         pin_init!(Self {
-            handles <- new_spinlock!(RBTree::new(), "voidport::writers"),
+            state <- new_spinlock!(
+                WriterSet {
+                    open: RBTree::new(),
+                    retained: None,
+                },
+                "voidport::writers"
+            ),
         })
     }
 
     fn add(&self, handle: &Arc<Handle>) -> Result {
         let entry = RBTreeNode::new(handle.id(), handle.clone(), GFP_KERNEL)?;
-        let replaced = self.handles.lock().insert(entry);
+        let (replaced, retained) = {
+            let mut state = self.state.lock();
+            (state.open.insert(entry), state.retained.take())
+        };
         drop(replaced);
+        drop(retained);
         Ok(())
     }
 
     pub(crate) fn first(&self) -> Option<Arc<Handle>> {
-        let handles = self.handles.lock();
-        let first = handles.values().next().cloned();
+        let state = self.state.lock();
+        let first = state
+            .open
+            .values()
+            .next()
+            .or(state.retained.as_ref())
+            .cloned();
         first
     }
 
-    fn remove(&self, id: u64, dirty: bool) {
-        let removed = {
-            let mut handles = self.handles.lock();
-            let stays = dirty && handles.keys().nth(1).is_none();
-            if stays {
-                None
+    fn remove(&self, id: u64, mapping: &Mapping) {
+        let released = {
+            let mut state = self.state.lock();
+            let removed = state.open.remove(&id);
+            if state.open.is_empty() && has_pending_writeback(mapping) {
+                removed.and_then(|handle| state.retained.replace(handle))
             } else {
-                handles.remove(&id)
+                removed
             }
         };
-        drop(removed);
+        drop(released);
+    }
+
+    pub(crate) fn release_if_clean(&self, mapping: &Mapping) {
+        let released = {
+            let mut state = self.state.lock();
+            if state.open.is_empty() && !has_pending_writeback(mapping) {
+                state.retained.take()
+            } else {
+                None
+            }
+        };
+        drop(released);
     }
 
     pub(crate) fn clear(&self) {
-        let all = core::mem::take(&mut *self.handles.lock());
-        drop(all);
+        let (open, retained) = {
+            let mut state = self.state.lock();
+            (core::mem::take(&mut state.open), state.retained.take())
+        };
+        drop(open);
+        drop(retained);
     }
+}
+
+fn has_pending_writeback(mapping: &Mapping) -> bool {
+    mapping.is_tagged(Tag::Dirty) || mapping.is_tagged(Tag::Writeback)
 }
 
 /// # Safety
@@ -304,8 +345,7 @@ pub(crate) unsafe fn detach(inode: *mut bindings::inode, file: *mut bindings::fi
         unsafe {
             let mapping = crate::inode::Inode::from_raw(inode).mapping();
             bindings::filemap_fdatawrite(mapping.as_ptr());
-            let dirty = mapping.is_tagged(crate::mapping::Tag::Dirty);
-            crate::node::writers(inode).remove(handle.id(), dirty);
+            crate::node::writers(inode).remove(handle.id(), mapping);
         }
     }
     for unlock in unlocks {

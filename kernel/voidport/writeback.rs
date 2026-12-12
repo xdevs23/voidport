@@ -3,7 +3,9 @@
 use core::ops::{ControlFlow, Range};
 
 use kernel::bindings;
+use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
+use kernel::sync::atomic::{Atomic, Relaxed};
 
 use crate::connection::Data;
 use crate::folio::{extent, Folio};
@@ -22,6 +24,8 @@ pub(crate) unsafe extern "C" fn writepages(
 ) -> c_int {
     // SAFETY: writeback passes a live mapping of a voidport inode.
     let inode = unsafe { Inode::from_raw((*mapping).host) };
+    // SAFETY: the mapping and the control are live.
+    let limit = unsafe { run_limit(mapping, wbc) };
     let mut run: Option<Range<u64>> = None;
     let mut error = 0;
     let mut folio = core::ptr::null_mut();
@@ -57,9 +61,7 @@ pub(crate) unsafe extern "C" fn writepages(
         }
         let end = extent.end.min(size);
         match run.take() {
-            Some(previous)
-                if previous.end == extent.start && u32::try_from(end - previous.start).is_ok() =>
-            {
+            Some(previous) if previous.end == extent.start && end - previous.start <= limit => {
                 run = Some(previous.start..end);
             }
             previous => {
@@ -73,11 +75,53 @@ pub(crate) unsafe extern "C" fn writepages(
     }
     // SAFETY: as above.
     let last = run.map_or(0, |run| unsafe { send_run(mapping, wbc, run) });
+    // SAFETY: the mapping and its host inode are live.
+    unsafe { writers((*mapping).host).release_if_clean(inode.mapping()) };
     if error == 0 {
         last
     } else {
         error
     }
+}
+
+/// # Safety
+///
+/// `mapping` is a live mapping of a voidport inode, and `wbc` is the control
+/// of the writeback.
+unsafe fn run_limit(
+    mapping: *mut bindings::address_space,
+    wbc: *const bindings::writeback_control,
+) -> u64 {
+    // SAFETY: `mapping` is live, and its host inode and superblock live as
+    // long.
+    let (session, bdi) = unsafe {
+        let inode = (*mapping).host;
+        (session_and_id(inode).0, (*(*inode).i_sb).s_bdi)
+    };
+    let transport = session.write_run_limit().unwrap_or_else(|| {
+        let pages = if bdi.is_null() {
+            1
+        } else {
+            // SAFETY: `super_setup_bdi` installed `s_bdi` on the superblock.
+            let io_pages = unsafe { (*bdi).io_pages };
+            if io_pages != 0 {
+                io_pages
+            } else {
+                // SAFETY: `ra_pages` is read without a lock by the kernel.
+                unsafe { Atomic::from_ptr(&raw mut (*bdi).ra_pages) }
+                    .load(Relaxed)
+                    .max(1)
+            }
+        };
+        (pages as u64).saturating_mul(PAGE_SIZE as u64)
+    });
+    // SAFETY: `wbc` is live, as the caller ensures.
+    let nr_to_write = unsafe { (*wbc).nr_to_write };
+    let budget = u64::try_from(nr_to_write)
+        .ok()
+        .filter(|&pages| pages > 0)
+        .map_or(u64::MAX, |pages| pages.saturating_mul(PAGE_SIZE as u64));
+    transport.min(budget).min(u64::from(u32::MAX))
 }
 
 /// # Safety
@@ -133,13 +177,15 @@ pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_
         if extent.start >= size {
             return 0;
         }
-        match write_back(inode, extent.start..extent.end.min(size)) {
+        let laundered = match write_back(inode, extent.start..extent.end.min(size)) {
             Err(error) if unsent(error) => {
                 bindings::folio_mark_dirty(folio);
                 error.to_errno()
             }
             _ => 0,
-        }
+        };
+        writers(inode).release_if_clean(Inode::from_raw(inode).mapping());
+        laundered
     }
 }
 

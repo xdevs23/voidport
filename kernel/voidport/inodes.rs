@@ -6,9 +6,10 @@ use kernel::bindings;
 use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
-use kernel::sync::{new_condvar, new_mutex, CondVar, Mutex};
+use kernel::sync::{new_mutex, Mutex};
 
-use crate::task::{current_killable, FatalSignalsOnly};
+use crate::killable_condvar::KillableCondVar;
+use crate::task::current_killable;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct InodeKey {
@@ -85,7 +86,7 @@ pub(crate) struct Inodes {
     #[pin]
     state: Mutex<State>,
     #[pin]
-    released: CondVar,
+    released: KillableCondVar,
 }
 
 impl Inodes {
@@ -96,7 +97,10 @@ impl Inodes {
                 grabbed: 0,
                 closed: false,
             }, "voidport::inodes"),
-            released <- new_condvar!("voidport::inodes_released"),
+            released <- KillableCondVar::new(
+                kernel::optional_name!("voidport::inodes_released"),
+                kernel::static_lock_class!(),
+            ),
         })
     }
 
@@ -117,14 +121,11 @@ impl Inodes {
     }
 
     pub(crate) fn each(&self, scope: Scope, mut visit: impl FnMut(*mut bindings::inode)) {
-        let state = &mut *self.state.lock();
         let mut from = scope.first();
-        while let Some(cursor) = state.inodes.cursor_lower_bound(&from) {
-            let (&key, inode) = cursor.current();
-            if !scope.contains(key) {
-                break;
-            }
-            visit(inode.0.as_ptr());
+        while let Some(grabbed) = self.grab_matching(scope, from, |_| true) {
+            visit(grabbed.inode.as_ptr());
+            let key = grabbed.key;
+            drop(grabbed);
             let Some(next) = key.successor() else {
                 break;
             };
@@ -132,7 +133,22 @@ impl Inodes {
         }
     }
 
-    pub(crate) fn grab_from(&self, scope: Scope, mut from: InodeKey) -> Option<Grabbed<'_>> {
+    pub(crate) fn grab_from(&self, scope: Scope, from: InodeKey) -> Option<Grabbed<'_>> {
+        self.grab_matching(scope, from, |inode| {
+            // SAFETY: the entry shows the inode live, and its mapping lives
+            // as long. A page added after this read is added after the fills
+            // of the file were stopped, so it shows the file as the server
+            // has it.
+            unsafe { core::ptr::read_volatile(&raw const (*(*inode).i_mapping).nrpages) != 0 }
+        })
+    }
+
+    fn grab_matching(
+        &self,
+        scope: Scope,
+        mut from: InodeKey,
+        mut matches: impl FnMut(*mut bindings::inode) -> bool,
+    ) -> Option<Grabbed<'_>> {
         let mut state = self.state.lock();
         if state.closed {
             return None;
@@ -144,13 +160,7 @@ impl Inodes {
                 return None;
             }
             let inode = inode.0.as_ptr();
-            // SAFETY: the entry shows the inode live, and its mapping lives
-            // as long. A page added after this read is added after the fills
-            // of the file were stopped, so it shows the file as the server
-            // has it.
-            let cached =
-                unsafe { core::ptr::read_volatile(&raw const (*(*inode).i_mapping).nrpages) };
-            if cached != 0 {
+            if matches(inode) {
                 // SAFETY: the entry shows the inode live, and `igrab`
                 // references only an inode that is not being freed.
                 if let Some(grabbed) = NonNull::new(unsafe { bindings::igrab(inode) }) {
@@ -170,18 +180,19 @@ impl Inodes {
         let mut state = self.state.lock();
         state.closed = true;
         if current_killable().is_some() {
-            let _signals = FatalSignalsOnly::enter();
             while state.grabbed != 0 {
-                if self.released.wait_interruptible(&mut state) {
-                    drop(state);
-                    end_server_waits();
-                    state = self.state.lock();
-                    break;
+                match self.released.wait_killable(state) {
+                    Ok(guard) => state = guard,
+                    Err(_) => {
+                        end_server_waits();
+                        state = self.state.lock();
+                        break;
+                    }
                 }
             }
         }
         while state.grabbed != 0 {
-            self.released.wait(&mut state);
+            state = self.released.wait(state);
         }
     }
 }
