@@ -10,7 +10,7 @@ use voidport_transport::socket::{Continued, Stream};
 use voidport_transport::wire::PieceReader;
 
 use super::{
-    ArmMode, ArmOutcome, CancelOutcome, ChannelEvent, Death, Ending, ForgetOutcome, FrameReceiver,
+    ArmMode, ArmOutcome, CancelOutcome, ChannelEvent, Death, ForgetOutcome, FrameReceiver,
     Interrupt, Link, Outbound, PageData, ReceiveStop, Received, RecordForget, SendOutcome,
     CANCEL_LEN, FORGET_LEN,
 };
@@ -76,12 +76,22 @@ impl StreamLink {
     }
 
     fn send_cleanup_frame(&self, frame: &[u8]) -> Result {
-        self.stream.send_interruptibly(frame).map(|_| ())
+        self.stream.send_killably(frame, Continued::Ends)
     }
 
     fn send_cancel_bytes(&self, frame: &[u8]) -> Result {
         let _serialized = self.sender(SendMode::Killable)?;
         self.stream.send_killably(frame, Continued::Ends)
+    }
+
+    fn try_finish_end(&self, on_end: &mut dyn FnMut(), close: impl FnOnce(&mut Sending)) -> bool {
+        let mut send = self.send.lock();
+        if send.ended() {
+            return false;
+        }
+        on_end();
+        close(&mut send);
+        true
     }
 }
 
@@ -245,21 +255,28 @@ impl Link for StreamLink {
         self.stream.discard_to_end()
     }
 
-    fn end(&self, on_end: &mut dyn FnMut() -> Ending) -> bool {
-        let mut send = self.send.lock();
-        if send.ended() {
-            return false;
+    fn end_abrupt(&self, on_end: &mut dyn FnMut()) {
+        if self.try_finish_end(on_end, |send| {
+            self.stream.shutdown();
+            send.shut();
+        }) {
+            self.send_ready.notify_all();
         }
-        match on_end() {
-            Ending::Abrupt => {
+    }
+
+    fn end_clean(&self, on_end: &mut dyn FnMut(), streaming: &dyn Fn() -> bool) -> bool {
+        let ended = self.try_finish_end(on_end, |send| {
+            if streaming() {
                 self.stream.shutdown();
                 send.shut();
+            } else {
+                self.shut_down(send.close());
             }
-            Ending::Clean => self.shut_down(send.close()),
+        });
+        if ended {
+            self.send_ready.notify_all();
         }
-        drop(send);
-        self.send_ready.notify_all();
-        true
+        ended
     }
 
     fn wait_for_senders(&self) {

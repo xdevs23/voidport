@@ -247,7 +247,7 @@ impl ShmWindow {
         if self.is_revoked() {
             return Err(ENODEV);
         }
-        let id = holders.last_id + 1;
+        let id = holders.last_id.checked_add(1).ok_or(ENOMEM)?;
         let node = RBTreeNode::new(id, holder, GFP_KERNEL)?;
         let registered_before = holders.registered.insert(node);
         holders.last_id = id;
@@ -398,16 +398,16 @@ impl ExtentSpan {
         let at = usize::try_from(self.in_window(offset)?).ok()?;
         let following = usize::try_from(self.len - offset).ok()?;
         let mapping = self.window.mapping.try_access()?;
-        // SAFETY: `mapping` holds the base address of the mapped window while
-        // the guard is live, and `at` lies inside the window. The holder's
-        // extent pin keeps `ShmWindow::revoke` from dropping the `Mapping`
-        // until the pin is released.
+        // SAFETY: `mapping` keeps the `memremap` allocation live for this
+        // pointer arithmetic, and `at` lies inside `self.window.length`.
+        // Dereferencing the returned pointer is valid only while a registered
+        // `ExtentHolder` pin blocks `ShmWindow::revoke` from dropping `Mapping`.
         let bytes = unsafe { mapping.as_ptr().add(at) };
         Some((bytes, following))
     }
 
     fn in_window(&self, offset: u64) -> Option<u64> {
-        (offset < self.len).then(|| self.offset + offset)
+        (offset < self.len).then(|| self.offset.checked_add(offset))?
     }
 }
 

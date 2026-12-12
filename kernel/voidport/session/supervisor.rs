@@ -17,7 +17,7 @@ use voidport_transport::wire::Caller;
 use super::{Attempt, Session, State};
 use crate::connection::{ClosedConnection, Connection, Death, Received};
 use crate::diag::warn_limited;
-use crate::killable_condvar::TimeoutWait;
+use crate::killable_condvar::IdleWait;
 use crate::ops::Request;
 use crate::pool::{Joiner, Member, Pool};
 use crate::stats;
@@ -296,13 +296,12 @@ impl Session {
             match deadline_verdict(deadline, now()) {
                 DeadlineVerdict::Proceed => return true,
                 DeadlineVerdict::Wait(remaining) => {
-                    match self
+                    state = match self
                         .pause_ends
                         .wait_idle_timeout(state, timeout_of(remaining))
                     {
-                        TimeoutWait::Woken(guard) | TimeoutWait::TimedOut(guard) => state = guard,
-                        TimeoutWait::Signalled => return false,
-                    }
+                        IdleWait::Woken(guard) | IdleWait::TimedOut(guard) => guard,
+                    };
                 }
             }
         }
@@ -325,13 +324,12 @@ impl Session {
             match deadline_verdict(deadline, now()) {
                 DeadlineVerdict::Proceed => return false,
                 DeadlineVerdict::Wait(remaining) => {
-                    match self
+                    state = match self
                         .pause_ends
                         .wait_idle_timeout(state, timeout_of(remaining))
                     {
-                        TimeoutWait::Woken(guard) | TimeoutWait::TimedOut(guard) => state = guard,
-                        TimeoutWait::Signalled => return false,
-                    }
+                        IdleWait::Woken(guard) | IdleWait::TimedOut(guard) => guard,
+                    };
                 }
             }
         }
@@ -428,7 +426,9 @@ impl Joiner for Session {
                 warn_limited!(Transport, "kernel ping attempt was handed over");
             }
             Attempt::Dead => {}
-            Attempt::Lost(_loss_is_reported_by_the_connection_thread) => {}
+            Attempt::Lost(_) => {
+                warn_limited!(Transport, "kernel ping lost before an answer");
+            }
         }
     }
 }

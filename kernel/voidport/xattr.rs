@@ -106,10 +106,11 @@ fn with_kept_value<R>(
     let kept = inode.mount().kept();
     let found = match xattrs.find(kept, named, name, &mut use_value) {
         Found::Unlisted => {
+            let generation = xattrs.generation();
             let epoch = kept.names_epoch();
             if kept.names_node_at(named, epoch) {
                 let listed = list_whole(inode)?;
-                keep_list(xattrs, kept, named, epoch, &listed.bytes);
+                keep_list(xattrs, kept, named, epoch, generation, &listed.bytes);
             }
             xattrs.find(kept, named, name, &mut use_value)
         }
@@ -118,7 +119,7 @@ fn with_kept_value<R>(
     match found {
         Found::Value(answered) => answered,
         Found::Absent => Err(voidport_transport::errno::enodata()),
-        Found::Unread { epoch } => {
+        Found::Unread { epoch, generation } => {
             let reply = inode.session().getxattr(
                 Caller::current(),
                 inode.id(),
@@ -127,7 +128,7 @@ fn with_kept_value<R>(
             )?;
             let answered = use_value(&reply.bytes);
             match accounted(&reply.bytes) {
-                Ok(value) => xattrs.keep_value(kept, named, epoch, name, value),
+                Ok(value) => xattrs.keep_value(kept, named, epoch, generation, name, value),
                 Err(error) => warn_not_kept(error),
             }
             answered
@@ -142,9 +143,16 @@ fn list_whole(inode: VoidportInode<'_>) -> Result<Xattr> {
         .listxattr(Caller::current(), inode.id(), LIMITS.xattr_list_max)
 }
 
-fn keep_list(xattrs: &KeptXattrs, kept: &Kept, named: &KeptName, epoch: c_ulong, names: &[u8]) {
+fn keep_list(
+    xattrs: &KeptXattrs,
+    kept: &Kept,
+    named: &KeptName,
+    epoch: c_ulong,
+    generation: u64,
+    names: &[u8],
+) {
     match Listed::new(epoch, names) {
-        Ok(listed) => xattrs.keep_list(kept, named, listed),
+        Ok(listed) => xattrs.keep_list(kept, named, generation, listed),
         Err(error) => warn_not_kept(error),
     }
 }
@@ -234,13 +242,14 @@ unsafe fn list_kept(inode: VoidportInode<'_>, list: *mut u8, size: usize) -> Res
     if let Some(answered) = xattrs.with_names(kept, named, copy) {
         return answered;
     }
+    let generation = xattrs.generation();
     let epoch = kept.names_epoch();
     if !kept.names_node_at(named, epoch) {
         // SAFETY: as the caller promises.
         return unsafe { list_asked(inode, list, size) };
     }
     let listed = list_whole(inode)?;
-    keep_list(xattrs, kept, named, epoch, &listed.bytes);
+    keep_list(xattrs, kept, named, epoch, generation, &listed.bytes);
     copy(&listed.bytes)
 }
 

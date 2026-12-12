@@ -21,7 +21,7 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 use super::{Attempt, Session};
 use crate::connection::{ConnectionIdentity, Notification, NOTIFICATION_LEN};
 use crate::diag::warn_limited;
-use crate::killable_condvar::{KillableCondVar, TimeoutWait};
+use crate::killable_condvar::{IdleWait, KillableCondVar};
 use crate::ops::lease::Subscription;
 use crate::ops::Request;
 
@@ -313,12 +313,9 @@ impl Session {
                 Due::At(at) => match deadline_verdict(at, boottime_now()) {
                     DeadlineVerdict::Proceed => return true,
                     DeadlineVerdict::Wait(remaining) => {
-                        match self.changes.wait_idle_timeout(state, timeout_of(remaining)) {
-                            TimeoutWait::Woken(guard) | TimeoutWait::TimedOut(guard) => {
-                                state = guard
-                            }
-                            TimeoutWait::Signalled => return false,
-                        }
+                        state = match self.changes.wait_idle_timeout(state, timeout_of(remaining)) {
+                            IdleWait::Woken(guard) | IdleWait::TimedOut(guard) => guard,
+                        };
                     }
                 },
                 Due::OnceServed => {

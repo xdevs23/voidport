@@ -17,7 +17,7 @@ use kernel::bindings;
 use kernel::error::to_result;
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
-use kernel::sync::atomic::{Atomic, Relaxed, Release};
+use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
 use kernel::sync::{new_spinlock, SpinLock};
 use voidport_transport::wire::Caller;
 
@@ -58,6 +58,7 @@ pub(crate) struct Node {
     pub(super) pages_leased_epoch: Atomic<u64>,
     size_doubted_at: Atomic<u64>,
     pub(super) size_confirmed_at: Atomic<u64>,
+    dax_truncations: Atomic<u64>,
     #[pin]
     pub(super) mappings: NodeMappings,
     attributes: KeptAttributes,
@@ -85,6 +86,7 @@ impl Node {
             pages_leased_epoch: Atomic::new(0),
             size_doubted_at: Atomic::new(0),
             size_confirmed_at: Atomic::new(0),
+            dax_truncations: Atomic::new(0),
             mappings <- NodeMappings::new(),
             attributes: KeptAttributes::new(),
             attr_lock <- new_spinlock!((), "voidport::attr_lock"),
@@ -220,8 +222,20 @@ impl<'a> VoidportInode<'a> {
         InvalidateLock::lock(self)
     }
 
+    pub(crate) fn invalidate_exclusive_uninterruptible(self) -> InvalidateLock<'a, Exclusive> {
+        InvalidateLock::lock_uninterruptible(self)
+    }
+
     pub(crate) fn try_invalidate_shared(self) -> Option<InvalidateLock<'a, Shared>> {
         InvalidateLock::try_shared(self)
+    }
+
+    pub(crate) fn dax_truncations(self) -> u64 {
+        self.node().dax_truncations.load(Acquire)
+    }
+
+    pub(crate) fn bump_dax_truncations(self) {
+        self.node().dax_truncations.fetch_add(1, Full);
     }
 
     pub(crate) fn mark_pages_leased(self, epoch: u64) {
@@ -269,32 +283,6 @@ impl<'a> VoidportInode<'a> {
                 node.xattrs.clear();
             }
         }
-    }
-
-    pub(crate) fn invalidate_contents(self, lock: &InvalidateLock<'a, Exclusive>) -> Result {
-        self.apply_change(Change::Contents);
-        self.invalidate_pages(lock)
-    }
-
-    pub(crate) fn invalidate_pages(self, lock: &InvalidateLock<'a, Exclusive>) -> Result {
-        self.invalidate_page_range(lock, 0, c_ulong::MAX)
-    }
-
-    pub(crate) fn invalidate_page_range(
-        self,
-        _lock: &InvalidateLock<'a, Exclusive>,
-        first: c_ulong,
-        last: c_ulong,
-    ) -> Result {
-        let streams = self.streams();
-        streams.end();
-        // SAFETY: `self.raw` is a live inode for `'a`, its mapping lives as
-        // long, and `_lock` witnesses exclusive ownership of `invalidate_lock`.
-        let dropped = to_result(unsafe {
-            bindings::invalidate_inode_pages2_range((*self.raw).i_mapping, first, last)
-        });
-        streams.end();
-        dropped
     }
 
     pub(crate) fn write_back_all(self) -> Result {
@@ -353,6 +341,30 @@ impl<'a> VoidportInode<'a> {
 
     pub(crate) fn take_flush(self, lock_owner: u64) -> Option<KBox<Cleanup>> {
         self.node().flushes.take(lock_owner)
+    }
+}
+
+impl InvalidateLock<'_, Exclusive> {
+    pub(crate) fn invalidate_contents(&self) -> Result {
+        self.inode().apply_change(Change::Contents);
+        self.invalidate_pages()
+    }
+
+    pub(crate) fn invalidate_pages(&self) -> Result {
+        self.invalidate_page_range(0, c_ulong::MAX)
+    }
+
+    pub(crate) fn invalidate_page_range(&self, first: c_ulong, last: c_ulong) -> Result {
+        let inode = self.inode();
+        let streams = inode.streams();
+        streams.end();
+        // SAFETY: `self` holds `invalidate_lock` exclusively on this live
+        // inode, and its mapping lives as long.
+        let dropped = to_result(unsafe {
+            bindings::invalidate_inode_pages2_range((*inode.raw()).i_mapping, first, last)
+        });
+        streams.end();
+        dropped
     }
 }
 

@@ -80,14 +80,11 @@ impl VoidportInode<'_> {
                     && !self.has_uncached_mappings()
                     && self.may_fill_since(lease_epoch);
                 if !own_leased_mtime {
-                    self.invalidate_uncached(
-                        &exclusive,
-                        UncachedInvalidation::All {
-                            old_size: presented.contents.size,
-                            new_size: reply.size,
-                        },
-                    );
-                    self.invalidate_pages(&exclusive)?;
+                    exclusive.invalidate_uncached(UncachedInvalidation::All {
+                        old_size: presented.contents.size,
+                        new_size: reply.size,
+                    });
+                    exclusive.invalidate_pages()?;
                 }
             }
         }

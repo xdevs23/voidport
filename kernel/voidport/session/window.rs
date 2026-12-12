@@ -209,7 +209,8 @@ impl Session {
                 .map_err(MapFailed::Unanswered)?;
             let lent = match carrying.channel.lend(extent) {
                 Ok(lent) => lent,
-                Err(_of_another_device) => {
+                Err(unmatched) => {
+                    drop(unmatched);
                     self.carried(&carrying.connection, false);
                     return Err(MapFailed::Unanswered(ENODEV));
                 }
@@ -271,7 +272,7 @@ impl Session {
             }
             Attempt::Failed(error) => Carried::Reached(Outcome::Known(Err(error))),
             Attempt::Dead => Carried::Dead,
-            Attempt::Lost(_settled_by_the_end_of_its_channel) => Carried::Reached(Outcome::Lost),
+            Attempt::Lost(_) => Carried::Reached(Outcome::Lost),
             Attempt::Left(error) => Carried::Reached(Outcome::Left(error)),
             Attempt::Handed => Carried::Reached(Outcome::Left(ERESTARTSYS)),
         };

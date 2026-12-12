@@ -121,32 +121,9 @@ impl Inodes {
             .remove(&InodeKey::of(node_id, inode));
     }
 
-    pub(crate) fn each(&self, scope: Scope, visit: impl FnMut(VoidportInode<'_>)) {
-        self.visit_or_empty(scope, visit, || {});
-    }
-
-    pub(crate) fn visit_or_empty(
-        &self,
-        scope: Scope,
-        mut visit: impl FnMut(VoidportInode<'_>),
-        on_empty: impl FnOnce(),
-    ) {
+    pub(crate) fn each(&self, scope: Scope, mut visit: impl FnMut(VoidportInode<'_>)) {
         let mut from = scope.first();
-        let mut on_empty = Some(on_empty);
-        let mut visited = false;
-        while let Some(grabbed) = self.grab_matching(
-            scope,
-            from,
-            |_| true,
-            || {
-                if !visited {
-                    if let Some(run) = on_empty.take() {
-                        run();
-                    }
-                }
-            },
-        ) {
-            visited = true;
+        while let Some(grabbed) = self.grab_matching(scope, from, |_| true) {
             // SAFETY: `admit` only registers initialised voidport inodes of
             // this mount, and `grabbed` holds a reference for this call.
             visit(unsafe { VoidportInode::from_raw(grabbed.inode.as_ptr()) });
@@ -160,18 +137,13 @@ impl Inodes {
     }
 
     pub(crate) fn grab_from(&self, scope: Scope, from: InodeKey) -> Option<Grabbed<'_>> {
-        self.grab_matching(
-            scope,
-            from,
-            |inode| {
-                // SAFETY: the entry shows the inode live, and its mapping lives
-                // as long. A page added after this read is added after the fills
-                // of the file were stopped, so it shows the file as the server
-                // has it.
-                unsafe { core::ptr::read_volatile(&raw const (*(*inode).i_mapping).nrpages) != 0 }
-            },
-            || {},
-        )
+        self.grab_matching(scope, from, |inode| {
+            // SAFETY: the entry shows the inode live, and its mapping lives
+            // as long. A page added after this read is added after the fills
+            // of the file were stopped, so it shows the file as the server
+            // has it.
+            unsafe { core::ptr::read_volatile(&raw const (*(*inode).i_mapping).nrpages) != 0 }
+        })
     }
 
     fn grab_matching(
@@ -179,21 +151,15 @@ impl Inodes {
         scope: Scope,
         mut from: InodeKey,
         mut matches: impl FnMut(*mut bindings::inode) -> bool,
-        on_none: impl FnOnce(),
     ) -> Option<Grabbed<'_>> {
         let mut state = self.state.lock();
         if state.closed {
-            on_none();
             return None;
         }
         loop {
-            let Some(cursor) = state.inodes.cursor_lower_bound(&from) else {
-                on_none();
-                return None;
-            };
+            let cursor = state.inodes.cursor_lower_bound(&from)?;
             let (&key, inode) = cursor.current();
             if !scope.contains(key) {
-                on_none();
                 return None;
             }
             let inode = inode.0.as_ptr();
@@ -209,11 +175,7 @@ impl Inodes {
                     });
                 }
             }
-            let Some(next) = key.successor() else {
-                on_none();
-                return None;
-            };
-            from = next;
+            from = key.successor()?;
         }
     }
 

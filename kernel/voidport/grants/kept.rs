@@ -107,9 +107,7 @@ impl Kept {
             }
         };
         if !(session_ok && seq_ok && uncached_ok) {
-            match kept.kept_seq.cmpxchg(expected_seq, NOT_KEPT, Relaxed) {
-                Ok(_) | Err(_) => {}
-            }
+            kept.kept_seq.store(NOT_KEPT, Release);
         }
     }
 
@@ -149,13 +147,8 @@ impl Kept {
                 self.session_epoch.fetch_add(1, Full);
             }
             Scope::Node(_) => {
-                inodes.visit_or_empty(
-                    scope,
-                    |inode| inode.apply_change(Change::Attributes),
-                    || {
-                        self.uncached_node_recall.fetch_add(1, Full);
-                    },
-                );
+                self.uncached_node_recall.fetch_add(1, Full);
+                inodes.each(scope, |inode| inode.apply_change(Change::Attributes));
             }
         }
     }

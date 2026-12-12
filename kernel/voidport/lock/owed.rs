@@ -13,7 +13,7 @@ trait OwedStore {
 
     fn has(&self, key: Self::Key) -> bool;
     fn prepare(key: Self::Key, cleanup: KBox<Cleanup>) -> Result<Self::Entry>;
-    fn insert_if_absent(&mut self, key: Self::Key, entry: Self::Entry);
+    fn insert_if_absent(&mut self, entry: Self::Entry);
 }
 
 #[pin_data]
@@ -32,10 +32,7 @@ impl<S: OwedStore + Unpin> OwedTable<S> {
             return Ok(());
         }
         let entry = S::prepare(key, make()?)?;
-        let mut store = self.store.lock();
-        if !store.has(key) {
-            store.insert_if_absent(key, entry);
-        }
+        self.store.lock().insert_if_absent(entry);
         Ok(())
     }
 }
@@ -44,18 +41,20 @@ struct FlushStore(RBTree<u64, KBox<Cleanup>>);
 
 impl OwedStore for FlushStore {
     type Key = u64;
-    type Entry = RBTreeNode<u64, KBox<Cleanup>>;
+    type Entry = (u64, RBTreeNode<u64, KBox<Cleanup>>);
 
     fn has(&self, key: u64) -> bool {
         self.0.get(&key).is_some()
     }
 
     fn prepare(key: u64, cleanup: KBox<Cleanup>) -> Result<Self::Entry> {
-        RBTreeNode::new(key, cleanup, GFP_KERNEL)
+        Ok((key, RBTreeNode::new(key, cleanup, GFP_KERNEL)?))
     }
 
-    fn insert_if_absent(&mut self, _key: u64, entry: Self::Entry) {
-        drop(self.0.insert(entry));
+    fn insert_if_absent(&mut self, (key, entry): Self::Entry) {
+        if !self.has(key) {
+            drop(self.0.insert(entry));
+        }
     }
 }
 
@@ -120,17 +119,17 @@ impl DomainSlots {
 
 impl OwedStore for DomainSlots {
     type Key = LockDomain;
-    type Entry = KBox<Cleanup>;
+    type Entry = (LockDomain, KBox<Cleanup>);
 
     fn has(&self, key: LockDomain) -> bool {
         self.slot(key).is_some()
     }
 
-    fn prepare(_key: LockDomain, cleanup: KBox<Cleanup>) -> Result<Self::Entry> {
-        Ok(cleanup)
+    fn prepare(key: LockDomain, cleanup: KBox<Cleanup>) -> Result<Self::Entry> {
+        Ok((key, cleanup))
     }
 
-    fn insert_if_absent(&mut self, key: LockDomain, entry: Self::Entry) {
+    fn insert_if_absent(&mut self, (key, entry): Self::Entry) {
         let slot = self.slot_mut(key);
         if slot.is_none() {
             *slot = Some(entry);

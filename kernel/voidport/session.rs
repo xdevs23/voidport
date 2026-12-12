@@ -205,7 +205,14 @@ impl Session {
         match notification.opcode() {
             NotificationOpcode::Recall => self.lease_recalled(notification),
             NotificationOpcode::WindowRecall => self.lease_window_recalled(notification),
-            _ => Ok(()),
+            NotificationOpcode::ShareSnapshotBegin
+            | NotificationOpcode::ShareSnapshotPart
+            | NotificationOpcode::ShareSnapshotEnd
+            | NotificationOpcode::ShareAdded
+            | NotificationOpcode::ShareRemoved
+            | NotificationOpcode::ShareChanged
+            | NotificationOpcode::ShareEnded
+            | NotificationOpcode::NameRemoved => Ok(()),
         }
     }
 

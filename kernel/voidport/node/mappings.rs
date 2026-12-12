@@ -108,7 +108,7 @@ impl UncachedMappings {
         self.generation.load(Acquire)
     }
 
-    pub(crate) fn invalidate(
+    fn invalidate(
         &self,
         mapping: &Mapping,
         _lock: &InvalidateLock<'_, Exclusive>,
@@ -230,15 +230,15 @@ impl VoidportInode<'_> {
     pub(crate) fn uncached_generation(self) -> u64 {
         self.node().mappings.uncached.generation()
     }
+}
 
-    pub(crate) fn invalidate_uncached(
-        self,
-        lock: &InvalidateLock<'_, Exclusive>,
-        kind: UncachedInvalidation,
-    ) {
-        self.node()
+impl InvalidateLock<'_, Exclusive> {
+    pub(crate) fn invalidate_uncached(&self, kind: UncachedInvalidation) {
+        let inode = self.inode();
+        inode
+            .node()
             .mappings
             .uncached
-            .invalidate(self.mapping(), lock, kind);
+            .invalidate(inode.mapping(), self, kind);
     }
 }

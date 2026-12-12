@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::bindings;
+use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 
 use super::{raise, UncachedInvalidation, VoidportInode};
@@ -49,14 +50,31 @@ impl<'a> SessionWrite<'a> {
         drop(attr);
     }
 
-    pub(crate) fn resized(
+    fn resized(
         self,
         size: bindings::loff_t,
         _inode_lock: &InodeLock<'a, Exclusive>,
         invalidate: &InvalidateLock<'a, Exclusive>,
     ) -> u64 {
-        self.inode
-            .invalidate_uncached(invalidate, UncachedInvalidation::GenerationOnly);
+        let old_size = self.inode.size();
+        let kind = match (u64::try_from(old_size), u64::try_from(size)) {
+            (Ok(old), Ok(new)) if old != new => {
+                let page = PAGE_SIZE as u64;
+                let low = old.min(new);
+                let high = old.max(new);
+                let start = bindings::loff_t::try_from(low - low % page).ok();
+                let end = high
+                    .checked_next_multiple_of(page)
+                    .and_then(|end| bindings::loff_t::try_from(end - 1).ok())
+                    .unwrap_or(-1);
+                match start {
+                    Some(start) => UncachedInvalidation::Pages { start, end },
+                    None => UncachedInvalidation::GenerationOnly,
+                }
+            }
+            _ => UncachedInvalidation::GenerationOnly,
+        };
+        invalidate.invalidate_uncached(kind);
         // SAFETY: `self.inode` is a live voidport inode, and the caller holds
         // both its inode lock and its invalidate lock exclusively.
         unsafe { bindings::truncate_setsize(self.inode.raw(), size) };
@@ -80,14 +98,17 @@ pub(crate) struct Truncation<'i, 'l> {
 
 impl<'i, 'l> Truncation<'i, 'l> {
     pub(crate) fn begin(
-        inode: VoidportInode<'i>,
         inode_lock: &'l InodeLock<'i, Exclusive>,
         invalidate_lock: &'l InvalidateLock<'i, Exclusive>,
         new_size: bindings::loff_t,
     ) -> Result<Self> {
+        let inode = inode_lock.inode();
+        if !invalidate_lock.same_inode(inode) {
+            return Err(EINVAL);
+        }
         let size = u64::try_from(new_size).map_err(|_| EINVAL)?;
         inode.write_back_all()?;
-        crate::dax::truncating(inode, invalidate_lock, size)?;
+        crate::dax::truncating(invalidate_lock, size)?;
         let write = SessionWrite::start(inode, WriteExtent::WholeFile);
         Ok(Self {
             write,

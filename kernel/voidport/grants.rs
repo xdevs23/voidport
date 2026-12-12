@@ -16,7 +16,7 @@ use voidport_transport::clock::{boottime_now, timeout_of};
 use crate::dax::DaxMount;
 use crate::diag::warn_limited;
 use crate::inodes::{Inodes, Scope};
-use crate::killable_condvar::{KillableCondVar, TimeoutWait};
+use crate::killable_condvar::{IdleWait, KillableCondVar};
 use crate::node::{drop_contents, Change};
 use crate::session::lease::{LeaseHolder, Recall, WindowRecall};
 use crate::session::Session;
@@ -212,10 +212,9 @@ impl FillGate {
                     DeadlineVerdict::Proceed => state,
                     DeadlineVerdict::Wait(remaining) => match self
                         .changed
-                        .wait_killable_timeout(state, timeout_of(remaining))
+                        .wait_idle_timeout(state, timeout_of(remaining))
                     {
-                        TimeoutWait::Woken(state) | TimeoutWait::TimedOut(state) => state,
-                        TimeoutWait::Signalled => self.state.lock(),
+                        IdleWait::Woken(state) | IdleWait::TimedOut(state) => state,
                     },
                 },
                 None => self.changed.wait_idle(state),
@@ -407,6 +406,7 @@ fn take_back_for_window_recall(session: &Session, cache: &MountCache, recall: Wi
     let _scope = voidport_transport::task::NoFsScope::enter();
     cache.inodes.each(Scope::Node(recall.node_id), |inode| {
         inode.apply_change(Change::Size);
+        inode.bump_dax_truncations();
     });
     if let Some(dax) = &cache.dax {
         dax.invalidate_for_window_recall(recall.node_id, recall.from);

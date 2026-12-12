@@ -95,7 +95,12 @@ impl Thread {
     pub fn signal(task: &ARef<Task>) {
         // SAFETY: the owned reference keeps the task allocation alive, even
         // after natural exit. send_sig borrows it for this call only.
-        unsafe { bindings::send_sig(bindings::SIGKILL as c_int, task.as_ptr(), 1) };
+        let result = unsafe { bindings::send_sig(bindings::SIGKILL as c_int, task.as_ptr(), 1) };
+        if let Err(error) = to_result(result) {
+            if result != -(bindings::ESRCH as c_int) {
+                pr_warn!("voidport: failed to signal cancelled worker: {:?}\n", error);
+            }
+        }
     }
 
     pub fn should_stop() -> bool {
@@ -169,20 +174,12 @@ impl CancelSlot {
         })
     }
 
-    pub fn new() -> Result<Arc<Self>> {
-        Arc::pin_init(Self::init(), GFP_KERNEL)
-    }
-
     pub fn cancel(&self) {
         let mut state = self.state.lock();
         state.cancelled = true;
         if let Some(task) = &state.task {
             Thread::signal(task);
         }
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.state.lock().cancelled
     }
 
     pub fn run_current<T>(&self, work: impl FnOnce() -> T) -> CancelRun<T> {

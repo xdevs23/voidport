@@ -562,12 +562,54 @@ fn dax_unleased(mount: &Mount) -> io::Result<()> {
     );
     drop(mapping);
     dax_unleased_uneven(&file, &path)?;
+    dax_unleased_tail_invalidation(&file, &path)?;
     drop(file);
     host("dax-host-truncate-held")?;
     let mut expected = vec![0; DAX_PAGE];
     expected[..DAX_GUEST_BYTES.len()].copy_from_slice(DAX_GUEST_BYTES);
     require_same(&fs::read(&path)?, &expected, "the file after the host truncated it");
     Ok(())
+}
+
+fn dax_unleased_tail_invalidation(file: &File, path: &Path) -> io::Result<()> {
+    let kept = fs::read(path)?;
+    let len = 2 * DAX_PAGE;
+    file.set_len(byte_count(len))?;
+    let writer_map = window_mapping(file, len)?;
+    let reader = File::open(path)?;
+    let reader_map = Mapping::new(&reader, len, libc::PROT_READ, libc::MAP_SHARED)?;
+    assert!(
+        maps_page_frames(&reader_map)?,
+        "a read-only shared mapping joining an unleased DAX mapping uses the DAX window: {:?}",
+        vm_flags(&reader_map)?
+    );
+    let first_tail = b"initial uncached tail bytes";
+    file.set_len(byte_count(DAX_PAGE + first_tail.len()))?;
+    file.write_all_at(first_tail, byte_count(DAX_PAGE))?;
+    require_same(
+        bytes_at(&reader_map, DAX_PAGE, first_tail.len()),
+        first_tail,
+        "the uncached tail page in an unleased DAX mapping",
+    );
+    let updated_tail = b"overwritten uncached tail bytes";
+    file.write_all_at(updated_tail, byte_count(DAX_PAGE))?;
+    require_same(
+        bytes_at(&reader_map, DAX_PAGE, updated_tail.len()),
+        updated_tail,
+        "the uncached tail page after a local write",
+    );
+    file.set_len(byte_count(len))?;
+    let grown_tail = b"stored through DAX after growth";
+    // SAFETY: the mapping is writable, and no slice of it is borrowed.
+    unsafe { store_at(&writer_map, DAX_PAGE, grown_tail) };
+    require_same(
+        bytes_at(&reader_map, DAX_PAGE, grown_tail.len()),
+        grown_tail,
+        "the former uncached tail page after growing into a DAX extent",
+    );
+    drop((reader_map, reader, writer_map));
+    file.set_len(0)?;
+    file.write_all_at(&kept, 0)
 }
 
 fn dax_unleased_uneven(file: &File, path: &Path) -> io::Result<()> {

@@ -80,6 +80,9 @@ impl<'i, M: LockMode> InodeLock<'i, M> {
             _task: NotThreadSafe,
         }
     }
+    pub(crate) fn inode(&self) -> VoidportInode<'i> {
+        self.inode
+    }
 }
 
 impl<M: LockMode> Drop for InodeLock<'_, M> {
@@ -107,6 +110,27 @@ impl<'i, M: LockMode> InvalidateLock<'i, M> {
             _mode: PhantomData,
             _task: NotThreadSafe,
         })
+    }
+
+    pub(crate) fn inode(&self) -> VoidportInode<'i> {
+        self.inode
+    }
+
+    pub(crate) fn same_inode(&self, other: VoidportInode<'_>) -> bool {
+        core::ptr::eq(self.inode.raw(), other.raw())
+    }
+}
+
+impl<'i> InvalidateLock<'i, Exclusive> {
+    pub(crate) fn lock_uninterruptible(inode: VoidportInode<'i>) -> Self {
+        // SAFETY: `inode` is a live voidport inode for `'i`, whose mapping and
+        // `invalidate_lock` live at least as long as this guard.
+        unsafe { bindings::down_write(&raw mut (*(*inode.raw()).i_mapping).invalidate_lock) };
+        Self {
+            inode,
+            _mode: PhantomData,
+            _task: NotThreadSafe,
+        }
     }
 }
 

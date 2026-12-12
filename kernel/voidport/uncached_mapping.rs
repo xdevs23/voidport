@@ -5,7 +5,8 @@ use core::mem::ManuallyDrop;
 use kernel::bindings;
 use kernel::page::Page;
 use kernel::prelude::*;
-use voidport_transport::pages::page_folio;
+use kernel::sync::atomic::{Acquire, Relaxed};
+use voidport_transport::pages::{folio_page, page_flags, page_folio};
 use voidport_transport::task::NoFsScope;
 
 use crate::direct::{read_page, PageUnreadable};
@@ -150,7 +151,15 @@ unsafe fn hand_over(vmf: *mut bindings::vm_fault, read: PageRead) -> bindings::v
             // page is its own folio that nothing else holds, locking it
             // satisfies `VM_FAULT_LOCKED`, and its reference goes to the fault.
             unsafe {
-                bindings::__folio_lock(page_folio(raw));
+                let folio = page_folio(raw);
+                let flags = page_flags(folio_page(folio, 0));
+                let locked = 1usize << bindings::pageflags_PG_locked;
+                let current = flags.load(Relaxed);
+                if current & locked != 0
+                    || flags.cmpxchg(current, current | locked, Acquire).is_err()
+                {
+                    bindings::__folio_lock(folio);
+                }
                 (*vmf).page = raw;
             }
             bindings::vm_fault_reason_VM_FAULT_LOCKED

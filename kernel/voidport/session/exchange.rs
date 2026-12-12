@@ -400,9 +400,7 @@ impl Session {
             }
             Transmit::Failed(error) => return Attempt::Failed(error),
             Transmit::Dead => {
-                match attempt.reply.fail() {
-                    crate::connection::Failed::Caller | crate::connection::Failed::Thread => {}
-                }
+                attempt.reply.fail_caller();
                 attempt.reply.wait(attempt.interrupt, || {})
             }
         };

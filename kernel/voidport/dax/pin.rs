@@ -4,7 +4,6 @@ use kernel::prelude::*;
 use kernel::sync::atomic::Release;
 use kernel::sync::{Arc, MutexGuard};
 use voidport_proto::ops::dax::WindowAccess;
-use voidport_session::dax_admission::FileExtent;
 use voidport_transport::clock::now;
 use voidport_transport::task::NoFsScope;
 
@@ -14,10 +13,12 @@ use super::{
     CopyMeasured, Cover, DaxFile, DaxMount, PendingExtent, Pinned, ReadOnlyMaps, State,
     TruncationEpoch, Zap,
 };
+use crate::node::VoidportInode;
 use crate::session::window::MapFailed;
 use crate::stats::{self, Event};
 
 pub(crate) struct PinRequest<'a> {
+    pub(crate) inode: VoidportInode<'a>,
     pub(crate) file: &'a DaxFile,
     pub(crate) offset: u64,
     pub(crate) file_end: u64,
@@ -89,8 +90,11 @@ impl DaxMount {
         }
     }
 
-    pub(crate) fn truncations(&self, node_id: u64) -> TruncationEpoch {
-        self.state.lock().truncations.of(node_id)
+    pub(crate) fn truncations(&self, inode: VoidportInode<'_>) -> TruncationEpoch {
+        TruncationEpoch {
+            global: self.state.lock().global_truncations,
+            file: inode.dax_truncations(),
+        }
     }
 
     pub(crate) fn pin<'a>(
@@ -100,6 +104,7 @@ impl DaxMount {
         mut drop_range: impl FnMut(u64, u64) -> Result,
     ) -> Result<Pinned<'a>> {
         let &PinRequest {
+            inode,
             file,
             offset,
             file_end,
@@ -110,7 +115,6 @@ impl DaxMount {
         let _scope = NoFsScope::enter();
         let probes_read_only_maps = access == WindowAccess::Read && !file.window_shared;
         let mut relieved_host_after_eio = false;
-        let mut dropped_range: Option<FileExtent> = None;
         let mut state = self.state.lock();
         loop {
             if state.revoked {
@@ -144,7 +148,9 @@ impl DaxMount {
                 };
                 continue;
             }
-            if state.truncations.of(file.node_id) != truncations {
+            if state.global_truncations != truncations.global
+                || inode.dax_truncations() != truncations.file
+            {
                 return Err(EAGAIN);
             }
             if probes_read_only_maps && state.read_only_maps == ReadOnlyMaps::Unsupported {
@@ -161,13 +167,17 @@ impl DaxMount {
                 state = self.make_room(state, seen)?;
                 continue;
             };
-            if has_pages(range.offset(), range.end())
-                && dropped_range
-                    .is_none_or(|done| range.offset() < done.offset() || range.end() > done.end())
-            {
+            if has_pages(range.offset(), range.end()) {
+                let signalled = if fatal_only {
+                    voidport_transport::task::fatal_signal_pending()
+                } else {
+                    kernel::current!().signal_pending()
+                };
+                if signalled {
+                    return Err(ERESTARTSYS);
+                }
                 drop(state);
                 drop_range(range.offset(), range.end())?;
-                dropped_range = Some(range);
                 state = self.state.lock();
                 continue;
             }
@@ -199,7 +209,6 @@ impl DaxMount {
                 drop(self.remove_extent(&mut state, id));
                 drop(window_extent);
                 self.changed.notify_all();
-                dropped_range = None;
                 state = self.wait_to_fill(state, file)?;
                 continue;
             }

@@ -227,10 +227,11 @@ impl Queue {
             }
             return Err((error, Chain(flight)));
         }
-        // SAFETY: `self.access` is held and `vq` stays live until `retire`
-        // acquires `self.access`.
-        if unsafe { generated::virtqueue_kick_prepare(vq) } {
-            *kick = true;
+        if let Some(vq) = self.vq.try_access() {
+            // SAFETY: `self.access` is held and `vq` is live while the guard is held.
+            if unsafe { generated::virtqueue_kick_prepare(vq.as_raw()) } {
+                *kick = true;
+            }
         }
         Ok(())
     }
@@ -388,28 +389,35 @@ impl Queue {
     /// # Safety
     ///
     /// `retire` has already returned, the device has been reset so no queue
-    /// callback can run, and `vq` is still live until `del_vqs`.
-    pub(super) unsafe fn give_back_all(&self, vq: *mut generated::virtqueue) {
+    /// callback can run, and `bound` stays unrevoked until `del_vqs`.
+    pub(super) unsafe fn give_back_all(
+        &self,
+        bound: &Revocable<super::BoundDevice>,
+        index: usize,
+    ) {
         // SAFETY: the work is part of the queue. The reset ended the queue
         // callbacks, so once the work queued last has run, no other runs.
         unsafe { bindings::flush_work(Work::raw_get(&self.work)) };
         let mut reaped = None;
         let mut held = self.access.lock();
-        // SAFETY: `self.access` is held and `vq` is live, as the caller ensures.
-        unsafe { self.reap_into(vq, &mut reaped) };
-        loop {
-            // SAFETY: the lock is held, the device is reset, and `vq` is live,
-            // as the caller ensures.
-            let token = unsafe { generated::virtqueue_detach_unused_buf(vq) };
-            if token.is_null() {
-                break;
+        if let Some(bound) = bound.try_access() {
+            let vq = bound.vqs[index];
+            // SAFETY: `self.access` is held and `bound` keeps `vq` live.
+            unsafe { self.reap_into(vq, &mut reaped) };
+            loop {
+                // SAFETY: `self.access` is held, the device is reset, and
+                // `bound` keeps `vq` live.
+                let token = unsafe { generated::virtqueue_detach_unused_buf(vq) };
+                if token.is_null() {
+                    break;
+                }
+                // SAFETY: every token on the queue is a flight that `add` made
+                // available, and the device will not use this one.
+                let mut flight = unsafe { KBox::from_raw(token.cast::<Flight>()) };
+                flight.written = 0;
+                flight.next = reaped.take();
+                reaped = Some(flight);
             }
-            // SAFETY: every token on the queue is a flight that `add` made
-            // available, and the device will not use this one.
-            let mut flight = unsafe { KBox::from_raw(token.cast::<Flight>()) };
-            flight.written = 0;
-            flight.next = reaped.take();
-            reaped = Some(flight);
         }
         for (mailbox, Chain(mut flight)) in core::mem::take(&mut held.pending_closes) {
             flight.mailbox = Some(mailbox);

@@ -1178,7 +1178,9 @@ fn write_callerless(
     connections: &impl Connections,
 ) -> Written {
     let notice = completion.notice();
-    reply.complete_cleanup(completion);
+    if reply.complete_cleanup(completion).is_err() {
+        return Written::Ended;
+    }
     let written = connections.write_cleanup(generation, &mut |connection| {
         notice.send(connection, reply.clone()).map(|()| true)
     });

@@ -8,6 +8,7 @@ use kernel::sync::Arc;
 use voidport_proto::ops::dax::WindowAccess;
 use voidport_session::dax_admission::AdmissionDecision;
 use voidport_transport::clock::now;
+use voidport_transport::pages::{page_folio, put_folio};
 use voidport_transport::task::{NoFsScope, PagefaultDisabled};
 
 use super::admission::{nanos_since, RentedMiss};
@@ -35,7 +36,7 @@ static DAX_VM_OPS: Table<bindings::vm_operations_struct> =
 enum DaxFault {
     Extent(PendingExtent),
     TailCached(ReadCached),
-    TailUncached(Page),
+    TailUncached { generation: u64, page: Page },
     Retry,
     Failed(FaultFailure),
 }
@@ -141,9 +142,10 @@ unsafe fn reach<'a>(
         if wait != Wait::ForMap {
             return Ok(Reached::NotReady);
         }
-        let truncations = dax.truncations(dax_file.node_id);
+        let truncations = dax.truncations(inode);
         drop(invalidate);
         let request = PinRequest {
+            inode,
             file: dax_file,
             offset,
             file_end: end,
@@ -159,7 +161,7 @@ unsafe fn reach<'a>(
             Ok(pinned) => return Ok(Reached::Extent(pinned)),
             Err(error) => error,
         };
-        let truncated = dax.truncations(dax_file.node_id) != truncations;
+        let truncated = dax.truncations(inode) != truncations;
         if target.size_unleased() && (truncated || error == EINVAL) {
             // SAFETY: the caller promises `file` is live for `inode`.
             unsafe { refresh_size_with(inode, file, true, fatal_only) }?;
@@ -224,7 +226,7 @@ fn drop_page_cache_range(inode: VoidportInode<'_>, start: u64, end: u64) -> Resu
             bindings::filemap_write_and_wait_range(mapping.as_ptr(), lstart, lend)
         })?;
     }
-    inode.invalidate_page_range(&exclusive, first, last)
+    exclusive.invalidate_page_range(first, last)
 }
 
 /// # Safety
@@ -262,6 +264,16 @@ pub(crate) unsafe fn shared_offer(
 
 /// # Safety
 ///
+/// `vma` is a live DAX mapping of an open voidport file.
+unsafe fn tracks_uncached_tail(vma: *const bindings::vm_area_struct) -> bool {
+    // SAFETY: the caller promises a live mapping of an open voidport file.
+    unsafe {
+        !vma_may_write(vma) && file_handle((*vma).vm_file).is_some_and(|handle| !handle.leased())
+    }
+}
+
+/// # Safety
+///
 /// `vma` is a new shared mapping of an open voidport file, that
 /// `f_op->mmap` is setting up and counted as reaching the bytes of the file
 /// through the DAX window. If this returns `Ok(())`, nothing fails after this,
@@ -271,6 +283,9 @@ pub(crate) unsafe fn attach_shared_mapping(vma: *mut bindings::vm_area_struct) -
     // SAFETY: the caller promises a new shared mapping being set up, which is
     // not yet linked into the address space, so nothing else reads its flags.
     unsafe {
+        if tracks_uncached_tail(vma) {
+            VoidportInode::from_file((*vma).vm_file).enter_uncached_mapping();
+        }
         crate::vfs::vma_set_mixedmap_flags(vma);
         DaxPending::attach(vma, pending);
         (*vma).vm_ops = DAX_VM_OPS.get();
@@ -283,14 +298,26 @@ unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
     // whose inode lives as long, and which `mmap` counted.
     unsafe {
         DaxPending::open(vma);
-        VoidportInode::from_file((*vma).vm_file).copy_shared(SharedMapMode::Dax);
+        let inode = VoidportInode::from_file((*vma).vm_file);
+        inode.copy_shared(SharedMapMode::Dax);
+        if tracks_uncached_tail(vma) {
+            inode.enter_uncached_mapping();
+        }
     }
 }
 
 unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes a live DAX mapping of a voidport file,
     // whose inode lives as long, and which `mmap` or `open` counted.
-    let inode = unsafe { VoidportInode::from_file((*vma).vm_file) };
+    let (inode, uncached_tail) = unsafe {
+        (
+            VoidportInode::from_file((*vma).vm_file),
+            tracks_uncached_tail(vma),
+        )
+    };
+    if uncached_tail {
+        inode.leave_uncached_mapping();
+    }
     if inode.leave_shared(SharedMapMode::Dax) {
         if let Some(dax) = inode.mount().dax() {
             dax.queue_take_back_idle();
@@ -316,11 +343,41 @@ fn claim_pending<'a>(
         .claim_pending(pending, &target.file, offset, end, target.access)
 }
 
-fn is_tail(inode: VoidportInode<'_>, target: &Target<'_>, offset: u64) -> bool {
-    let Some(_invalidate) = inode.try_invalidate_shared() else {
-        return false;
-    };
-    size_of(inode).is_ok_and(|end| offset < end && !target.dax.maps(offset, end))
+fn is_tail_locked(inode: VoidportInode<'_>, target: &Target<'_>, offset: u64) -> bool {
+    size_of(inode).is_ok_and(|end| {
+        offset < end && !target.dax.maps_or_covers(target.file.node_id, offset, end)
+    })
+}
+
+/// # Safety
+///
+/// `vmf` is a live fault in a DAX mapping of `inode`, holding the lock of the
+/// mapping.
+unsafe fn fault_tail_cached(
+    vmf: *mut bindings::vm_fault,
+    inode: VoidportInode<'_>,
+    target: &Target<'_>,
+    offset: u64,
+) -> bindings::vm_fault_t {
+    // SAFETY: the caller upholds the contract of this function.
+    let mapped = unsafe { bindings::filemap_fault(vmf) };
+    if mapped & bindings::vm_fault_reason_VM_FAULT_LOCKED == 0
+        || is_tail_locked(inode, target, offset)
+    {
+        return mapped;
+    }
+    // SAFETY: `filemap_fault` returned `VM_FAULT_LOCKED`, so `(*vmf).page` is
+    // a locked, referenced page owned by this fault.
+    unsafe {
+        let page = (*vmf).page;
+        (*vmf).page = core::ptr::null_mut();
+        if !page.is_null() {
+            let folio = page_folio(page);
+            bindings::folio_unlock(folio);
+            put_folio(folio);
+        }
+    }
+    bindings::vm_fault_reason_VM_FAULT_NOPAGE
 }
 
 /// # Safety
@@ -362,6 +419,7 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
     ) else {
         return bindings::vm_fault_reason_VM_FAULT_SIGBUS;
     };
+    let wait = FaultWait::of(flags);
     let fault = Fault::current(pgoff);
     if let Some(prepared) = pending.take(&fault) {
         match prepared {
@@ -372,18 +430,30 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
                 }
             }
             DaxFault::TailCached(read) => {
-                if is_tail(inode, &target, offset) {
+                let tail = inode
+                    .try_invalidate_shared()
+                    .is_some_and(|_invalidate| is_tail_locked(inode, &target, offset));
+                if tail {
                     // SAFETY: as above.
-                    let mapped = unsafe { bindings::filemap_fault(vmf) };
+                    let mapped = unsafe { fault_tail_cached(vmf, inode, &target, offset) };
                     drop(read);
                     return mapped;
                 }
                 drop(read);
             }
-            DaxFault::TailUncached(page) => {
-                if is_tail(inode, &target, offset) {
-                    // SAFETY: as above.
-                    return unsafe { insert_page(vmf, &page) };
+            DaxFault::TailUncached { generation, page } => {
+                let invalidate = if wait == FaultWait::Refused {
+                    inode.try_invalidate_shared()
+                } else {
+                    inode.invalidate_shared().ok()
+                };
+                if let Some(_invalidate) = invalidate {
+                    if inode.uncached_generation() == generation
+                        && is_tail_locked(inode, &target, offset)
+                    {
+                        // SAFETY: as above.
+                        return unsafe { insert_page(vmf, &page) };
+                    }
                 }
                 drop(page);
             }
@@ -399,7 +469,7 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
             Ok(Reached::Tail) if !target.size_unleased() => {
                 // SAFETY: as above. This page is strictly past all DAX extents
                 // and the handle is leased.
-                return unsafe { bindings::filemap_fault(vmf) };
+                return unsafe { fault_tail_cached(vmf, inode, &target, offset) };
             }
             Ok(Reached::NotReady | Reached::Tail) => {}
             Ok(Reached::PastEnd) if target.size_unleased() => {}
@@ -408,7 +478,6 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
             }
         }
     }
-    let wait = FaultWait::of(flags);
     if wait == FaultWait::Refused {
         return bindings::vm_fault_reason_VM_FAULT_RETRY;
     }
@@ -435,14 +504,18 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
                     Err(_) => DaxFault::Failed(FaultFailure::Unserved),
                 }
             }
-            Ok(Reached::Tail) if !writable_vma => {
-                // SAFETY: as above, and the fault holds no folio.
-                match unsafe { crate::direct::read_page(inode, file, offset) } {
-                    Ok(Some(page)) => DaxFault::TailUncached(page),
-                    Ok(None) => DaxFault::Failed(FaultFailure::Unserved),
-                    Err(unreadable) => DaxFault::Failed(FaultFailure::from(unreadable)),
+            Ok(Reached::Tail) if !writable_vma => match inode.invalidate_shared() {
+                Ok(_invalidate) => {
+                    let generation = inode.uncached_generation();
+                    // SAFETY: as above, and the fault holds no folio.
+                    match unsafe { crate::direct::read_page(inode, file, offset) } {
+                        Ok(Some(page)) => DaxFault::TailUncached { generation, page },
+                        Ok(None) => DaxFault::Failed(FaultFailure::Unserved),
+                        Err(unreadable) => DaxFault::Failed(FaultFailure::from(unreadable)),
+                    }
                 }
-            }
+                Err(_) => DaxFault::Failed(FaultFailure::Unserved),
+            },
             Ok(Reached::MapFailed(error)) | Err(error) if error == ENOMEM => {
                 DaxFault::Failed(FaultFailure::OutOfMemory)
             }
@@ -461,9 +534,15 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         Ok(Reached::Tail) if !target.size_unleased() => {
             // SAFETY: as above. This page is strictly past all DAX extents and
             // the handle is leased.
-            unsafe { bindings::filemap_fault(vmf) }
+            unsafe { fault_tail_cached(vmf, inode, &target, offset) }
         }
         Ok(Reached::Tail) if !writable_vma => {
+            let Ok(_invalidate) = inode.invalidate_shared() else {
+                return FaultFailure::Unserved.reason();
+            };
+            if !is_tail_locked(inode, &target, offset) {
+                return bindings::vm_fault_reason_VM_FAULT_NOPAGE;
+            }
             // SAFETY: as above, and the fault holds no folio.
             match unsafe { crate::direct::read_page(inode, file, offset) } {
                 // SAFETY: as above.

@@ -257,6 +257,9 @@ struct Write<'a> {
 
 impl<'a> Write<'a> {
     fn perform(&self, exclusive: &InvalidateLock<'a, Exclusive>) -> Result<u64> {
+        if !exclusive.same_inode(self.inode) {
+            return Err(EINVAL);
+        }
         let size = u64::try_from(self.inode.size()).map_err(|_| EOVERFLOW)?;
         self.write_back_stores(exclusive, size)?;
         let (session_write, outcome, written) = self.send_bytes();
@@ -268,12 +271,15 @@ impl<'a> Write<'a> {
         }
         let written_range = self.written_range(size, written);
         let new_size = updated_size(size, change.size);
-        apply_cached(self.inode, exclusive, change, written_range);
+        apply_cached(exclusive, change, written_range);
         session_write.applied_with_size(new_size);
         outcome
     }
 
     fn perform_direct_exclusive(&self, exclusive: &InvalidateLock<'a, Exclusive>) -> Result<u64> {
+        if !exclusive.same_inode(self.inode) {
+            return Err(EINVAL);
+        }
         let size = u64::try_from(self.inode.size()).map_err(|_| EOVERFLOW)?;
         let (session_write, outcome, written) = self.send_bytes();
         let change = cache::after_write(self.placement, written, size);
@@ -281,14 +287,16 @@ impl<'a> Write<'a> {
         let new_size = updated_size(size, change.size);
         drop_direct_pages(self.inode, change.drop);
         if let Some((start, end)) = whole_pages(written_range) {
-            self.inode
-                .invalidate_uncached(exclusive, UncachedInvalidation::Pages { start, end });
+            exclusive.invalidate_uncached(UncachedInvalidation::Pages { start, end });
         }
         session_write.applied_with_size(new_size);
         outcome
     }
 
     fn perform_direct_shared(&self, shared: InvalidateLock<'a, Shared>) -> Result<u64> {
+        if !shared.same_inode(self.inode) {
+            return Err(EINVAL);
+        }
         let size = u64::try_from(self.inode.size()).map_err(|_| EOVERFLOW)?;
         let (session_write, outcome, written) = self.send_bytes();
         let change = cache::after_write(self.placement, written, size);
@@ -298,12 +306,8 @@ impl<'a> Write<'a> {
         if self.inode.has_uncached_mappings() {
             drop(shared);
             if let Some((start, end)) = whole_pages(written_range) {
-                if let Ok(exclusive) = self.inode.invalidate_exclusive() {
-                    self.inode.invalidate_uncached(
-                        &exclusive,
-                        UncachedInvalidation::Pages { start, end },
-                    );
-                }
+                let exclusive = self.inode.invalidate_exclusive_uninterruptible();
+                exclusive.invalidate_uncached(UncachedInvalidation::Pages { start, end });
             }
         }
         session_write.applied_with_size(new_size);
@@ -346,7 +350,7 @@ impl<'a> Write<'a> {
         }
     }
 
-    fn write_back_stores(&self, _exclusive: &InvalidateLock<'a, Exclusive>, size: u64) -> Result {
+    fn write_back_stores(&self, exclusive: &InvalidateLock<'a, Exclusive>, size: u64) -> Result {
         let (start, end) = match self.placement {
             Placement::End => (size, bindings::loff_t::MAX),
             _ => (
@@ -355,9 +359,9 @@ impl<'a> Write<'a> {
             ),
         };
         let start = bindings::loff_t::try_from(start).map_err(|_| EFBIG)?;
-        let mapping = self.inode.mapping().as_ptr();
-        // SAFETY: `mapping` is live for `self.inode`, and `_exclusive` holds
-        // its invalidate lock exclusively.
+        let mapping = exclusive.inode().mapping().as_ptr();
+        // SAFETY: `mapping` is live for `exclusive.inode()`, and `exclusive`
+        // holds its invalidate lock exclusively.
         unsafe {
             bindings::filemap_fdatawrite_range(mapping, start, end);
             bindings::filemap_fdatawait_range_keep_errors(mapping, start, end);
@@ -370,19 +374,26 @@ impl<'a> Write<'a> {
 
     fn fill_cache(
         &self,
-        _exclusive: &InvalidateLock<'a, Exclusive>,
+        exclusive: &InvalidateLock<'a, Exclusive>,
         offset: u64,
         written: u64,
     ) -> bool {
-        let mapping = self.inode.mapping().as_ptr();
+        let inode = exclusive.inode();
+        if inode.page_cache_bypasses_writes() {
+            return false;
+        }
+        let mapping = inode.mapping().as_ptr();
         let page = PAGE_SIZE as u64;
         let mut at = 0;
         while at < written {
+            if inode.page_cache_bypasses_writes() {
+                return false;
+            }
             let position = offset + at;
             let left = written - at;
             let whole_page = position.is_multiple_of(page) && left >= page;
-            // SAFETY: `mapping` is live for `self.inode`, and `_exclusive`
-            // holds its invalidate lock exclusively.
+            // SAFETY: `mapping` is live for `inode`, and `exclusive` holds its
+            // invalidate lock exclusively.
             let Ok(folio) = (unsafe { Folio::locked(mapping, position, whole_page) }) else {
                 at += (page - position % page).min(left);
                 continue;
@@ -394,7 +405,7 @@ impl<'a> Write<'a> {
                 at += step;
                 continue;
             }
-            if !self.inode.may_fill_since(self.epoch) {
+            if !inode.may_fill_since(self.epoch) || inode.page_cache_bypasses_writes() {
                 return false;
             }
             let mut copied = at as usize;
@@ -446,12 +457,12 @@ fn drop_direct_pages(inode: VoidportInode<'_>, drop_range: Range<u64>) {
     }
 }
 
-fn apply_cached<'a>(
-    inode: VoidportInode<'a>,
-    exclusive: &InvalidateLock<'a, Exclusive>,
+fn apply_cached(
+    exclusive: &InvalidateLock<'_, Exclusive>,
     change: CacheChange,
     written_range: Range<u64>,
 ) {
+    let inode = exclusive.inode();
     let dropped_via_truncate = if let Some((start, end)) = whole_pages(change.drop) {
         // SAFETY: `inode` is live and `exclusive` holds its invalidate lock.
         unsafe { bindings::truncate_pagecache_range(inode.raw(), start, end) };
@@ -465,7 +476,7 @@ fn apply_cached<'a>(
         } else {
             UncachedInvalidation::Pages { start, end }
         };
-        inode.invalidate_uncached(exclusive, kind);
+        exclusive.invalidate_uncached(kind);
     }
 }
 

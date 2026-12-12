@@ -15,7 +15,7 @@ use voidport_session::table::InvariantError;
 use voidport_session::time::{deadline_verdict, DeadlineVerdict};
 use voidport_transport::clock::{now, timeout_of};
 use voidport_transport::handshake::{Dial, Dialed, Link, Token};
-use voidport_transport::thread::{CancelRun, CancelSlot};
+use voidport_transport::thread::{CancelRun, CancelSlot, Thread};
 
 use crate::connection::{Connection, Death};
 use crate::diag::warn_limited;
@@ -294,7 +294,17 @@ impl Pool {
             .next()?
             .connection
             .clone();
-        let pages = connection.data_room(frame_len, reply_len).ok()??;
+        let pages = match connection.data_room(frame_len, reply_len) {
+            Ok(Some(pages)) => pages,
+            Ok(None) => return None,
+            Err(error) => {
+                warn_limited!(
+                    Transport,
+                    "connection has no descriptor room for a {frame_len}-byte frame and {reply_len}-byte reply: {error:?}"
+                );
+                return None;
+            }
+        };
         let bytes = pages.max(1).saturating_mul(PAGE_SIZE);
         Some(u64::try_from(bytes).unwrap_or(u64::MAX))
     }
@@ -644,8 +654,17 @@ impl Pool {
     pub(crate) fn retire_of(&self, member: &Member) -> Option<Retire> {
         let mut burial = Burial::new(self);
         let mut shared = self.shared.lock();
-        while shared.core.settling(member.place) {
-            shared = self.changed.wait_idle(shared);
+        while shared.core.settling(member.place)
+            && !shared.core.is_ended()
+            && !Thread::should_stop()
+        {
+            match self.changed.wait_killable(shared) {
+                Ok(guard) => shared = guard,
+                Err(_) => return None,
+            }
+        }
+        if shared.core.is_ended() || Thread::should_stop() {
+            return None;
         }
         let retire = shared.core.take_retire_at(member.place);
         self.sound(&mut burial, &mut shared, retire).flatten()

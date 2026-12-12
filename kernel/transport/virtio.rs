@@ -313,9 +313,9 @@ unsafe extern "C" fn returned(vq: *mut generated::virtqueue) {
     queue.schedule();
 }
 
-struct BoundDevice {
+pub(super) struct BoundDevice {
     vdev: NonNull<VirtioDevice>,
-    vqs: KVec<*mut generated::virtqueue>,
+    pub(super) vqs: KVec<*mut generated::virtqueue>,
 }
 
 // SAFETY: `vdev` and `vqs` are accessed only through virtio core operations
@@ -474,9 +474,8 @@ impl Device {
             }
             queues.push(Queue::new(vq, workqueue.clone())?, GFP_KERNEL)?;
         }
-        let vdev_ptr = bound.vdev;
         // SAFETY: `bound.vdev` is the live device being probed.
-        let indirect = unsafe { vdev_ptr.as_ref() }
+        let indirect = unsafe { bound.vdev.as_ref() }
             .has_feature::<{ generated::VIRTIO_RING_F_INDIRECT_DESC }>();
         let request_capacity =
             NonZeroUsize::new(request_capacity(request_slots, request_queues, indirect))
@@ -485,7 +484,7 @@ impl Device {
             return Err(EINVAL);
         }
         // SAFETY: `bound.vdev` is the live device being probed.
-        let shm = unsafe { vdev_ptr.as_ref() }
+        let shm = unsafe { bound.vdev.as_ref() }
             .shm_region(CACHE_SHMID)
             .and_then(map_cache_window);
         let reset_mailbox = Mailbox::new(ChannelNumber(0), None)?;
@@ -513,14 +512,21 @@ impl Device {
         if active.devices.get(&tag).is_some() {
             return Err(EEXIST);
         }
-        // SAFETY: the device is not ready, so no callback runs yet. From here
-        // on, every path shuts down the device before it drops `device`,
-        // clearing `driver_data` after the reset that ends the callbacks.
-        unsafe {
-            vdev_ptr
-                .as_ref()
-                .set_driver_data(core::ptr::from_ref::<Device>(&device).cast_mut().cast());
-            vdev_ptr.as_ref().ready();
+        {
+            let Some(bound) = device.vdev.try_access() else {
+                return Err(ENODEV);
+            };
+            // SAFETY: the device is not ready, so no callback runs yet, and
+            // `bound` keeps `vdev` live. From here on, every path shuts down
+            // the device before it drops `device`, clearing `driver_data` after
+            // the reset that ends the callbacks.
+            unsafe {
+                bound
+                    .vdev
+                    .as_ref()
+                    .set_driver_data(core::ptr::from_ref::<Device>(&device).cast_mut().cast());
+                bound.vdev.as_ref().ready();
+            }
         }
         let added = device
             .high_priority()
@@ -544,29 +550,31 @@ impl Device {
     }
 
     fn shutdown(&self) {
-        let Some(vdev) = self.vdev.try_access().map(|bound| bound.vdev) else {
+        if self.vdev.try_access().is_none() {
             return;
-        };
+        }
         for queue in &self.queues {
             queue.retire();
         }
         if let Some(window) = &self.shm {
             window.revoke();
         }
-        // SAFETY: `self.vdev` is live until revoked below, and the device is
-        // bound to this driver until `shutdown` finishes. The reset ends the
-        // queue callbacks before `driver_data` is cleared.
-        unsafe {
-            vdev.as_ref().reset();
-            vdev.as_ref().set_driver_data(core::ptr::null_mut());
+        let Some(vdev) = self.vdev.try_access().map(|bound| bound.vdev) else {
+            return;
+        };
+        // SAFETY: `virtio_reset_device` may sleep, so the RCU guard from
+        // `try_access` cannot be held across it. Only `shutdown` revokes
+        // `self.vdev` below, so `vdev` stays bound and live during reset.
+        unsafe { vdev.as_ref().reset() };
+        if let Some(bound) = self.vdev.try_access() {
+            // SAFETY: the reset ended every queue callback and `bound` keeps
+            // `vdev` live while clearing `driver_data`.
+            unsafe { bound.vdev.as_ref().set_driver_data(core::ptr::null_mut()) };
         }
         for (index, queue) in self.queues.iter().enumerate() {
-            if let Some(vq) = self.vdev.try_access().map(|bound| bound.vqs[index]) {
-                // SAFETY: `queue.retire()` has returned, the device is reset so
-                // no callback runs, and `self.vdev` stays live until revoked
-                // below.
-                unsafe { queue.give_back_all(vq) };
-            }
+            // SAFETY: `queue.retire()` has returned, the device is reset so
+            // no callback runs, and `self.vdev` stays live until revoked below.
+            unsafe { queue.give_back_all(&self.vdev, index) };
         }
         if !self.vdev.revoke() {
             pr_warn!("virtio device was already revoked\n");

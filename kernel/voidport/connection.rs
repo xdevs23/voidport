@@ -103,7 +103,7 @@ struct State {
     death: Option<Death>,
     carried: bool,
     forgets: KVVec<Forgotten>,
-    owed: Option<Owed>,
+    owed: KVec<Owed>,
     left: Option<Owed>,
     stream: Option<Arc<StreamHandoff>>,
 }
@@ -122,6 +122,16 @@ impl State {
             .arm(ticket, || Armed::new(reply, opcode))
             .is_ok()
     }
+}
+
+fn push_owed(list: &mut KVec<Owed>, owed: Owed) -> Option<Owed> {
+    if list.len() == list.capacity() && list.reserve(1, GFP_KERNEL).is_err() {
+        return Some(owed);
+    }
+    if list.push(owed, GFP_KERNEL).is_err() {
+        warn_limited!(Cleanup, "failed to store an owed request despite reserved capacity");
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -536,6 +546,12 @@ impl Landing {
             range.end_folio_read(filled);
         }
     }
+
+    fn fail_folios(mut self) {
+        if let Some(range) = self.take_folio_read() {
+            range.end_folio_read(Filled::Ended(End::Lost));
+        }
+    }
 }
 
 pub(crate) type Forgotten = Recorded<Forget>;
@@ -585,9 +601,14 @@ impl Owed {
 
 pub(crate) type Pending = Unsettled<Landing, KBox<Cleanup>, Callerless>;
 
-pub(crate) enum Failed {
+enum Failed {
     Caller,
     Thread,
+}
+
+enum AbortedFill {
+    Done(Option<ReadRange>),
+    Unexpected(Landing),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -679,9 +700,13 @@ impl Reply {
         )
     }
 
-    pub(crate) fn complete_cleanup(&self, completion: Callerless) {
-        let rejected = self.state.lock().set_callerless(completion).err();
-        drop(rejected);
+    pub(crate) fn complete_cleanup(&self, completion: Callerless) -> Result {
+        let set = self.state.lock().set_callerless(completion);
+        if let Err(rejected) = set {
+            rejected.finish(false);
+            return Err(EIO);
+        }
+        Ok(())
     }
 
     pub(crate) fn wait(&self, mut interrupt: Interrupt, mut on_cancel: impl FnMut()) -> Wait {
@@ -730,7 +755,7 @@ impl Reply {
         }
     }
 
-    pub(crate) fn fail(&self) -> Failed {
+    fn fail(&self) -> Failed {
         let mut state = self.state.lock();
         let outcome = state.fail();
         drop(state);
@@ -744,6 +769,15 @@ impl Reply {
         }
     }
 
+    pub(crate) fn fail_caller(&self) {
+        if let Failed::Thread = self.fail() {
+            warn_limited!(
+                Transport,
+                "a caller-owned reply entered an unsettled state while failing"
+            );
+        }
+    }
+
     pub(crate) fn leave_unsettled(&self, landing: Landing, orphan: Option<KBox<Cleanup>>) {
         self.state.lock().leave_unsettled(landing, orphan);
     }
@@ -754,7 +788,13 @@ impl Reply {
 
     pub(crate) fn rearm(&self, landing: Landing, completion: Callerless) {
         let previous = self.state.lock().rearm(landing, None, Some(completion));
-        drop(previous);
+        if let Some(previous) = previous {
+            previous.finish(false);
+            warn_limited!(
+                Cleanup,
+                "rearming a callerless reply replaced an earlier completion"
+            );
+        }
     }
 
     pub(crate) fn withdraw_callerless(&self) -> Option<Callerless> {
@@ -786,15 +826,15 @@ impl Reply {
         outcome
     }
 
-    fn abort_fill(&self, landing: Landing) -> Option<ReadRange> {
+    fn abort_fill(&self, landing: Landing) -> AbortedFill {
         let mut abandoned_folio = None;
         let outcome = self.state.lock().abort_fill(landing, |landing| {
             abandoned_folio = landing.take_folio_read();
         });
-        if let AbortFill::Unexpected(unexpected) = outcome {
-            drop(unexpected);
+        match outcome {
+            AbortFill::Unexpected(unexpected) => AbortedFill::Unexpected(unexpected),
+            AbortFill::Waiting | AbortFill::Abandoned => AbortedFill::Done(abandoned_folio),
         }
-        abandoned_folio
     }
 }
 
@@ -942,12 +982,6 @@ impl Outbound<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Ending {
-    Abrupt,
-    Clean,
-}
-
 enum ArmMode {
     Wait,
     Fill { direct: bool },
@@ -1074,7 +1108,7 @@ trait Link: Send + Sync {
         DirectClaim::Defer(returned)
     }
 
-    fn stash_pending(&self, _received: Received) {}
+    fn finish_direct(&self, _pending: Option<Received>) {}
 
     fn receive(
         &self,
@@ -1083,7 +1117,9 @@ trait Link: Send + Sync {
 
     fn drain(&self, on_event: &mut dyn FnMut(ChannelEvent)) -> Result;
 
-    fn end(&self, on_end: &mut dyn FnMut() -> Ending) -> bool;
+    fn end_abrupt(&self, on_end: &mut dyn FnMut());
+
+    fn end_clean(&self, on_end: &mut dyn FnMut(), streaming: &dyn Fn() -> bool) -> bool;
 
     fn wait_for_senders(&self);
 
@@ -1175,7 +1211,7 @@ impl Connection {
                     death: None,
                     carried: false,
                     forgets: KVVec::new(),
-                    owed: None,
+                    owed: KVec::new(),
                     left: None,
                     stream: None,
                 }, "voidport::connection"),
@@ -1232,8 +1268,8 @@ impl Connection {
         core::mem::take(&mut self.state.lock().forgets)
     }
 
-    pub(crate) fn take_owed(&self) -> Option<Owed> {
-        self.state.lock().owed.take()
+    pub(crate) fn take_owed(&self) -> KVec<Owed> {
+        core::mem::take(&mut self.state.lock().owed)
     }
 
     pub(crate) fn leave(&self, left: Owed) {
@@ -1266,6 +1302,13 @@ impl Connection {
         let mut state = self.state.lock();
         if state.death.is_some() {
             return Err(Claim::Dead);
+        }
+        let needed = state.requests.outstanding().saturating_add(1);
+        if state.owed.capacity() < needed {
+            let extra = needed.saturating_sub(state.owed.len());
+            if state.owed.reserve(extra, GFP_KERNEL).is_err() {
+                return Err(Claim::Allocation);
+            }
         }
         match state.requests.claim(opcode, replay) {
             Ok(ticket) => Ok(ticket),
@@ -1319,10 +1362,7 @@ impl Connection {
     fn handle_not_available(&self, carrying: Option<Carrying>, ended: bool, error: Error) {
         match carrying {
             Some(carrying) if ended => self.settle_removed(carrying.into_removed()),
-            Some(carrying) => {
-                self.abort_reply_fill(&carrying.reply, carrying.landing);
-                self.bury(Death::Transport(error));
-            }
+            Some(carrying) => self.end_unanswered(Death::Transport(error), carrying),
             None => self.bury(Death::Local(
                 "the record of a chain the device never got went missing",
             )),
@@ -1388,9 +1428,7 @@ impl Connection {
                     self.abandon_claim(ticket);
                 }
                 self.bury(Death::Local(message));
-                match reply.fail() {
-                    Failed::Caller | Failed::Thread => {}
-                }
+                reply.fail_caller();
                 Transmit::Dead
             }
             SendOutcome::NotAvailable {
@@ -1600,23 +1638,17 @@ impl Connection {
     }
 
     pub(crate) fn bury(&self, death: Death) {
-        self.end(Ending::Abrupt, death);
+        self.link.end_abrupt(&mut || self.record(death));
     }
 
     pub(crate) fn close(self: &Arc<Self>) -> Option<ClosedConnection> {
-        self.end(Ending::Clean, Death::Closed)
+        self.link
+            .end_clean(&mut || self.record(Death::Closed), &|| self.has_stream())
             .then(|| ClosedConnection(self.clone()))
     }
 
-    fn end(&self, ending: Ending, death: Death) -> bool {
-        self.link.end(&mut || {
-            let streaming = self.record(death);
-            if matches!(ending, Ending::Clean) && !streaming {
-                Ending::Clean
-            } else {
-                Ending::Abrupt
-            }
-        })
+    fn has_stream(&self) -> bool {
+        self.state.lock().stream.is_some()
     }
 
     pub(crate) fn drain(&self) {
@@ -1629,7 +1661,7 @@ impl Connection {
         }
     }
 
-    fn record(&self, death: Death) -> bool {
+    fn record(&self, death: Death) {
         let mut state = self.state.lock();
         if let Some(recorded) = state.death {
             pr_err!("voidport: a connection dead of {recorded:?} died again of {death:?}\n");
@@ -1638,26 +1670,25 @@ impl Connection {
         if let Some(handoff) = &state.stream {
             handoff.bury(death);
         }
-        let mut owed: Option<Owed> = None;
-        state.requests.bury_with(|request_id, opcode, armed| {
+        let State { requests, owed, .. } = &mut *state;
+        requests.bury_with(|request_id, opcode, armed| {
             let Some(armed) = armed else {
                 return;
             };
             let reply = armed.into_reply();
             if let Failed::Thread = reply.fail() {
-                if let Some(earlier) = &owed {
-                    let earlier = earlier.request_id;
-                    pr_err!("voidport: requests {earlier} and {request_id} both lack a caller\n");
+                if let Some(unstored) = push_owed(
+                    owed,
+                    Owed {
+                        request_id,
+                        opcode,
+                        reply,
+                    },
+                ) {
+                    unstored.end();
                 }
-                owed = Some(Owed {
-                    request_id,
-                    opcode,
-                    reply,
-                });
             }
         });
-        state.owed = owed;
-        state.stream.is_some()
     }
 
     pub(crate) fn receive(self: &Arc<Self>) -> core::result::Result<Received, Death> {
@@ -1688,19 +1719,23 @@ impl Connection {
             DirectClaim::Defer(returned) => return DirectOutcome::Defer(returned),
             DirectClaim::Complete { returned, carrying } => (returned, carrying),
         };
-        match self.accept_chain_reply(returned, carrying) {
-            None => DirectOutcome::Handled,
+        let stash = match self.accept_chain_reply(returned, carrying) {
+            None => None,
             Some(received) => {
                 let first_reply = matches!(received, Received::Taken | Received::Callerless(_))
                     && !self.replied.swap(true, Ordering::AcqRel);
                 match received {
-                    Received::Taken | Received::Dropped if !first_reply => DirectOutcome::Handled,
-                    received => {
-                        self.link.stash_pending(received);
-                        DirectOutcome::Wake
-                    }
+                    Received::Taken | Received::Dropped if !first_reply => None,
+                    received => Some(received),
                 }
             }
+        };
+        let wake = stash.is_some();
+        self.link.finish_direct(stash);
+        if wake {
+            DirectOutcome::Wake
+        } else {
+            DirectOutcome::Handled
         }
     }
 
@@ -1888,20 +1923,25 @@ impl Connection {
     fn accept_chain_reply(&self, returned: Returned, carrying: Carrying) -> Option<Received> {
         if returned.written() == 0 {
             let death = Death::Transport(voidport_transport::errno::econnreset());
-            return self.end_unanswered(death, carrying);
+            self.end_unanswered(death, carrying);
+            return None;
         }
         let written = returned.written();
         let data_area_len = returned.data_area_len();
         let source = returned.reply();
         let (header, head) = match self.accept_frame(&source, Some(FrameKind::Response)) {
             Ok(parsed) => parsed,
-            Err(death) => return self.end_unanswered(death, carrying),
+            Err(death) => {
+                self.end_unanswered(death, carrying);
+                return None;
+            }
         };
         if head.request_id.get() != carrying.request_id {
             let death = Death::Protocol(Fault::Link(
                 "a chain returned with a message that is not the reply to its request",
             ));
-            return self.end_unanswered(death, carrying);
+            self.end_unanswered(death, carrying);
+            return None;
         }
         if let Err((death, _)) = self.route(carrying.request_id, head.opcode.get()) {
             self.lose_removed(death, carrying.into_removed());
@@ -1947,20 +1987,28 @@ impl Connection {
         Some(self.finish_fill(&reply, landing))
     }
 
-    fn end_unanswered(&self, death: Death, carrying: Carrying) -> Option<Received> {
+    fn end_unanswered(&self, death: Death, carrying: Carrying) {
         let state = self.state.lock();
         if state.death.is_some() {
             drop(state);
             self.settle_removed(carrying.into_removed());
-            return None;
+            return;
         }
-        let abandoned_folio = carrying.reply.abort_fill(carrying.landing);
+        let aborted = carrying.reply.abort_fill(carrying.landing);
         drop(state);
-        if let Some(range) = abandoned_folio {
-            range.end_folio_read(Filled::Ended(End::Lost));
-        }
+        let death = match aborted {
+            AbortedFill::Done(abandoned_folio) => {
+                if let Some(range) = abandoned_folio {
+                    range.end_folio_read(Filled::Ended(End::Lost));
+                }
+                death
+            }
+            AbortedFill::Unexpected(landing) => {
+                landing.fail_folios();
+                Death::Local("reply state machine entered an unexpected state")
+            }
+        };
         self.bury(death);
-        None
     }
 
     fn finish_fill(&self, reply: &Reply, landing: Landing) -> Received {
@@ -1987,15 +2035,25 @@ impl Connection {
                 }
             }
             EndFill::Unexpected(landing) => {
-                drop(landing);
+                landing.fail_folios();
+                self.bury(Death::Local(
+                    "reply state machine entered an unexpected state",
+                ));
                 Received::Taken
             }
         }
     }
 
     fn abort_reply_fill(&self, reply: &Reply, landing: Landing) {
-        if let Some(range) = reply.abort_fill(landing) {
-            range.end_folio_read(Filled::Ended(End::Lost));
+        match reply.abort_fill(landing) {
+            AbortedFill::Done(Some(range)) => range.end_folio_read(Filled::Ended(End::Lost)),
+            AbortedFill::Done(None) => {}
+            AbortedFill::Unexpected(landing) => {
+                landing.fail_folios();
+                self.bury(Death::Local(
+                    "reply state machine entered an unexpected state",
+                ));
+            }
         }
     }
 
@@ -2032,16 +2090,17 @@ impl Connection {
             self.abort_reply_fill(&removed.reply, landing);
         }
         if let Failed::Thread = removed.reply.fail() {
-            let mut state = self.state.lock();
-            if let Some(earlier) = &state.owed {
-                let (earlier, request_id) = (earlier.request_id, removed.request_id);
-                pr_err!("voidport: requests {earlier} and {request_id} both lack a caller\n");
+            let unstored = push_owed(
+                &mut self.state.lock().owed,
+                Owed {
+                    request_id: removed.request_id,
+                    opcode: removed.opcode,
+                    reply: removed.reply,
+                },
+            );
+            if let Some(owed) = unstored {
+                owed.end();
             }
-            state.owed = Some(Owed {
-                request_id: removed.request_id,
-                opcode: removed.opcode,
-                reply: removed.reply,
-            });
         }
     }
 

@@ -82,7 +82,7 @@ impl Session {
                         Discharge::Teardown,
                     );
                 }
-                if let Some(owed) = owed {
+                for owed in owed {
                     owed.end();
                 }
                 if pool.is_ended() {
@@ -97,8 +97,10 @@ impl Session {
             }
             pool.forgets_settled(lost);
         }
-        if let Some(owed) = owed {
-            self.settle_owed(pool, &lost.connection, owed);
+        if !owed.is_empty() {
+            for owed in owed {
+                self.settle_owed(pool, &lost.connection, owed);
+            }
             pool.give_back(lost);
         }
         if streamed {
@@ -126,21 +128,34 @@ impl Session {
     }
 
     fn send_retire(&self, pool: &Arc<Pool>, retire: Retire) {
+        let connection_id = retire.connection_id;
         let body = RetireRequest {
-            connection_id: U64::new(retire.connection_id),
+            connection_id: U64::new(connection_id),
         };
         let retire = request(body, Expect::Nothing);
-        match self.retry_with_backoff(|| match self.on_pool(pool, &retire) {
-            Ok(Some((owned, body))) => {
-                if let Err(error) = self.interpret(&owned, &body) {
-                    warn_limited!(Transport, "retire reply failed: {error:?}");
+        if self
+            .retry_with_backoff(|| match self.on_pool(pool, &retire) {
+                Ok(Some((owned, body))) => {
+                    if let Err(error) = self.interpret(&owned, &body) {
+                        warn_limited!(Transport, "retire reply failed: {error:?}");
+                    }
+                    Some(())
                 }
-                Some(())
-            }
-            Ok(None) => Some(()),
-            Err(_) => None,
-        }) {
-            Some(()) | None => {}
+                Ok(None) => Some(()),
+                Err(error) => {
+                    warn_limited!(
+                        Transport,
+                        "retire request for connection {connection_id} failed; retrying: {error:?}"
+                    );
+                    None
+                }
+            })
+            .is_none()
+        {
+            warn_limited!(
+                Transport,
+                "stopped retrying retire for connection {connection_id}"
+            );
         }
     }
 

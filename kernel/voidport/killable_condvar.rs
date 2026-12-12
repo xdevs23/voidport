@@ -15,6 +15,11 @@ pub(crate) enum TimeoutWait<'a, T> {
     Signalled,
 }
 
+pub(crate) enum IdleWait<'a, T> {
+    Woken(MutexGuard<'a, T>),
+    TimedOut(MutexGuard<'a, T>),
+}
+
 #[pin_data]
 pub(crate) struct KillableCondVar {
     #[pin]
@@ -119,8 +124,13 @@ impl KillableCondVar {
         &self,
         guard: MutexGuard<'a, T>,
         timeout: Jiffies,
-    ) -> TimeoutWait<'a, T> {
-        self.wait_timeout(guard, bindings::TASK_IDLE, timeout, || false)
+    ) -> IdleWait<'a, T> {
+        let (guard, remaining) = self.sleep_timeout(guard, bindings::TASK_IDLE, timeout);
+        if remaining == 0 {
+            IdleWait::TimedOut(guard)
+        } else {
+            IdleWait::Woken(guard)
+        }
     }
 
     fn wait_timeout<'a, T>(
@@ -130,12 +140,7 @@ impl KillableCondVar {
         timeout: Jiffies,
         signalled: impl FnOnce() -> bool,
     ) -> TimeoutWait<'a, T> {
-        let jiffies = c_long::try_from(timeout).unwrap_or(MAX_SCHEDULE_TIMEOUT);
-        let (guard, remaining) = self.sleep_with(guard, state, || {
-            // SAFETY: the task sleeps in the state that `prepare_to_wait` set,
-            // and holds no spin lock.
-            unsafe { bindings::schedule_timeout(jiffies) }
-        });
+        let (guard, remaining) = self.sleep_timeout(guard, state, timeout);
         if signalled() {
             return TimeoutWait::Signalled;
         }
@@ -144,6 +149,20 @@ impl KillableCondVar {
         } else {
             TimeoutWait::Woken(guard)
         }
+    }
+
+    fn sleep_timeout<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        state: c_uint,
+        timeout: Jiffies,
+    ) -> (MutexGuard<'a, T>, c_long) {
+        let jiffies = c_long::try_from(timeout).unwrap_or(MAX_SCHEDULE_TIMEOUT);
+        self.sleep_with(guard, state, || {
+            // SAFETY: the task sleeps in the state that `prepare_to_wait` set,
+            // and holds no spin lock.
+            unsafe { bindings::schedule_timeout(jiffies) }
+        })
     }
 
     pub(crate) fn notify_all(&self) {

@@ -230,8 +230,9 @@ fn starts_inside(inode: VoidportInode<'_>, pgoff: c_ulong) -> bool {
 }
 
 fn drop_folio(inode: VoidportInode<'_>, pgoff: c_ulong) -> Result {
-    let exclusive = inode.invalidate_exclusive()?;
-    inode.invalidate_page_range(&exclusive, pgoff, pgoff)
+    inode
+        .invalidate_exclusive()?
+        .invalidate_page_range(pgoff, pgoff)
 }
 
 /// # Safety

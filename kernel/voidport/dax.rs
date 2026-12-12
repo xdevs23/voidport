@@ -12,9 +12,8 @@ use core::ops::Range;
 use core::ptr::NonNull;
 
 use kernel::bindings;
-use kernel::page::PAGE_SIZE;
+use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
-use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::workqueue::{new_work, Work};
@@ -41,13 +40,10 @@ fn tile_geometry(window: &ShmWindow) -> Result<TileGeometry> {
     TileGeometry::new(PAGE_SIZE as u64, PMD_SIZE, window.length()).map_err(|_| EINVAL)
 }
 
-pub(crate) fn truncating(
-    inode: VoidportInode<'_>,
-    _lock: &InvalidateLock<'_, Exclusive>,
-    size: u64,
-) -> Result {
+pub(crate) fn truncating(lock: &InvalidateLock<'_, Exclusive>, size: u64) -> Result {
+    let inode = lock.inode();
     match inode.mount().dax() {
-        Some(dax) => dax.invalidate(inode.id(), size, Zap::TruncatedFrom(size)),
+        Some(dax) => dax.invalidate(inode, size, Zap::TruncatedFrom(size)),
         None => Ok(()),
     }
 }
@@ -105,6 +101,39 @@ impl InodeMapping {
 
     /// # Safety
     ///
+    /// The inode of the mapping is live.
+    unsafe fn invalidate_pages(self, range: Range<u64>) {
+        // SAFETY: the caller promises that the inode, and so its mapping,
+        // lives for this call.
+        let mapping = unsafe { Mapping::from_raw(self.0.as_ptr()) };
+        if !mapping.has_pages() {
+            return;
+        }
+        let Some(last_byte) = range.end.checked_sub(1).filter(|&last| last >= range.start) else {
+            return;
+        };
+        let (Ok(first), Ok(last)) = (
+            c_ulong::try_from(range.start >> PAGE_SHIFT),
+            c_ulong::try_from(last_byte >> PAGE_SHIFT),
+        ) else {
+            return;
+        };
+        // SAFETY: `mapping` lives for this call, and `first..=last` are the
+        // page indices of `range`.
+        let failed = unsafe {
+            bindings::invalidate_inode_pages2_range(mapping.as_ptr(), first, last)
+        };
+        if failed != 0 && failed != ERESTARTSYS.to_errno() {
+            mapping.set_error(EIO);
+            crate::diag::warn_limited!(
+                Cache,
+                "taking back a writable DAX extent left cached pages it could not drop"
+            );
+        }
+    }
+
+    /// # Safety
+    ///
     /// The inode of the mapping is live and initialised.
     unsafe fn shared_through_window(self) -> bool {
         // SAFETY: the caller promises a live, initialised inode, which owns
@@ -136,46 +165,6 @@ pub(crate) struct TruncationEpoch {
     file: u64,
 }
 
-struct Truncations {
-    global: u64,
-    by_file: RBTree<u64, u64>,
-}
-
-impl Truncations {
-    fn new() -> Self {
-        Self {
-            global: 0,
-            by_file: RBTree::new(),
-        }
-    }
-
-    fn of(&self, node_id: u64) -> TruncationEpoch {
-        TruncationEpoch {
-            global: self.global,
-            file: self.by_file.get(&node_id).copied().unwrap_or(0),
-        }
-    }
-
-    fn bump_file(&mut self, node_id: u64) {
-        if let Some(count) = self.by_file.get_mut(&node_id) {
-            *count = count.wrapping_add(1);
-            return;
-        }
-        match RBTreeNode::new(node_id, 1, GFP_NOWAIT) {
-            Ok(node) => drop(self.by_file.insert(node)),
-            Err(_) => self.bump_all(),
-        }
-    }
-
-    fn bump_all(&mut self) {
-        self.global = self.global.wrapping_add(1);
-    }
-
-    fn forget(&mut self, node_id: u64) {
-        self.by_file.remove(&node_id);
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Zap {
     FilePages,
@@ -200,7 +189,7 @@ struct State {
     revoking: usize,
     reattaching: bool,
     unmounted: bool,
-    truncations: Truncations,
+    global_truncations: u64,
     price: Price,
     rents: RentLedger,
 }
@@ -316,7 +305,7 @@ impl DaxWindow {
                     revoking: 0,
                     reattaching: false,
                     unmounted: false,
-                    truncations: Truncations::new(),
+                    global_truncations: 0,
                     price: Price::default(),
                     rents: RentLedger::new(),
                 }, "voidport::dax"),
@@ -387,6 +376,12 @@ impl WindowWatcher for DaxMount {
 impl DaxMount {
     pub(crate) fn maps(&self, offset: u64, file_end: u64) -> bool {
         Self::maps_in(&self.state.lock(), offset, file_end)
+    }
+
+    pub(crate) fn maps_or_covers(&self, node_id: u64, offset: u64, file_end: u64) -> bool {
+        let mut state = self.state.lock();
+        Self::maps_in(&state, offset, file_end)
+            || state.extents.covering(node_id, offset).is_some()
     }
 
     fn maps_in(state: &State, offset: u64, file_end: u64) -> bool {
@@ -495,7 +490,7 @@ impl DaxMount {
         let mut state = self.state.lock();
         state.read_only_maps = ReadOnlyMaps::Untried;
         state.sessions_ended += 1;
-        state.truncations.bump_all();
+        state.global_truncations = state.global_truncations.wrapping_add(1);
         drop(state);
         self.drop_stale();
     }

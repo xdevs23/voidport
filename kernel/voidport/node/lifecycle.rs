@@ -41,14 +41,14 @@ impl NewInode {
         let inode = self.as_inode();
         let raw = inode.raw();
         let shown = inode.show_attr(attr, sent_at)?;
-        inode.mount().inodes().admit(inode.id(), raw)?;
-        inode.keep_attr(shown, attr_grant, true);
         // SAFETY: `self` exclusively holds this `I_NEW` inode until `unlock`.
         unsafe {
             (*raw).i_flags |= bindings::S_NOATIME | bindings::S_NOCMTIME;
             inode.vfs().uncache_acls();
             wire_type(raw, attr.kind);
         }
+        inode.mount().inodes().admit(inode.id(), raw)?;
+        inode.keep_attr(shown, attr_grant, true);
         inode.node().admit();
         Ok(())
     }

@@ -70,7 +70,7 @@ unsafe extern "C" fn open_file(inode: *mut bindings::inode, file: *mut bindings:
 unsafe fn open_truncating(inode: VoidportInode<'_>, file: *mut bindings::file) -> Result {
     let inode_lock = inode.lock_exclusive()?;
     let invalidate = inode.invalidate_exclusive()?;
-    let truncation = Truncation::begin(inode, &inode_lock, &invalidate, 0)?;
+    let truncation = Truncation::begin(&inode_lock, &invalidate, 0)?;
     // SAFETY: the caller promises `file` is being opened on `inode`.
     unsafe { open_handle(inode, file, Some(&invalidate), Ok) }?;
     truncation.commit();
@@ -275,15 +275,15 @@ fn settle_cache<'a>(
     if !pages.drops_cached_pages_at_open() && !pages.bypasses_page_cache() {
         return Ok(());
     }
-    let taken;
-    let lock = match invalidate {
-        Some(lock) => lock,
-        None => {
-            taken = inode.invalidate_exclusive()?;
-            &taken
+    match invalidate {
+        Some(lock) => {
+            if !lock.same_inode(inode) {
+                return Err(EINVAL);
+            }
+            lock.invalidate_contents()
         }
-    };
-    inode.invalidate_contents(lock)
+        None => inode.invalidate_exclusive()?.invalidate_contents(),
+    }
 }
 
 unsafe extern "C" fn release(inode: *mut bindings::inode, file: *mut bindings::file) -> c_int {

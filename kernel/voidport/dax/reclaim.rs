@@ -12,6 +12,7 @@ use super::admission::nanos_since;
 use super::extents::{Extent, ExtentId, Phase, Scope, Walk};
 use super::{Cover, DaxMount, InodeMapping, State, Zap};
 use crate::mapping::PrivateCopies;
+use crate::node::VoidportInode;
 use crate::session::window::Mapped;
 use crate::stats::{self, Event};
 
@@ -91,10 +92,15 @@ impl DaxMount {
             return state;
         };
         extent.phase = Phase::Zapping;
-        let (mapping, file) = (extent.mapping, extent.file);
+        let (mapping, file, writable_vma) = (extent.mapping, extent.file, extent.writable_vma);
         drop(state);
         if let Some(mapping) = mapping {
             self.zap(mapping, file, zap);
+            if writable_vma {
+                // SAFETY: the extent is zapping, so the eviction of the inode
+                // waits until the zap ended, and the inode lives meanwhile.
+                unsafe { mapping.invalidate_pages(file.offset()..file.end()) };
+            }
         }
         let mut state = self.state.lock();
         let revoked = state.revoked;
@@ -143,10 +149,11 @@ impl DaxMount {
         }
     }
 
-    pub(crate) fn invalidate(&self, node_id: u64, from: u64, zap: Zap) -> Result {
+    pub(crate) fn invalidate(&self, inode: VoidportInode<'_>, from: u64, zap: Zap) -> Result {
         let _scope = NoFsScope::enter();
+        let node_id = inode.id();
         let mut state = self.state.lock();
-        state.truncations.bump_file(node_id);
+        inode.bump_dax_truncations();
         loop {
             let Some(id) = state.extents.first_reaching_past(node_id, from) else {
                 return Ok(());
@@ -163,7 +170,7 @@ impl DaxMount {
     pub(crate) fn invalidate_all(&self) {
         let _scope = NoFsScope::enter();
         let mut state = self.state.lock();
-        state.truncations.bump_all();
+        state.global_truncations = state.global_truncations.wrapping_add(1);
         self.take_back_every(state, Scope::Every, |_| true);
     }
 
@@ -174,9 +181,7 @@ impl DaxMount {
 
     pub(crate) fn invalidate_for_window_recall(&self, node_id: u64, from: u64) {
         let _scope = NoFsScope::enter();
-        let mut state = self.state.lock();
-        state.truncations.bump_file(node_id);
-        self.take_back_every(state, Scope::File(node_id), |extent| {
+        self.take_back_every(self.state.lock(), Scope::File(node_id), |extent| {
             extent.file.end() > from
         });
     }
@@ -250,7 +255,6 @@ impl DaxMount {
                 }
             }
         }
-        state.truncations.forget(node_id);
         drop(state);
         self.forget_rents(node_id);
     }

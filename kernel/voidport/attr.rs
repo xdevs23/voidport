@@ -55,7 +55,6 @@ pub(crate) struct ValidatedAttr {
     pub(crate) nlink: u32,
     pub(crate) blocks: u64,
     pub(crate) size: bindings::loff_t,
-    pub(crate) size_u64: u64,
     pub(crate) atime: Timestamp,
     pub(crate) mtime: Timestamp,
     pub(crate) ctime: Timestamp,
@@ -65,8 +64,8 @@ impl ValidatedAttr {
     pub(crate) fn parse(attr: &Attr) -> core::result::Result<Self, AttrError> {
         let (uid, gid) = validate_times_and_ids(attr)?;
         let (mode, kind) = Mode::parse(attr.mode.get())?;
-        let size_u64 = attr.size.get();
-        let size = bindings::loff_t::try_from(size_u64).map_err(|_| AttrError::Local(EOVERFLOW))?;
+        let size =
+            bindings::loff_t::try_from(attr.size.get()).map_err(|_| AttrError::Local(EOVERFLOW))?;
         Ok(Self {
             ino: attr.ino.get(),
             kind,
@@ -77,7 +76,6 @@ impl ValidatedAttr {
             nlink: attr.nlink.get(),
             blocks: attr.blocks.get(),
             size,
-            size_u64,
             atime: timestamp(&attr.atime),
             mtime: timestamp(&attr.mtime),
             ctime: timestamp(&attr.ctime),
@@ -92,9 +90,13 @@ impl ValidatedAttr {
         u32::from(self.mode.bits)
     }
 
+    pub(crate) fn size_u64(&self) -> u64 {
+        u64::try_from(self.size).unwrap_or(0)
+    }
+
     pub(crate) fn contents(&self) -> Contents {
         Contents {
-            size: self.size_u64,
+            size: self.size_u64(),
             mtime_sec: self.mtime.sec,
             mtime_nsec: self.mtime.nsec,
         }

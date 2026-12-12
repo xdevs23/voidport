@@ -98,7 +98,7 @@ unsafe fn change(
     let (reply, placed_at) = if has(bindings::ATTR_SIZE) {
         request.size = U64::new(u64::try_from(attr.ia_size).map_err(|_| EINVAL)?);
         let invalidate = inode.invalidate_exclusive()?;
-        let truncation = Truncation::begin(inode, &inode_lock, &invalidate, attr.ia_size)?;
+        let truncation = Truncation::begin(&inode_lock, &invalidate, attr.ia_size)?;
         let reply = send(request)?;
         (reply, truncation.commit())
     } else {

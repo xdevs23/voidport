@@ -14,9 +14,9 @@ use voidport_transport::virtio::{
 };
 
 use super::{
-    ArmMode, ArmOutcome, CancelOutcome, Carrying, ChannelEvent, Death, DirectClaim, Ending,
-    ForgetOutcome, FrameReceiver, Interrupt, Link, Outbound, PageData, ReceiveStop, Received,
-    RecordForget, SendOutcome, CANCEL_LEN, FORGET_LEN, NOTIFICATION_LEN,
+    ArmMode, ArmOutcome, CancelOutcome, Carrying, ChannelEvent, Death, DirectClaim, ForgetOutcome,
+    FrameReceiver, Interrupt, Link, Outbound, PageData, ReceiveStop, Received, RecordForget,
+    SendOutcome, CANCEL_LEN, FORGET_LEN, NOTIFICATION_LEN,
 };
 use crate::grow_vec::GrowVec;
 
@@ -29,6 +29,7 @@ struct FlightState {
     cancels: KVec<ChainId>,
     reserved_cancels: usize,
     pending: Option<Received>,
+    pending_claimed: bool,
 }
 
 enum Unlistened {
@@ -67,6 +68,7 @@ impl ChannelLink {
                 cancels: KVec::new(),
                 reserved_cancels: 0,
                 pending: None,
+                pending_claimed: false,
             }, "voidport::flights"),
             returned <- new_condvar!("voidport::chain_returned"),
         })
@@ -220,6 +222,15 @@ impl ChannelLink {
         let before = state.cancels.len();
         state.cancels.retain(|cancel| *cancel != id);
         state.cancels.len() != before
+    }
+
+    fn try_mark_ended(&self, on_end: &mut dyn FnMut()) -> bool {
+        let mut state = self.flights.lock();
+        if state.flights.mark_ended(()).is_err() {
+            return false;
+        }
+        on_end();
+        true
     }
 }
 
@@ -437,20 +448,29 @@ impl Link for ChannelLink {
         if self.take_control(&mut state, returned.id()) {
             return DirectClaim::Handled;
         }
-        if state.pending.is_some() {
+        if state.pending.is_some() || state.pending_claimed {
             return DirectClaim::Defer(returned);
         }
         match state
             .flights
             .take_request_if(returned.id().0, |carrying| carrying.direct)
         {
-            Some(carrying) => DirectClaim::Complete { returned, carrying },
+            Some(carrying) => {
+                state.pending_claimed = true;
+                DirectClaim::Complete { returned, carrying }
+            }
             None => DirectClaim::Defer(returned),
         }
     }
 
-    fn stash_pending(&self, received: Received) {
-        self.flights.lock().pending = Some(received);
+    fn finish_direct(&self, pending: Option<Received>) {
+        let mut state = self.flights.lock();
+        state.pending_claimed = false;
+        if let Some(received) = pending {
+            state.pending = Some(received);
+        }
+        drop(state);
+        self.returned.notify_all();
     }
 
     fn receive(
@@ -474,13 +494,15 @@ impl Link for ChannelLink {
             }
         }
         let mut state = self.flights.lock();
-        if let Some(pending) = state.pending.take() {
-            return Ok(pending);
-        }
-        while !state.flights.is_ended() {
+        loop {
+            if let Some(pending) = state.pending.take() {
+                return Ok(pending);
+            }
+            if state.flights.is_ended() && !state.pending_claimed {
+                return Err(ReceiveStop::Closed);
+            }
             self.returned.wait(&mut state);
         }
-        Err(ReceiveStop::Closed)
     }
 
     fn drain(&self, on_event: &mut dyn FnMut(ChannelEvent)) -> Result {
@@ -497,15 +519,17 @@ impl Link for ChannelLink {
         }
     }
 
-    fn end(&self, on_end: &mut dyn FnMut() -> Ending) -> bool {
-        let mut state = self.flights.lock();
-        if state.flights.mark_ended(()).is_err() {
+    fn end_abrupt(&self, on_end: &mut dyn FnMut()) {
+        if self.try_mark_ended(on_end) {
+            self.returned.notify_all();
+            self.channel.shut();
+        }
+    }
+
+    fn end_clean(&self, on_end: &mut dyn FnMut(), _streaming: &dyn Fn() -> bool) -> bool {
+        if !self.try_mark_ended(on_end) {
             return false;
         }
-        match on_end() {
-            Ending::Abrupt | Ending::Clean => {}
-        }
-        drop(state);
         self.returned.notify_all();
         self.channel.shut();
         true
