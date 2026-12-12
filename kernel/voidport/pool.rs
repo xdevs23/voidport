@@ -2,7 +2,7 @@
 
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
-use kernel::sync::{new_mutex, Arc, Mutex};
+use kernel::sync::{new_mutex, new_spinlock, Arc, Mutex, SpinLock};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::handshake::Pings;
 use voidport_session::handshake::Failure;
@@ -118,10 +118,17 @@ impl Drop for ReturnOnDrop<'_> {
 
 pub(crate) struct Lent<'a> {
     member: Member,
-    return_on_drop: ReturnOnDrop<'a>,
+    return_on_drop: Option<ReturnOnDrop<'a>>,
 }
 
 impl Lent<'_> {
+    fn multiplexed(member: Member) -> Self {
+        Self {
+            member,
+            return_on_drop: None,
+        }
+    }
+
     pub(crate) fn connection(&self) -> &Arc<Connection> {
         &self.member.connection
     }
@@ -131,7 +138,9 @@ impl Lent<'_> {
             member,
             return_on_drop,
         } = self;
-        core::mem::forget(return_on_drop);
+        if let Some(return_on_drop) = return_on_drop {
+            core::mem::forget(return_on_drop);
+        }
         drop(member);
     }
 
@@ -140,6 +149,10 @@ impl Lent<'_> {
             member,
             return_on_drop,
         } = self;
+        let Some(return_on_drop) = return_on_drop else {
+            drop(member);
+            return StreamConnection::Kept;
+        };
         let reclaiming = return_on_drop.pool.shared.lock().reclaiming;
         core::mem::forget(return_on_drop);
         drop(member);
@@ -155,7 +168,9 @@ impl Lent<'_> {
             member,
             return_on_drop,
         } = self;
-        core::mem::forget(return_on_drop);
+        if let Some(return_on_drop) = return_on_drop {
+            core::mem::forget(return_on_drop);
+        }
         member
     }
 }
@@ -172,6 +187,14 @@ impl OwnedLent {
             pool,
             connection: member.connection,
             place: Some(member.place),
+        }
+    }
+
+    fn multiplexed(pool: Arc<Pool>, member: Member) -> Self {
+        Self {
+            pool,
+            connection: member.connection,
+            place: None,
         }
     }
 
@@ -248,11 +271,56 @@ enum TakeWait {
     Killable,
 }
 
+struct Multiplexed(Pin<KBox<SpinLock<Option<Member>>>>);
+
+impl Multiplexed {
+    fn new(member: Member) -> Result<Self> {
+        Ok(Self(KBox::pin_init(
+            new_spinlock!(Some(member), "voidport::pool_multiplexed"),
+            GFP_KERNEL,
+        )?))
+    }
+
+    fn take(&self) -> Option<Member> {
+        let member = self.0.lock().clone()?;
+        if member.connection.death().is_some() {
+            self.clear_matching(&member.connection);
+            return None;
+        }
+        Some(member)
+    }
+
+    fn clear_matching(&self, connection: &Arc<Connection>) {
+        let removed = {
+            let mut slot = self.0.lock();
+            if slot
+                .as_ref()
+                .is_some_and(|member| Arc::ptr_eq(&member.connection, connection))
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+
+    fn clear(&self) {
+        let removed = self.0.lock().take();
+        drop(removed);
+    }
+}
+
+enum Lending {
+    Exclusive,
+    Multiplexed(Multiplexed),
+}
+
 #[pin_data]
 pub(crate) struct Pool {
     generation: u64,
     token: Token,
-    is_channel: bool,
+    lending: Lending,
     #[pin]
     shared: Mutex<Shared>,
     #[pin]
@@ -305,19 +373,23 @@ impl Dialing {
 
 impl Pool {
     pub(crate) fn open(generation: u64, dialed: Dialed) -> Result<(Arc<Self>, Member)> {
-        let (is_channel, max_connections) = match &dialed.link {
-            Link::Stream(_) => (false, None),
-            Link::Channel(channel) => (true, Some(channel.request_queue_capacity())),
-        };
+        let is_channel = matches!(&dialed.link, Link::Channel(_));
         let connection = Connection::new(dialed.link, dialed.negotiated, generation)?;
-        let (mut core, place) =
+        let (core, place) =
             Core::first(GrowVec::new(), connection.id(), connection.clone()).map_err(|_| ENOMEM)?;
-        core.set_max_connections(max_connections);
+        let lending = if is_channel {
+            Lending::Multiplexed(Multiplexed::new(Member {
+                connection: connection.clone(),
+                place,
+            })?)
+        } else {
+            Lending::Exclusive
+        };
         let pool = Arc::pin_init(
             pin_init!(Self {
                 generation,
                 token: dialed.token,
-                is_channel,
+                lending,
                 shared <- new_mutex!(Shared {
                     core,
                     reclaiming: 0,
@@ -339,15 +411,24 @@ impl Pool {
         self.generation
     }
 
+    pub(crate) fn note_dead(&self, connection: &Arc<Connection>) {
+        if let Lending::Multiplexed(multiplexed) = &self.lending {
+            multiplexed.clear_matching(connection);
+        }
+    }
+
     pub(crate) fn write_run_limit(&self, frame_len: usize, reply_len: usize) -> Option<u64> {
-        let connection = self
-            .shared
-            .lock()
-            .core
-            .open_connections()
-            .next()?
-            .connection
-            .clone();
+        let connection = match &self.lending {
+            Lending::Multiplexed(multiplexed) => multiplexed.take()?.connection,
+            Lending::Exclusive => self
+                .shared
+                .lock()
+                .core
+                .open_connections()
+                .next()?
+                .connection
+                .clone(),
+        };
         let pages = match connection.data_room(frame_len, reply_len) {
             Ok(Some(pages)) => pages,
             Ok(None) => return None,
@@ -372,8 +453,13 @@ impl Pool {
     }
 
     pub(crate) fn keeps_lending(&self) -> bool {
-        let shared = self.shared.lock();
-        !shared.core.is_ended() && shared.reclaiming == 0
+        match &self.lending {
+            Lending::Multiplexed(multiplexed) => multiplexed.take().is_some(),
+            Lending::Exclusive => {
+                let shared = self.shared.lock();
+                !shared.core.is_ended() && shared.reclaiming == 0
+            }
+        }
     }
 
     pub(crate) fn ended_by(&self, death: Death) -> Death {
@@ -396,6 +482,12 @@ impl Pool {
         joiner: &J,
         has_in_flight: bool,
     ) -> Result<PipelineTake> {
+        if let Lending::Multiplexed(multiplexed) = &self.lending {
+            return Ok(match multiplexed.take() {
+                Some(member) => PipelineTake::Lent(OwnedLent::multiplexed(self.clone(), member)),
+                None => PipelineTake::Ended,
+            });
+        }
         if !has_in_flight {
             return Ok(match self.take_killable(joiner)? {
                 Some(lent) => PipelineTake::Lent(OwnedLent::new(self.clone(), lent.into_member())),
@@ -416,16 +508,6 @@ impl Pool {
         }
         match self.try_take_locked(&mut burial, &mut shared, &mut taker.taking) {
             Some(Ok(member)) => Ok(PipelineTake::Lent(OwnedLent::new(self.clone(), member))),
-            Some(Err(Next::Dial)) if self.is_channel => {
-                drop(shared);
-                drop(burial);
-                match self.dial(joiner, &mut taker.taking, TakeWait::Killable)? {
-                    Outcome::Joined(member) => {
-                        Ok(PipelineTake::Lent(OwnedLent::new(self.clone(), member)))
-                    }
-                    Outcome::Again | Outcome::LocallyRefused => Ok(PipelineTake::Wait),
-                }
-            }
             Some(Err(Next::Dial)) => {
                 drop(shared);
                 drop(burial);
@@ -455,6 +537,9 @@ impl Pool {
         joiner: &J,
         wait: TakeWait,
     ) -> Result<Option<Lent<'_>>> {
+        if let Lending::Multiplexed(multiplexed) = &self.lending {
+            return Ok(multiplexed.take().map(Lent::multiplexed));
+        }
         let mut taker = Taker {
             pool: self,
             taking: Taking::default(),
@@ -521,10 +606,15 @@ impl Pool {
     }
 
     pub(crate) fn lend(&self, member: Member) -> Lent<'_> {
-        let place = member.place;
-        Lent {
-            member,
-            return_on_drop: ReturnOnDrop { pool: self, place },
+        match &self.lending {
+            Lending::Multiplexed(_) => Lent::multiplexed(member),
+            Lending::Exclusive => {
+                let place = member.place;
+                Lent {
+                    member,
+                    return_on_drop: Some(ReturnOnDrop { pool: self, place }),
+                }
+            }
         }
     }
 
@@ -666,6 +756,9 @@ impl Pool {
     }
 
     pub(crate) fn subscription<J: Joiner>(self: &Arc<Self>, joiner: &J) -> Result<Option<Member>> {
+        if let Lending::Multiplexed(multiplexed) = &self.lending {
+            return Ok(multiplexed.take());
+        }
         loop {
             {
                 let mut shared = self.shared.lock();
@@ -697,6 +790,9 @@ impl Pool {
     }
 
     pub(crate) fn unsubscribed(&self, member: &Member) {
+        if matches!(self.lending, Lending::Multiplexed(_)) {
+            return;
+        }
         let mut burial = Burial::new(self);
         let mut shared = self.shared.lock();
         let unsubscribed = shared.core.unsubscribed(member.place);
@@ -710,6 +806,9 @@ impl Pool {
     }
 
     pub(crate) fn give_back(&self, member: &Member) {
+        if matches!(self.lending, Lending::Multiplexed(_)) {
+            return;
+        }
         self.give_back_place(member.place);
     }
 
@@ -725,6 +824,7 @@ impl Pool {
     }
 
     pub(crate) fn lost(&self, member: &Member, forgets: usize) -> Loss {
+        self.note_dead(&member.connection);
         let death = member.connection.death();
         let mut burial = Burial::new(self);
         let mut shared = self.shared.lock();
@@ -793,6 +893,9 @@ impl Pool {
 
     fn stop(&self, shared: &mut Shared) {
         shared.core.end();
+        if let Lending::Multiplexed(multiplexed) = &self.lending {
+            multiplexed.clear();
+        }
         self.changed.notify_all();
     }
 

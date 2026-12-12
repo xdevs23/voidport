@@ -439,7 +439,10 @@ impl Session {
                     }
                     return Ok(Some((owned, body)));
                 }
-                Attempt::Dead => continue,
+                Attempt::Dead => {
+                    pool.note_dead(lent.connection());
+                    continue;
+                }
                 Attempt::Failed(error) => return Err(ExchangeError::Failed(error)),
                 Attempt::Left(error) => {
                     lent.leave_to_thread();
@@ -525,7 +528,10 @@ impl Session {
             Submitted::InFlight(in_flight) => {
                 PipelineSubmit::Submitted(PendingCall { lent, in_flight })
             }
-            Submitted::Dead => PipelineSubmit::Fallback,
+            Submitted::Dead => {
+                pool.note_dead(lent.connection());
+                PipelineSubmit::Fallback
+            }
             Submitted::Failed(error) => PipelineSubmit::Failed(error),
         }
     }

@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::prelude::*;
-use kernel::sync::{new_condvar, new_mutex, Arc, ArcBorrow, CondVar, Mutex};
+use kernel::sync::{
+    new_condvar, new_mutex, new_spinlock, Arc, ArcBorrow, CondVar, Mutex, SpinLock,
+};
 use voidport_proto::opcode::NotificationOpcode;
 use voidport_proto::ops::file::{ReadRequest, ReadResponse, WriteRequest, WriteResponse};
 use voidport_proto::ops::handshake::Mutability;
 use voidport_session::backoff::Pauses;
 use voidport_session::cleanup::Disposition;
-use voidport_session::reconnect::Machine;
+use voidport_session::reconnect::{Machine, Phase, Refusals};
 use voidport_transport::handshake::{Dial, Dialer, Server};
 use voidport_transport::socket::Network;
 use voidport_transport::thread::Thread;
 use voidport_transport::virtio::ShmWindow;
 use voidport_transport::wire::{reply_capacity, request_len, Caller};
+use voidport_transport::workqueue::OwnedWorkqueue;
 
 use crate::cleanup::{Cleanup, EndedSession, Records, Retiring};
 use crate::connection::{Connection, ConnectionIdentity, Fault, Notification};
@@ -115,9 +118,60 @@ impl State {
     }
 }
 
+pub(super) enum FastPhase {
+    Serving { generation: u64, pool: Arc<Pool> },
+    Waiting,
+    Closed,
+}
+
+pub(super) struct FastSession {
+    pub(super) phase: FastPhase,
+    pub(super) refusals: Refusals,
+}
+
+impl FastSession {
+    fn of(machine: &Machine<Arc<Pool>>) -> Self {
+        let phase = match (
+            machine.phase(),
+            machine.connected_generation(),
+            machine.installed(),
+        ) {
+            (Phase::Connected, Some(generation), Some(pool)) => FastPhase::Serving {
+                generation,
+                pool: pool.clone(),
+            },
+            (Phase::Closed, _, _) => FastPhase::Closed,
+            _ => FastPhase::Waiting,
+        };
+        Self {
+            phase,
+            refusals: machine.refusals(),
+        }
+    }
+}
+
+pub(super) struct Runners {
+    pub(super) active: usize,
+    pub(super) closed: bool,
+}
+
+impl Drop for Runners {
+    fn drop(&mut self) {
+        let active = self.active;
+        if active != 0 {
+            warn_limited!(
+                Transport,
+                "session dropped with {active} active channel runners"
+            );
+        }
+    }
+}
+
 #[pin_data]
 pub(crate) struct Session {
     dialer: Arc<Dialer>,
+    #[pin]
+    fast: SpinLock<FastSession>,
     #[pin]
     state: Mutex<State>,
     #[pin]
@@ -126,6 +180,11 @@ pub(crate) struct Session {
     pause_ends: KillableCondVar,
     #[pin]
     threads: Mutex<Option<KVec<Thread>>>,
+    #[pin]
+    runners: Mutex<Runners>,
+    #[pin]
+    runners_done: KillableCondVar,
+    channel_wq: OwnedWorkqueue,
     #[pin]
     first: Mutex<Option<Member>>,
     #[pin]
@@ -154,11 +213,16 @@ impl Session {
         let dialed = dialer.dial().map_err(OpenError::Dial)?;
         let (pool, first) = Pool::open(voidport_session::reconnect::FIRST_GENERATION, dialed)
             .map_err(|_| OpenError::Allocation)?;
+        let channel_wq =
+            OwnedWorkqueue::new(c"voidport-chan").map_err(|_| OpenError::Allocation)?;
+        let machine = Machine::connected(pool);
+        let fast = FastSession::of(&machine);
         Arc::pin_init(
             pin_init!(Session {
                 dialer,
+                fast <- new_spinlock!(fast, "voidport::session_fast"),
                 state <- new_mutex!(State {
-                    machine: Machine::connected(pool),
+                    machine,
                     pauses: Pauses::seeded(crate::random::seed()),
                     tick: 0,
                     network_changes: 0,
@@ -172,6 +236,15 @@ impl Session {
                     kernel::static_lock_class!(),
                 ),
                 threads <- new_mutex!(Some(KVec::new()), "voidport::threads"),
+                runners <- new_mutex!(Runners {
+                    active: 0,
+                    closed: false,
+                }, "voidport::runners"),
+                runners_done <- KillableCondVar::new(
+                    kernel::optional_name!("voidport::runners_done"),
+                    kernel::static_lock_class!(),
+                ),
+                channel_wq,
                 first <- new_mutex!(Some(first), "voidport::first"),
                 cleanup <- new_mutex!(None, "voidport::cleanup"),
                 records <- new_mutex!(Records::default(), "voidport::records"),
@@ -182,6 +255,15 @@ impl Session {
             GFP_KERNEL,
         )
         .map_err(|_| OpenError::Allocation)
+    }
+
+    pub(super) fn sync_fast(&self, state: &State) {
+        let next = FastSession::of(&state.machine);
+        let previous = {
+            let mut fast = self.fast.lock();
+            core::mem::replace(&mut *fast, next)
+        };
+        drop(previous);
     }
 
     pub(crate) fn namespace(&self) -> &[u8] {

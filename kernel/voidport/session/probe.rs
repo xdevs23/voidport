@@ -42,6 +42,7 @@ impl Session {
                 );
             }
             state.bump();
+            self.sync_fast(&state);
             drop(state);
             self.changes.notify_all();
         }
@@ -53,6 +54,7 @@ impl Session {
         let generation = pool.generation();
         state.machine.install(probe, generation, pool)?;
         state.bump();
+        self.sync_fast(&state);
         drop(state);
         self.changes.notify_all();
         self.retry_refused_cleanup();

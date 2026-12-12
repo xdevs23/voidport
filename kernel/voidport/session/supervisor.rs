@@ -3,7 +3,8 @@
 use core::time::Duration;
 
 use kernel::prelude::*;
-use kernel::sync::Arc;
+use kernel::sync::{new_spinlock, Arc, SpinLock};
+use kernel::workqueue::{impl_has_work, new_work, Work, WorkItem};
 use voidport_proto::ops::connection::PingRequest;
 use voidport_session::cleanup::Disposition;
 use voidport_session::reconnect::{Cause, Lost, Phase, Refusals, Serve};
@@ -14,8 +15,11 @@ use voidport_transport::task::Killable;
 use voidport_transport::thread::Thread;
 use voidport_transport::wire::Caller;
 
-use super::{Attempt, Session, State};
-use crate::connection::{ClosedConnection, Connection, Death, Received};
+use super::{Attempt, FastPhase, Session, State};
+use crate::connection::{
+    ChannelDriver, ClosedConnection, Connection, ConnectionDriver, Death, DeferredWake, Received,
+    StreamDriver,
+};
 use crate::diag::warn_limited;
 use crate::killable_condvar::IdleWait;
 use crate::ops::Request;
@@ -26,11 +30,56 @@ impl Session {
     pub(crate) fn start_reading(&self) -> Result {
         let pool = self.current().ok_or(EIO)?;
         let member = self.first.lock().take().ok_or(EIO)?;
-        self.spawn(
-            c"voidport-conn",
-            move |session| serve(session, pool, member),
-            || {},
-        )
+        match member.connection.driver() {
+            ConnectionDriver::Channel(driver) => {
+                self.shared().start_channel(pool, member, driver)
+            }
+            ConnectionDriver::Stream(driver) => self.spawn(
+                c"voidport-conn",
+                move |session| serve_stream(session, pool, member, driver),
+                || {},
+            ),
+        }
+    }
+
+    fn start_channel(
+        self: &Arc<Self>,
+        pool: Arc<Pool>,
+        member: Member,
+        driver: ChannelDriver,
+    ) -> Result {
+        {
+            let mut runners = self.runners.lock();
+            if runners.closed {
+                return Err(EIO);
+            }
+            runners.active += 1;
+        }
+        let runner = match ChannelRunner::new(self.clone(), pool, member, driver) {
+            Ok(runner) => runner,
+            Err(error) => {
+                self.runner_finished();
+                return Err(error);
+            }
+        };
+        let wake: Arc<dyn DeferredWake> = runner.clone();
+        if let Err(error) = runner.driver.install_deferred(wake) {
+            drop(runner.finish());
+            self.runner_finished();
+            return Err(error);
+        }
+        runner.wake();
+        Ok(())
+    }
+
+    fn runner_finished(&self) {
+        let mut runners = self.runners.lock();
+        runners.active -= 1;
+        let empty = runners.active == 0;
+        drop(runners);
+        if empty {
+            self.runners_done.notify_all();
+        }
     }
 
     pub(crate) fn spawn(
@@ -51,7 +100,7 @@ impl Session {
     }
 
     pub(crate) fn refusals(&self) -> Refusals {
-        self.state.lock().machine.refusals()
+        self.fast.lock().refusals
     }
 
     pub(crate) fn connected(&self, since: Refusals) -> Result<Arc<Pool>> {
@@ -84,6 +133,15 @@ impl Session {
         fatal_only: bool,
         stop: impl Fn() -> Result,
     ) -> Result<Arc<Pool>> {
+        stop()?;
+        {
+            let fast = self.fast.lock();
+            if fast.refusals == since {
+                if let FastPhase::Serving { pool, .. } = &fast.phase {
+                    return Ok(pool.clone());
+                }
+            }
+        }
         let mut state = self.state.lock();
         let mut signalled = false;
         loop {
@@ -106,19 +164,32 @@ impl Session {
     }
 
     pub(super) fn connected_now(&self, since: Refusals) -> Result<Arc<Pool>> {
-        match self.state.lock().machine.serve(since) {
-            Serve::Now { connection: pool } => Ok(pool.clone()),
-            Serve::Wait => Err(EAGAIN),
-            Serve::Fail => Err(EIO),
+        let fast = self.fast.lock();
+        if fast.refusals != since {
+            return Err(EIO);
+        }
+        match &fast.phase {
+            FastPhase::Serving { pool, .. } => Ok(pool.clone()),
+            FastPhase::Waiting => Err(EAGAIN),
+            FastPhase::Closed => Err(EIO),
         }
     }
 
     pub(super) fn current(&self) -> Option<Arc<Pool>> {
-        self.state.lock().machine.installed().cloned()
+        match &self.fast.lock().phase {
+            FastPhase::Serving { pool, .. } => Some(pool.clone()),
+            FastPhase::Waiting | FastPhase::Closed => None,
+        }
     }
 
     pub(super) fn serving(&self, generation: u64) -> Option<Arc<Pool>> {
-        self.state.lock().machine.serving(generation).cloned()
+        match &self.fast.lock().phase {
+            FastPhase::Serving {
+                generation: current,
+                pool,
+            } if *current == generation => Some(pool.clone()),
+            _ => None,
+        }
     }
 
     pub(super) fn replaced(&self, pool: &Arc<Pool>) -> Result {
@@ -163,6 +234,7 @@ impl Session {
             return;
         }
         state.bump();
+        self.sync_fast(&state);
         drop(state);
         stats::record(stats::Event::ConnectionLost);
         match reason {
@@ -191,6 +263,7 @@ impl Session {
         let mut state = self.state.lock();
         if state.machine.stop_reconnecting() {
             state.bump();
+            self.sync_fast(&state);
             drop(state);
             self.changes.notify_all();
         }
@@ -218,6 +291,7 @@ impl Session {
         let mut state = self.state.lock();
         let installed = state.machine.close();
         state.bump();
+        self.sync_fast(&state);
         drop(state);
         self.changes.notify_all();
         self.pause_ends.notify_all();
@@ -239,23 +313,52 @@ impl Session {
             .lock()
             .as_ref()
             .is_some_and(|threads| !threads.is_empty());
+        let has_runners = self.runners.lock().active > 0;
         match voidport_transport::task::current_killable() {
-            Some(killable) if threaded => {
+            Some(killable) if threaded || has_runners => {
                 let closed = self.close_cleanly();
                 self.join_threads(Some((&closed, &killable)));
+                self.wait_runners(Some(&closed));
             }
             Some(_) => {
                 for closed in self.close_cleanly() {
                     closed.drain();
                 }
                 self.join_threads(None);
+                self.wait_runners(None);
             }
             None => {
                 self.begin_close();
                 self.join_threads(None);
+                self.wait_runners(None);
             }
         }
+        self.channel_wq.drain();
         self.end_cleanup();
+    }
+
+    fn wait_runners(&self, draining: Option<&KVec<ClosedConnection>>) {
+        let mut runners = self.runners.lock();
+        runners.closed = true;
+        while runners.active > 0 {
+            if let Some(closed) = draining {
+                match self.runners_done.wait_killable(runners) {
+                    Ok(guard) => runners = guard,
+                    Err(_) => {
+                        for closed in closed.iter() {
+                            closed.abort();
+                        }
+                        runners = self.runners.lock();
+                        while runners.active > 0 {
+                            runners = self.runners_done.wait(runners);
+                        }
+                        break;
+                    }
+                }
+            } else {
+                runners = self.runners_done.wait(runners);
+            }
+        }
     }
 
     fn join_threads(&self, draining: Option<(&KVec<ClosedConnection>, &Killable)>) {
@@ -340,34 +443,190 @@ impl Session {
     }
 }
 
-pub(super) fn serve(session: Arc<Session>, pool: Arc<Pool>, member: Member) {
-    let _scope = voidport_transport::task::NoFsScope::enter();
-    let mut replied = false;
-    let death = loop {
-        let received = member.connection.receive();
-        if !replied && matches!(received, Ok(Received::Taken | Received::Callerless(_))) {
-            replied = true;
-            session.record_reply(&pool);
+struct LiveChannel {
+    pool: Arc<Pool>,
+    member: Member,
+    replied: bool,
+}
+
+enum RunnerPhase {
+    Idle(LiveChannel),
+    Running(LiveChannel),
+    Pending(LiveChannel),
+    Finished,
+}
+
+impl RunnerPhase {
+    fn take_live(&mut self) -> Option<LiveChannel> {
+        match core::mem::replace(self, Self::Finished) {
+            Self::Idle(live) | Self::Running(live) | Self::Pending(live) => Some(live),
+            Self::Finished => None,
         }
-        match received {
-            Ok(Received::Taken | Received::Dropped) => {}
-            Ok(Received::Notification(notification)) => {
-                if session.notified(&notification).is_err() {
-                    break Death::Local("a notification could not be handled");
+    }
+}
+
+#[pin_data]
+struct ChannelRunner {
+    session: Arc<Session>,
+    driver: ChannelDriver,
+    #[pin]
+    work: Work<ChannelRunner>,
+    #[pin]
+    state: SpinLock<RunnerPhase>,
+}
+
+impl_has_work! {
+    impl HasWork<Self> for ChannelRunner { self.work }
+}
+
+impl ChannelRunner {
+    fn new(
+        session: Arc<Session>,
+        pool: Arc<Pool>,
+        member: Member,
+        driver: ChannelDriver,
+    ) -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                session,
+                driver,
+                work <- new_work!("voidport::channel_runner"),
+                state <- new_spinlock!(
+                    RunnerPhase::Idle(LiveChannel {
+                        pool,
+                        member,
+                        replied: false,
+                    }),
+                    "voidport::channel_runner"
+                ),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    fn finish(&self) -> Option<LiveChannel> {
+        self.state.lock().take_live()
+    }
+}
+
+impl DeferredWake for ChannelRunner {
+    fn wake(self: Arc<Self>) {
+        let enqueue = {
+            let mut phase = self.state.lock();
+            match core::mem::replace(&mut *phase, RunnerPhase::Finished) {
+                RunnerPhase::Idle(live) => {
+                    *phase = RunnerPhase::Running(live);
+                    true
+                }
+                RunnerPhase::Running(live) | RunnerPhase::Pending(live) => {
+                    *phase = RunnerPhase::Pending(live);
+                    false
+                }
+                RunnerPhase::Finished => false,
+            }
+        };
+        if enqueue {
+            let session = self.session.clone();
+            if let Err(unscheduled) = session.channel_wq.queue().enqueue(self) {
+                warn_limited!(Transport, "channel runner was already queued");
+                drop(unscheduled);
+            }
+        }
+    }
+}
+
+impl WorkItem for ChannelRunner {
+    type Pointer = Arc<ChannelRunner>;
+
+    fn run(runner: Arc<ChannelRunner>) {
+        let _scope = voidport_transport::task::NoFsScope::enter();
+        let Some((pool, member, mut replied)) = ({
+            let phase = runner.state.lock();
+            match &*phase {
+                RunnerPhase::Running(live) | RunnerPhase::Pending(live) => {
+                    Some((live.pool.clone(), live.member.clone(), live.replied))
+                }
+                RunnerPhase::Idle(_) | RunnerPhase::Finished => None,
+            }
+        }) else {
+            return;
+        };
+        loop {
+            let death = loop {
+                match runner.driver.try_receive() {
+                    Ok(Some(received)) => {
+                        if let Err(death) =
+                            handle_received(&runner.session, &pool, &member, &mut replied, received)
+                        {
+                            break Some(death);
+                        }
+                    }
+                    Ok(None) => break None,
+                    Err(death) => break Some(death),
+                }
+            };
+            if let Some(death) = death {
+                let live = runner.finish();
+                drop(member);
+                drop(pool);
+                if let Some(live) = live {
+                    runner.driver.clear_deferred();
+                    finish_member(&runner.session, live.pool, live.member, death);
+                }
+                runner.session.runner_finished();
+                return;
+            }
+            let mut phase = runner.state.lock();
+            match core::mem::replace(&mut *phase, RunnerPhase::Finished) {
+                RunnerPhase::Pending(mut live) => {
+                    live.replied = replied;
+                    *phase = RunnerPhase::Running(live);
+                }
+                RunnerPhase::Running(mut live) => {
+                    live.replied = replied;
+                    *phase = RunnerPhase::Idle(live);
+                    return;
+                }
+                other => {
+                    *phase = other;
+                    return;
                 }
             }
-            Ok(Received::Callerless(cleanup)) => {
-                if let Some(cleanup) = cleanup {
-                    session.record(member.connection.clone(), cleanup, Disposition::GiveBack);
-                }
-                if !session.window.is_carrier(&member.connection) {
-                    pool.give_back(&member);
-                }
-            }
-            Err(death) => break death,
         }
-    };
+    }
+}
+
+fn handle_received(
+    session: &Session,
+    pool: &Pool,
+    member: &Member,
+    replied: &mut bool,
+    received: Received,
+) -> core::result::Result<(), Death> {
+    if !*replied && matches!(received, Received::Taken | Received::Callerless(_)) {
+        *replied = true;
+        session.record_reply(pool);
+    }
+    match received {
+        Received::Taken | Received::Dropped => Ok(()),
+        Received::Notification(notification) => session
+            .notified(&notification)
+            .map_err(|_| Death::Local("a notification could not be handled")),
+        Received::Callerless(cleanup) => {
+            if let Some(cleanup) = cleanup {
+                session.record(member.connection.clone(), cleanup, Disposition::GiveBack);
+            }
+            if !session.window.is_carrier(&member.connection) {
+                pool.give_back(member);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn finish_member(session: &Arc<Session>, pool: Arc<Pool>, member: Member, death: Death) {
     member.connection.bury(death);
+    pool.note_dead(&member.connection);
     session.connection_ended(member.connection.identity());
     session.settle_loss(&pool, &member, death);
     if member.connection.death() == Some(Death::Closed) {
@@ -376,6 +635,43 @@ pub(super) fn serve(session: Arc<Session>, pool: Arc<Pool>, member: Member) {
     drop(member);
     drop(pool);
     session.start_probe_thread();
+}
+
+pub(super) fn serve(session: Arc<Session>, pool: Arc<Pool>, member: Member) {
+    match member.connection.driver() {
+        ConnectionDriver::Channel(driver) => {
+            if session
+                .start_channel(pool.clone(), member.clone(), driver)
+                .is_err()
+            {
+                finish_member(
+                    &session,
+                    pool,
+                    member,
+                    Death::Local("cannot start virtio channel runner"),
+                );
+            }
+        }
+        ConnectionDriver::Stream(driver) => serve_stream(session, pool, member, driver),
+    }
+}
+
+fn serve_stream(session: Arc<Session>, pool: Arc<Pool>, member: Member, driver: StreamDriver) {
+    let _scope = voidport_transport::task::NoFsScope::enter();
+    let mut replied = false;
+    let death = loop {
+        match driver.receive() {
+            Ok(received) => {
+                if let Err(death) = handle_received(&session, &pool, &member, &mut replied, received)
+                {
+                    break death;
+                }
+            }
+            Err(death) => break death,
+        }
+    };
+    drop(driver);
+    finish_member(&session, pool, member, death);
 }
 
 impl Joiner for Session {

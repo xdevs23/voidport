@@ -47,7 +47,6 @@ struct Live {
     idle: Idle,
     retires: Retires,
     pooled: usize,
-    max_connections: Option<usize>,
     subscribed: Option<Subscribed>,
     demand: Demand,
     counted: Counted,
@@ -165,7 +164,6 @@ where
             idle: Idle::only(place.index),
             retires: Retires::default(),
             pooled: 1,
-            max_connections: None,
             subscribed: None,
             demand: Demand::default(),
             counted: Counted::default(),
@@ -198,12 +196,6 @@ where
             .flatten()
     }
 
-    pub fn set_max_connections(&mut self, max_connections: Option<usize>) {
-        if let State::Live(live) = &mut self.state {
-            live.max_connections = max_connections;
-        }
-    }
-
     #[must_use]
     pub fn subscribed(&self) -> Option<Open<'_, C>> {
         let State::Live(live) = &self.state else {
@@ -230,12 +222,7 @@ where
         };
         let Some(index) = live.idle.pop(&mut self.storage)? else {
             let next = taking.next(live.pooled, now);
-            return Ok(Take::Next(live.demand.next(
-                taking,
-                next,
-                live.pooled,
-                live.max_connections,
-            )));
+            return Ok(Take::Next(live.demand.next(taking, next)));
         };
         live.demand.stopped(taking)?;
         live.counted.idle_takes = live.counted.idle_takes.saturating_add(1);
