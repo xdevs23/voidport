@@ -3,15 +3,14 @@
 use kernel::prelude::*;
 use kernel::sync::{new_mutex, Mutex};
 use voidport_proto::opcode::Opcode;
-use voidport_session::cleanup::Forgot;
 use voidport_session::sending::{Sending, Shutdown, Start};
 use voidport_transport::part::Part;
 use voidport_transport::socket::{Continued, Stream};
 use voidport_transport::wire::PieceReader;
 
 use super::{
-    ArmMode, ArmOutcome, CancelOutcome, ChannelEvent, Death, ForgetOutcome, FrameReceiver,
-    Interrupt, Link, Outbound, PageData, ReceiveStop, Received, RecordForget, SendOutcome,
+    ArmMode, ArmOutcome, CancelOutcome, ChannelEvent, Death, ForgetOps, ForgetOutcome,
+    FrameReceiver, Interrupt, Link, Outbound, PageData, ReceiveStop, Received, SendOutcome,
     CANCEL_LEN, FORGET_LEN,
 };
 use crate::killable_condvar::KillableCondVar;
@@ -189,25 +188,20 @@ impl Link for StreamLink {
         }
     }
 
-    fn send_forget(
-        &self,
-        record: RecordForget<'_>,
-        confirm: &mut dyn FnMut(u64) -> Forgot,
-        withdraw: &mut dyn FnMut(u64, Error) -> Result<Forgot>,
-    ) -> ForgetOutcome {
+    fn send_forget(&self, ops: &mut dyn ForgetOps) -> ForgetOutcome {
         let serialized = match self.sender(SendMode::Killable) {
             Ok(sender) => sender,
             Err(error) => return ForgetOutcome::Done(Err(error)),
         };
         let mut frame = [0u8; FORGET_LEN];
-        let (request_id, len) = match record(&mut frame) {
+        let (request_id, len) = match ops.record(&mut frame) {
             Ok(recorded) => recorded,
             Err(error) => return ForgetOutcome::Done(Err(error)),
         };
         match self.send_cleanup_frame(&frame[..len]) {
-            Ok(()) => ForgetOutcome::Done(Ok(confirm(request_id))),
+            Ok(()) => ForgetOutcome::Done(Ok(ops.confirm(request_id))),
             Err(error) => {
-                let result = withdraw(request_id, EIO);
+                let result = ops.withdraw(request_id, EIO);
                 drop(serialized);
                 ForgetOutcome::Bury { result, error }
             }

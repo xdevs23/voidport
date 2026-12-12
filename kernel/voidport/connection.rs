@@ -1014,6 +1014,10 @@ enum ForgetOutcome {
         result: Result<Forgot>,
         error: Error,
     },
+    LocalFault {
+        result: Result<Forgot>,
+        message: &'static str,
+    },
 }
 
 enum CancelOutcome {
@@ -1026,6 +1030,7 @@ enum CancelOutcome {
 
 enum ChannelEvent {
     Notification(Returned),
+    ForgetConfirmed(u64),
     Reply {
         returned: Returned,
         carrying: Carrying,
@@ -1042,6 +1047,7 @@ enum ReceiveStop {
 
 enum DirectClaim {
     Handled,
+    ConfirmForget(u64),
     Defer(Returned),
     Complete {
         returned: Returned,
@@ -1059,7 +1065,36 @@ trait FrameReceiver {
     fn on_channel_event(&mut self, event: ChannelEvent) -> Option<Received>;
 }
 
-type RecordForget<'a> = &'a mut dyn FnMut(&mut [u8; FORGET_LEN]) -> Result<(u64, usize)>;
+trait ForgetOps {
+    fn record(&mut self, frame: &mut [u8; FORGET_LEN]) -> Result<(u64, usize)>;
+
+    fn confirm(&mut self, request_id: u64) -> Forgot;
+
+    fn withdraw(&mut self, request_id: u64, error: Error) -> Result<Forgot>;
+}
+
+struct PendingForget<'a> {
+    connection: &'a Connection,
+    caller: Caller,
+    node_id: u64,
+    nlookup: u64,
+    count: Count,
+}
+
+impl ForgetOps for PendingForget<'_> {
+    fn record(&mut self, frame: &mut [u8; FORGET_LEN]) -> Result<(u64, usize)> {
+        self.connection
+            .record_forget(self.caller, self.node_id, self.nlookup, self.count, frame)
+    }
+
+    fn confirm(&mut self, request_id: u64) -> Forgot {
+        self.connection.confirm_forget(request_id)
+    }
+
+    fn withdraw(&mut self, request_id: u64, error: Error) -> Result<Forgot> {
+        self.connection.withdraw_unsent_forget(request_id, error)
+    }
+}
 
 trait Link: Send + Sync {
     fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<Option<usize>>;
@@ -1084,12 +1119,7 @@ trait Link: Send + Sync {
         arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
     ) -> SendOutcome;
 
-    fn send_forget(
-        &self,
-        record: RecordForget<'_>,
-        confirm: &mut dyn FnMut(u64) -> Forgot,
-        withdraw: &mut dyn FnMut(u64, Error) -> Result<Forgot>,
-    ) -> ForgetOutcome;
+    fn send_forget(&self, ops: &mut dyn ForgetOps) -> ForgetOutcome;
 
     fn cancel(
         &self,
@@ -1109,6 +1139,10 @@ trait Link: Send + Sync {
     }
 
     fn finish_direct(&self, _pending: Option<Received>) {}
+
+    fn finish_forget_recording(&self) -> core::result::Result<(), InvariantError> {
+        Ok(())
+    }
 
     fn receive(
         &self,
@@ -1449,15 +1483,21 @@ impl Connection {
         nlookup: u64,
         count: Count,
     ) -> Result<Forgot> {
-        let outcome = self.link.send_forget(
-            &mut |frame| self.record_forget(caller, node_id, nlookup, count, frame),
-            &mut |request_id| self.confirm_forget(request_id),
-            &mut |request_id, error| self.withdraw_unsent_forget(request_id, error),
-        );
-        match outcome {
+        let mut ops = PendingForget {
+            connection: self,
+            caller,
+            node_id,
+            nlookup,
+            count,
+        };
+        match self.link.send_forget(&mut ops) {
             ForgetOutcome::Done(result) => result,
             ForgetOutcome::Bury { result, error } => {
                 self.bury(Death::Transport(error));
+                result
+            }
+            ForgetOutcome::LocalFault { result, message } => {
+                self.bury(Death::Local(message));
                 result
             }
         }
@@ -1549,6 +1589,24 @@ impl Connection {
 
     fn confirm_forget(&self, request_id: u64) -> Forgot {
         forgets::confirm(&mut self.state.lock().forgets, request_id)
+    }
+
+    fn confirm_pipelined_forget(&self, request_id: u64) {
+        let confirmed = {
+            let mut state = self.state.lock();
+            forgets::confirm_recorded(&mut state.forgets, request_id)
+                .map(|(count, forget)| (count, forget.nlookup))
+        };
+        if let Some((count, nlookup)) = confirmed {
+            record_owed(count, nlookup, Discharge::Sent);
+        }
+    }
+
+    fn finish_pipelined_forget(&self, request_id: u64) {
+        self.confirm_pipelined_forget(request_id);
+        if self.link.finish_forget_recording().is_err() {
+            self.bury(Death::Local("inconsistent forget flight recording count"));
+        }
     }
 
     fn withdraw_forget(&self, request_id: u64) -> bool {
@@ -1716,6 +1774,10 @@ impl Connection {
     fn try_complete(&self, returned: Returned) -> DirectOutcome {
         let (returned, carrying) = match self.link.claim_direct(returned) {
             DirectClaim::Handled => return DirectOutcome::Handled,
+            DirectClaim::ConfirmForget(request_id) => {
+                self.finish_pipelined_forget(request_id);
+                return DirectOutcome::Handled;
+            }
             DirectClaim::Defer(returned) => return DirectOutcome::Defer(returned),
             DirectClaim::Complete { returned, carrying } => (returned, carrying),
         };
@@ -1745,6 +1807,10 @@ impl Connection {
                 .accept_chain_notification(&returned)
                 .inspect_err(|&death| self.bury(death))
                 .ok(),
+            ChannelEvent::ForgetConfirmed(request_id) => {
+                self.finish_pipelined_forget(request_id);
+                None
+            }
             ChannelEvent::Reply {
                 returned,
                 carrying,

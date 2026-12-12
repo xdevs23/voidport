@@ -60,16 +60,23 @@ impl Count {
 }
 
 #[must_use]
-pub fn confirm<F>(record: &mut [Recorded<F>], request_id: u64) -> Forgot {
-    let Some(forgotten) = record
+pub fn confirm_recorded<F>(record: &mut [Recorded<F>], request_id: u64) -> Option<(Count, &F)> {
+    let forgotten = record
         .iter_mut()
-        .find(|forgotten| forgotten.request_id == request_id)
-    else {
-        return Forgot::Settling;
-    };
+        .find(|forgotten| forgotten.request_id == request_id)?;
+    let previous = forgotten.count;
     forgotten.written = true;
     forgotten.count = Count::Recorded;
-    Forgot::Written
+    Some((previous, &forgotten.forget))
+}
+
+#[must_use]
+pub fn confirm<F>(record: &mut [Recorded<F>], request_id: u64) -> Forgot {
+    if confirm_recorded(record, request_id).is_some() {
+        Forgot::Written
+    } else {
+        Forgot::Settling
+    }
 }
 
 #[cfg(test)]
@@ -110,5 +117,18 @@ mod tests {
         assert_eq!(by_sender, Some(Discharge::Sent));
         assert_eq!(by_loss, [], "the session ended with the loss");
         assert_eq!(taken.len(), 1, "the loss still settles the forget");
+    }
+
+    #[test]
+    fn confirm_recorded_returns_previous_count_and_marks_written_once() {
+        let mut record = vec![Recorded::new(42u64, 7, Count::Owed)];
+        assert_eq!(confirm_recorded(&mut record, 9), None);
+        assert_eq!(confirm_recorded(&mut record, 7), Some((Count::Owed, &42)));
+        assert!(record[0].written());
+        assert_eq!(record[0].count(), Count::Recorded);
+        assert_eq!(
+            confirm_recorded(&mut record, 7),
+            Some((Count::Recorded, &42))
+        );
     }
 }

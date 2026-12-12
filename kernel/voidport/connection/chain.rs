@@ -9,13 +9,14 @@ use voidport_session::flights::{
     FlightSlot, Flights, ForgetReturned, ListenReturn, ListenStart, ReserveRequest, StartForget,
     StartRequest,
 };
+use voidport_session::table::InvariantError;
 use voidport_transport::virtio::{
     Chain, Channel, ChannelWindow, DirectReturn, Next, Returned, Room, Wait,
 };
 
 use super::{
-    ArmMode, ArmOutcome, CancelOutcome, Carrying, ChannelEvent, Death, DirectClaim, ForgetOutcome,
-    FrameReceiver, Interrupt, Link, Outbound, PageData, ReceiveStop, Received, RecordForget,
+    ArmMode, ArmOutcome, CancelOutcome, Carrying, ChannelEvent, Death, DirectClaim, ForgetOps,
+    ForgetOutcome, FrameReceiver, Interrupt, Link, Outbound, PageData, ReceiveStop, Received,
     SendOutcome, CANCEL_LEN, FORGET_LEN, NOTIFICATION_LEN,
 };
 use crate::grow_vec::GrowVec;
@@ -25,11 +26,17 @@ const LISTENING: usize = 2;
 const LISTEN_LEN: usize = NOTIFICATION_LEN;
 
 struct FlightState {
-    flights: Flights<Carrying, GrowVec<FlightSlot<Carrying>>>,
+    flights: Flights<Carrying, GrowVec<FlightSlot<Carrying>>, GrowVec<FlightSlot<u64>>>,
     cancels: KVec<ChainId>,
     reserved_cancels: usize,
     pending: Option<Received>,
     pending_claimed: bool,
+}
+
+enum Control {
+    ConfirmForget(u64),
+    Handled,
+    Other,
 }
 
 enum Unlistened {
@@ -64,7 +71,7 @@ impl ChannelLink {
         pin_init!(Self {
             channel,
             flights <- new_mutex!(FlightState {
-                flights: Flights::new(GrowVec::new()),
+                flights: Flights::new(GrowVec::new(), GrowVec::new()),
                 cancels: KVec::new(),
                 reserved_cancels: 0,
                 pending: None,
@@ -194,8 +201,13 @@ impl ChannelLink {
             return Some(ChannelEvent::Notification(returned));
         }
         let mut state = self.flights.lock();
-        if self.take_control(&mut state, returned.id()) {
-            return None;
+        match self.take_control(&mut state, returned.id()) {
+            Control::ConfirmForget(request_id) => {
+                drop(state);
+                return Some(ChannelEvent::ForgetConfirmed(request_id));
+            }
+            Control::Handled => return None,
+            Control::Other => {}
         }
         let carrying = state.flights.take_request(returned.id().0);
         let ended = state.flights.is_ended();
@@ -210,18 +222,19 @@ impl ChannelLink {
         }
     }
 
-    fn take_control(&self, state: &mut FlightState, id: ChainId) -> bool {
+    fn take_control(&self, state: &mut FlightState, id: ChainId) -> Control {
         match state.flights.forget_returned(id.0) {
-            ForgetReturned::Wake => {
-                self.returned.notify_all();
-                return true;
-            }
-            ForgetReturned::Consumed => return true,
+            ForgetReturned::Confirm(request_id) => return Control::ConfirmForget(request_id),
+            ForgetReturned::Consumed => return Control::Handled,
             ForgetReturned::NotForget => {}
         }
         let before = state.cancels.len();
         state.cancels.retain(|cancel| *cancel != id);
-        state.cancels.len() != before
+        if state.cancels.len() != before {
+            Control::Handled
+        } else {
+            Control::Other
+        }
     }
 
     fn try_mark_ended(&self, on_end: &mut dyn FnMut()) -> bool {
@@ -298,65 +311,60 @@ impl Link for ChannelLink {
         self.carry(room, chain, false, arm)
     }
 
-    fn send_forget(
-        &self,
-        record: RecordForget<'_>,
-        confirm: &mut dyn FnMut(u64) -> Forgot,
-        withdraw: &mut dyn FnMut(u64, Error) -> Result<Forgot>,
-    ) -> ForgetOutcome {
+    fn send_forget(&self, ops: &mut dyn ForgetOps) -> ForgetOutcome {
         let mut frame = [0u8; FORGET_LEN];
-        let (request_id, len) = match record(&mut frame) {
+        let (request_id, len) = match ops.record(&mut frame) {
             Ok(recorded) => recorded,
             Err(error) => return ForgetOutcome::Done(Err(error)),
         };
         let chain = match self.channel.frame(&frame[..len], 0) {
             Ok(chain) => chain,
-            Err(error) => return ForgetOutcome::Done(withdraw(request_id, error)),
+            Err(error) => return ForgetOutcome::Done(ops.withdraw(request_id, error)),
         };
         let room = match self.channel.room(chain.descriptors(), Wait::Always) {
             Ok(room) => room,
             Err(error) => {
                 return ForgetOutcome::Bury {
-                    result: withdraw(request_id, EIO),
+                    result: ops.withdraw(request_id, EIO),
                     error,
                 };
             }
         };
         let id = chain.id().0;
-        let mut state = self.flights.lock();
-        loop {
-            match state.flights.start_forget(id) {
-                StartForget::Started => break,
-                StartForget::Busy => self.returned.wait(&mut state),
-                StartForget::Ended => {
+        {
+            let mut state = self.flights.lock();
+            match state.flights.start_forget(id, request_id) {
+                Ok(StartForget::Started) => {}
+                Ok(StartForget::Ended) => {
                     drop(state);
                     drop(room);
-                    return ForgetOutcome::Done(withdraw(request_id, EIO));
+                    return ForgetOutcome::Done(ops.withdraw(request_id, EIO));
+                }
+                Ok(StartForget::NoRoom) => {
+                    drop(state);
+                    drop(room);
+                    return ForgetOutcome::Done(ops.withdraw(request_id, ENOMEM));
+                }
+                Ok(StartForget::Duplicate) | Err(_) => {
+                    drop(state);
+                    drop(room);
+                    return ForgetOutcome::LocalFault {
+                        result: ops.withdraw(request_id, EIO),
+                        message: "inconsistent forget flight table",
+                    };
                 }
             }
         }
-        drop(state);
         if let Err(error) = room.make_available(chain) {
             let mut state = self.flights.lock();
             state.flights.cancel_forget(id);
             drop(state);
-            self.returned.notify_all();
             return ForgetOutcome::Bury {
-                result: withdraw(request_id, EIO),
+                result: ops.withdraw(request_id, EIO),
                 error,
             };
         }
-        let mut state = self.flights.lock();
-        while state.flights.is_forget_awaited(id) {
-            self.returned.wait(&mut state);
-        }
-        drop(state);
-        let forgot = confirm(request_id);
-        let mut state = self.flights.lock();
-        state.flights.record_forget_ended();
-        drop(state);
-        self.returned.notify_all();
-        ForgetOutcome::Done(Ok(forgot))
+        ForgetOutcome::Done(Ok(Forgot::Settling))
     }
 
     fn cancel(
@@ -445,8 +453,10 @@ impl Link for ChannelLink {
         if state.flights.is_ended() {
             return DirectClaim::Defer(returned);
         }
-        if self.take_control(&mut state, returned.id()) {
-            return DirectClaim::Handled;
+        match self.take_control(&mut state, returned.id()) {
+            Control::ConfirmForget(request_id) => return DirectClaim::ConfirmForget(request_id),
+            Control::Handled => return DirectClaim::Handled,
+            Control::Other => {}
         }
         if state.pending.is_some() || state.pending_claimed {
             return DirectClaim::Defer(returned);
@@ -471,6 +481,17 @@ impl Link for ChannelLink {
         }
         drop(state);
         self.returned.notify_all();
+    }
+
+    fn finish_forget_recording(&self) -> core::result::Result<(), InvariantError> {
+        let mut state = self.flights.lock();
+        state.flights.finish_forget_recording()?;
+        let clear = state.flights.sender_at_loss().lets_loss_take_forgets();
+        drop(state);
+        if clear {
+            self.returned.notify_all();
+        }
+        Ok(())
     }
 
     fn receive(

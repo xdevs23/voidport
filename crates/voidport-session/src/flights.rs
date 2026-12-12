@@ -11,7 +11,7 @@ pub struct FlightSlot<R> {
 #[derive(Debug)]
 struct InFlight<R> {
     chain_id: u64,
-    request: R,
+    value: R,
     generation: bool,
 }
 
@@ -38,24 +38,18 @@ pub trait GrowFlightSlots<R>: FlightSlots<R> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ForgetFlight {
-    Awaited(u64),
-    Returned,
-    Abandoned(u64),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum StartForget {
     Started,
-    Busy,
+    Duplicate,
+    NoRoom,
     Ended,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
 pub enum ForgetReturned {
-    Wake,
+    Confirm(u64),
     Consumed,
     NotForget,
 }
@@ -91,64 +85,62 @@ pub enum ListenReturn {
     Ended,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReserveTable {
+    Ready,
+    NoRoom { wanted: usize },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InsertTable<V> {
+    Inserted,
+    Duplicate(V),
+    NoRoom { value: V, wanted: usize },
+}
+
 #[derive(Debug)]
-pub struct Flights<R, S, D = ()> {
+struct ChainTable<V, S> {
     storage: S,
     active: usize,
     generation: bool,
     drain_cursor: usize,
-    forget: Option<ForgetFlight>,
-    listening: usize,
-    replied: bool,
-    direct_installed: bool,
-    ended: Option<D>,
-    request: PhantomData<R>,
+    value: PhantomData<V>,
 }
 
-impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
-    #[must_use]
-    pub fn new(storage: S) -> Self {
+impl<V, S: FlightSlots<V>> ChainTable<V, S> {
+    fn new(storage: S) -> Self {
         Self {
             storage,
             active: 0,
             generation: false,
             drain_cursor: 0,
-            forget: None,
-            listening: 0,
-            replied: false,
-            direct_installed: false,
-            ended: None,
-            request: PhantomData,
+            value: PhantomData,
         }
     }
 
-    #[must_use]
-    pub fn in_flight_requests(&self) -> usize {
+    fn active(&self) -> usize {
         self.active
     }
 
-    pub fn requests(&self) -> impl Iterator<Item = (u64, &R)> {
+    fn iter(&self) -> impl Iterator<Item = (u64, &V)> {
         self.storage.slots().iter().filter_map(|slot| {
             slot.entry
                 .as_ref()
-                .map(|entry| (entry.chain_id, &entry.request))
+                .map(|entry| (entry.chain_id, &entry.value))
         })
     }
 
-    pub fn reserve_request_with(
+    fn reserve_with(
         &mut self,
         mut grow: impl FnMut(&mut S, usize) -> Result<(), AllocationRefused>,
-    ) -> Result<ReserveRequest, InvariantError> {
-        if self.ended.is_some() {
-            return Ok(ReserveRequest::Ended);
-        }
+    ) -> Result<ReserveTable, InvariantError> {
         let len = self.storage.slots().len();
         if self.active > len || (len != 0 && !len.is_power_of_two()) {
             return Err(InvariantError);
         }
         let needs_growth = len == 0 || self.active.saturating_add(1).saturating_mul(2) > len;
         if !needs_growth {
-            return Ok(ReserveRequest::Ready);
+            return Ok(ReserveTable::Ready);
         }
         let grown = if len == 0 {
             1
@@ -157,36 +149,32 @@ impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
         };
         if grow(&mut self.storage, grown).is_err() {
             if self.active < len {
-                return Ok(ReserveRequest::Ready);
+                return Ok(ReserveTable::Ready);
             }
-            return Ok(ReserveRequest::NoRoom { wanted: grown });
+            return Ok(ReserveTable::NoRoom { wanted: grown });
         }
         let new_len = self.storage.slots().len();
         if new_len <= len || !new_len.is_power_of_two() {
             return Err(InvariantError);
         }
         self.rehash();
-        Ok(ReserveRequest::Ready)
+        Ok(ReserveTable::Ready)
     }
 
-    pub fn start_request_with(
+    fn insert_with(
         &mut self,
         chain_id: u64,
-        request: R,
+        value: V,
         grow: impl FnMut(&mut S, usize) -> Result<(), AllocationRefused>,
-    ) -> Result<StartRequest<R>, InvariantError> {
-        if self.ended.is_some() {
-            return Ok(StartRequest::Ended(request));
-        }
+    ) -> Result<InsertTable<V>, InvariantError> {
         if self.find_index(chain_id).is_some() {
-            return Ok(StartRequest::Duplicate(request));
+            return Ok(InsertTable::Duplicate(value));
         }
-        match self.reserve_request_with(grow)? {
-            ReserveRequest::Ready => {}
-            ReserveRequest::NoRoom { wanted } => {
-                return Ok(StartRequest::NoRoom { request, wanted });
+        match self.reserve_with(grow)? {
+            ReserveTable::Ready => {}
+            ReserveTable::NoRoom { wanted } => {
+                return Ok(InsertTable::NoRoom { value, wanted });
             }
-            ReserveRequest::Ended => return Ok(StartRequest::Ended(request)),
         }
         let generation = self.generation;
         let slots = self.storage.slots_mut();
@@ -201,42 +189,41 @@ impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
             if slots[index].entry.is_none() {
                 slots[index].entry = Some(InFlight {
                     chain_id,
-                    request,
+                    value,
                     generation,
                 });
                 self.active += 1;
-                return Ok(StartRequest::Started);
+                return Ok(InsertTable::Inserted);
             }
         }
         Err(InvariantError)
     }
 
-    #[must_use]
-    pub fn take_request(&mut self, chain_id: u64) -> Option<R> {
-        self.take_request_if(chain_id, |_| true)
+    fn take(&mut self, chain_id: u64) -> Option<V> {
+        self.take_if(chain_id, |_| true)
     }
 
-    #[must_use]
-    pub fn take_request_if(
-        &mut self,
-        chain_id: u64,
-        predicate: impl FnOnce(&R) -> bool,
-    ) -> Option<R> {
+    fn remove(&mut self, chain_id: u64) {
+        if let Some(index) = self.find_index(chain_id) {
+            drop(self.remove_at(index));
+        }
+    }
+
+    fn take_if(&mut self, chain_id: u64, predicate: impl FnOnce(&V) -> bool) -> Option<V> {
         let index = self.find_index(chain_id)?;
         let matches = self
             .storage
             .slots()
             .get(index)
             .and_then(|slot| slot.entry.as_ref())
-            .is_some_and(|entry| predicate(&entry.request));
+            .is_some_and(|entry| predicate(&entry.value));
         if !matches {
             return None;
         }
-        self.remove_at(index).map(|entry| entry.request)
+        self.remove_at(index).map(|entry| entry.value)
     }
 
-    #[must_use]
-    pub fn take_any_request(&mut self) -> Option<(u64, R)> {
+    fn take_any(&mut self) -> Option<(u64, V)> {
         if self.active == 0 {
             return None;
         }
@@ -251,71 +238,221 @@ impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
             .find(|&index| slots[index].entry.is_some())?;
         self.drain_cursor = index;
         self.remove_at(index)
-            .map(|entry| (entry.chain_id, entry.request))
+            .map(|entry| (entry.chain_id, entry.value))
+    }
+
+    fn find_index(&self, chain_id: u64) -> Option<usize> {
+        let slots = self.storage.slots();
+        let len = slots.len();
+        if len == 0 || self.active == 0 || !len.is_power_of_two() {
+            return None;
+        }
+        let mask = len - 1;
+        let start = slot_index(chain_id, mask);
+        for step in 0..len {
+            let index = (start + step) & mask;
+            match slots[index].entry.as_ref() {
+                Some(entry) if entry.chain_id == chain_id => return Some(index),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+        None
+    }
+
+    fn rehash(&mut self) {
+        let new_gen = !self.generation;
+        self.generation = new_gen;
+        let slots = self.storage.slots_mut();
+        let len = slots.len();
+        if len == 0 || self.active == 0 || !len.is_power_of_two() {
+            return;
+        }
+        let mask = len - 1;
+        for start in 0..len {
+            while slots[start]
+                .entry
+                .as_ref()
+                .is_some_and(|entry| entry.generation != new_gen)
+            {
+                let mut moving = slots[start].entry.take();
+                while let Some(mut entry) = moving {
+                    entry.generation = new_gen;
+                    let mut index = slot_index(entry.chain_id, mask);
+                    while slots[index]
+                        .entry
+                        .as_ref()
+                        .is_some_and(|placed| placed.generation == new_gen)
+                    {
+                        index = (index + 1) & mask;
+                    }
+                    moving = slots[index].entry.replace(entry);
+                }
+            }
+        }
+    }
+
+    fn remove_at(&mut self, index: usize) -> Option<InFlight<V>> {
+        let next_active = self.active.checked_sub(1)?;
+        let slots = self.storage.slots_mut();
+        let len = slots.len();
+        if len == 0 || !len.is_power_of_two() {
+            return None;
+        }
+        let mask = len - 1;
+        let removed = slots.get_mut(index)?.entry.take()?;
+        let mut vacant = index;
+        let mut probe = (index + 1) & mask;
+        while probe != index {
+            let Some(entry) = slots[probe].entry.as_ref() else {
+                break;
+            };
+            let home = slot_index(entry.chain_id, mask);
+            if (vacant.wrapping_sub(home) & mask) < (probe.wrapping_sub(home) & mask) {
+                slots[vacant].entry = slots[probe].entry.take();
+                vacant = probe;
+            }
+            probe = (probe + 1) & mask;
+        }
+        self.active = next_active;
+        Some(removed)
+    }
+}
+
+#[derive(Debug)]
+pub struct Flights<R, S, FS, D = ()> {
+    requests: ChainTable<R, S>,
+    forgets: ChainTable<u64, FS>,
+    recording_forgets: usize,
+    listening: usize,
+    replied: bool,
+    direct_installed: bool,
+    ended: Option<D>,
+}
+
+impl<R, S: FlightSlots<R>, FS: FlightSlots<u64>, D> Flights<R, S, FS, D> {
+    #[must_use]
+    pub fn new(requests: S, forgets: FS) -> Self {
+        Self {
+            requests: ChainTable::new(requests),
+            forgets: ChainTable::new(forgets),
+            recording_forgets: 0,
+            listening: 0,
+            replied: false,
+            direct_installed: false,
+            ended: None,
+        }
     }
 
     #[must_use]
-    pub fn forget(&self) -> Option<ForgetFlight> {
-        self.forget
+    pub fn in_flight_requests(&self) -> usize {
+        self.requests.active()
+    }
+
+    pub fn requests(&self) -> impl Iterator<Item = (u64, &R)> {
+        self.requests.iter()
+    }
+
+    pub fn reserve_request_with(
+        &mut self,
+        grow: impl FnMut(&mut S, usize) -> Result<(), AllocationRefused>,
+    ) -> Result<ReserveRequest, InvariantError> {
+        if self.ended.is_some() {
+            return Ok(ReserveRequest::Ended);
+        }
+        Ok(match self.requests.reserve_with(grow)? {
+            ReserveTable::Ready => ReserveRequest::Ready,
+            ReserveTable::NoRoom { wanted } => ReserveRequest::NoRoom { wanted },
+        })
+    }
+
+    pub fn start_request_with(
+        &mut self,
+        chain_id: u64,
+        request: R,
+        grow: impl FnMut(&mut S, usize) -> Result<(), AllocationRefused>,
+    ) -> Result<StartRequest<R>, InvariantError> {
+        if self.ended.is_some() {
+            return Ok(StartRequest::Ended(request));
+        }
+        Ok(match self.requests.insert_with(chain_id, request, grow)? {
+            InsertTable::Inserted => StartRequest::Started,
+            InsertTable::Duplicate(request) => StartRequest::Duplicate(request),
+            InsertTable::NoRoom { value, wanted } => StartRequest::NoRoom {
+                request: value,
+                wanted,
+            },
+        })
+    }
+
+    #[must_use]
+    pub fn take_request(&mut self, chain_id: u64) -> Option<R> {
+        self.requests.take(chain_id)
+    }
+
+    #[must_use]
+    pub fn take_request_if(
+        &mut self,
+        chain_id: u64,
+        predicate: impl FnOnce(&R) -> bool,
+    ) -> Option<R> {
+        self.requests.take_if(chain_id, predicate)
+    }
+
+    #[must_use]
+    pub fn take_any_request(&mut self) -> Option<(u64, R)> {
+        self.requests.take_any()
     }
 
     #[must_use]
     pub fn sender_at_loss(&self) -> SenderAtLoss {
-        match self.forget {
-            Some(ForgetFlight::Returned) => SenderAtLoss::Recording,
-            Some(ForgetFlight::Awaited(_) | ForgetFlight::Abandoned(_)) | None => {
-                SenderAtLoss::Clear
-            }
+        if self.recording_forgets > 0 {
+            SenderAtLoss::Recording
+        } else {
+            SenderAtLoss::Clear
         }
     }
 
-    pub fn start_forget(&mut self, chain_id: u64) -> StartForget {
+    pub fn start_forget_with(
+        &mut self,
+        chain_id: u64,
+        request_id: u64,
+        grow: impl FnMut(&mut FS, usize) -> Result<(), AllocationRefused>,
+    ) -> Result<StartForget, InvariantError> {
         if self.ended.is_some() {
-            return StartForget::Ended;
+            return Ok(StartForget::Ended);
         }
-        if self.forget.is_some() {
-            return StartForget::Busy;
-        }
-        self.forget = Some(ForgetFlight::Awaited(chain_id));
-        StartForget::Started
+        Ok(
+            match self.forgets.insert_with(chain_id, request_id, grow)? {
+                InsertTable::Inserted => StartForget::Started,
+                InsertTable::Duplicate(_) => StartForget::Duplicate,
+                InsertTable::NoRoom { .. } => StartForget::NoRoom,
+            },
+        )
     }
 
     pub fn cancel_forget(&mut self, chain_id: u64) {
-        if self.forget == Some(ForgetFlight::Awaited(chain_id)) {
-            self.forget = None;
-        }
-    }
-
-    #[must_use]
-    pub fn is_forget_awaited(&self, chain_id: u64) -> bool {
-        self.forget == Some(ForgetFlight::Awaited(chain_id)) && self.ended.is_none()
+        self.forgets.remove(chain_id);
     }
 
     pub fn forget_returned(&mut self, chain_id: u64) -> ForgetReturned {
-        match self.forget {
-            Some(ForgetFlight::Awaited(awaited)) if awaited == chain_id => {
-                self.forget = Some(ForgetFlight::Returned);
-                ForgetReturned::Wake
-            }
-            Some(ForgetFlight::Abandoned(abandoned)) if abandoned == chain_id => {
-                self.forget = None;
-                ForgetReturned::Consumed
-            }
-            _ => ForgetReturned::NotForget,
-        }
-    }
-
-    pub fn abandon_forget(&mut self) {
-        if let Some(ForgetFlight::Awaited(id)) = self.forget {
-            self.forget = Some(ForgetFlight::Abandoned(id));
-        }
-    }
-
-    pub fn record_forget_ended(&mut self) {
-        self.forget = match self.forget {
-            Some(ForgetFlight::Awaited(id)) => Some(ForgetFlight::Abandoned(id)),
-            Some(ForgetFlight::Returned | ForgetFlight::Abandoned(_)) | None => None,
+        let Some(request_id) = self.forgets.take(chain_id) else {
+            return ForgetReturned::NotForget;
         };
+        if self.ended.is_some() {
+            ForgetReturned::Consumed
+        } else {
+            self.recording_forgets += 1;
+            ForgetReturned::Confirm(request_id)
+        }
+    }
+
+    pub fn finish_forget_recording(&mut self) -> Result<(), InvariantError> {
+        self.recording_forgets = self
+            .recording_forgets
+            .checked_sub(1)
+            .ok_or(InvariantError)?;
+        Ok(())
     }
 
     #[must_use]
@@ -390,83 +527,6 @@ impl<R, S: FlightSlots<R>, D> Flights<R, S, D> {
     pub fn is_ended(&self) -> bool {
         self.ended.is_some()
     }
-
-    fn find_index(&self, chain_id: u64) -> Option<usize> {
-        let slots = self.storage.slots();
-        let len = slots.len();
-        if len == 0 || self.active == 0 || !len.is_power_of_two() {
-            return None;
-        }
-        let mask = len - 1;
-        let start = slot_index(chain_id, mask);
-        for step in 0..len {
-            let index = (start + step) & mask;
-            match slots[index].entry.as_ref() {
-                Some(entry) if entry.chain_id == chain_id => return Some(index),
-                Some(_) => {}
-                None => return None,
-            }
-        }
-        None
-    }
-
-    fn rehash(&mut self) {
-        let new_gen = !self.generation;
-        self.generation = new_gen;
-        let slots = self.storage.slots_mut();
-        let len = slots.len();
-        if len == 0 || self.active == 0 || !len.is_power_of_two() {
-            return;
-        }
-        let mask = len - 1;
-        for start in 0..len {
-            while slots[start]
-                .entry
-                .as_ref()
-                .is_some_and(|entry| entry.generation != new_gen)
-            {
-                let mut moving = slots[start].entry.take();
-                while let Some(mut entry) = moving {
-                    entry.generation = new_gen;
-                    let mut index = slot_index(entry.chain_id, mask);
-                    while slots[index]
-                        .entry
-                        .as_ref()
-                        .is_some_and(|placed| placed.generation == new_gen)
-                    {
-                        index = (index + 1) & mask;
-                    }
-                    moving = slots[index].entry.replace(entry);
-                }
-            }
-        }
-    }
-
-    fn remove_at(&mut self, index: usize) -> Option<InFlight<R>> {
-        let next_active = self.active.checked_sub(1)?;
-        let slots = self.storage.slots_mut();
-        let len = slots.len();
-        if len == 0 || !len.is_power_of_two() {
-            return None;
-        }
-        let mask = len - 1;
-        let removed = slots.get_mut(index)?.entry.take()?;
-        let mut vacant = index;
-        let mut probe = (index + 1) & mask;
-        while probe != index {
-            let Some(entry) = slots[probe].entry.as_ref() else {
-                break;
-            };
-            let home = slot_index(entry.chain_id, mask);
-            if (vacant.wrapping_sub(home) & mask) < (probe.wrapping_sub(home) & mask) {
-                slots[vacant].entry = slots[probe].entry.take();
-                vacant = probe;
-            }
-            probe = (probe + 1) & mask;
-        }
-        self.active = next_active;
-        Some(removed)
-    }
 }
 
 fn slot_index(chain_id: u64, mask: usize) -> usize {
@@ -477,7 +537,7 @@ fn slot_index(chain_id: u64, mask: usize) -> usize {
     u64::try_from(mask).map_or(0, |mask| usize::try_from(mixed & mask).unwrap_or(0))
 }
 
-impl<R, S: GrowFlightSlots<R>, D> Flights<R, S, D> {
+impl<R, S: GrowFlightSlots<R>, FS: FlightSlots<u64>, D> Flights<R, S, FS, D> {
     pub fn reserve_request(&mut self) -> Result<ReserveRequest, InvariantError> {
         self.reserve_request_with(S::grow)
     }
@@ -488,6 +548,16 @@ impl<R, S: GrowFlightSlots<R>, D> Flights<R, S, D> {
         request: R,
     ) -> Result<StartRequest<R>, InvariantError> {
         self.start_request_with(chain_id, request, S::grow)
+    }
+}
+
+impl<R, S: FlightSlots<R>, FS: GrowFlightSlots<u64>, D> Flights<R, S, FS, D> {
+    pub fn start_forget(
+        &mut self,
+        chain_id: u64,
+        request_id: u64,
+    ) -> Result<StartForget, InvariantError> {
+        self.start_forget_with(chain_id, request_id, FS::grow)
     }
 }
 
@@ -539,7 +609,8 @@ mod tests {
 
     #[test]
     fn multiple_concurrent_requests_grow_match_and_remove_out_of_order() {
-        let mut flights: Flights<Req, Limited<Req>, &'static str> = Flights::new(Limited::new(4));
+        let mut flights: Flights<Req, Limited<Req>, Limited<u64>, &'static str> =
+            Flights::new(Limited::new(4), Limited::new(4));
         assert_eq!(flights.in_flight_requests(), 0);
         assert_eq!(flights.reserve_request(), Ok(ReserveRequest::Ready));
 
@@ -623,58 +694,111 @@ mod tests {
     }
 
     #[test]
-    fn forget_flight_holds_loss_only_while_returned_before_recorded_ended() {
-        let mut flights: Flights<(), Limited<()>, &'static str> = Flights::new(Limited::new(2));
+    fn multiple_concurrent_forgets_return_out_of_order_and_hold_loss_while_recording() {
+        let mut flights: Flights<(), Limited<()>, Limited<u64>, &'static str> =
+            Flights::new(Limited::new(2), Limited::new(4));
         assert_eq!(flights.sender_at_loss(), SenderAtLoss::Clear);
-        assert_eq!(flights.start_forget(7), StartForget::Started);
-        assert_eq!(flights.start_forget(8), StartForget::Busy);
-        assert!(flights.is_forget_awaited(7));
+        assert_eq!(flights.forgets.active(), 0);
+        assert_eq!(flights.recording_forgets, 0);
+
+        for (chain_id, request_id) in [(7, 101), (8, 102), (9, 103), (10, 104)] {
+            assert_eq!(
+                flights.start_forget(chain_id, request_id),
+                Ok(StartForget::Started)
+            );
+        }
+        assert_eq!(flights.forgets.active(), 4);
+        assert_eq!(flights.start_forget(8, 999), Ok(StartForget::Duplicate));
+        assert_eq!(flights.start_forget(11, 105), Ok(StartForget::NoRoom));
         assert_eq!(flights.sender_at_loss(), SenderAtLoss::Clear);
 
         assert_eq!(flights.forget_returned(99), ForgetReturned::NotForget);
-        assert_eq!(flights.forget_returned(7), ForgetReturned::Wake);
-        assert!(!flights.is_forget_awaited(7));
+        assert_eq!(flights.forget_returned(9), ForgetReturned::Confirm(103));
+        assert_eq!(flights.forget_returned(7), ForgetReturned::Confirm(101));
+        assert_eq!(flights.forgets.active(), 2);
+        assert_eq!(flights.recording_forgets, 2);
         assert_eq!(flights.sender_at_loss(), SenderAtLoss::Recording);
 
-        flights.record_forget_ended();
+        assert_eq!(flights.finish_forget_recording(), Ok(()));
+        assert_eq!(flights.recording_forgets, 1);
+        assert_eq!(flights.sender_at_loss(), SenderAtLoss::Recording);
+
+        assert_eq!(flights.finish_forget_recording(), Ok(()));
+        assert_eq!(flights.recording_forgets, 0);
         assert_eq!(flights.sender_at_loss(), SenderAtLoss::Clear);
-        assert_eq!(flights.forget(), None);
+        assert_eq!(flights.finish_forget_recording(), Err(InvariantError));
+
+        assert_eq!(flights.forget_returned(10), ForgetReturned::Confirm(104));
+        assert_eq!(flights.forget_returned(8), ForgetReturned::Confirm(102));
+        assert_eq!(flights.finish_forget_recording(), Ok(()));
+        assert_eq!(flights.finish_forget_recording(), Ok(()));
+        assert_eq!(flights.forgets.active(), 0);
+        assert_eq!(flights.sender_at_loss(), SenderAtLoss::Clear);
     }
 
     #[test]
-    fn forget_abandoned_on_end_is_consumed_when_chain_returns_later() {
-        let mut flights: Flights<(), Limited<()>, &'static str> = Flights::new(Limited::new(2));
-        assert_eq!(flights.start_forget(11), StartForget::Started);
+    fn channel_end_while_forgets_are_in_flight_and_recording_preserves_sender_at_loss() {
+        let mut flights: Flights<(), Limited<()>, Limited<u64>, &'static str> =
+            Flights::new(Limited::new(2), Limited::new(8));
+        assert_eq!(flights.start_forget(11, 201), Ok(StartForget::Started));
+        assert_eq!(flights.start_forget(12, 202), Ok(StartForget::Started));
+        assert_eq!(flights.start_forget(13, 203), Ok(StartForget::Started));
+
+        assert_eq!(flights.forget_returned(11), ForgetReturned::Confirm(201));
+        assert_eq!(flights.sender_at_loss(), SenderAtLoss::Recording);
+
         assert_eq!(flights.mark_ended("closed"), Ok(()));
-        assert!(!flights.is_forget_awaited(11));
+        assert_eq!(flights.start_forget(14, 204), Ok(StartForget::Ended));
+        assert_eq!(flights.sender_at_loss(), SenderAtLoss::Recording);
+
+        assert_eq!(flights.forget_returned(12), ForgetReturned::Consumed);
+        assert_eq!(flights.forgets.active(), 1);
+        assert_eq!(flights.recording_forgets, 1);
+        assert_eq!(flights.sender_at_loss(), SenderAtLoss::Recording);
+
+        assert_eq!(flights.finish_forget_recording(), Ok(()));
         assert_eq!(flights.sender_at_loss(), SenderAtLoss::Clear);
 
-        flights.record_forget_ended();
-        assert_eq!(flights.forget(), Some(ForgetFlight::Abandoned(11)));
+        assert_eq!(flights.forget_returned(13), ForgetReturned::Consumed);
+        assert_eq!(flights.forget_returned(13), ForgetReturned::NotForget);
+        assert_eq!(flights.forgets.active(), 0);
         assert_eq!(flights.sender_at_loss(), SenderAtLoss::Clear);
-        assert_eq!(flights.forget_returned(11), ForgetReturned::Consumed);
-        assert_eq!(flights.forget(), None);
-        assert_eq!(flights.start_forget(12), StartForget::Ended);
     }
 
     #[test]
-    fn cancel_forget_and_abandon_forget_transitions() {
-        let mut flights: Flights<(), Limited<()>, &'static str> = Flights::new(Limited::new(2));
-        assert_eq!(flights.start_forget(3), StartForget::Started);
+    fn cancel_forget_removes_only_matching_chain_and_scales_under_churn() {
+        let mut flights: Flights<(), Limited<()>, Limited<u64>, &'static str> =
+            Flights::new(Limited::new(2), Limited::new(1024));
+        assert_eq!(flights.start_forget(3, 30), Ok(StartForget::Started));
         flights.cancel_forget(4);
-        assert_eq!(flights.forget(), Some(ForgetFlight::Awaited(3)));
+        assert_eq!(flights.forgets.active(), 1);
         flights.cancel_forget(3);
-        assert_eq!(flights.forget(), None);
+        assert_eq!(flights.forgets.active(), 0);
+        assert_eq!(flights.forget_returned(3), ForgetReturned::NotForget);
 
-        assert_eq!(flights.start_forget(5), StartForget::Started);
-        flights.abandon_forget();
-        assert_eq!(flights.forget(), Some(ForgetFlight::Abandoned(5)));
-        assert_eq!(flights.forget_returned(5), ForgetReturned::Consumed);
+        for id in 1..=256u64 {
+            assert_eq!(flights.start_forget(id, id * 100), Ok(StartForget::Started));
+        }
+        assert_eq!(flights.forgets.active(), 256);
+        for id in (1..=256u64).step_by(2) {
+            flights.cancel_forget(id);
+        }
+        assert_eq!(flights.forgets.active(), 128);
+        for id in (2..=256u64).step_by(2) {
+            assert_eq!(
+                flights.forget_returned(id),
+                ForgetReturned::Confirm(id * 100)
+            );
+            assert_eq!(flights.finish_forget_recording(), Ok(()));
+        }
+        assert_eq!(flights.forgets.active(), 0);
+        assert_eq!(flights.sender_at_loss(), SenderAtLoss::Clear);
     }
 
     #[test]
     fn listening_direct_replied_and_ended_flags_track_lifecycle() {
-        let mut flights: Flights<u32, Limited<u32>, &'static str> = Flights::new(Limited::new(2));
+        let mut flights: Flights<u32, Limited<u32>, Limited<u64>, &'static str> =
+            Flights::new(Limited::new(2), Limited::new(2));
         assert!(!flights.has_replied());
         assert!(flights.should_install_direct());
         assert!(flights.mark_direct_installed());
@@ -705,8 +829,8 @@ mod tests {
 
     #[test]
     fn hash_table_grows_rehashes_and_backward_shifts_under_churn() {
-        let mut flights: Flights<u64, Limited<u64>, &'static str> =
-            Flights::new(Limited::new(2048));
+        let mut flights: Flights<u64, Limited<u64>, Limited<u64>, &'static str> =
+            Flights::new(Limited::new(2048), Limited::new(2));
         for id in 1..=512u64 {
             assert_eq!(
                 flights.start_request(id, id * 10),
@@ -714,7 +838,7 @@ mod tests {
             );
         }
         assert_eq!(flights.in_flight_requests(), 512);
-        assert!(flights.storage.slots().len() >= 1024);
+        assert!(flights.requests.storage.slots().len() >= 1024);
 
         for id in (1..=512u64).step_by(2) {
             assert_eq!(flights.take_request(id), Some(id * 10));
