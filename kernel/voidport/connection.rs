@@ -26,7 +26,7 @@ use voidport_session::reply::{
     AbandonOutcome, AbortFill, EndFill, Fail, ReplyState, Unsettled, WaitPoll,
 };
 use voidport_session::table::{
-    InvariantError, LifecycleError, Requests, RoutingFault, Slot, Ticket,
+    Answer, InvariantError, LifecycleError, Requests, RoutingFault, Slot, Ticket,
 };
 use voidport_transport::handshake;
 use voidport_transport::part::{ended, for_first_bytes, Part, Step};
@@ -575,6 +575,7 @@ pub(crate) fn record_owed(count: Count, nlookup: u64, by: Discharge) {
 
 const FORGET_LEN: usize = request_len::<ForgetRequest>(0);
 const CANCEL_LEN: usize = request_len::<CancelRequest>(0);
+const MISSING_UNSENT_CHAIN: &str = "the record of a chain the device never got went missing";
 
 impl Forget {
     fn frame<'a>(&self, request_id: u64, frame: &'a mut [u8; FORGET_LEN]) -> Result<&'a [u8]> {
@@ -1040,8 +1041,9 @@ enum ChannelEvent {
     ListenFailed(Error),
 }
 
-enum ReceiveStop {
-    Death(Death),
+enum PollChannel {
+    Ready(Received),
+    Idle,
     Closed,
 }
 
@@ -1053,16 +1055,6 @@ enum DirectClaim {
         returned: Returned,
         carrying: Carrying,
     },
-}
-
-trait FrameReceiver {
-    fn on_stream_frame(
-        &mut self,
-        source: &PieceReader<'_>,
-        send_cancel: &mut dyn FnMut(&[u8]) -> Result,
-    ) -> core::result::Result<Received, Death>;
-
-    fn on_channel_event(&mut self, event: ChannelEvent) -> Option<Received>;
 }
 
 trait ForgetOps {
@@ -1096,95 +1088,119 @@ impl ForgetOps for PendingForget<'_> {
     }
 }
 
-trait Link: Send + Sync {
-    fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<Option<usize>>;
+pub(crate) trait DeferredWake: Send + Sync {
+    fn wake(self: Arc<Self>);
+}
 
-    fn entries_budget(&self, frame_len: usize, max_reply: usize) -> Result<u32>;
+enum Transport {
+    Stream(Arc<StreamLink>),
+    Channel(Arc<ChannelLink>),
+}
 
-    fn transmit(
-        &self,
-        opcode: Opcode,
-        request_id: u64,
-        request: &Outbound<'_>,
-        interrupt: Interrupt,
-        arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
-    ) -> SendOutcome;
-
-    fn send_callerless(
-        &self,
-        opcode: Opcode,
-        request_id: u64,
-        frame: &[u8],
-        reply_area: usize,
-        arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
-    ) -> SendOutcome;
-
-    fn send_forget(&self, ops: &mut dyn ForgetOps) -> ForgetOutcome;
-
-    fn cancel(
-        &self,
-        request_id: u64,
-        encode: &mut dyn FnMut(&mut [u8; CANCEL_LEN]) -> core::result::Result<usize, Death>,
-    ) -> CancelOutcome;
-
-    fn install_direct(
-        &self,
-        _handler: &mut dyn FnMut() -> Result<Arc<dyn DirectReturn>>,
-    ) -> Result {
-        Ok(())
-    }
-
-    fn claim_direct(&self, returned: Returned) -> DirectClaim {
-        DirectClaim::Defer(returned)
-    }
-
-    fn finish_direct(&self, _pending: Option<Received>) {}
-
-    fn finish_forget_recording(&self) -> core::result::Result<(), InvariantError> {
-        Ok(())
-    }
-
-    fn receive(
-        &self,
-        receiver: &mut dyn FrameReceiver,
-    ) -> core::result::Result<Received, ReceiveStop>;
-
-    fn drain(&self, on_event: &mut dyn FnMut(ChannelEvent)) -> Result;
-
-    fn end_abrupt(&self, on_end: &mut dyn FnMut());
-
-    fn end_clean(&self, on_end: &mut dyn FnMut(), streaming: &dyn Fn() -> bool) -> bool;
-
-    fn wait_for_senders(&self);
-
-    fn abort(&self);
-
-    fn window(&self) -> Option<ChannelWindow> {
-        None
+impl Transport {
+    fn abort(&self) {
+        match self {
+            Self::Stream(stream) => stream.abort(),
+            Self::Channel(channel) => channel.abort(),
+        }
     }
 }
 
-struct ConnectionReturn(Arc<Connection>);
+pub(crate) enum ConnectionDriver {
+    Channel(ChannelDriver),
+    Stream(StreamDriver),
+}
 
-impl DirectReturn for ConnectionReturn {
+#[derive(Clone)]
+pub(crate) struct ChannelDriver {
+    connection: Arc<Connection>,
+    channel: Arc<ChannelLink>,
+}
+
+pub(crate) struct StreamDriver {
+    connection: Arc<Connection>,
+    stream: Arc<StreamLink>,
+}
+
+impl ChannelDriver {
+    pub(crate) fn install_deferred(&self, wake: Arc<dyn DeferredWake>) -> Result {
+        self.channel.install_deferred(wake, &mut || {
+            Ok(Arc::new(ChannelReturn(self.clone()), GFP_KERNEL)? as Arc<dyn DirectReturn>)
+        })
+    }
+
+    pub(crate) fn clear_deferred(&self) {
+        self.channel.clear_deferred();
+    }
+
+    pub(crate) fn try_receive(&self) -> core::result::Result<Option<Received>, Death> {
+        match self
+            .channel
+            .try_receive(&mut |event| self.connection.handle_channel_event(&self.channel, event))
+        {
+            PollChannel::Ready(received) => {
+                if matches!(received, Received::Taken | Received::Callerless(_)) {
+                    self.connection.replied.store(true, Ordering::Release);
+                }
+                Ok(Some(received))
+            }
+            PollChannel::Idle => Ok(None),
+            PollChannel::Closed => Err(self.connection.death().unwrap_or(Death::Closed)),
+        }
+    }
+
+    fn try_complete(&self, returned: Returned) -> DirectOutcome {
+        let (returned, carrying) = match self.channel.claim_direct(returned) {
+            DirectClaim::Handled => return DirectOutcome::Handled,
+            DirectClaim::ConfirmForget(request_id) => {
+                self.connection
+                    .finish_pipelined_forget(&self.channel, request_id);
+                return DirectOutcome::Handled;
+            }
+            DirectClaim::Defer(returned) => return DirectOutcome::Defer(returned),
+            DirectClaim::Complete { returned, carrying } => (returned, carrying),
+        };
+        let stash = match self.connection.accept_chain_reply(returned, carrying) {
+            None => None,
+            Some(received) => {
+                let first_reply = matches!(received, Received::Taken | Received::Callerless(_))
+                    && !self.connection.replied.load(Ordering::Acquire)
+                    && !self.connection.replied.swap(true, Ordering::AcqRel);
+                match received {
+                    Received::Taken | Received::Dropped if !first_reply => None,
+                    received => Some(received),
+                }
+            }
+        };
+        if self.channel.finish_direct(stash).is_some() {
+            self.connection
+                .bury(Death::Local("pending direct-reply capacity was exhausted"));
+        }
+        DirectOutcome::Handled
+    }
+}
+
+impl StreamDriver {
+    pub(crate) fn receive(&self) -> core::result::Result<Received, Death> {
+        let received = self.stream.receive(&mut |source, send_cancel| {
+            self.connection.accept_stream_frame(source, send_cancel)
+        })?;
+        if matches!(received, Received::Taken | Received::Callerless(_)) {
+            self.connection.replied.store(true, Ordering::Release);
+        }
+        Ok(received)
+    }
+}
+
+struct ChannelReturn(ChannelDriver);
+
+impl DirectReturn for ChannelReturn {
     fn try_complete(&self, returned: Returned) -> DirectOutcome {
         self.0.try_complete(returned)
     }
-}
 
-struct ConnectionReceiver<'a>(&'a Connection);
-
-impl FrameReceiver for ConnectionReceiver<'_> {
-    fn on_stream_frame(
-        &mut self,
-        source: &PieceReader<'_>,
-        send_cancel: &mut dyn FnMut(&[u8]) -> Result,
-    ) -> core::result::Result<Received, Death> {
-        self.0.accept_stream_frame(source, send_cancel)
-    }
-
-    fn on_channel_event(&mut self, event: ChannelEvent) -> Option<Received> {
-        self.0.handle_channel_event(event)
+    fn on_deferred(&self) {
+        self.0.channel.wake_deferred();
     }
 }
 
@@ -1212,7 +1228,7 @@ pub(crate) struct Connection {
     id: u64,
     generation: u64,
     pings: Pings,
-    link: Arc<dyn Link>,
+    link: Transport,
     replied: AtomicBool,
     #[pin]
     state: Mutex<State>,
@@ -1225,10 +1241,12 @@ impl Connection {
         negotiated: Negotiated,
         generation: u64,
     ) -> Result<Arc<Self>> {
-        let link: Arc<dyn Link> = match link {
-            handshake::Link::Stream(stream) => Arc::pin_init(StreamLink::new(stream), GFP_KERNEL)?,
+        let link = match link {
+            handshake::Link::Stream(stream) => {
+                Transport::Stream(Arc::pin_init(StreamLink::new(stream), GFP_KERNEL)?)
+            }
             handshake::Link::Channel(channel) => {
-                Arc::pin_init(ChannelLink::new(channel), GFP_KERNEL)?
+                Transport::Channel(Arc::pin_init(ChannelLink::new(channel), GFP_KERNEL)?)
             }
         };
         let slots = GrowVec::with_initial(INITIAL_SLOTS)?;
@@ -1255,6 +1273,19 @@ impl Connection {
         )
     }
 
+    pub(crate) fn driver(self: &Arc<Self>) -> ConnectionDriver {
+        match &self.link {
+            Transport::Channel(channel) => ConnectionDriver::Channel(ChannelDriver {
+                connection: self.clone(),
+                channel: channel.clone(),
+            }),
+            Transport::Stream(stream) => ConnectionDriver::Stream(StreamDriver {
+                connection: self.clone(),
+                stream: stream.clone(),
+            }),
+        }
+    }
+
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -1271,11 +1302,17 @@ impl Connection {
     }
 
     pub(crate) fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<Option<usize>> {
-        self.link.data_room(frame_len, reply_len)
+        match &self.link {
+            Transport::Stream(_) => Ok(None),
+            Transport::Channel(channel) => channel.data_room(frame_len, reply_len),
+        }
     }
 
     pub(crate) fn entries_budget(&self, frame_len: usize, max_reply: usize) -> Result<u32> {
-        self.link.entries_budget(frame_len, max_reply)
+        match &self.link {
+            Transport::Stream(stream) => stream.entries_budget(max_reply),
+            Transport::Channel(channel) => channel.entries_budget(frame_len, max_reply),
+        }
     }
 
     pub(crate) fn death(&self) -> Option<Death> {
@@ -1283,7 +1320,10 @@ impl Connection {
     }
 
     pub(crate) fn window(&self) -> Option<ChannelWindow> {
-        self.link.window()
+        match &self.link {
+            Transport::Stream(_) => None,
+            Transport::Channel(channel) => channel.window(),
+        }
     }
 
     pub(crate) fn carried(&self) -> bool {
@@ -1295,7 +1335,10 @@ impl Connection {
     }
 
     pub(crate) fn wait_for_senders(&self) {
-        self.link.wait_for_senders();
+        match &self.link {
+            Transport::Stream(stream) => stream.wait_for_senders(),
+            Transport::Channel(channel) => channel.wait_for_senders(),
+        }
     }
 
     pub(crate) fn take_forgets(&self) -> KVVec<Forgotten> {
@@ -1393,13 +1436,35 @@ impl Connection {
         outcome
     }
 
+    fn unwind_unsent(&self, carrying: Carrying) -> bool {
+        let mut state = self.state.lock();
+        if state.death.is_some() {
+            drop(state);
+            self.abort_reply_fill(&carrying.reply, carrying.landing);
+            return false;
+        }
+        let removed = state
+            .requests
+            .answer(carrying.request_id, carrying.opcode.as_u16());
+        drop(state);
+        self.abort_reply_fill(&carrying.reply, carrying.landing);
+        match removed {
+            Answer::Deliver(armed) => {
+                drop(armed);
+                true
+            }
+            Answer::Unknown | Answer::Mismatch { .. } | Answer::Invariant(_) => {
+                self.bury(Death::Local("inconsistent request table"));
+                false
+            }
+        }
+    }
+
     fn handle_not_available(&self, carrying: Option<Carrying>, ended: bool, error: Error) {
         match carrying {
             Some(carrying) if ended => self.settle_removed(carrying.into_removed()),
             Some(carrying) => self.end_unanswered(Death::Transport(error), carrying),
-            None => self.bury(Death::Local(
-                "the record of a chain the device never got went missing",
-            )),
+            None => self.bury(Death::Local(MISSING_UNSENT_CHAIN)),
         }
     }
 
@@ -1411,15 +1476,18 @@ impl Connection {
         reply: Arc<Reply>,
     ) -> Transmit {
         let opcode = ticket.opcode();
-        let request_id = ticket.request_id();
         let mut armed = false;
-        let outcome = self.link.transmit(opcode, request_id, request, interrupt, &mut |mode| {
+        let mut arm = |mode| {
             let outcome = self.arm_request(ticket, &reply, mode);
             if matches!(outcome, ArmOutcome::Armed | ArmOutcome::Carrying(_)) {
                 armed = true;
             }
             outcome
-        });
+        };
+        let outcome = match &self.link {
+            Transport::Stream(stream) => stream.transmit(request, interrupt, &mut arm),
+            Transport::Channel(channel) => channel.transmit(opcode, request, interrupt, &mut arm),
+        };
         match outcome {
             SendOutcome::Written => Transmit::Written,
             SendOutcome::Cancelled => {
@@ -1466,6 +1534,17 @@ impl Connection {
                 Transmit::Dead
             }
             SendOutcome::NotAvailable {
+                carrying: Some(carrying),
+                error,
+                ..
+            } if error == ERESTARTSYS => {
+                if self.unwind_unsent(carrying) {
+                    Transmit::Cancelled
+                } else {
+                    Transmit::Dead
+                }
+            }
+            SendOutcome::NotAvailable {
                 carrying,
                 ended,
                 error,
@@ -1490,7 +1569,11 @@ impl Connection {
             nlookup,
             count,
         };
-        match self.link.send_forget(&mut ops) {
+        let outcome = match &self.link {
+            Transport::Stream(stream) => stream.send_forget(&mut ops),
+            Transport::Channel(channel) => channel.send_forget(&mut ops),
+        };
+        match outcome {
             ForgetOutcome::Done(result) => result,
             ForgetOutcome::Bury { result, error } => {
                 self.bury(Death::Transport(error));
@@ -1504,9 +1587,12 @@ impl Connection {
     }
 
     pub(crate) fn cancel(&self, request_id: u64) {
-        let outcome = self.link.cancel(request_id, &mut |buffer| {
-            self.encode_cancel(request_id, buffer).map(|frame| frame.len())
-        });
+        let mut encode =
+            |buffer: &mut [u8; CANCEL_LEN]| self.encode_cancel(request_id, buffer).map(<[u8]>::len);
+        let outcome = match &self.link {
+            Transport::Stream(stream) => stream.cancel(&mut encode),
+            Transport::Channel(channel) => channel.cancel(request_id, &mut encode),
+        };
         match outcome {
             CancelOutcome::Sent | CancelOutcome::Skipped => {}
             CancelOutcome::Ended => {
@@ -1602,9 +1688,9 @@ impl Connection {
         }
     }
 
-    fn finish_pipelined_forget(&self, request_id: u64) {
+    fn finish_pipelined_forget(&self, channel: &ChannelLink, request_id: u64) {
         self.confirm_pipelined_forget(request_id);
-        if self.link.finish_forget_recording().is_err() {
+        if channel.finish_forget_recording().is_err() {
             self.bury(Death::Local("inconsistent forget flight recording count"));
         }
     }
@@ -1643,18 +1729,18 @@ impl Connection {
                 return Err(error);
             }
         };
-        let opcode = ticket.opcode();
-        let request_id = ticket.request_id();
         let mut armed = false;
-        let outcome =
-            self.link
-                .send_callerless(opcode, request_id, frame, reply_area, &mut |mode| {
-                    let outcome = self.arm_request(&mut ticket, &reply, mode);
-                    if matches!(outcome, ArmOutcome::Armed | ArmOutcome::Carrying(_)) {
-                        armed = true;
-                    }
-                    outcome
-                });
+        let mut arm = |mode| {
+            let outcome = self.arm_request(&mut ticket, &reply, mode);
+            if matches!(outcome, ArmOutcome::Armed | ArmOutcome::Carrying(_)) {
+                armed = true;
+            }
+            outcome
+        };
+        let outcome = match &self.link {
+            Transport::Stream(stream) => stream.send_callerless(frame, &mut arm),
+            Transport::Channel(channel) => channel.send_callerless(frame, reply_area, &mut arm),
+        };
         match outcome {
             SendOutcome::Written => Ok(()),
             SendOutcome::Failed(error) => {
@@ -1685,24 +1771,38 @@ impl Connection {
                 Err(EIO)
             }
             SendOutcome::NotAvailable {
-                carrying,
+                carrying: Some(carrying),
                 ended,
                 error,
             } => {
-                self.handle_not_available(carrying, ended, error);
-                Ok(())
+                let alive = self.unwind_unsent(carrying);
+                if alive && !ended {
+                    self.bury(Death::Transport(error));
+                }
+                Err(EIO)
+            }
+            SendOutcome::NotAvailable { carrying: None, .. } => {
+                self.bury(Death::Local(MISSING_UNSENT_CHAIN));
+                Err(EIO)
             }
         }
     }
 
     pub(crate) fn bury(&self, death: Death) {
-        self.link.end_abrupt(&mut || self.record(death));
+        let mut record = || self.record(death);
+        match &self.link {
+            Transport::Stream(stream) => stream.end_abrupt(&mut record),
+            Transport::Channel(channel) => channel.end_abrupt(&mut record),
+        }
     }
 
     pub(crate) fn close(self: &Arc<Self>) -> Option<ClosedConnection> {
-        self.link
-            .end_clean(&mut || self.record(Death::Closed), &|| self.has_stream())
-            .then(|| ClosedConnection(self.clone()))
+        let mut record = || self.record(Death::Closed);
+        let ended = match &self.link {
+            Transport::Stream(stream) => stream.end_clean(&mut record, &|| self.has_stream()),
+            Transport::Channel(channel) => channel.end_clean(&mut record),
+        };
+        ended.then(|| ClosedConnection(self.clone()))
     }
 
     fn has_stream(&self) -> bool {
@@ -1710,11 +1810,13 @@ impl Connection {
     }
 
     pub(crate) fn drain(&self) {
-        if self
-            .link
-            .drain(&mut |event| drop(self.handle_channel_event(event)))
-            .is_err()
-        {
+        let drained = match &self.link {
+            Transport::Stream(stream) => stream.drain(),
+            Transport::Channel(channel) => {
+                channel.drain(&mut |event| drop(self.handle_channel_event(channel, event)))
+            }
+        };
+        if drained.is_err() {
             self.link.abort();
         }
     }
@@ -1749,66 +1851,14 @@ impl Connection {
         });
     }
 
-    pub(crate) fn receive(self: &Arc<Self>) -> core::result::Result<Received, Death> {
-        if let Err(error) = self.link.install_direct(&mut || {
-            Ok(Arc::new(ConnectionReturn(self.clone()), GFP_KERNEL)? as Arc<dyn DirectReturn>)
-        }) {
-            warn_limited!(
-                Transport,
-                "direct completion handler was not installed: {error:?}"
-            );
-        }
-        let mut receiver = ConnectionReceiver(self);
-        match self.link.receive(&mut receiver) {
-            Ok(received) => {
-                if matches!(received, Received::Taken | Received::Callerless(_)) {
-                    self.replied.store(true, Ordering::Release);
-                }
-                Ok(received)
-            }
-            Err(ReceiveStop::Death(death)) => Err(death),
-            Err(ReceiveStop::Closed) => Err(self.death().unwrap_or(Death::Closed)),
-        }
-    }
-
-    fn try_complete(&self, returned: Returned) -> DirectOutcome {
-        let (returned, carrying) = match self.link.claim_direct(returned) {
-            DirectClaim::Handled => return DirectOutcome::Handled,
-            DirectClaim::ConfirmForget(request_id) => {
-                self.finish_pipelined_forget(request_id);
-                return DirectOutcome::Handled;
-            }
-            DirectClaim::Defer(returned) => return DirectOutcome::Defer(returned),
-            DirectClaim::Complete { returned, carrying } => (returned, carrying),
-        };
-        let stash = match self.accept_chain_reply(returned, carrying) {
-            None => None,
-            Some(received) => {
-                let first_reply = matches!(received, Received::Taken | Received::Callerless(_))
-                    && !self.replied.swap(true, Ordering::AcqRel);
-                match received {
-                    Received::Taken | Received::Dropped if !first_reply => None,
-                    received => Some(received),
-                }
-            }
-        };
-        let wake = stash.is_some();
-        self.link.finish_direct(stash);
-        if wake {
-            DirectOutcome::Wake
-        } else {
-            DirectOutcome::Handled
-        }
-    }
-
-    fn handle_channel_event(&self, event: ChannelEvent) -> Option<Received> {
+    fn handle_channel_event(&self, channel: &ChannelLink, event: ChannelEvent) -> Option<Received> {
         match event {
             ChannelEvent::Notification(returned) => self
                 .accept_chain_notification(&returned)
                 .inspect_err(|&death| self.bury(death))
                 .ok(),
             ChannelEvent::ForgetConfirmed(request_id) => {
-                self.finish_pipelined_forget(request_id);
+                self.finish_pipelined_forget(channel, request_id);
                 None
             }
             ChannelEvent::Reply {

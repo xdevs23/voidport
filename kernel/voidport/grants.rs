@@ -2,20 +2,18 @@
 
 pub(crate) mod kept;
 
-use core::ptr::NonNull;
-
-use kernel::bindings;
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
 use kernel::sync::barrier::smp_mb;
 use kernel::sync::{new_mutex, Arc, Mutex};
-use kernel::workqueue::{impl_has_work, new_work, Queue, Work, WorkItem};
+use kernel::workqueue::{impl_has_work, new_work, Work, WorkItem};
 use voidport_proto::ops::recall::Grants;
 use voidport_session::backoff::Pauses;
 use voidport_session::time::{deadline_verdict, DeadlineVerdict, Instant};
 use voidport_session::window::{Granted, Validity};
 use voidport_transport::clock::{boottime_now, timeout_of};
+use voidport_transport::workqueue::OwnedWorkqueue;
 
 use crate::dax::DaxMount;
 use crate::diag::warn_limited;
@@ -254,50 +252,6 @@ fn before(fills_until: u64, now: Instant) -> bool {
         || deadline_verdict(Instant::from_nanos(fills_until), now) != DeadlineVerdict::Proceed
 }
 
-const DEFAULT_MAX_ACTIVE: c_int = 0;
-
-struct RecallWorkqueue(NonNull<bindings::workqueue_struct>);
-
-// SAFETY: kernel workqueues are thread-safe to enqueue onto, drain, and destroy
-// once drained and no work items remain.
-unsafe impl Send for RecallWorkqueue {}
-// SAFETY: as above.
-unsafe impl Sync for RecallWorkqueue {}
-
-impl RecallWorkqueue {
-    fn new() -> Result<Self> {
-        // SAFETY: allocates an unbound memory-reclaim workqueue, or returns null.
-        let workqueue = unsafe {
-            bindings::alloc_workqueue_noprof(
-                c"voidport-recall".as_ptr().cast(),
-                bindings::wq_flags_WQ_UNBOUND | bindings::wq_flags_WQ_MEM_RECLAIM,
-                DEFAULT_MAX_ACTIVE,
-            )
-        };
-        NonNull::new(workqueue).map(Self).ok_or(ENOMEM)
-    }
-
-    fn queue(&self) -> &Queue {
-        // SAFETY: `self.0` is a live workqueue owned by `RecallWorkqueue` for
-        // at least as long as `&self`.
-        unsafe { Queue::from_raw(self.0.as_ptr()) }
-    }
-
-    fn drain(&self) {
-        // SAFETY: `self.0` is a live workqueue owned by `RecallWorkqueue`.
-        unsafe { bindings::drain_workqueue(self.0.as_ptr()) };
-    }
-}
-
-impl Drop for RecallWorkqueue {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was returned by `alloc_workqueue_noprof`, and
-        // `RecallWorkqueue` drops only after `drain` completed or before any
-        // work was ever enqueued.
-        unsafe { bindings::destroy_workqueue(self.0.as_ptr()) };
-    }
-}
-
 enum PendingRecall {
     Grant { recall: Recall, pages: bool },
     Window(WindowRecall),
@@ -349,7 +303,7 @@ struct RecallDispatcher {
     inodes: Arc<Inodes>,
     kept: Arc<Kept>,
     dax: Option<Arc<DaxMount>>,
-    workqueue: RecallWorkqueue,
+    workqueue: OwnedWorkqueue,
     #[pin]
     nodes: Mutex<RecallNodes>,
 }
@@ -373,7 +327,7 @@ impl RecallDispatcher {
         kept: Arc<Kept>,
         dax: Option<Arc<DaxMount>>,
     ) -> Result<Arc<Self>> {
-        let workqueue = RecallWorkqueue::new()?;
+        let workqueue = OwnedWorkqueue::new(c"voidport-recall")?;
         Arc::pin_init(
             pin_init!(Self {
                 gate,

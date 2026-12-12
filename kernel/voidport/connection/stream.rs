@@ -2,18 +2,20 @@
 
 use kernel::prelude::*;
 use kernel::sync::{new_mutex, Mutex};
-use voidport_proto::opcode::Opcode;
 use voidport_session::sending::{Sending, Shutdown, Start};
 use voidport_transport::part::Part;
 use voidport_transport::socket::{Continued, Stream};
 use voidport_transport::wire::PieceReader;
 
 use super::{
-    ArmMode, ArmOutcome, CancelOutcome, ChannelEvent, Death, ForgetOps, ForgetOutcome,
-    FrameReceiver, Interrupt, Link, Outbound, PageData, ReceiveStop, Received, SendOutcome,
-    CANCEL_LEN, FORGET_LEN,
+    ArmMode, ArmOutcome, CancelOutcome, Death, ForgetOps, ForgetOutcome, Interrupt, Outbound,
+    PageData, Received, SendOutcome, CANCEL_LEN, FORGET_LEN,
 };
 use crate::killable_condvar::KillableCondVar;
+
+pub(super) type CancelSender<'a> = &'a mut dyn FnMut(&[u8]) -> Result;
+pub(super) type StreamFrameHandler<'a> =
+    &'a mut dyn FnMut(&PieceReader<'_>, CancelSender<'_>) -> core::result::Result<Received, Death>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SendMode {
@@ -92,22 +94,14 @@ impl StreamLink {
         close(&mut send);
         true
     }
-}
 
-impl Link for StreamLink {
-    fn data_room(&self, _frame_len: usize, _reply_len: usize) -> Result<Option<usize>> {
-        Ok(None)
-    }
-
-    fn entries_budget(&self, _frame_len: usize, max_reply: usize) -> Result<u32> {
+    pub(super) fn entries_budget(&self, max_reply: usize) -> Result<u32> {
         let cap = self.stream.receive_buffer_size()?;
         super::entries_budget(max_reply.min(cap))
     }
 
-    fn transmit(
+    pub(super) fn transmit(
         &self,
-        _opcode: Opcode,
-        _request_id: u64,
         request: &Outbound<'_>,
         interrupt: Interrupt,
         arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
@@ -162,12 +156,9 @@ impl Link for StreamLink {
         SendOutcome::Written
     }
 
-    fn send_callerless(
+    pub(super) fn send_callerless(
         &self,
-        _opcode: Opcode,
-        _request_id: u64,
         frame: &[u8],
-        _reply_area: usize,
         arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
     ) -> SendOutcome {
         let _serialized = match self.sender(SendMode::Killable) {
@@ -188,7 +179,7 @@ impl Link for StreamLink {
         }
     }
 
-    fn send_forget(&self, ops: &mut dyn ForgetOps) -> ForgetOutcome {
+    pub(super) fn send_forget(&self, ops: &mut dyn ForgetOps) -> ForgetOutcome {
         let serialized = match self.sender(SendMode::Killable) {
             Ok(sender) => sender,
             Err(error) => return ForgetOutcome::Done(Err(error)),
@@ -208,9 +199,8 @@ impl Link for StreamLink {
         }
     }
 
-    fn cancel(
+    pub(super) fn cancel(
         &self,
-        _request_id: u64,
         encode: &mut dyn FnMut(&mut [u8; CANCEL_LEN]) -> core::result::Result<usize, Death>,
     ) -> CancelOutcome {
         let _serialized = match self.sender(SendMode::Killable) {
@@ -234,22 +224,20 @@ impl Link for StreamLink {
         }
     }
 
-    fn receive(
+    pub(super) fn receive(
         &self,
-        receiver: &mut dyn FrameReceiver,
-    ) -> core::result::Result<Received, ReceiveStop> {
+        on_frame: StreamFrameHandler<'_>,
+    ) -> core::result::Result<Received, Death> {
         let source = PieceReader::new(&self.stream);
         let mut send_cancel = |frame: &[u8]| self.send_cancel_bytes(frame);
-        receiver
-            .on_stream_frame(&source, &mut send_cancel)
-            .map_err(ReceiveStop::Death)
+        on_frame(&source, &mut send_cancel)
     }
 
-    fn drain(&self, _on_event: &mut dyn FnMut(ChannelEvent)) -> Result {
+    pub(super) fn drain(&self) -> Result {
         self.stream.discard_to_end()
     }
 
-    fn end_abrupt(&self, on_end: &mut dyn FnMut()) {
+    pub(super) fn end_abrupt(&self, on_end: &mut dyn FnMut()) {
         if self.try_finish_end(on_end, |send| {
             self.stream.shutdown();
             send.shut();
@@ -258,7 +246,7 @@ impl Link for StreamLink {
         }
     }
 
-    fn end_clean(&self, on_end: &mut dyn FnMut(), streaming: &dyn Fn() -> bool) -> bool {
+    pub(super) fn end_clean(&self, on_end: &mut dyn FnMut(), streaming: &dyn Fn() -> bool) -> bool {
         let ended = self.try_finish_end(on_end, |send| {
             if streaming() {
                 self.stream.shutdown();
@@ -273,14 +261,14 @@ impl Link for StreamLink {
         ended
     }
 
-    fn wait_for_senders(&self) {
+    pub(super) fn wait_for_senders(&self) {
         let mut send = self.send.lock();
         while !send.sender_at_loss().lets_loss_take_forgets() {
             send = self.send_ready.wait(send);
         }
     }
 
-    fn abort(&self) {
+    pub(super) fn abort(&self) {
         self.stream.shutdown();
     }
 }

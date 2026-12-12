@@ -11,8 +11,9 @@ use kernel::workqueue::{impl_has_work, new_work, Work, WorkItem};
 use voidport_bindings as generated;
 use voidport_proto::chain::ChainKind;
 
-use super::chain::{Chain, Flight, Mailbox};
-use super::{OwnedWorkqueue, Wait};
+use super::chain::{Chain, DirectReturn, Flight, Mailbox};
+use super::Wait;
+use crate::workqueue::OwnedWorkqueue;
 
 struct Virtqueue(NonNull<generated::virtqueue>);
 
@@ -48,7 +49,42 @@ impl_has_work! {
 
 struct Access {
     reserved: bool,
+    waiters: usize,
     pending_closes: KVec<(Arc<Mailbox>, Chain)>,
+}
+
+struct AddEffects {
+    kick: bool,
+    wake: Option<Arc<dyn DirectReturn>>,
+}
+
+impl AddEffects {
+    fn new() -> Self {
+        Self {
+            kick: false,
+            wake: None,
+        }
+    }
+}
+
+struct Reaped {
+    head: Option<KBox<Flight>>,
+    count: usize,
+}
+
+impl Reaped {
+    fn new() -> Self {
+        Self {
+            head: None,
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, mut flight: KBox<Flight>) {
+        flight.next = self.head.take();
+        self.head = Some(flight);
+        self.count += 1;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -80,6 +116,7 @@ impl Queue {
                 workqueue,
                 access <- new_mutex!(Access {
                     reserved: false,
+                    waiters: 0,
                     pending_closes: KVec::new(),
                 }, "voidport::queue"),
                 room <- new_condvar!("voidport::queue_room"),
@@ -149,13 +186,17 @@ impl Queue {
             if need.met(held, free) {
                 return Ok(());
             }
-            match wait {
-                Wait::Interruptible => {
-                    if self.room.wait_interruptible(held) {
-                        return Err(ERESTARTSYS);
-                    }
+            held.waiters += 1;
+            let interrupted = match wait {
+                Wait::Interruptible => self.room.wait_interruptible(held),
+                Wait::Always => {
+                    self.room.wait(held);
+                    false
                 }
-                Wait::Always => self.room.wait(held),
+            };
+            held.waiters -= 1;
+            if interrupted {
+                return Err(ERESTARTSYS);
             }
         }
     }
@@ -166,10 +207,10 @@ impl Queue {
         mailbox: &Arc<Mailbox>,
         mut chain: Chain,
         wait: Wait,
-        kick: &mut bool,
+        effects: &mut AddEffects,
     ) -> Result {
         let added = loop {
-            match self.try_add(held, mailbox, chain, kick) {
+            match self.try_add(held, mailbox, chain, effects) {
                 Ok(()) => break Ok(()),
                 Err((error, refused)) if error == ENOSPC => {
                     held.reserved = true;
@@ -186,7 +227,9 @@ impl Queue {
         };
         if held.reserved {
             held.reserved = false;
-            self.room.notify_all();
+            if held.waiters > 0 {
+                self.room.notify_all();
+            }
         }
         added
     }
@@ -196,7 +239,7 @@ impl Queue {
         held: &mut MutexGuard<'_, Access>,
         mailbox: &Arc<Mailbox>,
         chain: Chain,
-        kick: &mut bool,
+        effects: &mut AddEffects,
     ) -> core::result::Result<(), (Error, Chain)> {
         let Some(vq) = self.vq.try_access().map(|vq| vq.as_raw()) else {
             return Err((ENODEV, chain));
@@ -222,28 +265,35 @@ impl Queue {
             // made above.
             let mut flight = unsafe { KBox::from_raw(token) };
             flight.mailbox = None;
-            if let Some(close) = mailbox.uncount(&flight) {
-                self.add_close(held, mailbox, close, kick);
+            let uncounted = mailbox.uncount(&flight);
+            if let Some(wake) = uncounted.wake {
+                effects.wake = Some(wake);
+            }
+            if let Some(close) = uncounted.close {
+                self.add_close(held, mailbox, close, effects);
             }
             return Err((error, Chain(flight)));
         }
         if let Some(vq) = self.vq.try_access() {
             // SAFETY: `self.access` is held and `vq` is live while the guard is held.
             if unsafe { generated::virtqueue_kick_prepare(vq.as_raw()) } {
-                *kick = true;
+                effects.kick = true;
             }
         }
         Ok(())
     }
 
-    fn finish_add(&self, held: MutexGuard<'_, Access>, kick: bool) {
+    fn finish_add(&self, held: MutexGuard<'_, Access>, effects: AddEffects) {
         drop(held);
-        if kick {
+        if effects.kick {
             if let Some(vq) = self.vq.try_access() {
                 // SAFETY: `vq` is live while the guard is held, and
                 // `virtqueue_notify` does not sleep.
                 unsafe { generated::virtqueue_notify(vq.as_raw()) };
             }
+        }
+        if let Some(wake) = effects.wake {
+            wake.on_deferred();
         }
     }
 
@@ -256,9 +306,9 @@ impl Queue {
         held: &mut MutexGuard<'_, Access>,
         mailbox: &Arc<Mailbox>,
         close: Chain,
-        kick: &mut bool,
+        effects: &mut AddEffects,
     ) -> Option<Chain> {
-        match self.try_add(held, mailbox, close, kick) {
+        match self.try_add(held, mailbox, close, effects) {
             Ok(()) => None,
             Err((error, close)) if error == ENOSPC && !self.is_revoked() => Some(close),
             Err((error, _)) => {
@@ -278,9 +328,9 @@ impl Queue {
         held: &mut MutexGuard<'_, Access>,
         mailbox: &Arc<Mailbox>,
         close: Chain,
-        kick: &mut bool,
+        effects: &mut AddEffects,
     ) {
-        if let Some(close) = self.try_add_close(held, mailbox, close, kick) {
+        if let Some(close) = self.try_add_close(held, mailbox, close, effects) {
             if let Err(error) = held
                 .pending_closes
                 .push((mailbox.clone(), close), GFP_KERNEL)
@@ -298,9 +348,9 @@ impl Queue {
         if self.is_revoked() {
             return None;
         }
-        let mut kick = false;
-        let remaining = self.try_add_close(&mut held, mailbox, close, &mut kick);
-        self.finish_add(held, kick);
+        let mut effects = AddEffects::new();
+        let remaining = self.try_add_close(&mut held, mailbox, close, &mut effects);
+        self.finish_add(held, effects);
         remaining
     }
 
@@ -309,14 +359,14 @@ impl Queue {
         if self.is_revoked() {
             return;
         }
-        let mut kick = false;
-        self.add_close(&mut held, mailbox, close, &mut kick);
-        self.finish_add(held, kick);
+        let mut effects = AddEffects::new();
+        self.add_close(&mut held, mailbox, close, &mut effects);
+        self.finish_add(held, effects);
     }
 
-    fn drain_pending_closes(&self, held: &mut MutexGuard<'_, Access>, kick: &mut bool) {
+    fn drain_pending_closes(&self, held: &mut MutexGuard<'_, Access>, effects: &mut AddEffects) {
         while let Some((mailbox, close)) = held.pending_closes.pop() {
-            if let Some(close) = self.try_add_close(held, &mailbox, close, kick) {
+            if let Some(close) = self.try_add_close(held, &mailbox, close, effects) {
                 if held
                     .pending_closes
                     .push_within_capacity((mailbox, close))
@@ -332,7 +382,7 @@ impl Queue {
     /// # Safety
     ///
     /// `self.access` is held and `vq` is live for the duration of the call.
-    unsafe fn reap_into(&self, vq: *mut generated::virtqueue, reaped: &mut Option<KBox<Flight>>) {
+    unsafe fn reap_into(&self, vq: *mut generated::virtqueue, reaped: &mut Reaped) {
         let mut written = 0;
         loop {
             // SAFETY: `self.access` is held and `vq` is live, as the caller
@@ -345,8 +395,7 @@ impl Queue {
             // available, and the device returned this one.
             let mut flight = unsafe { KBox::from_raw(token.cast::<Flight>()) };
             flight.written = written;
-            flight.next = reaped.take();
-            *reaped = Some(flight);
+            reaped.push(flight);
         }
     }
 
@@ -382,8 +431,11 @@ impl Queue {
 
     pub(super) fn wake(&self) {
         let held = self.access.lock();
-        self.room.notify_all();
+        let notify = held.waiters > 0;
         drop(held);
+        if notify {
+            self.room.notify_all();
+        }
     }
 
     /// # Safety
@@ -398,7 +450,7 @@ impl Queue {
         // SAFETY: the work is part of the queue. The reset ended the queue
         // callbacks, so once the work queued last has run, no other runs.
         unsafe { bindings::flush_work(Work::raw_get(&self.work)) };
-        let mut reaped = None;
+        let mut reaped = Reaped::new();
         let mut held = self.access.lock();
         if let Some(bound) = bound.try_access() {
             let vq = bound.vqs[index];
@@ -415,19 +467,17 @@ impl Queue {
                 // available, and the device will not use this one.
                 let mut flight = unsafe { KBox::from_raw(token.cast::<Flight>()) };
                 flight.written = 0;
-                flight.next = reaped.take();
-                reaped = Some(flight);
+                reaped.push(flight);
             }
         }
         for (mailbox, Chain(mut flight)) in core::mem::take(&mut held.pending_closes) {
             flight.mailbox = Some(mailbox);
             flight.written = 0;
-            flight.next = reaped.take();
-            reaped = Some(flight);
+            reaped.push(flight);
         }
         drop(held);
         self.room.notify_all();
-        self.deliver_reaped(reaped, false);
+        self.deliver_reaped(reaped.head, false);
     }
 
     pub(super) fn schedule(self: &Arc<Self>) {
@@ -439,7 +489,7 @@ impl WorkItem for Queue {
     type Pointer = Arc<Queue>;
 
     fn run(queue: Arc<Queue>) {
-        let mut reaped = None;
+        let mut reaped = Reaped::new();
         let mut held = queue.access.lock();
         let Some(vq) = queue.vq.try_access() else {
             return;
@@ -455,11 +505,14 @@ impl WorkItem for Queue {
             }
         }
         drop(vq);
-        let mut kick = false;
-        queue.drain_pending_closes(&mut held, &mut kick);
-        queue.finish_add(held, kick);
-        queue.room.notify_all();
-        queue.deliver_reaped(reaped, true);
+        let mut effects = AddEffects::new();
+        queue.drain_pending_closes(&mut held, &mut effects);
+        let notify = reaped.count > 0 && held.waiters > 0;
+        queue.finish_add(held, effects);
+        if notify {
+            queue.room.notify_all();
+        }
+        queue.deliver_reaped(reaped.head, true);
     }
 }
 
@@ -472,11 +525,11 @@ pub struct Room<'a> {
 
 impl Room<'_> {
     pub fn make_available(mut self, chain: Chain) -> Result {
-        let mut kick = false;
+        let mut effects = AddEffects::new();
         let added = self
             .queue
-            .add(&mut self.held, self.mailbox, chain, self.wait, &mut kick);
-        self.queue.finish_add(self.held, kick);
+            .add(&mut self.held, self.mailbox, chain, self.wait, &mut effects);
+        self.queue.finish_add(self.held, effects);
         added
     }
 }

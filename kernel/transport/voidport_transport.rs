@@ -19,3 +19,4 @@ pub mod task;
 pub mod thread;
 pub mod virtio;
 pub mod wire;
+pub mod workqueue;

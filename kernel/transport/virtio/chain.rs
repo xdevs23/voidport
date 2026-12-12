@@ -275,17 +275,22 @@ fn in_pages(len: usize) -> impl Iterator<Item = usize> {
 
 pub enum DirectOutcome {
     Handled,
-    Wake,
     Defer(Returned),
 }
 
 pub trait DirectReturn: Send + Sync {
     fn try_complete(&self, returned: Returned) -> DirectOutcome;
+
+    fn on_deferred(&self) {}
+}
+
+pub(super) struct Uncounted {
+    pub(super) close: Option<Chain>,
+    pub(super) wake: Option<Arc<dyn DirectReturn>>,
 }
 
 pub enum Next {
     Returned(Returned),
-    Woken,
     Closed,
 }
 
@@ -438,6 +443,10 @@ impl ReturnedQueue {
         self.tail = Some(NonNull::from(next));
     }
 
+    fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
+
     fn pop(&mut self) -> Option<KBox<Flight>> {
         let mut flight = self.head.take()?;
         self.head = flight.next.take();
@@ -466,7 +475,6 @@ struct Post {
     returned: ReturnedQueue,
     spare: Option<KBox<Flight>>,
     direct: Option<Arc<dyn DirectReturn>>,
-    woken: bool,
     in_flight: usize,
     opened: bool,
     built: u64,
@@ -490,6 +498,18 @@ impl Post {
             None
         }
     }
+
+    fn is_done(&self) -> bool {
+        self.shut && self.in_flight == 0
+    }
+
+    fn take_direct_if_done(&mut self) -> Option<Arc<dyn DirectReturn>> {
+        self.is_done().then(|| self.direct.take()).flatten()
+    }
+
+    fn has_ready(&self) -> bool {
+        !self.returned.is_empty() || self.is_done()
+    }
 }
 
 impl Mailbox {
@@ -502,7 +522,6 @@ impl Mailbox {
                     returned: ReturnedQueue::new(),
                     spare: None,
                     direct: None,
-                    woken: false,
                     in_flight: 0,
                     opened: false,
                     built: 0,
@@ -514,6 +533,13 @@ impl Mailbox {
             }),
             GFP_KERNEL,
         )
+    }
+
+    fn pop_ready(self: &Arc<Self>, post: &mut Post) -> Option<Next> {
+        if let Some(flight) = post.returned.pop() {
+            return Some(Next::Returned(Returned::new(flight, self.clone())));
+        }
+        post.is_done().then_some(Next::Closed)
     }
 
     pub(super) fn next_chain(&self, kind: ChainKind) -> (ChainId, Option<KBox<Flight>>) {
@@ -540,7 +566,7 @@ impl Mailbox {
 
     pub(super) fn set_direct(&self, direct: Arc<dyn DirectReturn>) {
         let mut post = self.post.lock();
-        let replaced = if post.shut {
+        let replaced = if post.is_done() {
             Some(direct)
         } else {
             post.direct.replace(direct)
@@ -567,16 +593,20 @@ impl Mailbox {
         Ok(())
     }
 
-    pub(super) fn uncount(&self, flight: &Flight) -> Option<Chain> {
+    pub(super) fn uncount(&self, flight: &Flight) -> Uncounted {
         if flight.closes() {
-            return None;
+            return Uncounted {
+                close: None,
+                wake: None,
+            };
         }
         let mut post = self.post.lock();
         post.in_flight -= 1;
-        let due = post.due();
+        let wake = post.take_direct_if_done();
+        let close = post.due();
         drop(post);
         self.changed.notify_all();
-        due
+        Uncounted { close, wake }
     }
 
     pub(super) fn deliver(self: &Arc<Self>, flight: KBox<Flight>) -> Option<Chain> {
@@ -592,8 +622,8 @@ impl Mailbox {
         let direct = {
             let mut post = self.post.lock();
             post.opened = true;
-            match (flight.kind, post.direct.clone()) {
-                (ChainKind::Frame, Some(direct)) => direct,
+            match (flight.kind, post.shut, post.direct.as_ref()) {
+                (ChainKind::Frame, false, Some(direct)) => direct.clone(),
                 _ => {
                     post.in_flight -= 1;
                     let unread = if flight.resets() {
@@ -602,10 +632,16 @@ impl Mailbox {
                         post.returned.push(flight);
                         None
                     };
+                    let wake = post
+                        .take_direct_if_done()
+                        .or_else(|| unread.is_none().then(|| post.direct.clone()).flatten());
                     let due = post.due();
                     drop(post);
                     drop(unread);
                     self.changed.notify_all();
+                    if let Some(wake) = wake {
+                        wake.on_deferred();
+                    }
                     return due;
                 }
             }
@@ -613,22 +649,25 @@ impl Mailbox {
         let outcome = direct.try_complete(Returned::new(flight, self.clone()));
         let mut post = self.post.lock();
         post.in_flight -= 1;
-        let mut notify = post.shut && post.in_flight == 0;
-        match outcome {
-            DirectOutcome::Handled => {}
-            DirectOutcome::Wake => {
-                post.woken = true;
-                notify = true;
-            }
+        let deferred = match outcome {
+            DirectOutcome::Handled => false,
             DirectOutcome::Defer(returned) => {
                 post.returned.push(returned.into_flight());
-                notify = true;
+                true
             }
-        }
+        };
+        let notify = deferred || post.is_done();
+        let wake = post
+            .take_direct_if_done()
+            .or_else(|| deferred.then(|| post.direct.clone()).flatten());
         let due = post.due();
         drop(post);
+        drop(direct);
         if notify {
             self.changed.notify_all();
+        }
+        if let Some(wake) = wake {
+            wake.on_deferred();
         }
         due
     }
@@ -652,14 +691,25 @@ impl Mailbox {
     pub(super) fn shut(&self) -> Option<Chain> {
         let mut post = self.post.lock();
         post.shut = true;
-        let direct = post.direct.take();
+        let direct = post.take_direct_if_done();
         let spare = post.spare.take();
         let due = post.due();
         drop(post);
-        drop(direct);
         drop(spare);
         self.changed.notify_all();
+        if let Some(direct) = direct {
+            direct.on_deferred();
+        }
         due
+    }
+
+    pub(super) fn has_pending_or_closed(&self) -> bool {
+        self.post.lock().has_ready()
+    }
+
+    pub(super) fn try_next(self: &Arc<Self>) -> Option<Next> {
+        let mut post = self.post.lock();
+        self.pop_ready(&mut post)
     }
 
     pub(super) fn wait_idle(&self) -> Result {
@@ -676,15 +726,8 @@ impl Mailbox {
         let mut post = self.post.lock();
         let mut signalled = false;
         loop {
-            if let Some(flight) = post.returned.pop() {
-                return Ok(Next::Returned(Returned::new(flight, self.clone())));
-            }
-            if post.woken {
-                post.woken = false;
-                return Ok(Next::Woken);
-            }
-            if post.shut && post.in_flight == 0 {
-                return Ok(Next::Closed);
+            if let Some(next) = self.pop_ready(&mut post) {
+                return Ok(next);
             }
             match wait {
                 Wait::Interruptible => {

@@ -16,7 +16,6 @@ use kernel::sync::{global_lock, Arc};
 use kernel::types::Opaque;
 use voidport_bindings as generated;
 use voidport_proto::chain::{ChainId, ChainKind, ChannelNumber};
-use voidport_proto::frame::FRAME_HEADER_LEN;
 
 mod chain;
 mod queue;
@@ -33,6 +32,7 @@ pub use shm::{
 use chain::Mailbox;
 use queue::Queue;
 use vdev::{config_u32, VirtioDevice};
+use crate::workqueue::OwnedWorkqueue;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
@@ -107,45 +107,6 @@ impl Tag {
     }
 }
 
-pub(super) struct OwnedWorkqueue(NonNull<bindings::workqueue_struct>);
-
-// SAFETY: kernel workqueues are thread-safe to enqueue onto and destroy once
-// the last `Arc<OwnedWorkqueue>` drops after all devices are removed.
-unsafe impl Send for OwnedWorkqueue {}
-// SAFETY: as above.
-unsafe impl Sync for OwnedWorkqueue {}
-
-impl OwnedWorkqueue {
-    fn new() -> Result<Arc<Self>> {
-        let tag = crate::alloc_tag::alloc_tag!(c"Driver::register");
-        // SAFETY: allocates a workqueue, or returns null.
-        let workqueue = crate::alloc_tag::alloc_hooks(tag, || unsafe {
-            bindings::alloc_workqueue_noprof(
-                c"voidport".as_ptr().cast(),
-                bindings::wq_flags_WQ_UNBOUND | bindings::wq_flags_WQ_MEM_RECLAIM,
-                DEFAULT_MAX_ACTIVE,
-            )
-        });
-        let workqueue = NonNull::new(workqueue).ok_or(ENOMEM)?;
-        Ok(Arc::new(Self(workqueue), GFP_KERNEL)?)
-    }
-
-    pub(super) fn queue(&self) -> &kernel::workqueue::Queue {
-        // SAFETY: `self.0` is a live workqueue owned by `OwnedWorkqueue` for
-        // at least as long as `&self`.
-        unsafe { kernel::workqueue::Queue::from_raw(self.0.as_ptr()) }
-    }
-}
-
-impl Drop for OwnedWorkqueue {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was returned by `alloc_workqueue_noprof`, and
-        // `OwnedWorkqueue` drops only after the driver unregistered and every
-        // queue flushed and dropped its reference.
-        unsafe { bindings::destroy_workqueue(self.0.as_ptr()) };
-    }
-}
-
 struct ActiveRegistry {
     workqueue: Arc<OwnedWorkqueue>,
     devices: RBTree<Tag, Arc<Device>>,
@@ -186,8 +147,6 @@ static RECORD: Record = Record(Opaque::new(generated::virtio_driver {
     ..pin_init::zeroed()
 }));
 
-const DEFAULT_MAX_ACTIVE: c_int = 0;
-
 pub struct Driver {
     workqueue: Option<Arc<OwnedWorkqueue>>,
 }
@@ -199,7 +158,7 @@ impl Driver {
     pub unsafe fn register(owner: *mut bindings::module) -> Result<Self> {
         // SAFETY: this runs once, before the driver can probe a device.
         unsafe { REGISTRY.init() };
-        let workqueue = OwnedWorkqueue::new()?;
+        let workqueue = Arc::new(OwnedWorkqueue::new(c"voidport-vq")?, GFP_KERNEL)?;
         *REGISTRY.lock() = Some(ActiveRegistry {
             workqueue: workqueue.clone(),
             devices: RBTree::new(),
@@ -339,7 +298,6 @@ pub(crate) struct Device {
     tag: Tag,
     queues: KVec<Arc<Queue>>,
     request_queues: NonZeroUsize,
-    request_capacity: NonZeroUsize,
     longest: usize,
     indirect: bool,
     channels: Atomic<u64>,
@@ -355,19 +313,6 @@ fn slots_for(indirect: bool, descriptors: usize) -> usize {
     } else {
         descriptors
     }
-}
-
-fn request_capacity(request_slots: usize, request_queues: NonZeroUsize, indirect: bool) -> usize {
-    let per_frame = slots_for(
-        indirect,
-        Chain::fixed_descriptors(FRAME_HEADER_LEN, FRAME_HEADER_LEN),
-    );
-    let per_close = slots_for(indirect, Chain::fixed_descriptors(0, 0));
-    let reserve = request_queues.get().saturating_mul(per_close);
-    request_slots
-        .saturating_sub(reserve)
-        .checked_div(per_frame)
-        .unwrap_or(0)
 }
 
 impl Device {
@@ -393,10 +338,6 @@ impl Device {
         let close = channel.new_chain(ChainKind::Close, &[], 0)?;
         channel.mailbox.keep_close(close);
         Ok(channel)
-    }
-
-    pub(crate) fn request_queue_capacity(&self) -> usize {
-        self.request_capacity.get()
     }
 
     fn slots(&self, descriptors: usize) -> usize {
@@ -461,25 +402,17 @@ impl Device {
             .and_then(NonZeroUsize::new)
             .or_else(|| NonZeroUsize::new(bound.vqs.len()))
             .ok_or(EINVAL)?;
-        let first_request = bound.vqs.len() - request_queues.get();
         let mut queues = KVec::with_capacity(bound.vqs.len(), GFP_KERNEL)?;
         let mut longest = usize::MAX;
-        let mut request_slots = 0usize;
-        for (index, &vq) in bound.vqs.iter().enumerate() {
+        for &vq in &bound.vqs {
             // SAFETY: the queue was found on the device.
             let size = unsafe { generated::virtqueue_get_vring_size(vq) } as usize;
             longest = longest.min(size);
-            if index >= first_request {
-                request_slots = request_slots.saturating_add(size);
-            }
             queues.push(Queue::new(vq, workqueue.clone())?, GFP_KERNEL)?;
         }
         // SAFETY: `bound.vdev` is the live device being probed.
         let indirect = unsafe { bound.vdev.as_ref() }
             .has_feature::<{ generated::VIRTIO_RING_F_INDIRECT_DESC }>();
-        let request_capacity =
-            NonZeroUsize::new(request_capacity(request_slots, request_queues, indirect))
-                .ok_or(EINVAL)?;
         if longest < Chain::fixed_descriptors(0, 0) {
             return Err(EINVAL);
         }
@@ -493,7 +426,6 @@ impl Device {
                 tag,
                 queues,
                 request_queues,
-                request_capacity,
                 longest,
                 indirect,
                 channels: Atomic::new(0),
@@ -658,16 +590,20 @@ impl Channel {
         queue.room(&self.mailbox, kind, self.device.slots(descriptors), wait)
     }
 
-    pub fn request_queue_capacity(&self) -> usize {
-        self.device.request_queue_capacity()
-    }
-
     pub fn window(&self) -> Option<ChannelWindow> {
         self.mailbox.window()
     }
 
     pub fn next(&self, wait: Wait) -> Result<Next> {
         self.mailbox.next(wait)
+    }
+
+    pub fn try_next(&self) -> Option<Next> {
+        self.mailbox.try_next()
+    }
+
+    pub fn has_pending_or_closed(&self) -> bool {
+        self.mailbox.has_pending_or_closed()
     }
 
     pub fn shut(&self) {

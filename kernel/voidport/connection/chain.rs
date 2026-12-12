@@ -11,13 +11,13 @@ use voidport_session::flights::{
 };
 use voidport_session::table::InvariantError;
 use voidport_transport::virtio::{
-    Chain, Channel, ChannelWindow, DirectReturn, Next, Returned, Room, Wait,
+    Chain, Channel, ChannelWindow, DirectReturn, Next, Returned, Wait,
 };
 
 use super::{
-    ArmMode, ArmOutcome, CancelOutcome, Carrying, ChannelEvent, Death, DirectClaim, ForgetOps,
-    ForgetOutcome, FrameReceiver, Interrupt, Link, Outbound, PageData, ReceiveStop, Received,
-    SendOutcome, CANCEL_LEN, FORGET_LEN, NOTIFICATION_LEN,
+    ArmMode, ArmOutcome, CancelOutcome, Carrying, ChannelEvent, Death, DeferredWake, DirectClaim,
+    ForgetOps, ForgetOutcome, Interrupt, Outbound, PageData, PollChannel, Received, SendOutcome,
+    CANCEL_LEN, FORGET_LEN, NOTIFICATION_LEN,
 };
 use crate::grow_vec::GrowVec;
 
@@ -29,8 +29,9 @@ struct FlightState {
     flights: Flights<Carrying, GrowVec<FlightSlot<Carrying>>, GrowVec<FlightSlot<u64>>>,
     cancels: KVec<ChainId>,
     reserved_cancels: usize,
-    pending: Option<Received>,
-    pending_claimed: bool,
+    pending: KVec<Received>,
+    claims_in_flight: usize,
+    wake: Option<Arc<dyn DeferredWake>>,
 }
 
 enum Control {
@@ -74,8 +75,9 @@ impl ChannelLink {
                 flights: Flights::new(GrowVec::new(), GrowVec::new()),
                 cancels: KVec::new(),
                 reserved_cancels: 0,
-                pending: None,
-                pending_claimed: false,
+                pending: KVec::new(),
+                claims_in_flight: 0,
+                wake: None,
             }, "voidport::flights"),
             returned <- new_condvar!("voidport::chain_returned"),
         })
@@ -93,14 +95,24 @@ impl ChannelLink {
 
     fn carry(
         &self,
-        room: Room<'_>,
         chain: Chain,
+        wait: Wait,
         direct: bool,
+        subscribe: bool,
         arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
     ) -> SendOutcome {
         let id = chain.id();
         {
             let mut state = self.flights.lock();
+            if subscribe && state.flights.listening() < LISTENING {
+                drop(state);
+                match self.listen(wait) {
+                    Ok(()) => {}
+                    Err(Unlistened::Built(error)) => return SendOutcome::Failed(error),
+                    Err(Unlistened::Queued(error)) => return unqueued(error),
+                }
+                state = self.flights.lock();
+            }
             match state.flights.reserve_request() {
                 Ok(ReserveRequest::Ready) => {}
                 Ok(ReserveRequest::Ended) => return SendOutcome::Dead,
@@ -119,17 +131,20 @@ impl ChannelLink {
                 Ok(StartRequest::Started) => {}
                 Ok(StartRequest::Ended(carrying)) => {
                     drop(state);
-                    drop(room);
                     return SendOutcome::NotAvailable {
                         carrying: Some(carrying),
                         ended: true,
                         error: EIO,
                     };
                 }
-                Ok(StartRequest::Duplicate(carrying) | StartRequest::NoRoom { request: carrying, .. }) => {
+                Ok(
+                    StartRequest::Duplicate(carrying)
+                    | StartRequest::NoRoom {
+                        request: carrying, ..
+                    },
+                ) => {
                     let ended = state.flights.is_ended();
                     drop(state);
-                    drop(room);
                     return SendOutcome::NotAvailable {
                         carrying: Some(carrying),
                         ended,
@@ -139,7 +154,11 @@ impl ChannelLink {
                 Err(_) => return SendOutcome::LocalFault("inconsistent flight table"),
             }
         }
-        let Err(error) = room.make_available(chain) else {
+        let Err(error) = self
+            .channel
+            .room(chain.descriptors(), wait)
+            .and_then(|room| room.make_available(chain))
+        else {
             return SendOutcome::Written;
         };
         let mut state = self.flights.lock();
@@ -155,23 +174,30 @@ impl ChannelLink {
 
     fn listen(&self, wait: Wait) -> core::result::Result<(), Unlistened> {
         loop {
-            if self.flights.lock().flights.listening() >= LISTENING {
-                return Ok(());
+            {
+                let mut state = self.flights.lock();
+                if state.flights.listening() >= LISTENING {
+                    return Ok(());
+                }
+                if state.flights.add_listening() == ListenStart::Ended {
+                    return Err(Unlistened::Queued(EIO));
+                }
             }
-            let chain = self.channel.listen(LISTEN_LEN).map_err(Unlistened::Built)?;
-            let room = self
+            let chain = match self.channel.listen(LISTEN_LEN) {
+                Ok(chain) => chain,
+                Err(error) => {
+                    let mut state = self.flights.lock();
+                    if state.flights.cancel_listening().is_err() {
+                        return Err(Unlistened::Queued(EIO));
+                    }
+                    return Err(Unlistened::Built(error));
+                }
+            };
+            let queued = self
                 .channel
                 .listen_room(chain.descriptors(), wait)
-                .map_err(Unlistened::Queued)?;
-            let mut state = self.flights.lock();
-            if state.flights.listening() >= LISTENING {
-                return Ok(());
-            }
-            if state.flights.add_listening() == ListenStart::Ended {
-                return Err(Unlistened::Queued(EIO));
-            }
-            drop(state);
-            if let Err(error) = room.make_available(chain) {
+                .and_then(|room| room.make_available(chain));
+            if let Err(error) = queued {
                 let mut state = self.flights.lock();
                 if state.flights.cancel_listening().is_err() {
                     return Err(Unlistened::Queued(EIO));
@@ -245,22 +271,19 @@ impl ChannelLink {
         on_end();
         true
     }
-}
 
-impl Link for ChannelLink {
-    fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<Option<usize>> {
+    pub(super) fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<Option<usize>> {
         self.channel.data_room(frame_len, reply_len).map(Some)
     }
 
-    fn entries_budget(&self, frame_len: usize, max_reply: usize) -> Result<u32> {
+    pub(super) fn entries_budget(&self, frame_len: usize, max_reply: usize) -> Result<u32> {
         let bytes = self.channel.data_room_bytes(frame_len, 0)?;
         super::entries_budget(bytes.min(max_reply))
     }
 
-    fn transmit(
+    pub(super) fn transmit(
         &self,
         opcode: Opcode,
-        _request_id: u64,
         request: &Outbound<'_>,
         interrupt: Interrupt,
         arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
@@ -274,28 +297,15 @@ impl Link for ChannelLink {
         if signalled {
             return SendOutcome::Cancelled;
         }
-        if opcode == Opcode::Subscribe {
-            match self.listen(wait) {
-                Ok(()) => {}
-                Err(Unlistened::Built(error)) => return SendOutcome::Failed(error),
-                Err(Unlistened::Queued(error)) => return unqueued(error),
-            }
-        }
         let chain = match self.chain_of(request) {
             Ok(chain) => chain,
             Err(error) => return SendOutcome::Failed(error),
         };
-        let room = match self.channel.room(chain.descriptors(), wait) {
-            Ok(room) => room,
-            Err(error) => return unqueued(error),
-        };
-        self.carry(room, chain, true, arm)
+        self.carry(chain, wait, true, opcode == Opcode::Subscribe, arm)
     }
 
-    fn send_callerless(
+    pub(super) fn send_callerless(
         &self,
-        _opcode: Opcode,
-        _request_id: u64,
         frame: &[u8],
         reply_area: usize,
         arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
@@ -304,14 +314,10 @@ impl Link for ChannelLink {
             Ok(chain) => chain,
             Err(error) => return SendOutcome::Failed(error),
         };
-        let room = match self.channel.room(chain.descriptors(), Wait::Always) {
-            Ok(room) => room,
-            Err(error) => return SendOutcome::Transport(error),
-        };
-        self.carry(room, chain, false, arm)
+        self.carry(chain, Wait::Always, false, false, arm)
     }
 
-    fn send_forget(&self, ops: &mut dyn ForgetOps) -> ForgetOutcome {
+    pub(super) fn send_forget(&self, ops: &mut dyn ForgetOps) -> ForgetOutcome {
         let mut frame = [0u8; FORGET_LEN];
         let (request_id, len) = match ops.record(&mut frame) {
             Ok(recorded) => recorded,
@@ -321,15 +327,6 @@ impl Link for ChannelLink {
             Ok(chain) => chain,
             Err(error) => return ForgetOutcome::Done(ops.withdraw(request_id, error)),
         };
-        let room = match self.channel.room(chain.descriptors(), Wait::Always) {
-            Ok(room) => room,
-            Err(error) => {
-                return ForgetOutcome::Bury {
-                    result: ops.withdraw(request_id, EIO),
-                    error,
-                };
-            }
-        };
         let id = chain.id().0;
         {
             let mut state = self.flights.lock();
@@ -337,17 +334,14 @@ impl Link for ChannelLink {
                 Ok(StartForget::Started) => {}
                 Ok(StartForget::Ended) => {
                     drop(state);
-                    drop(room);
                     return ForgetOutcome::Done(ops.withdraw(request_id, EIO));
                 }
                 Ok(StartForget::NoRoom) => {
                     drop(state);
-                    drop(room);
                     return ForgetOutcome::Done(ops.withdraw(request_id, ENOMEM));
                 }
                 Ok(StartForget::Duplicate) | Err(_) => {
                     drop(state);
-                    drop(room);
                     return ForgetOutcome::LocalFault {
                         result: ops.withdraw(request_id, EIO),
                         message: "inconsistent forget flight table",
@@ -355,7 +349,11 @@ impl Link for ChannelLink {
                 }
             }
         }
-        if let Err(error) = room.make_available(chain) {
+        let queued = self
+            .channel
+            .room(chain.descriptors(), Wait::Always)
+            .and_then(|room| room.make_available(chain));
+        if let Err(error) = queued {
             let mut state = self.flights.lock();
             state.flights.cancel_forget(id);
             drop(state);
@@ -367,7 +365,7 @@ impl Link for ChannelLink {
         ForgetOutcome::Done(Ok(Forgot::Settling))
     }
 
-    fn cancel(
+    pub(super) fn cancel(
         &self,
         request_id: u64,
         encode: &mut dyn FnMut(&mut [u8; CANCEL_LEN]) -> core::result::Result<usize, Death>,
@@ -401,26 +399,23 @@ impl Link for ChannelLink {
         let Ok(chain) = self.channel.frame(&buffer[..len], 0) else {
             return CancelOutcome::Unsent("could not allocate cancel chain");
         };
-        let Ok(room) = self
+        let chain_id = chain.id();
+        {
+            let mut state = self.flights.lock();
+            reservation.active = false;
+            state.reserved_cancels -= 1;
+            if !still_in_flight(&state) {
+                return CancelOutcome::Skipped;
+            }
+            if state.cancels.push_within_capacity(chain_id).is_err() {
+                return CancelOutcome::Unsent("cancel tracking capacity exhausted");
+            }
+        }
+        let queued = self
             .channel
             .listen_room(chain.descriptors(), Wait::Interruptible)
-        else {
-            return CancelOutcome::Unsent("no high-priority queue room available");
-        };
-        let chain_id = chain.id();
-        let mut state = self.flights.lock();
-        reservation.active = false;
-        state.reserved_cancels -= 1;
-        if !still_in_flight(&state) {
-            return CancelOutcome::Skipped;
-        }
-        if state.cancels.push_within_capacity(chain_id).is_err() {
-            drop(state);
-            drop(room);
-            return CancelOutcome::Unsent("cancel tracking capacity exhausted");
-        }
-        drop(state);
-        if room.make_available(chain).is_err() {
+            .and_then(|room| room.make_available(chain));
+        if queued.is_err() {
             let mut state = self.flights.lock();
             state.cancels.retain(|id| *id != chain_id);
             drop(state);
@@ -429,23 +424,54 @@ impl Link for ChannelLink {
         CancelOutcome::Sent
     }
 
-    fn install_direct(
+    pub(super) fn install_deferred(
         &self,
+        wake: Arc<dyn DeferredWake>,
         handler: &mut dyn FnMut() -> Result<Arc<dyn DirectReturn>>,
     ) -> Result {
-        if !self.flights.lock().flights.should_install_direct() {
-            return Ok(());
+        let direct = if self.flights.lock().flights.is_direct_installed() {
+            None
+        } else {
+            Some(handler()?)
+        };
+        let (install, unused) = {
+            let mut state = self.flights.lock();
+            state.wake = Some(wake.clone());
+            let should_install = state.flights.mark_direct_installed()
+                || (state.flights.is_ended() && !state.flights.is_direct_installed());
+            if should_install {
+                (direct, None)
+            } else {
+                (None, direct)
+            }
+        };
+        drop(unused);
+        if let Some(direct) = install {
+            self.channel.set_direct(direct);
         }
-        let handler = handler()?;
-        let mut state = self.flights.lock();
-        if !state.flights.mark_direct_installed() {
-            return Ok(());
+        let pending_or_ended = {
+            let state = self.flights.lock();
+            !state.pending.is_empty() || (state.flights.is_ended() && state.claims_in_flight == 0)
+        };
+        if pending_or_ended || self.channel.has_pending_or_closed() {
+            wake.wake();
         }
-        self.channel.set_direct(handler);
         Ok(())
     }
 
-    fn claim_direct(&self, returned: Returned) -> DirectClaim {
+    pub(super) fn clear_deferred(&self) {
+        let wake = self.flights.lock().wake.take();
+        drop(wake);
+    }
+
+    pub(super) fn wake_deferred(&self) {
+        let wake = self.flights.lock().wake.clone();
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+
+    pub(super) fn claim_direct(&self, returned: Returned) -> DirectClaim {
         if returned.listens() {
             return DirectClaim::Defer(returned);
         }
@@ -458,7 +484,15 @@ impl Link for ChannelLink {
             Control::Handled => return DirectClaim::Handled,
             Control::Other => {}
         }
-        if state.pending.is_some() || state.pending_claimed {
+        let Some(additional) = state.claims_in_flight.checked_add(1) else {
+            return DirectClaim::Defer(returned);
+        };
+        let Some(needed) = state.pending.len().checked_add(additional) else {
+            return DirectClaim::Defer(returned);
+        };
+        if state.pending.capacity() < needed
+            && state.pending.reserve(additional, GFP_NOWAIT).is_err()
+        {
             return DirectClaim::Defer(returned);
         }
         match state
@@ -466,27 +500,43 @@ impl Link for ChannelLink {
             .take_request_if(returned.id().0, |carrying| carrying.direct)
         {
             Some(carrying) => {
-                state.pending_claimed = true;
+                state.claims_in_flight += 1;
                 DirectClaim::Complete { returned, carrying }
             }
             None => DirectClaim::Defer(returned),
         }
     }
 
-    fn finish_direct(&self, pending: Option<Received>) {
+    pub(super) fn finish_direct(&self, pending: Option<Received>) -> Option<Received> {
         let mut state = self.flights.lock();
-        state.pending_claimed = false;
+        state.claims_in_flight -= 1;
+        let mut overflow = None;
+        let mut pushed = false;
         if let Some(received) = pending {
-            state.pending = Some(received);
+            match state.pending.push_within_capacity(received) {
+                Ok(()) => pushed = true,
+                Err(err) => overflow = Some(err.0),
+            }
         }
+        let done = state.claims_in_flight == 0 && state.flights.is_ended();
+        let wake = (pushed || done).then(|| state.wake.clone()).flatten();
+        let notify = pushed || done;
         drop(state);
-        self.returned.notify_all();
+        if notify {
+            self.returned.notify_all();
+        }
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+        overflow
     }
 
-    fn finish_forget_recording(&self) -> core::result::Result<(), InvariantError> {
+    pub(super) fn finish_forget_recording(&self) -> core::result::Result<(), InvariantError> {
         let mut state = self.flights.lock();
         state.flights.finish_forget_recording()?;
-        let clear = state.flights.sender_at_loss().lets_loss_take_forgets();
+        let clear = state.flights.is_ended()
+            && state.claims_in_flight == 0
+            && state.flights.sender_at_loss().lets_loss_take_forgets();
         drop(state);
         if clear {
             self.returned.notify_all();
@@ -494,60 +544,70 @@ impl Link for ChannelLink {
         Ok(())
     }
 
-    fn receive(
+    pub(super) fn try_receive(
         &self,
-        receiver: &mut dyn FrameReceiver,
-    ) -> core::result::Result<Received, ReceiveStop> {
+        on_event: &mut dyn FnMut(ChannelEvent) -> Option<Received>,
+    ) -> PollChannel {
         loop {
-            if let Some(pending) = self.flights.lock().pending.take() {
-                return Ok(pending);
+            if let Ok(pending) = self.flights.lock().pending.remove(0) {
+                return PollChannel::Ready(pending);
             }
-            match self.channel.next(Wait::Always) {
-                Ok(Next::Returned(returned)) => {
+            match self.channel.try_next() {
+                Some(Next::Returned(returned)) => {
                     if let Some(event) = self.classify_returned(returned) {
-                        if let Some(received) = receiver.on_channel_event(event) {
-                            return Ok(received);
+                        if let Some(received) = on_event(event) {
+                            return PollChannel::Ready(received);
                         }
                     }
                 }
-                Ok(Next::Woken) => {}
-                Ok(Next::Closed) | Err(_) => break,
-            }
-        }
-        let mut state = self.flights.lock();
-        loop {
-            if let Some(pending) = state.pending.take() {
-                return Ok(pending);
-            }
-            if state.flights.is_ended() && !state.pending_claimed {
-                return Err(ReceiveStop::Closed);
-            }
-            self.returned.wait(&mut state);
-        }
-    }
-
-    fn drain(&self, on_event: &mut dyn FnMut(ChannelEvent)) -> Result {
-        loop {
-            match self.channel.next(Wait::Interruptible)? {
-                Next::Returned(returned) => {
-                    if let Some(event) = self.classify_returned(returned) {
-                        on_event(event);
+                None => return PollChannel::Idle,
+                Some(Next::Closed) => {
+                    let mut state = self.flights.lock();
+                    if let Ok(pending) = state.pending.remove(0) {
+                        return PollChannel::Ready(pending);
                     }
+                    if state.claims_in_flight > 0 {
+                        return PollChannel::Idle;
+                    }
+                    let wake = state.wake.take();
+                    drop(state);
+                    drop(wake);
+                    return PollChannel::Closed;
                 }
-                Next::Woken => {}
-                Next::Closed => return Ok(()),
             }
         }
     }
 
-    fn end_abrupt(&self, on_end: &mut dyn FnMut()) {
+    pub(super) fn drain(&self, on_event: &mut dyn FnMut(ChannelEvent)) -> Result {
+        while let Next::Returned(returned) = self.channel.next(Wait::Interruptible)? {
+            if let Some(event) = self.classify_returned(returned) {
+                on_event(event);
+            }
+        }
+        let (pending, wake) = {
+            let mut state = self.flights.lock();
+            while state.claims_in_flight > 0
+                || !state.flights.sender_at_loss().lets_loss_take_forgets()
+            {
+                if self.returned.wait_interruptible(&mut state) {
+                    return Err(ERESTARTSYS);
+                }
+            }
+            (core::mem::take(&mut state.pending), state.wake.take())
+        };
+        drop(pending);
+        drop(wake);
+        Ok(())
+    }
+
+    pub(super) fn end_abrupt(&self, on_end: &mut dyn FnMut()) {
         if self.try_mark_ended(on_end) {
             self.returned.notify_all();
             self.channel.shut();
         }
     }
 
-    fn end_clean(&self, on_end: &mut dyn FnMut(), _streaming: &dyn Fn() -> bool) -> bool {
+    pub(super) fn end_clean(&self, on_end: &mut dyn FnMut()) -> bool {
         if !self.try_mark_ended(on_end) {
             return false;
         }
@@ -556,18 +616,19 @@ impl Link for ChannelLink {
         true
     }
 
-    fn wait_for_senders(&self) {
+    pub(super) fn wait_for_senders(&self) {
         let mut state = self.flights.lock();
-        while !state.flights.sender_at_loss().lets_loss_take_forgets() {
+        while state.claims_in_flight > 0 || !state.flights.sender_at_loss().lets_loss_take_forgets()
+        {
             self.returned.wait(&mut state);
         }
     }
 
-    fn abort(&self) {
+    pub(super) fn abort(&self) {
         self.channel.shut();
     }
 
-    fn window(&self) -> Option<ChannelWindow> {
+    pub(super) fn window(&self) -> Option<ChannelWindow> {
         self.channel.window()
     }
 }
