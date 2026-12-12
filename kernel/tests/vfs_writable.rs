@@ -909,6 +909,7 @@ impl Peer {
     }
 
     pub(super) fn hold_cleanup_worker(&self, spare: &str) -> Result<Vec<File>> {
+        self.wait_subscribed(1, 1)?;
         let node = self
             .files
             .lock()
