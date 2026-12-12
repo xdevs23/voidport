@@ -8,7 +8,7 @@ use kernel::sync::CondVar;
 use kernel::time::ClockId;
 #[cfg(not(voidport_clock_id))]
 use kernel::time::ClockSource;
-use kernel::time::{BootTime, Jiffies, Monotonic};
+use kernel::time::{BootTime, Delta, Jiffies, Monotonic};
 use voidport_session::time::{deadline_verdict, DeadlineVerdict};
 use voidport_session::Instant;
 
@@ -35,5 +35,10 @@ pub fn wait_until<T: ?Sized, B: Backend>(
 
 pub fn timeout_of(duration: Duration) -> Jiffies {
     let nanos = i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX);
-    crate::wire::jiffies_of(kernel::time::Delta::from_nanos(nanos))
+    jiffies_of(Delta::from_nanos(nanos))
+}
+
+pub(crate) fn jiffies_of(delta: Delta) -> Jiffies {
+    let millis = delta.as_millis().max(1);
+    kernel::time::msecs_to_jiffies(u32::try_from(millis).unwrap_or(u32::MAX))
 }

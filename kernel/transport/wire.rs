@@ -2,7 +2,6 @@
 
 use kernel::bindings;
 use kernel::prelude::*;
-use kernel::time::Delta;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{
     Frame, FrameWriter, Parsed, FRAME_HEADER_LEN, NOTIFICATION_FIXED_LEN_MAX,
@@ -307,36 +306,31 @@ pub enum Message<'a> {
 }
 
 pub fn read_message<'a, const N: usize>(
-    stream: &Stream,
+    source: &impl Source,
     header: &[u8; FRAME_HEADER_LEN],
     buffer: &'a mut [u8; N],
 ) -> core::result::Result<Message<'a>, ReadError> {
     const { assert!(N >= NOTIFICATION_FIXED_LEN_MAX) };
     buffer[..FRAME_HEADER_LEN].copy_from_slice(header);
-    let (whole, follows) = match read_rest(stream, buffer, FRAME_HEADER_LEN)? {
-        ReadFrame::Whole(len, follows) => (Some(len), follows),
+    let (len, follows) = match read_rest(source, buffer, FRAME_HEADER_LEN)? {
+        ReadFrame::Whole(len, follows) => (len, follows),
         ReadFrame::BufferTooSmall { have, .. } if have == FRAME_HEADER_LEN => {
             return Err(ReadError::Framing(FramingError::LengthOverflow));
         }
         ReadFrame::BufferTooSmall { declared, have } => {
-            stream
+            source
                 .discard(declared - have)
                 .map_err(ReadError::Transport)?;
-            (None, Follows::Nothing)
+            return Ok(Message::Dropped);
         }
     };
     match follows {
         Follows::Nothing => {}
-        Follows::Data(len) => stream.discard(len as usize).map_err(ReadError::Transport)?,
+        Follows::Data(len) => source.discard(len as usize).map_err(ReadError::Transport)?,
         Follows::Pieces(kind) => {
             let bound = kind.piece_bound(&LIMITS).map_or(u64::MAX, u64::from);
-            drain_pieces(stream, bound)?;
+            drain_pieces(source, bound)?;
         }
     }
-    Ok(whole.map_or(Message::Dropped, |len| Message::Whole(&buffer[..len])))
-}
-
-pub(crate) fn jiffies_of(delta: Delta) -> kernel::time::Jiffies {
-    let millis = delta.as_millis().max(1);
-    kernel::time::msecs_to_jiffies(u32::try_from(millis).unwrap_or(u32::MAX))
+    Ok(Message::Whole(&buffer[..len]))
 }

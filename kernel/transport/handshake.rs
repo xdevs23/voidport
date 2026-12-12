@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::prelude::*;
-use kernel::sync::aref::ARef;
-use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
-use kernel::task::Task;
+use kernel::sync::Arc;
 
 use crate::dial_failure::DialErrnos;
-use crate::thread::Thread;
+use crate::thread::CancellableTask;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{FrameWriter, FRAME_HEADER_LEN};
 use voidport_proto::ops::handshake::{HelloReply, Mutability, RemovedNames, TOKEN_LEN_MAX};
@@ -153,184 +151,13 @@ impl Hello<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Availability {
-    Open,
-    Closed,
-}
-
-enum AttemptState<Kept> {
-    Idle,
-    Running,
-    Joined,
-    Complete(Outcome<Kept>),
-    Cancelled(Option<Outcome<Kept>>),
-}
-
-impl<Kept> AttemptState<Kept> {
-    fn complete(&self) -> bool {
-        matches!(
-            self,
-            Self::Complete(_) | Self::Cancelled(Some(_)) | Self::Joined
-        )
-    }
-
-    fn cancelled(&self) -> bool {
-        matches!(self, Self::Cancelled(_))
-    }
-
-    fn finish(&mut self, result: Outcome<Kept>) {
-        *self = if self.cancelled() {
-            Self::Cancelled(Some(result))
-        } else {
-            Self::Complete(result)
-        };
-    }
-
-    fn cancel(&mut self) {
-        *self = match core::mem::replace(self, Self::Idle) {
-            Self::Complete(result) => Self::Cancelled(Some(result)),
-            cancelled @ Self::Cancelled(_) => cancelled,
-            Self::Idle | Self::Running | Self::Joined => Self::Cancelled(None),
-        };
-    }
-
-    fn take_result(&mut self) -> Option<Outcome<Kept>> {
-        match core::mem::replace(self, Self::Joined) {
-            Self::Complete(result) | Self::Cancelled(Some(result)) => Some(result),
-            Self::Idle | Self::Running | Self::Cancelled(None) | Self::Joined => None,
-        }
-    }
-}
-
-struct Progress<Kept> {
-    availability: Availability,
-    state: AttemptState<Kept>,
-    task: Option<ARef<Task>>,
-}
-
-impl<Kept> Progress<Kept> {
-    fn begin(&mut self) -> Result {
-        if self.availability == Availability::Closed {
-            return Err(EIO);
-        }
-        self.state = AttemptState::Running;
-        self.task = None;
-        Ok(())
-    }
-}
-
-#[pin_data]
-struct Attempt<Kept> {
-    #[pin]
-    progress: Mutex<Progress<Kept>>,
-    #[pin]
-    changed: CondVar,
-}
-
-impl<Kept: Send + Unpin + 'static> Attempt<Kept> {
-    fn new() -> Result<Arc<Self>> {
-        Arc::pin_init(
-            pin_init!(Self {
-                progress <- new_mutex!(Progress {
-                    availability: Availability::Open,
-                    state: AttemptState::Idle,
-                    task: None,
-                }, "voidport::attempt"),
-                changed <- new_condvar!("voidport::attempt_changed"),
-            }),
-            GFP_KERNEL,
-        )
-    }
-
-    fn close(&self) {
-        self.progress.lock().availability = Availability::Closed;
-        self.changed.notify_all();
-    }
-
-    fn cancel(&self) {
-        let mut progress = self.progress.lock();
-        progress.state.cancel();
-        if !progress.state.complete() {
-            if let Some(task) = &progress.task {
-                Thread::signal(task);
-            }
-        }
-        drop(progress);
-        self.changed.notify_all();
-    }
-
-    fn run(
-        self: &Arc<Self>,
-        dial: impl FnOnce() -> Outcome<Kept> + Send + 'static,
-    ) -> Outcome<Kept> {
-        self.progress.lock().begin().map_err(Dial::Transport)?;
-        let (worker, cancellation) = (self.clone(), self.clone());
-        let thread = match Thread::spawn(
-            c"voidport-hello",
-            move || worker.work(dial),
-            move || cancellation.cancel(),
-        ) {
-            Ok(thread) => thread,
-            Err(error) => {
-                self.progress.lock().state = AttemptState::Joined;
-                self.changed.notify_all();
-                return Err(Dial::Transport(error));
-            }
-        };
-        let mut progress = self.progress.lock();
-        let failure = loop {
-            if progress.availability == Availability::Closed {
-                break Some(EIO);
-            }
-            if progress.state.complete() {
-                break None;
-            }
-            if self.changed.wait_interruptible(&mut progress) {
-                break Some(ERESTARTSYS);
-            }
-        };
-        drop(progress);
-        thread.stop();
-        let mut progress = self.progress.lock();
-        progress.task = None;
-        let result = progress.state.take_result();
-        drop(progress);
-        self.changed.notify_all();
-        match failure {
-            Some(error) => Err(Dial::Transport(error)),
-            None => result.unwrap_or(Err(Dial::Transport(EIO))),
-        }
-    }
-
-    fn work(&self, dial: impl FnOnce() -> Outcome<Kept>) {
-        let _scope = crate::task::NoFsScope::enter();
-        Thread::allow_cancel();
-        {
-            let mut progress = self.progress.lock();
-            progress.task = Some(ARef::from(&**kernel::current!()));
-            if progress.state.cancelled() || progress.availability == Availability::Closed {
-                progress.state.finish(Err(Dial::Transport(EIO)));
-                drop(progress);
-                self.changed.notify_all();
-                return;
-            }
-        }
-        let result = dial();
-        let mut progress = self.progress.lock();
-        progress.state.finish(result);
-        drop(progress);
-        self.changed.notify_all();
-    }
-}
-
 pub struct Dialer {
     network: Network,
     server: Server,
     namespace: KVec<u8>,
     path: KVec<u8>,
     mutability: Mutability,
-    attempt: Arc<Attempt<Token>>,
+    task: Arc<CancellableTask>,
 }
 
 impl Dialer {
@@ -348,7 +175,7 @@ impl Dialer {
                 namespace,
                 path,
                 mutability,
-                attempt: Attempt::new()?,
+                task: CancellableTask::new()?,
             },
             GFP_KERNEL,
         )?)
@@ -382,42 +209,44 @@ impl Dialer {
     }
 
     pub fn close(&self) {
-        self.attempt.close();
+        self.task.close();
     }
 
     pub fn dial(self: &Arc<Self>) -> Outcome {
         let owner = self.clone();
-        self.attempt.run(move || {
-            dial(
-                &owner.network,
-                &owner.server,
-                Hello::Open {
-                    namespace: &owner.namespace,
-                    path: &owner.path,
-                    mutability: owner.mutability,
-                },
-                |token| {
-                    let mut kept = KVec::new();
-                    kept.extend_from_slice(token, GFP_KERNEL)?;
-                    Ok(Arc::new(kept, GFP_KERNEL)?)
-                },
-            )
-        })
+        self.task
+            .run(c"voidport-hello", move || {
+                dial(
+                    &owner.network,
+                    &owner.server,
+                    Hello::Open {
+                        namespace: &owner.namespace,
+                        path: &owner.path,
+                        mutability: owner.mutability,
+                    },
+                    |token| {
+                        let mut kept = KVec::new();
+                        kept.extend_from_slice(token, GFP_KERNEL)?;
+                        Ok(Arc::new(kept, GFP_KERNEL)?)
+                    },
+                )
+            })
+            .map_err(Dial::Transport)?
     }
 
-    pub fn join(self: &Arc<Self>, token: &Token) -> Outcome<()> {
-        let (owner, token) = (self.clone(), token.clone());
-        Attempt::new().map_err(Dial::Transport)?.run(move || {
-            dial(
-                &owner.network,
-                &owner.server,
-                Hello::Join {
-                    token: &token,
-                    mutability: owner.mutability,
-                },
-                |_| Ok(()),
-            )
-        })
+    pub fn join(&self, token: &Token) -> Outcome<()> {
+        if self.task.is_closed() {
+            return Err(Dial::Transport(EIO));
+        }
+        dial(
+            &self.network,
+            &self.server,
+            Hello::Join {
+                token,
+                mutability: self.mutability,
+            },
+            |_| Ok(()),
+        )
     }
 }
 

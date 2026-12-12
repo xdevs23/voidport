@@ -6,6 +6,7 @@ use kernel::bindings;
 use kernel::error::{from_err_ptr, to_result};
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
+use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use kernel::task::Task;
 
 use crate::task::Killable;
@@ -94,7 +95,7 @@ impl Thread {
     pub fn signal(task: &ARef<Task>) {
         // SAFETY: the owned reference keeps the task allocation alive, even
         // after natural exit. send_sig borrows it for this call only.
-        let _ = unsafe { bindings::send_sig(bindings::SIGKILL as c_int, task.as_ptr(), 1) };
+        unsafe { bindings::send_sig(bindings::SIGKILL as c_int, task.as_ptr(), 1) };
     }
 
     pub fn should_stop() -> bool {
@@ -140,4 +141,167 @@ where
     let f = unsafe { KBox::from_raw(data.cast::<F>()) };
     KBox::into_inner(f)();
     0
+}
+
+struct SlotState {
+    task: Option<ARef<Task>>,
+    cancelled: bool,
+}
+
+#[pin_data]
+pub struct CancelSlot {
+    #[pin]
+    state: Mutex<SlotState>,
+}
+
+pub enum CancelRun<T> {
+    Completed(T),
+    Cancelled,
+}
+
+impl CancelSlot {
+    pub fn init() -> impl PinInit<Self> {
+        pin_init!(Self {
+            state <- new_mutex!(SlotState {
+                task: None,
+                cancelled: false,
+            }, "voidport::cancel_slot"),
+        })
+    }
+
+    pub fn new() -> Result<Arc<Self>> {
+        Arc::pin_init(Self::init(), GFP_KERNEL)
+    }
+
+    pub fn cancel(&self) {
+        let mut state = self.state.lock();
+        state.cancelled = true;
+        if let Some(task) = &state.task {
+            Thread::signal(task);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state.lock().cancelled
+    }
+
+    pub fn run_current<T>(&self, work: impl FnOnce() -> T) -> CancelRun<T> {
+        Thread::allow_cancel();
+        {
+            let mut state = self.state.lock();
+            if state.cancelled {
+                return CancelRun::Cancelled;
+            }
+            state.task = Some(ARef::from(&**kernel::current!()));
+        }
+        let result = work();
+        let mut state = self.state.lock();
+        state.task = None;
+        if state.cancelled {
+            CancelRun::Cancelled
+        } else {
+            CancelRun::Completed(result)
+        }
+    }
+}
+
+struct RunState<T> {
+    done: bool,
+    value: Option<T>,
+}
+
+#[pin_data]
+struct Run<T> {
+    #[pin]
+    cancel: CancelSlot,
+    #[pin]
+    outcome: Mutex<RunState<T>>,
+}
+
+#[pin_data]
+pub struct CancellableTask {
+    #[pin]
+    closed: Mutex<bool>,
+    #[pin]
+    changed: CondVar,
+}
+
+impl CancellableTask {
+    pub fn new() -> Result<Arc<Self>> {
+        Arc::pin_init(
+            pin_init!(Self {
+                closed <- new_mutex!(false, "voidport::cancellable_task"),
+                changed <- new_condvar!("voidport::cancellable_task_changed"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    pub fn close(&self) {
+        *self.closed.lock() = true;
+        self.changed.notify_all();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.closed.lock()
+    }
+
+    pub fn run<T: Send + Unpin + 'static>(
+        self: &Arc<Self>,
+        name: &'static core::ffi::CStr,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        if *self.closed.lock() {
+            return Err(EIO);
+        }
+        let run = Arc::pin_init(
+            pin_init!(Run {
+                cancel <- CancelSlot::init(),
+                outcome <- new_mutex!(RunState {
+                    done: false,
+                    value: None,
+                }, "voidport::cancellable_run"),
+            }),
+            GFP_KERNEL,
+        )?;
+        let (gate, worker_run, cancel_run) = (self.clone(), run.clone(), run.clone());
+        let thread = Thread::spawn(
+            name,
+            move || {
+                let _scope = crate::task::NoFsScope::enter();
+                let value = match worker_run.cancel.run_current(work) {
+                    CancelRun::Completed(value) => Some(value),
+                    CancelRun::Cancelled => None,
+                };
+                {
+                    let mut outcome = worker_run.outcome.lock();
+                    outcome.value = value;
+                    outcome.done = true;
+                }
+                let closed = gate.closed.lock();
+                drop(closed);
+                gate.changed.notify_all();
+            },
+            move || cancel_run.cancel.cancel(),
+        )?;
+        let mut closed = self.closed.lock();
+        let failure = loop {
+            if *closed {
+                break Some(EIO);
+            }
+            if run.outcome.lock().done {
+                break None;
+            }
+            if self.changed.wait_interruptible(&mut closed) {
+                break Some(ERESTARTSYS);
+            }
+        };
+        drop(closed);
+        thread.stop();
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        let result = run.outcome.lock().value.take().ok_or(EIO);
+        result
+    }
 }

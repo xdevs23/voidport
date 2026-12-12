@@ -8,6 +8,7 @@ use core::sync::atomic::Ordering::{Acquire, Release};
 
 use kernel::bindings;
 use kernel::error::to_result;
+use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 use kernel::sync::atomic::{Atomic, Relaxed};
 use kernel::sync::{global_lock, Arc};
@@ -509,6 +510,11 @@ impl Channel {
     pub fn data_room(&self, frame_len: usize, reply_len: usize) -> Result<usize> {
         let fixed = Chain::fixed_descriptors(frame_len, reply_len);
         self.device.longest.checked_sub(fixed).ok_or(EIO)
+    }
+
+    pub fn data_room_bytes(&self, frame_len: usize, reply_len: usize) -> Result<usize> {
+        self.data_room(frame_len, reply_len)
+            .map(|pages| pages.saturating_mul(PAGE_SIZE))
     }
 
     pub fn room(&self, descriptors: usize, wait: Wait) -> Result<Room<'_>> {

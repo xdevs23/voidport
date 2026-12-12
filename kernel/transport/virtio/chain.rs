@@ -58,6 +58,10 @@ impl Flight {
         self.kind == ChainKind::Reset
     }
 
+    fn fixed_pages(&self) -> usize {
+        self.sent + self.reply_len.div_ceil(PAGE_SIZE)
+    }
+
     fn name(&mut self, side: Side, page: *mut bindings::page, offset: usize, len: usize) -> Result {
         self.sg.push(pin_init::zeroed(), GFP_KERNEL)?;
         let parts = match side {
@@ -188,6 +192,7 @@ impl Chain {
         flight.readable.clear();
         flight.writable.clear();
         flight.sg.clear();
+        flight.owned.truncate(pages);
         while flight.owned.len() < pages {
             flight
                 .owned
@@ -345,8 +350,8 @@ impl Drop for Returned {
                 ManuallyDrop::take(&mut self.mailbox),
             )
         };
-        if flight.kind == ChainKind::Frame && flight.sent == 1 && flight.reply_len <= PAGE_SIZE {
-            let keep = flight.sent + usize::from(flight.reply_len > 0);
+        if flight.kind == ChainKind::Frame {
+            let keep = flight.fixed_pages();
             flight.held.clear();
             flight.owned.truncate(keep);
             mailbox.recycle(flight);
