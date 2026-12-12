@@ -13,6 +13,8 @@ use core::ptr::NonNull;
 
 use kernel::bindings;
 use kernel::prelude::*;
+use kernel::rbtree::{RBTree, RBTreeNode};
+use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use kernel::workqueue::{new_work, Work};
 use voidport_proto::ops::dax::WindowAccess;
@@ -26,7 +28,7 @@ use crate::session::Session;
 use crate::task::NoFsScope;
 use crate::virtio::{ExtentHolder, ExtentSpan, HolderRegistration, ShmWindow};
 use admission::RentLedger;
-use extents::{ExtentId, ExtentTable, Scope, Walk};
+use extents::{Extent, ExtentId, ExtentTable, Scope, Walk};
 
 /// # Safety
 ///
@@ -122,6 +124,53 @@ pub(crate) struct DaxFile {
     pub(crate) cover: Cover,
     pub(crate) mapping: InodeMapping,
     pub(crate) window_shared: bool,
+    pub(crate) writable_vma: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TruncationEpoch {
+    global: u64,
+    file: u64,
+}
+
+struct Truncations {
+    global: u64,
+    by_file: RBTree<u64, u64>,
+}
+
+impl Truncations {
+    fn new() -> Self {
+        Self {
+            global: 0,
+            by_file: RBTree::new(),
+        }
+    }
+
+    fn of(&self, node_id: u64) -> TruncationEpoch {
+        TruncationEpoch {
+            global: self.global,
+            file: self.by_file.get(&node_id).copied().unwrap_or(0),
+        }
+    }
+
+    fn bump_file(&mut self, node_id: u64) {
+        if let Some(count) = self.by_file.get_mut(&node_id) {
+            *count = count.wrapping_add(1);
+            return;
+        }
+        match RBTreeNode::new(node_id, 1, GFP_NOWAIT) {
+            Ok(node) => drop(self.by_file.insert(node)),
+            Err(_) => self.bump_all(),
+        }
+    }
+
+    fn bump_all(&mut self) {
+        self.global = self.global.wrapping_add(1);
+    }
+
+    fn forget(&mut self, node_id: u64) {
+        self.by_file.remove(&node_id);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,12 +187,16 @@ enum ReadOnlyMaps {
 }
 
 struct State {
+    window: Arc<ShmWindow>,
+    registration: Option<HolderRegistration>,
     extents: ExtentTable,
     read_only_maps: ReadOnlyMaps,
     sessions_ended: u64,
     revoked: bool,
+    revoking: usize,
+    reattaching: bool,
     unmounted: bool,
-    truncations: u64,
+    truncations: Truncations,
     price: Price,
     rents: RentLedger,
 }
@@ -151,8 +204,8 @@ struct State {
 #[pin_data]
 pub(crate) struct DaxMount {
     session: Arc<Session>,
-    window: Arc<ShmWindow>,
     gate: Arc<FillGate>,
+    writable_vma_extents: Atomic<usize>,
     #[pin]
     state: Mutex<State>,
     #[pin]
@@ -168,12 +221,13 @@ struct CopyMeasured {
 }
 
 pub(crate) struct Pinned<'a> {
-    dax: &'a DaxMount,
+    dax: &'a Arc<DaxMount>,
     id: ExtentId,
     file: FileExtent,
     file_end: u64,
     span: ExtentSpan,
     copy: Option<CopyMeasured>,
+    active: bool,
 }
 
 impl Pinned<'_> {
@@ -191,6 +245,11 @@ impl Pinned<'_> {
         self.copy = Some(CopyMeasured { bytes, nanos });
     }
 
+    pub(crate) fn into_pending(mut self) -> Option<PendingExtent> {
+        self.active = false;
+        self.dax.move_pin_to_pending(self.id, self.copy.take())
+    }
+
     fn in_range(&self, offset: u64) -> Option<u64> {
         let at = offset.checked_sub(self.file.offset())?;
         (at < self.file.length()).then_some(at)
@@ -199,13 +258,33 @@ impl Pinned<'_> {
 
 impl Drop for Pinned<'_> {
     fn drop(&mut self) {
-        self.dax.unpin(self.id, self.copy.take());
+        if self.active {
+            self.dax.unpin(self.id, self.copy.take());
+        }
+    }
+}
+
+pub(crate) struct PendingExtent {
+    dax: Arc<DaxMount>,
+    id: Option<ExtentId>,
+}
+
+impl PendingExtent {
+    fn take_id(&mut self) -> Option<ExtentId> {
+        self.id.take()
+    }
+}
+
+impl Drop for PendingExtent {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.dax.release_pending(id);
+        }
     }
 }
 
 pub(crate) struct DaxWindow {
     mount: Arc<DaxMount>,
-    _lends_idle_extents: HolderRegistration,
     _drops_extents_of_ended_carriers: WindowWatch,
 }
 
@@ -219,15 +298,19 @@ impl DaxWindow {
         let mount = Arc::pin_init(
             pin_init!(DaxMount {
                 session,
-                window: owned_window,
                 gate,
+                writable_vma_extents: Atomic::new(0),
                 state <- new_mutex!(State {
+                    window: owned_window,
+                    registration: None,
                     extents: ExtentTable::new(),
                     read_only_maps: ReadOnlyMaps::Untried,
                     sessions_ended: 0,
                     revoked: false,
+                    revoking: 0,
+                    reattaching: false,
                     unmounted: false,
-                    truncations: 0,
+                    truncations: Truncations::new(),
                     price: Price::default(),
                     rents: RentLedger::new(),
                 }, "voidport::dax"),
@@ -239,8 +322,9 @@ impl DaxWindow {
         let watcher: Arc<dyn WindowWatcher> = mount.clone();
         let watch = mount.session.start_window(watcher)?;
         let holder: Arc<dyn ExtentHolder> = mount.clone();
+        let registration = window.register(holder)?;
+        mount.state.lock().registration = Some(registration);
         Ok(Self {
-            _lends_idle_extents: window.register(holder)?,
             _drops_extents_of_ended_carriers: watch,
             mount,
         })
@@ -248,6 +332,12 @@ impl DaxWindow {
 
     pub(crate) fn mount(&self) -> &Arc<DaxMount> {
         &self.mount
+    }
+}
+
+impl Drop for DaxWindow {
+    fn drop(&mut self) {
+        self.mount.detach_holder();
     }
 }
 
@@ -267,8 +357,15 @@ impl ExtentHolder for DaxMount {
         self.session.wake_waiters();
         let mut state = self.state.lock();
         state.revoked = true;
+        state.revoking += 1;
+        let old_registration = state.registration.take();
         self.changed.notify_all();
         self.take_back_every(state, Scope::Every, |_| true);
+        drop(old_registration);
+        let mut state = self.state.lock();
+        state.revoking -= 1;
+        drop(state);
+        self.changed.notify_all();
     }
 }
 
@@ -280,7 +377,11 @@ impl WindowWatcher for DaxMount {
 
 impl DaxMount {
     pub(crate) fn maps(&self, offset: u64, file_end: u64) -> bool {
-        offset < self.window.geometry().layout().round_down_to_page(file_end)
+        Self::maps_in(&self.state.lock(), offset, file_end)
+    }
+
+    fn maps_in(state: &State, offset: u64, file_end: u64) -> bool {
+        offset < state.window.geometry().layout().round_down_to_page(file_end)
     }
 
     pub(crate) fn maps_for(&self, access: WindowAccess) -> bool {
@@ -288,13 +389,16 @@ impl DaxMount {
     }
 
     pub(crate) fn has_writable_extent(&self, node_id: u64) -> bool {
+        if self.writable_vma_extents.load(Acquire) == 0 {
+            return false;
+        }
         let mut state = self.state.lock();
         let mut walk = Walk::new(Scope::File(node_id));
         while let Some(id) = state.extents.next(&mut walk) {
             if state
                 .extents
                 .get(id)
-                .is_some_and(|extent| extent.access == WindowAccess::ReadWrite)
+                .is_some_and(|extent| extent.writable_vma)
             {
                 return true;
             }
@@ -302,21 +406,97 @@ impl DaxMount {
         false
     }
 
+    fn remove_extent(&self, state: &mut State, id: ExtentId) -> Option<Extent> {
+        let removed = state.extents.remove(id)?;
+        if removed.writable_vma {
+            self.writable_vma_extents.fetch_sub(1, Release);
+        }
+        Some(removed)
+    }
+
+    pub(crate) fn try_reattach(self: &Arc<Self>) -> bool {
+        let old_window = {
+            let mut state = self.state.lock();
+            while state.reattaching {
+                self.changed.wait(&mut state);
+            }
+            if !state.revoked {
+                return true;
+            }
+            if state.unmounted || state.revoking != 0 || !state.extents.is_empty() {
+                return false;
+            }
+            state.reattaching = true;
+            state.window.clone()
+        };
+        let registered = self
+            .session
+            .shm_window()
+            .filter(|window| !Arc::ptr_eq(&old_window, window) && !window.is_revoked())
+            .and_then(|new_window| {
+                let holder: Arc<dyn ExtentHolder> = self.clone();
+                new_window
+                    .register(holder)
+                    .ok()
+                    .map(|registration| (new_window, registration))
+            });
+        let mut state = self.state.lock();
+        state.reattaching = false;
+        let attached = match registered {
+            Some((new_window, registration))
+                if !state.unmounted
+                    && state.revoked
+                    && state.revoking == 0
+                    && state.extents.is_empty()
+                    && !new_window.is_revoked() =>
+            {
+                let old_registration = state.registration.replace(registration);
+                state.window = new_window;
+                state.revoked = false;
+                state.read_only_maps = ReadOnlyMaps::Untried;
+                drop(state);
+                drop(old_registration);
+                true
+            }
+            other => {
+                let live = !state.revoked;
+                drop(state);
+                drop(other);
+                live
+            }
+        };
+        self.changed.notify_all();
+        attached
+    }
+
+    fn detach_holder(&self) {
+        let mut state = self.state.lock();
+        state.unmounted = true;
+        while state.reattaching {
+            self.changed.wait(&mut state);
+        }
+        let registration = state.registration.take();
+        drop(state);
+        drop(registration);
+    }
+
     pub(crate) fn session_ended(&self) {
         let mut state = self.state.lock();
         state.read_only_maps = ReadOnlyMaps::Untried;
         state.sessions_ended += 1;
+        state.truncations.bump_all();
         drop(state);
         self.drop_stale();
     }
 
     pub(crate) fn unmount(&self) {
-        self.state.lock().unmounted = true;
+        self.detach_holder();
         // SAFETY: the work is a field of the mount, which lives for the
         // call. Once it ran, no other is queued: the mount is marked
         // unmounted, and no file of it maps an extent any more.
         unsafe { bindings::flush_work(Work::raw_get(&self.take_back_idle)) };
         let mut extents = core::mem::replace(&mut self.state.lock().extents, ExtentTable::new());
+        self.writable_vma_extents.store(0, Release);
         while let Some(extent) = extents.pop_first() {
             if let Some(mapped) = extent.mapped {
                 mapped.abandon();

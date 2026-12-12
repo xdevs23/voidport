@@ -417,7 +417,7 @@ fn bytes_at(mapping: &Mapping, offset: usize, len: usize) -> &[u8] {
 }
 
 fn maps_page_frames(mapping: &Mapping) -> io::Result<bool> {
-    Ok(vm_flags(mapping)?.iter().any(|flag| flag == "pf"))
+    Ok(vm_flags(mapping)?.iter().any(|flag| flag == "mm"))
 }
 
 fn vm_flags(mapping: &Mapping) -> io::Result<Vec<String>> {
@@ -455,14 +455,14 @@ fn dax_leased(mount: &Mount) -> io::Result<()> {
     )?;
     let flags = vm_flags(&mapping)?;
     assert!(
-        flags.iter().any(|flag| flag == "pf"),
+        flags.iter().any(|flag| flag == "mm"),
         "the shared mapping maps page frames of the DAX window: {flags:?}"
     );
     let reader = File::open(&path)?;
     let read_only = Mapping::new(&reader, len, libc::PROT_READ, libc::MAP_SHARED)?;
     let read_only_flags = vm_flags(&read_only)?;
     assert!(
-        read_only_flags.iter().any(|flag| flag == "pf"),
+        read_only_flags.iter().any(|flag| flag == "mm"),
         "a read-only shared mapping beside the writable one maps page frames of the DAX \
          window: {read_only_flags:?}"
     );
@@ -520,6 +520,13 @@ fn dax_leased(mount: &Mount) -> io::Result<()> {
         .copy_byte_at(DAX_PAGE)
         .expect_err("a copy from the mapping past the end the host truncated to");
     assert_eq!(error.raw_os_error(), Some(libc::EFAULT), "{error}");
+    let tail = b"partial tail page after growth";
+    file.write_all_at(tail, byte_count(DAX_PAGE))?;
+    require_same(
+        bytes_at(&mapping, DAX_PAGE, tail.len()),
+        tail,
+        "a DAX mapping reading the partial last page after non-page-aligned growth",
+    );
     Ok(())
 }
 
@@ -803,7 +810,7 @@ pub fn dax_immutable(mount: &Mount) -> io::Result<()> {
     let mapping = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_SHARED)?;
     let flags = vm_flags(&mapping)?;
     assert!(
-        !flags.iter().any(|flag| flag == "pf"),
+        !flags.iter().any(|flag| flag == "mm"),
         "a read-only shared mapping of an immutable file maps the page cache: {flags:?}"
     );
     require_same(

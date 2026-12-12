@@ -24,28 +24,29 @@ impl WorkItem for DaxMount {
 
     fn run(mount: Arc<DaxMount>) {
         let _scope = NoFsScope::enter();
-        mount.take_back_unshared();
+        mount.take_back_retired();
         mount.take_back_ahead();
     }
 }
 
 impl DaxMount {
-    pub(super) fn queue_take_back_idle(self: &Arc<Self>) {
+    pub(crate) fn queue_take_back_idle(self: &Arc<Self>) {
         drop(workqueue::system_long().enqueue(self.clone()));
     }
 
-    fn take_back_unshared(&self) {
+    fn take_back_retired(&self) {
         let mut state = self.state.lock();
-        if state.revoked {
-            return;
-        }
         let mut walk = Walk::new(Scope::Every);
         while let Some(id) = state.extents.next(&mut walk) {
-            let unshared = state
-                .extents
-                .get(id)
-                .is_some_and(|extent| extent.idle() && self.unshared(extent));
-            if unshared {
+            let revoked = state.revoked;
+            let retire = state.extents.get(id).is_some_and(|extent| {
+                extent.idle()
+                    && (revoked
+                        || extent.cancelled
+                        || !self.lives(extent)
+                        || self.unshared(extent))
+            });
+            if retire {
                 state = self.take_back(state, id, Zap::FilePages);
             }
         }
@@ -63,7 +64,11 @@ impl DaxMount {
 
     fn take_back_ahead(&self) {
         let mut state = self.state.lock();
-        if state.unmounted || state.revoked || !self.window.is_full() {
+        if state.unmounted || state.revoked {
+            return;
+        }
+        let window = state.window.clone();
+        if !window.is_full() {
             return;
         }
         if let Some(id) = state.extents.clock_victim() {
@@ -71,7 +76,7 @@ impl DaxMount {
             return;
         }
         drop(state);
-        if !self.window.reclaim_idle() {
+        if !window.reclaim_idle() {
             pr_debug!("DAX window: full, and no extent of it is idle\n");
         }
     }
@@ -105,7 +110,7 @@ impl DaxMount {
         if let Some(unmap_nanos) = unmap_nanos {
             state.price.record_unmap(unmap_nanos);
         }
-        drop(state.extents.remove(id));
+        drop(self.remove_extent(&mut state, id));
         self.changed.notify_all();
         state
     }
@@ -141,7 +146,7 @@ impl DaxMount {
     pub(crate) fn invalidate(&self, node_id: u64, from: u64, zap: Zap) -> Result {
         let _scope = NoFsScope::enter();
         let mut state = self.state.lock();
-        state.truncations += 1;
+        state.truncations.bump_file(node_id);
         loop {
             let Some(id) = state.extents.first_reaching_past(node_id, from) else {
                 return Ok(());
@@ -157,7 +162,9 @@ impl DaxMount {
 
     pub(crate) fn invalidate_all(&self) {
         let _scope = NoFsScope::enter();
-        self.take_back_every(self.state.lock(), Scope::Every, |_| true);
+        let mut state = self.state.lock();
+        state.truncations.bump_all();
+        self.take_back_every(state, Scope::Every, |_| true);
     }
 
     pub(crate) fn invalidate_for_recall(&self, node_id: u64) {
@@ -168,7 +175,7 @@ impl DaxMount {
     pub(crate) fn invalidate_for_window_recall(&self, node_id: u64, from: u64) {
         let _scope = NoFsScope::enter();
         let mut state = self.state.lock();
-        state.truncations += 1;
+        state.truncations.bump_file(node_id);
         self.take_back_every(state, Scope::File(node_id), |extent| {
             extent.file.end() > from
         });
@@ -181,24 +188,28 @@ impl DaxMount {
         taken: impl Fn(&Extent) -> bool,
     ) {
         loop {
+            let revoked = state.revoked;
             let mut walk = Walk::new(scope);
-            let (mut left, mut idle, mut removed) = (false, None, false);
+            let (mut left, mut idle) = (false, None);
             while let Some(id) = state.extents.next(&mut walk) {
-                let Some(extent) = state.extents.get(id).filter(|extent| taken(extent)) else {
+                let Some(extent) = state.extents.get_mut(id).filter(|extent| taken(extent)) else {
                     continue;
                 };
-                if extent.being_mapped_or_unmapped() {
-                    drop(state.extents.remove(id));
-                    removed = true;
+                if extent.phase == Phase::Mapping {
+                    extent.cancelled = true;
+                    continue;
+                }
+                if extent.phase == Phase::Unmapping {
+                    extent.cancelled = true;
+                    if !revoked {
+                        left = true;
+                    }
                     continue;
                 }
                 left = true;
                 if idle.is_none() && extent.idle() {
                     idle = Some(id);
                 }
-            }
-            if removed {
-                self.changed.notify_all();
             }
             if !left {
                 return;
@@ -239,6 +250,7 @@ impl DaxMount {
                 }
             }
         }
+        state.truncations.forget(node_id);
         drop(state);
         self.forget_rents(node_id);
     }

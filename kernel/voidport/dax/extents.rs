@@ -23,11 +23,14 @@ pub(super) struct Extent {
     pub(super) file: FileExtent,
     pub(super) mapping: Option<InodeMapping>,
     pub(super) access: WindowAccess,
+    pub(super) writable_vma: bool,
     pub(super) cover: Cover,
     pub(super) phase: Phase,
     pub(super) mapped: Option<Mapped>,
     pub(super) active_io: usize,
+    pub(super) pending_faults: usize,
     pub(super) referenced: bool,
+    pub(super) cancelled: bool,
 }
 
 impl Extent {
@@ -37,10 +40,6 @@ impl Extent {
 
     pub(super) fn idle(&self) -> bool {
         self.phase == Phase::Ready && self.active_io == 0
-    }
-
-    pub(super) fn being_mapped_or_unmapped(&self) -> bool {
-        matches!(self.phase, Phase::Mapping | Phase::Unmapping)
     }
 }
 
@@ -83,6 +82,10 @@ impl ExtentTable {
         }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
     pub(super) fn get(&self, id: ExtentId) -> Option<&Extent> {
         self.by_id.get(&id)
     }
@@ -92,8 +95,23 @@ impl ExtentTable {
     }
 
     pub(super) fn insert(&mut self, extent: Extent) -> Result<ExtentId> {
-        let id = self.last_id + 1;
+        if extent.file.length() == 0 {
+            return Err(EINVAL);
+        }
+        if let Some((_, existing_id)) = self.first_ending_past(extent.node_id, extent.file.offset())
+        {
+            if self
+                .get(existing_id)
+                .is_some_and(|existing| existing.file.offset() < extent.file.end())
+            {
+                return Err(EEXIST);
+            }
+        }
+        let id = self.last_id.checked_add(1).ok_or(EOVERFLOW)?;
         let file_key = (extent.node_id, extent.file.end());
+        if self.by_file.get(&file_key).is_some() || self.by_id.get(&id).is_some() {
+            return Err(EEXIST);
+        }
         let by_file = RBTreeNode::new(file_key, id, GFP_KERNEL)?;
         let by_id = RBTreeNode::new(id, extent, GFP_KERNEL)?;
         let filed_before = self.by_file.insert(by_file);
@@ -181,6 +199,11 @@ impl ExtentTable {
     }
 
     pub(super) fn clock_victim(&mut self) -> Option<ExtentId> {
+        self.clock_victim_matching(false)
+            .or_else(|| self.clock_victim_matching(true))
+    }
+
+    fn clock_victim_matching(&mut self, allow_pending: bool) -> Option<ExtentId> {
         let mut from = self.hand;
         for _ in 0..self.count.saturating_mul(2) {
             let id = self.at_or_after(from)?;
@@ -188,7 +211,7 @@ impl ExtentTable {
             let Some(extent) = self.by_id.get_mut(&id) else {
                 continue;
             };
-            if !extent.idle() {
+            if !extent.idle() || (!allow_pending && extent.pending_faults != 0) {
                 continue;
             }
             if extent.referenced {

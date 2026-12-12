@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::prelude::*;
+use kernel::sync::atomic::Release;
 use kernel::sync::{Arc, MutexGuard};
 use voidport_proto::ops::dax::WindowAccess;
 use voidport_session::dax_admission::FileExtent;
 
 use super::admission::nanos_since;
 use super::extents::{Extent, ExtentId, Phase};
-use super::{CopyMeasured, Cover, DaxFile, DaxMount, Pinned, ReadOnlyMaps, State, Zap};
+use super::{
+    CopyMeasured, Cover, DaxFile, DaxMount, PendingExtent, Pinned, ReadOnlyMaps, State,
+    TruncationEpoch, Zap,
+};
 use crate::clock::now;
 use crate::session::window::MapFailed;
 use crate::stats::{self, Event};
@@ -18,27 +22,25 @@ pub(crate) struct PinRequest<'a> {
     pub(crate) offset: u64,
     pub(crate) file_end: u64,
     pub(crate) access: WindowAccess,
-    pub(crate) truncations: u64,
+    pub(crate) truncations: TruncationEpoch,
 }
 
 impl DaxMount {
-    pub(crate) fn pin_ready(
-        &self,
+    pub(crate) fn pin_ready<'a>(
+        self: &'a Arc<Self>,
         file: &DaxFile,
         offset: u64,
         file_end: u64,
         access: WindowAccess,
-    ) -> Option<Pinned<'_>> {
-        if !self.maps(offset, file_end) {
-            return None;
-        }
+    ) -> Option<Pinned<'a>> {
         let mut state = self.state.lock();
-        if state.revoked {
+        if state.revoked || !Self::maps_in(&state, offset, file_end) {
             return None;
         }
         let id = state.extents.covering(file.node_id, offset)?;
         let extent = state.extents.get(id)?;
         if extent.phase != Phase::Ready
+            || extent.cancelled
             || !extent.grants(access)
             || !self.lives(extent)
             || !self.fills(file)
@@ -48,6 +50,37 @@ impl DaxMount {
         self.pin_at(&mut state, id, file, file_end)
     }
 
+    pub(crate) fn claim_pending<'a>(
+        self: &'a Arc<Self>,
+        mut pending: PendingExtent,
+        file: &DaxFile,
+        offset: u64,
+        file_end: u64,
+        access: WindowAccess,
+    ) -> Option<Pinned<'a>> {
+        let id = pending.take_id()?;
+        let mut state = self.state.lock();
+        let usable = {
+            let revoked = state.revoked;
+            let mapped = Self::maps_in(&state, offset, file_end);
+            let extent = state.extents.get_mut(id)?;
+            extent.pending_faults = extent.pending_faults.saturating_sub(1);
+            !revoked
+                && mapped
+                && extent.node_id == file.node_id
+                && extent.file.offset() <= offset
+                && offset < extent.file.end()
+                && extent.phase == Phase::Ready
+                && !extent.cancelled
+                && extent.grants(access)
+                && self.lives(extent)
+                && self.fills(file)
+        };
+        usable
+            .then(|| self.pin_at(&mut state, id, file, file_end))
+            .flatten()
+    }
+
     fn fills(&self, file: &DaxFile) -> bool {
         match file.cover {
             Cover::Lease => self.gate.may_fill(file.node_id),
@@ -55,14 +88,14 @@ impl DaxMount {
         }
     }
 
-    pub(crate) fn truncations(&self) -> u64 {
-        self.state.lock().truncations
+    pub(crate) fn truncations(&self, node_id: u64) -> TruncationEpoch {
+        self.state.lock().truncations.of(node_id)
     }
 
     pub(crate) fn pin<'a>(
         self: &'a Arc<Self>,
         request: &PinRequest<'_>,
-        writes: impl Fn() -> u64,
+        has_pages: impl Fn(u64, u64) -> bool,
         mut drop_range: impl FnMut(u64, u64) -> Result,
     ) -> Result<Pinned<'a>> {
         let &PinRequest {
@@ -73,16 +106,21 @@ impl DaxMount {
             truncations,
         } = request;
         let _scope = NoFsScope::enter();
-        if !self.maps(offset, file_end) {
-            return Err(EINVAL);
-        }
         let probes_read_only_maps = access == WindowAccess::Read && !file.window_shared;
         let mut relieved_host_after_eio = false;
-        let mut dropped_range: Option<(FileExtent, u64)> = None;
+        let mut dropped_range: Option<FileExtent> = None;
         let mut state = self.state.lock();
         loop {
             if state.revoked {
+                drop(state);
+                if self.try_reattach() {
+                    state = self.state.lock();
+                    continue;
+                }
                 return Err(ENODEV);
+            }
+            if !Self::maps_in(&state, offset, file_end) {
+                return Err(EINVAL);
             }
             if let Some(id) = state.extents.covering(file.node_id, offset) {
                 let Some(extent) = state.extents.get(id) else {
@@ -90,7 +128,7 @@ impl DaxMount {
                 };
                 let (ready, usable, in_use) = (
                     extent.phase == Phase::Ready,
-                    self.lives(extent) && extent.grants(access),
+                    !extent.cancelled && self.lives(extent) && extent.grants(access),
                     extent.active_io != 0,
                 );
                 state = if !ready || (!usable && in_use) {
@@ -104,39 +142,37 @@ impl DaxMount {
                 };
                 continue;
             }
-            if state.truncations != truncations {
+            if state.truncations.of(file.node_id) != truncations {
                 return Err(EAGAIN);
             }
             if probes_read_only_maps && state.read_only_maps == ReadOnlyMaps::Unsupported {
                 return Err(crate::errno::eopnotsupp());
             }
-            let seen = self.window.changes();
+            let seen = state.window.changes();
+            let geometry = state.window.geometry();
+            let largest_free_block = state.window.largest_free_block();
             let neighbors = state.extents.neighbors(file.node_id, offset);
-            let geometry = self.window.geometry();
-            let range = self
-                .window
-                .largest_free_block()
-                .and_then(|largest_free_block| {
-                    geometry.opportunistic_range(offset, file_end, neighbors, largest_free_block)
-                });
+            let range = largest_free_block.and_then(|largest_free_block| {
+                geometry.opportunistic_range(offset, file_end, neighbors, largest_free_block)
+            });
             let Some(range) = range else {
                 state = self.make_room(state, seen)?;
                 continue;
             };
-            let current_writes = writes();
-            if dropped_range.is_none_or(|(done, at)| {
-                at != current_writes || range.offset() < done.offset() || range.end() > done.end()
-            }) {
+            if has_pages(range.offset(), range.end())
+                && dropped_range
+                    .is_none_or(|done| range.offset() < done.offset() || range.end() > done.end())
+            {
                 drop(state);
                 drop_range(range.offset(), range.end())?;
-                dropped_range = Some((range, current_writes));
+                dropped_range = Some(range);
                 state = self.state.lock();
                 continue;
             }
-            let Some(window_extent) = self.window.reserve(range.length())? else {
+            let Some(window_extent) = state.window.reserve(range.length())? else {
                 continue;
             };
-            if self.window.is_full() {
+            if state.window.is_full() {
                 self.queue_take_back_idle();
             }
             let id = state.extents.insert(Extent {
@@ -144,18 +180,21 @@ impl DaxMount {
                 file: range,
                 mapping: Some(file.mapping),
                 access,
+                writable_vma: false,
                 cover: file.cover,
                 phase: Phase::Mapping,
                 mapped: None,
                 active_io: 0,
+                pending_faults: 0,
                 referenced: true,
+                cancelled: false,
             })?;
             let sessions_ended = state.sessions_ended;
             drop(state);
             let epoch = self.gate.epoch();
             if !self.fills(file) {
                 state = self.state.lock();
-                drop(state.extents.remove(id));
+                drop(self.remove_extent(&mut state, id));
                 drop(window_extent);
                 self.changed.notify_all();
                 dropped_range = None;
@@ -172,9 +211,11 @@ impl DaxMount {
             );
             let map_nanos = nanos_since(started);
             state = self.state.lock();
-            self.changed.notify_all();
-            if state.extents.get(id).is_none() {
+            let cancelled = state.extents.get(id).is_none_or(|extent| extent.cancelled);
+            if state.revoked || cancelled {
                 let revoked = state.revoked;
+                drop(self.remove_extent(&mut state, id));
+                self.changed.notify_all();
                 drop(state);
                 if let Ok(mapped) = mapped {
                     if !revoked && self.session.window_mapping_lives(&mapped) {
@@ -183,15 +224,11 @@ impl DaxMount {
                         mapped.abandon();
                     }
                 }
+                if revoked {
+                    return Err(ENODEV);
+                }
                 state = self.state.lock();
                 continue;
-            }
-            if state.revoked {
-                drop(state.extents.remove(id));
-                if let Ok(mapped) = mapped {
-                    mapped.abandon();
-                }
-                return Err(ENODEV);
             }
             let same_session = state.sessions_ended == sessions_ended;
             let error = match mapped {
@@ -207,7 +244,8 @@ impl DaxMount {
                         state.read_only_maps = ReadOnlyMaps::Work;
                     }
                     if !self.session.window_mapping_lives(&mapped) {
-                        drop(state.extents.remove(id));
+                        drop(self.remove_extent(&mut state, id));
+                        self.changed.notify_all();
                         drop(state);
                         mapped.abandon();
                         state = self.state.lock();
@@ -219,16 +257,18 @@ impl DaxMount {
                             extent.phase = Phase::Ready;
                         }
                         None => {
+                            self.changed.notify_all();
                             mapped.abandon();
                             continue;
                         }
                     }
+                    self.changed.notify_all();
                     return self.pin_at(&mut state, id, file, file_end).ok_or(EIO);
                 }
                 Err(MapFailed::Refused(error)) if error == EAGAIN => {
-                    drop(state.extents.remove(id));
-                    drop(state);
+                    drop(self.remove_extent(&mut state, id));
                     self.changed.notify_all();
+                    drop(state);
                     if self.gate.may_fill(file.node_id) {
                         self.gate.wait_for_recall(file.node_id, epoch)?;
                     } else {
@@ -246,7 +286,8 @@ impl DaxMount {
                     error
                 }
                 Err(MapFailed::Refused(error)) if error == ENOSPC || error == ENOMEM => {
-                    drop(state.extents.remove(id));
+                    drop(self.remove_extent(&mut state, id));
+                    self.changed.notify_all();
                     if kernel::current!().signal_pending() {
                         return Err(ERESTARTSYS);
                     }
@@ -254,20 +295,22 @@ impl DaxMount {
                     continue;
                 }
                 Err(MapFailed::Refused(error)) if error == EIO && !relieved_host_after_eio => {
-                    drop(state.extents.remove(id));
+                    drop(self.remove_extent(&mut state, id));
+                    self.changed.notify_all();
                     relieved_host_after_eio = true;
                     state = self.relieve_host(state, error)?;
                     continue;
                 }
                 Err(failed) => failed.into(),
             };
-            drop(state.extents.remove(id));
+            drop(self.remove_extent(&mut state, id));
+            self.changed.notify_all();
             return Err(error);
         }
     }
 
     fn pin_at<'a>(
-        &'a self,
+        self: &'a Arc<Self>,
         state: &mut State,
         id: ExtentId,
         file: &DaxFile,
@@ -278,6 +321,10 @@ impl DaxMount {
         extent.active_io += 1;
         extent.referenced = true;
         extent.mapping = Some(file.mapping);
+        if file.writable_vma && !extent.writable_vma {
+            extent.writable_vma = true;
+            self.writable_vma_extents.fetch_add(1, Release);
+        }
         if file.cover == Cover::Lease {
             extent.cover = Cover::Lease;
         }
@@ -288,31 +335,65 @@ impl DaxMount {
             file_end,
             span,
             copy: None,
+            active: true,
         })
     }
 
-    pub(super) fn unpin(&self, id: ExtentId, copy: Option<CopyMeasured>) {
+    pub(super) fn unpin(self: &Arc<Self>, id: ExtentId, copy: Option<CopyMeasured>) {
+        drop(self.release_pin(id, copy, false));
+    }
+
+    pub(super) fn move_pin_to_pending(
+        self: &Arc<Self>,
+        id: ExtentId,
+        copy: Option<CopyMeasured>,
+    ) -> Option<PendingExtent> {
+        self.release_pin(id, copy, true)
+    }
+
+    fn release_pin(
+        self: &Arc<Self>,
+        id: ExtentId,
+        copy: Option<CopyMeasured>,
+        keep_pending: bool,
+    ) -> Option<PendingExtent> {
         let mut guard = self.state.lock();
         let state = &mut *guard;
         if let Some(copy) = copy {
             state.price.record_copy(copy.bytes, copy.nanos);
         }
-        let revoked = state.revoked;
-        let Some(extent) = state.extents.get_mut(id) else {
-            return;
-        };
+        let (revoked, unmounted) = (state.revoked, state.unmounted);
+        let extent = state.extents.get_mut(id)?;
         extent.active_io -= 1;
+        let retiring = revoked || extent.cancelled || !self.lives(extent) || self.unshared(extent);
+        let pending = if keep_pending && extent.phase == Phase::Ready && !retiring {
+            extent.pending_faults += 1;
+            Some(PendingExtent {
+                dax: self.clone(),
+                id: Some(id),
+            })
+        } else {
+            None
+        };
         if extent.active_io != 0 {
-            return;
+            return pending;
         }
-        if extent.phase == Phase::Ready && (revoked || !self.lives(extent) || self.unshared(extent))
-        {
-            let _scope = NoFsScope::enter();
-            guard = self.take_back(guard, id, Zap::FilePages);
-        }
+        let should_retire = !unmounted && extent.phase == Phase::Ready && retiring;
+        let window = state.window.clone();
         drop(guard);
         self.changed.notify_all();
-        self.window.report_idle();
+        if should_retire {
+            self.queue_take_back_idle();
+        }
+        window.report_idle();
+        pending
+    }
+
+    pub(super) fn release_pending(&self, id: ExtentId) {
+        let mut state = self.state.lock();
+        if let Some(extent) = state.extents.get_mut(id) {
+            extent.pending_faults = extent.pending_faults.saturating_sub(1);
+        }
     }
 
     pub(super) fn lives(&self, extent: &Extent) -> bool {
@@ -353,9 +434,10 @@ impl DaxMount {
         if let Some(id) = state.extents.clock_victim() {
             return Ok(self.take_back(state, id, Zap::FilePages));
         }
+        let window = state.window.clone();
         drop(state);
-        if !self.window.reclaim_idle() {
-            self.window.wait_for_change(seen)?;
+        if !window.reclaim_idle() {
+            window.wait_for_change(seen)?;
         }
         Ok(self.state.lock())
     }
@@ -368,8 +450,9 @@ impl DaxMount {
         if let Some(id) = state.extents.clock_victim() {
             return Ok(self.take_back(state, id, Zap::FilePages));
         }
+        let window = state.window.clone();
         drop(state);
-        if self.window.reclaim_idle() {
+        if window.reclaim_idle() {
             Ok(self.state.lock())
         } else {
             Err(error)

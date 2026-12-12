@@ -7,7 +7,8 @@ use core::ptr::NonNull;
 use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode, RBTreeNodeReservation};
-use kernel::sync::atomic::{Atomic, Relaxed};
+use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
+use kernel::sync::barrier::smp_mb;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_bindings as generated;
 use voidport_proto::chain::ChannelNumber;
@@ -54,22 +55,16 @@ struct HeldExtent {
 struct Extents {
     free: BuddyAllocator<KernelFreeBlocks>,
     parked: RBTree<ParkedKey, ParkedExtent>,
-    changes: u64,
     revoked: bool,
 }
 
 impl Extents {
-    fn changed(&mut self) {
-        self.changes = self.changes.wrapping_add(1);
-    }
-
     fn free(&mut self, extent: AllocatedExtent, free_room: KVec<BlockRoom>) {
         let left_by_the_last_free = self.free.free_blocks_mut().stock(free_room);
         drop(left_by_the_last_free);
         if let Err(refused) = self.free.free(extent) {
             pr_err!("DAX window: {}\n", core::format_args!("{refused}"));
         }
-        self.changed();
     }
 
     fn first_parked_for(&mut self, number: ChannelNumber) -> Option<ParkedKey> {
@@ -104,6 +99,14 @@ impl Holders {
     }
 }
 
+struct ChangeWaiter<'a>(&'a Atomic<usize>);
+
+impl Drop for ChangeWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Release);
+    }
+}
+
 #[pin_data]
 pub struct ShmWindow {
     #[pin]
@@ -111,6 +114,8 @@ pub struct ShmWindow {
     mapping_base: Atomic<usize>,
     phys_addr: u64,
     geometry: TileGeometry,
+    changes: Atomic<u64>,
+    waiters: Atomic<usize>,
     #[pin]
     extents: Mutex<Extents>,
     #[pin]
@@ -141,10 +146,11 @@ impl ShmWindow {
                 mapping_base: Atomic::new(base),
                 phys_addr: region.addr,
                 geometry,
+                changes: Atomic::new(0),
+                waiters: Atomic::new(0),
                 extents <- new_mutex!(Extents {
                     free,
                     parked: RBTree::new(),
-                    changes: 0,
                     revoked: false,
                 }, "voidport::shm_extents"),
                 changed <- new_condvar!("voidport::shm_extents_changed"),
@@ -199,32 +205,41 @@ impl ShmWindow {
         }))
     }
 
-    fn is_revoked(&self) -> bool {
+    pub fn is_revoked(&self) -> bool {
         self.extents.lock().revoked
     }
 
     pub fn changes(&self) -> u64 {
-        self.extents.lock().changes
+        self.changes.load(Acquire)
     }
 
     pub fn wait_for_change(&self, seen: u64) -> Result {
         let mut extents = self.extents.lock();
-        loop {
+        self.waiters.fetch_add(1, Release);
+        let waiter = ChangeWaiter(&self.waiters);
+        smp_mb(Full);
+        let result = loop {
             if extents.revoked {
-                return Err(ENODEV);
+                break Err(ENODEV);
             }
-            if extents.changes != seen {
-                return Ok(());
+            if self.changes.load(Acquire) != seen {
+                break Ok(());
             }
             if self.changed.wait_interruptible(&mut extents) {
-                return Err(ERESTARTSYS);
+                break Err(ERESTARTSYS);
             }
-        }
+        };
+        drop(waiter);
+        result
     }
 
     pub fn report_idle(&self) {
-        self.extents.lock().changed();
-        self.changed.notify_all();
+        self.changes.fetch_add(1, Release);
+        smp_mb(Full);
+        if self.waiters.load(Acquire) != 0 {
+            drop(self.extents.lock());
+            self.changed.notify_all();
+        }
     }
 
     pub fn register(self: &Arc<Self>, holder: Arc<dyn ExtentHolder>) -> Result<HolderRegistration> {
@@ -265,7 +280,7 @@ impl ShmWindow {
     pub(super) fn revoke(&self) {
         let mut extents = self.extents.lock();
         extents.revoked = true;
-        extents.changed();
+        self.changes.fetch_add(1, Release);
         drop(extents);
         self.changed.notify_all();
         let mut holders = self.holders.lock();
@@ -290,6 +305,9 @@ impl ShmWindow {
             }
             released = true;
         }
+        if released {
+            self.changes.fetch_add(1, Release);
+        }
         drop(extents);
         if released {
             self.changed.notify_all();
@@ -304,6 +322,7 @@ impl ShmWindow {
         } = held;
         let mut extents = self.extents.lock();
         extents.free(extent, free_room);
+        self.changes.fetch_add(1, Release);
         drop(extents);
         drop(park_room);
         self.changed.notify_all();
@@ -319,9 +338,16 @@ impl ShmWindow {
         let node = park_room.into_node(key, ParkedExtent { extent, free_room });
         let mut extents = self.extents.lock();
         let parked_before = extents.parked.insert(node);
+        let mut freed = false;
         if let Some(parked_before) = parked_before {
             let (_, parked) = parked_before.to_key_value();
             extents.free(parked.extent, parked.free_room);
+            self.changes.fetch_add(1, Release);
+            freed = true;
+        }
+        drop(extents);
+        if freed {
+            self.changed.notify_all();
         }
     }
 }

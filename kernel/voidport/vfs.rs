@@ -583,9 +583,9 @@ unsafe fn vma_test_flag_bit<const BIT: u32>(vma: *const bindings::vm_area_struct
 ///
 /// `vma` is a new mapping that `f_op->mmap` is setting up, which is not yet
 /// linked into the address space, so nothing else reads its flags.
-pub(crate) unsafe fn vma_set_pfnmap_flags(vma: *mut bindings::vm_area_struct) {
+pub(crate) unsafe fn vma_set_mixedmap_flags(vma: *mut bindings::vm_area_struct) {
     let flags = [
-        bindings::VMA_PFNMAP_BIT,
+        bindings::VMA_MIXEDMAP_BIT,
         bindings::VMA_IO_BIT,
         bindings::VMA_DONTEXPAND_BIT,
         bindings::VMA_DONTDUMP_BIT,

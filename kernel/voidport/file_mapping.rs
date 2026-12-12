@@ -73,9 +73,23 @@ unsafe fn set_up_mapping(file: *mut bindings::file, vma: *mut bindings::vm_area_
     // SAFETY: as above. The inode of an open file lives as long. Nothing
     // fails after the count, and the close of the mapping undoes it.
     match unsafe { enter_shared_mapping((*file).f_inode, offer, fallback) }? {
-        // SAFETY: as above, and the mapping is counted as reaching the bytes
-        // of the file through the window.
-        SharedMapDecision::Dax => unsafe { crate::dax::attach_shared_mapping(vma) },
+        SharedMapDecision::Dax => {
+            // SAFETY: as above, and the mapping is counted as reaching the bytes
+            // of the file through the window.
+            if let Err(error) = unsafe { crate::dax::attach_shared_mapping(vma) } {
+                // SAFETY: `file` is open and `enter_shared_mapping` just counted
+                // this mapping on its inode.
+                let inode = unsafe { (*file).f_inode };
+                // SAFETY: as above.
+                if unsafe { leave_shared(inode, SharedMapMode::Dax) } {
+                    // SAFETY: as above.
+                    if let Some(dax) = unsafe { inode_mount(inode) }.dax() {
+                        dax.queue_take_back_idle();
+                    }
+                }
+                return Err(error);
+            }
+        }
         // SAFETY: as above.
         SharedMapDecision::PageCache(refreshed) => unsafe { attach(vma, refreshed) },
         SharedMapDecision::UncachedReadOnly => {
@@ -132,7 +146,7 @@ unsafe extern "C" fn map_pages(
     // file, which the mapping has open, and holds the lock of the mapping.
     let inode = unsafe { (*(*(*vmf).__bindgen_anon_1.vma).vm_file).f_inode };
     // SAFETY: as above. The inode of an open file lives as long.
-    if unsafe { inode_mount(inode) }.dax().is_some() {
+    if unsafe { crate::dax::writes_bypass_page_cache(inode) || size_doubted(inode) } {
         return 0;
     }
     // SAFETY: as above.
@@ -256,7 +270,9 @@ unsafe fn read_cached(file: *mut bindings::file, pgoff: c_ulong) -> Result<ReadC
     unsafe { ReadCached::read(file, pgoff) }
 }
 
-unsafe extern "C" fn page_mkwrite(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {
+pub(crate) unsafe extern "C" fn page_mkwrite(
+    vmf: *mut bindings::vm_fault,
+) -> bindings::vm_fault_t {
     // SAFETY: the fault code passes a live fault in a mapping of a voidport
     // file, which the mapping has open.
     let file = unsafe { (*(*vmf).__bindgen_anon_1.vma).vm_file };
