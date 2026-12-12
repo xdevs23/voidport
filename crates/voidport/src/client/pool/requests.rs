@@ -157,7 +157,12 @@ impl Pool {
         let pool = Arc::clone(self);
         self.spawn(async move {
             pool.ping(&subscribed).await;
-            let ended = pool.lock().pinged(subscribed.place);
+            let ended = {
+                let mut state = pool.lock();
+                state
+                    .pinged(subscribed.place)
+                    .and_then(|()| state.take_retire())
+            };
             pool.retire_if(ended);
             pool.changed.notify_waiters();
         });

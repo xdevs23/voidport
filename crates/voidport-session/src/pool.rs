@@ -18,7 +18,7 @@ pub use cells::{Cell, Cells, GrowCells, Open, Place};
 pub use dials::{Next, Taking};
 pub use retire::Renewal;
 
-use cells::{Content, Counted, Idle, Outstanding, Role, Storage, Unplaced};
+use cells::{Content, Counted, Idle, Outstanding, Retires, Role, Storage, Unplaced};
 use dials::Demand;
 use pings::Subscribed;
 
@@ -45,6 +45,7 @@ enum State {
 #[derive(Debug)]
 struct Live {
     idle: Idle,
+    retires: Retires,
     pooled: usize,
     max_connections: Option<usize>,
     subscribed: Option<Subscribed>,
@@ -106,7 +107,7 @@ pub enum Loss {
 pub enum Remaining {
     Nothing,
     Forgets,
-    Retire(Retire),
+    Retire,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -162,6 +163,7 @@ where
             .map_err(|_| AllocationRefused)?;
         let live = Live {
             idle: Idle::only(place.index),
+            retires: Retires::default(),
             pooled: 1,
             max_connections: None,
             subscribed: None,
@@ -187,6 +189,13 @@ where
             State::Live(live) => live.pooled,
             State::Ended { .. } => 0,
         }
+    }
+
+    pub fn open_connections(&self) -> impl Iterator<Item = Open<'_, C>> {
+        matches!(self.state, State::Live(_))
+            .then(|| self.storage.open_entries())
+            .into_iter()
+            .flatten()
     }
 
     pub fn set_max_connections(&mut self, max_connections: Option<usize>) {
@@ -295,12 +304,32 @@ where
         }
     }
 
-    pub fn give_back(&mut self, place: Place) -> Result<Option<Retire>, InvariantError> {
+    pub fn give_back(&mut self, place: Place) -> Result<(), InvariantError> {
         self.ended(place, Ended::GaveBack)
     }
 
-    pub fn departed(&mut self, place: Place) -> Result<Option<Retire>, InvariantError> {
+    pub fn departed(&mut self, place: Place) -> Result<(), InvariantError> {
         self.ended(place, Ended::Departed)
+    }
+
+    pub fn take_retire(&mut self) -> Result<Option<Retire>, InvariantError> {
+        let State::Live(live) = &mut self.state else {
+            return Ok(None);
+        };
+        Ok(live
+            .retires
+            .pop(&mut self.storage)?
+            .map(|connection_id| Retire { connection_id }))
+    }
+
+    pub fn take_retire_at(&mut self, place: Place) -> Result<Option<Retire>, InvariantError> {
+        let State::Live(live) = &mut self.state else {
+            return Ok(None);
+        };
+        Ok(live
+            .retires
+            .take_at(&mut self.storage, place)?
+            .map(|connection_id| Retire { connection_id }))
     }
 
     pub fn lost(&mut self, place: Place, forgets: usize) -> Result<Loss, InvariantError> {
@@ -334,22 +363,32 @@ where
             return Ok(Loss::SessionEnds);
         }
         let outstanding = Outstanding::of(role, forgets).filter(|_| carried);
-        match outstanding {
+        let remaining = match outstanding {
             Some(outstanding) => {
                 *self.storage.content_mut(index).ok_or(InvariantError)? = Content::Settling {
                     id,
                     stamp: place.stamp,
                     outstanding,
                 };
+                if forgets != 0 {
+                    Remaining::Forgets
+                } else {
+                    Remaining::Nothing
+                }
             }
-            None => self.storage.vacate(index)?,
-        }
-        let remaining = if forgets != 0 {
-            Remaining::Forgets
-        } else if carried && outstanding.is_none() {
-            Remaining::Retire(Retire { connection_id: id })
-        } else {
-            Remaining::Nothing
+            None if carried => {
+                live.retires
+                    .push(&mut self.storage, index, id, place.stamp)?;
+                Remaining::Retire
+            }
+            None => {
+                self.storage.vacate(index)?;
+                if forgets != 0 {
+                    Remaining::Forgets
+                } else {
+                    Remaining::Nothing
+                }
+            }
         };
         Ok(if role == Role::Subscribed {
             Loss::SubscriptionEnded { remaining }
@@ -358,9 +397,9 @@ where
         })
     }
 
-    pub fn forgets_settled(&mut self, place: Place) -> Result<Option<Retire>, InvariantError> {
+    pub fn forgets_settled(&mut self, place: Place) -> Result<(), InvariantError> {
         if self.is_ended() {
-            return Ok(None);
+            return Ok(());
         }
         self.settled(place, Outstanding::Forgets)
     }
@@ -459,12 +498,12 @@ where
         self.state = State::Ended { next: 0 };
     }
 
-    fn ended(&mut self, place: Place, ended: Ended) -> Result<Option<Retire>, InvariantError> {
+    fn ended(&mut self, place: Place, ended: Ended) -> Result<(), InvariantError> {
         let State::Live(live) = &mut self.state else {
-            return Ok(None);
+            return Ok(());
         };
         let Some(index) = self.storage.index(place) else {
-            return Ok(None);
+            return Ok(());
         };
         match self.storage.content_mut(index) {
             Some(Content::Settling { .. }) => return self.settled(place, Outstanding::Request),
@@ -475,37 +514,36 @@ where
             }) => {
                 if ended == Ended::Departed || !connection.lives() {
                     *role = Role::Resting;
-                    return Ok(None);
+                    return Ok(());
                 }
             }
-            _ => return Ok(None),
+            _ => return Ok(()),
         }
         live.idle.push(&mut self.storage, index, live.counted)?;
-        Ok(None)
+        Ok(())
     }
 
-    fn settled(
-        &mut self,
-        place: Place,
-        settled: Outstanding,
-    ) -> Result<Option<Retire>, InvariantError> {
+    fn settled(&mut self, place: Place, settled: Outstanding) -> Result<(), InvariantError> {
+        let State::Live(live) = &mut self.state else {
+            return Ok(());
+        };
         let Some(index) = self.storage.index(place) else {
-            return Ok(None);
+            return Ok(());
         };
         let Some(Content::Settling {
             id, outstanding, ..
         }) = self.storage.content_mut(index)
         else {
-            return Ok(None);
+            return Ok(());
         };
         let id = *id;
         if let Some(left) = outstanding.without(settled) {
             *outstanding = left;
-            Ok(None)
         } else {
-            self.storage.vacate(index)?;
-            Ok(Some(Retire { connection_id: id }))
+            live.retires
+                .push(&mut self.storage, index, id, place.stamp)?;
         }
+        Ok(())
     }
 }
 

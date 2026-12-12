@@ -382,14 +382,24 @@ impl Pool {
     }
 
     fn returned(self: &Arc<Self>, placed: &Placed) {
-        let given = self.lock().give_back(placed.place);
+        let given = {
+            let mut state = self.lock();
+            state
+                .give_back(placed.place)
+                .and_then(|()| state.take_retire())
+        };
         self.retire_if(given);
         self.changed.notify_waiters();
         self.close_idle();
     }
 
     fn departed(self: &Arc<Self>, placed: &Placed) {
-        let departed = self.lock().departed(placed.place);
+        let departed = {
+            let mut state = self.lock();
+            state
+                .departed(placed.place)
+                .and_then(|()| state.take_retire())
+        };
         self.retire_if(departed);
     }
 
@@ -407,11 +417,22 @@ impl Pool {
             .death()
             .unwrap_or_else(|| Death::Transport("the connection ended".to_owned()));
         connection.bury(reason.clone());
-        let (forgets, loss) = {
+        let (forgets, loss, retire) = {
             let mut state = self.lock();
             let forgets = connection.take_forgets();
             let loss = state.lost(placed.place, forgets.len());
-            (forgets, loss)
+            let retire = match loss {
+                Ok(
+                    Loss::Left {
+                        remaining: Remaining::Retire,
+                    }
+                    | Loss::SubscriptionEnded {
+                        remaining: Remaining::Retire,
+                    },
+                ) => state.take_retire(),
+                _ => Ok(None),
+            };
+            (forgets, loss, retire)
         };
         let remaining = match loss {
             Ok(Loss::Handled) => return,
@@ -429,7 +450,7 @@ impl Pool {
         match remaining {
             Remaining::Nothing => {}
             Remaining::Forgets => self.spawn_settle_forgets(placed, forgets),
-            Remaining::Retire(retire) => self.spawn_retire(retire),
+            Remaining::Retire => self.retire_if(retire),
         }
     }
 
@@ -439,7 +460,12 @@ impl Pool {
         let lost_id = placed.id();
         self.spawn(async move {
             pool.settle_forgets(lost_id, forgets).await;
-            let settled = pool.lock().forgets_settled(place);
+            let settled = {
+                let mut state = pool.lock();
+                state
+                    .forgets_settled(place)
+                    .and_then(|()| state.take_retire())
+            };
             pool.retire_if(settled);
         });
     }

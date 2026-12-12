@@ -48,6 +48,12 @@ pub(super) enum Content<C> {
         stamp: Stamp,
         outstanding: Outstanding,
     },
+    Retiring {
+        id: u64,
+        stamp: Stamp,
+        prev: Option<usize>,
+        next: Option<usize>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,7 +202,7 @@ impl<C, S: Cells<C>> Storage<C, S> {
     pub(super) fn index(&self, place: Place) -> Option<usize> {
         let stamp = match self.content(place.index)? {
             Content::Open { stamp, .. } | Content::Settling { stamp, .. } => *stamp,
-            Content::Vacant { .. } => return None,
+            Content::Vacant { .. } | Content::Retiring { .. } => return None,
         };
         (stamp == place.stamp).then_some(place.index)
     }
@@ -212,8 +218,29 @@ impl<C, S: Cells<C>> Storage<C, S> {
                 },
                 connection,
             }),
-            Content::Vacant { .. } | Content::Settling { .. } => None,
+            Content::Vacant { .. } | Content::Settling { .. } | Content::Retiring { .. } => None,
         }
+    }
+
+    pub(super) fn open_entries(&self) -> impl Iterator<Item = Open<'_, C>> {
+        self.cells
+            .cells()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, cell)| match &cell.content {
+                Content::Open {
+                    stamp, connection, ..
+                } => Some(Open {
+                    place: Place {
+                        index,
+                        stamp: *stamp,
+                    },
+                    connection,
+                }),
+                Content::Vacant { .. } | Content::Settling { .. } | Content::Retiring { .. } => {
+                    None
+                }
+            })
     }
 
     pub(super) fn take_open(&mut self, next: &mut usize) -> Option<C> {
@@ -330,5 +357,124 @@ fn set_below<C, S: Cells<C>>(
         return Err(InvariantError);
     };
     *below = to;
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Retires {
+    pub(super) head: Option<usize>,
+    pub(super) tail: Option<usize>,
+}
+
+impl Retires {
+    pub(super) fn push<C, S: Cells<C>>(
+        &mut self,
+        storage: &mut Storage<C, S>,
+        index: usize,
+        id: u64,
+        stamp: Stamp,
+    ) -> Result<(), InvariantError> {
+        let prev = self.tail;
+        match prev {
+            Some(prev) => set_retire_next(storage, prev, Some(index))?,
+            None => self.head = Some(index),
+        }
+        *storage.content_mut(index).ok_or(InvariantError)? = Content::Retiring {
+            id,
+            stamp,
+            prev,
+            next: None,
+        };
+        self.tail = Some(index);
+        Ok(())
+    }
+
+    pub(super) fn pop<C, S: Cells<C>>(
+        &mut self,
+        storage: &mut Storage<C, S>,
+    ) -> Result<Option<u64>, InvariantError> {
+        let Some(head) = self.head else {
+            return Ok(None);
+        };
+        let Some(Content::Retiring {
+            id,
+            prev: None,
+            next,
+            ..
+        }) = storage.content(head)
+        else {
+            return Err(InvariantError);
+        };
+        let (id, next) = (*id, *next);
+        self.unlink(storage, head, None, next)?;
+        storage.vacate(head)?;
+        Ok(Some(id))
+    }
+
+    pub(super) fn take_at<C, S: Cells<C>>(
+        &mut self,
+        storage: &mut Storage<C, S>,
+        place: Place,
+    ) -> Result<Option<u64>, InvariantError> {
+        let Some(Content::Retiring {
+            id,
+            stamp,
+            prev,
+            next,
+        }) = storage.content(place.index)
+        else {
+            return Ok(None);
+        };
+        if *stamp != place.stamp {
+            return Ok(None);
+        }
+        let (id, prev, next) = (*id, *prev, *next);
+        self.unlink(storage, place.index, prev, next)?;
+        storage.vacate(place.index)?;
+        Ok(Some(id))
+    }
+
+    fn unlink<C, S: Cells<C>>(
+        &mut self,
+        storage: &mut Storage<C, S>,
+        index: usize,
+        prev: Option<usize>,
+        next: Option<usize>,
+    ) -> Result<(), InvariantError> {
+        match prev {
+            Some(prev) => set_retire_next(storage, prev, next)?,
+            None if self.head == Some(index) => self.head = next,
+            None => return Err(InvariantError),
+        }
+        match next {
+            Some(next) => set_retire_prev(storage, next, prev)?,
+            None if self.tail == Some(index) => self.tail = prev,
+            None => return Err(InvariantError),
+        }
+        Ok(())
+    }
+}
+
+fn set_retire_prev<C, S: Cells<C>>(
+    storage: &mut Storage<C, S>,
+    index: usize,
+    to: Option<usize>,
+) -> Result<(), InvariantError> {
+    let Some(Content::Retiring { prev, .. }) = storage.content_mut(index) else {
+        return Err(InvariantError);
+    };
+    *prev = to;
+    Ok(())
+}
+
+fn set_retire_next<C, S: Cells<C>>(
+    storage: &mut Storage<C, S>,
+    index: usize,
+    to: Option<usize>,
+) -> Result<(), InvariantError> {
+    let Some(Content::Retiring { next, .. }) = storage.content_mut(index) else {
+        return Err(InvariantError);
+    };
+    *next = to;
     Ok(())
 }

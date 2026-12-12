@@ -34,7 +34,7 @@ async fn join(pool: &Pool, connection: &Arc<Connection>) -> Placed {
 async fn add(pool: &Arc<Pool>, established: Established) -> Placed {
     let Established { connection, reader } = established;
     let placed = join(pool, &Arc::new(connection)).await;
-    assert_eq!(pool.lock().give_back(placed.place), Ok(None));
+    assert_eq!(pool.lock().give_back(placed.place), Ok(()));
     pool.watch(placed.clone(), reader);
     placed
 }
@@ -494,7 +494,7 @@ fn a_join_that_finds_the_pool_full_parks_until_a_wake() {
         assert_eq!(parked, 1, "the join parks");
         let joined = joining.await.expect("joined");
         assert_eq!(pool.lock().connections(), 2);
-        assert_eq!(pool.lock().give_back(joined.place), Ok(None));
+        assert_eq!(pool.lock().give_back(joined.place), Ok(()));
     });
 }
 

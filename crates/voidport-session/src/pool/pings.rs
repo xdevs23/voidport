@@ -5,8 +5,7 @@ use core::ops::Deref;
 use voidport_proto::ops::handshake::Pings;
 
 use super::{
-    Cells, Content, DialFailed, Ended, InvariantError, Place, Pool, Pooled, Retire, Role, State,
-    Storage,
+    Cells, Content, DialFailed, Ended, InvariantError, Place, Pool, Pooled, Role, State, Storage,
 };
 
 #[derive(Debug)]
@@ -45,25 +44,25 @@ where
     C::Target: Pooled,
     S: Cells<C>,
 {
-    pub fn pinged(&mut self, place: Place) -> Result<Option<Retire>, InvariantError> {
+    pub fn pinged(&mut self, place: Place) -> Result<(), InvariantError> {
         if matches!(self.state, State::Ended { .. }) {
-            return Ok(None);
+            return Ok(());
         }
         let Some(index) = self.storage.index(place) else {
-            return Ok(None);
+            return Ok(());
         };
         let role = {
             let Some(Content::Open { role, pinging, .. }) = self.storage.content_mut(index) else {
-                return Ok(None);
+                return Ok(());
             };
             if !*pinging {
-                return Ok(None);
+                return Ok(());
             }
             *pinging = false;
             *role
         };
         match role {
-            Role::Subscribed | Role::Leaving => Ok(None),
+            Role::Subscribed | Role::Leaving => Ok(()),
             Role::Busy => self.ended(place, Ended::GaveBack),
             Role::Idle { .. } | Role::Resting => Err(InvariantError),
         }

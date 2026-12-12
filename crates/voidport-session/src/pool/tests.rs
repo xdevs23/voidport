@@ -106,7 +106,8 @@ fn failed_dial<'a>(
 }
 
 fn pinged(pool: &mut TestPool, place: Place) -> Option<Retire> {
-    pool.pinged(place).expect("a consistent pool")
+    pool.pinged(place).expect("a consistent pool");
+    take_retire(pool)
 }
 
 fn first_pinged(pool: &mut TestPool, place: Place, subscription: &'static Link) -> Taking {
@@ -170,20 +171,36 @@ fn fresh(pool: &mut TestPool) -> Next {
     next(pool, &mut Taking::default(), NOW)
 }
 
+fn take_retire(pool: &mut TestPool) -> Option<Retire> {
+    pool.take_retire().expect("a consistent pool")
+}
+
+fn take_retire_at(pool: &mut TestPool, place: Place) -> Option<Retire> {
+    pool.take_retire_at(place).expect("a consistent pool")
+}
+
 fn given_back(pool: &mut TestPool, place: Place) -> Option<Retire> {
-    pool.give_back(place).expect("a consistent pool")
+    pool.give_back(place).expect("a consistent pool");
+    take_retire(pool)
 }
 
 fn departed(pool: &mut TestPool, place: Place) -> Option<Retire> {
-    pool.departed(place).expect("a consistent pool")
+    pool.departed(place).expect("a consistent pool");
+    take_retire(pool)
 }
 
 fn lost(pool: &mut TestPool, place: Place, forgets: usize) -> Loss {
     pool.lost(place, forgets).expect("a consistent pool")
 }
 
+fn lost_and_retired(pool: &mut TestPool, place: Place, connection_id: u64) {
+    assert_eq!(lost(pool, place, 0), left(Remaining::Retire));
+    assert_eq!(take_retire(pool), Some(Retire { connection_id }));
+}
+
 fn forgets_settled(pool: &mut TestPool, place: Place) -> Option<Retire> {
-    pool.forgets_settled(place).expect("a consistent pool")
+    pool.forgets_settled(place).expect("a consistent pool");
+    take_retire(pool)
 }
 
 fn installed(pool: &mut TestPool, place: Place) -> Install {
@@ -196,10 +213,6 @@ fn unsubscribed(pool: &mut TestPool, place: Place) -> Unsubscribed {
 
 fn left(remaining: Remaining) -> Loss {
     Loss::Left { remaining }
-}
-
-fn retired_now(connection_id: u64) -> Loss {
-    left(Remaining::Retire(Retire { connection_id }))
 }
 
 fn open<'a>(place: Place, connection: &'a &'static Link) -> Open<'a, &'static Link> {
@@ -461,9 +474,10 @@ fn a_new_subscription_is_pinged_whatever_the_one_before_it_was() {
     assert_eq!(
         lost(&mut pool, two, 0),
         Loss::SubscriptionEnded {
-            remaining: Remaining::Retire(Retire { connection_id: 2 }),
+            remaining: Remaining::Retire,
         }
     );
+    assert_eq!(take_retire(&mut pool), Some(Retire { connection_id: 2 }));
     assert_eq!(installed(&mut pool, three), Install::Installed);
     assert_eq!(
         failed_dial(
@@ -618,8 +632,8 @@ fn every_vacated_cell_is_used_again_before_the_storage_grows() {
     let (two, _) = idle(&mut pool, 2, "two");
     let (three, _) = idle(&mut pool, 3, "three");
     let (four, _) = idle(&mut pool, 4, "four");
-    assert_eq!(lost(&mut pool, three, 0), retired_now(3));
-    assert_eq!(lost(&mut pool, two, 0), retired_now(2));
+    lost_and_retired(&mut pool, three, 3);
+    lost_and_retired(&mut pool, two, 2);
     let (five, _) = joined(&mut pool, 5, "five");
     let (six, _) = joined(&mut pool, 6, "six");
     assert_eq!((five.index, six.index), (two.index, three.index));
@@ -627,7 +641,7 @@ fn every_vacated_cell_is_used_again_before_the_storage_grows() {
         pool.join(7, link("seven")),
         Ok(Joined::NoRoom { wanted: 8 })
     );
-    assert_eq!(lost(&mut pool, four, 0), retired_now(4));
+    lost_and_retired(&mut pool, four, 4);
     let (seven, _) = joined(&mut pool, 7, "seven");
     assert_eq!(seven.index, four.index);
 }
@@ -670,9 +684,9 @@ fn a_connection_after_many_that_left_is_given_back_at_its_place() {
         .collect();
     let (survivor, _) = idle(&mut pool, 41, "survivor");
     for (id, place) in left {
-        assert_eq!(lost(&mut pool, place, 0), retired_now(id));
+        lost_and_retired(&mut pool, place, id);
     }
-    assert_eq!(lost(&mut pool, one, 0), retired_now(1));
+    lost_and_retired(&mut pool, one, 1);
     assert_eq!(pool.connections(), 1);
     assert_eq!(take_idle(&mut pool), (survivor, "survivor"));
     assert_eq!(given_back(&mut pool, survivor), None);
@@ -691,7 +705,7 @@ fn connections_announced_with_the_same_id_are_told_apart() {
     assert_eq!(fresh(&mut pool), Next::Dial, "one is busy");
 
     assert_eq!(given_back(&mut pool, twin), None);
-    assert_eq!(lost(&mut pool, twin, 0), retired_now(1));
+    lost_and_retired(&mut pool, twin, 1);
     assert_eq!(pool.connections(), 1);
     assert_eq!(given_back(&mut pool, one), None);
     assert_eq!(take_idle(&mut pool), (one, "one"));
@@ -742,11 +756,7 @@ fn a_connection_given_back_dead_is_never_handed_out_again() {
     assert_eq!(fresh(&mut pool), Next::Dial);
     assert_eq!(given_back(&mut pool, two), None, "it is not busy any more");
     assert_eq!(fresh(&mut pool), Next::Dial);
-    assert_eq!(
-        lost(&mut pool, two, 0),
-        retired_now(2),
-        "no request of it is left to settle"
-    );
+    lost_and_retired(&mut pool, two, 2);
     assert_eq!(pool.connections(), 1);
 }
 
@@ -761,11 +771,7 @@ fn a_living_connection_a_request_departed_from_is_never_handed_out_again() {
     assert_eq!(fresh(&mut pool), Next::Dial);
     assert_eq!(given_back(&mut pool, two), None, "it is not busy any more");
     assert_eq!(fresh(&mut pool), Next::Dial);
-    assert_eq!(
-        lost(&mut pool, two, 0),
-        retired_now(2),
-        "no request of it is left to settle"
-    );
+    lost_and_retired(&mut pool, two, 2);
     assert_eq!(departed(&mut pool, two), None);
     assert_eq!(pool.connections(), 1);
 }
@@ -814,7 +820,7 @@ fn a_connection_given_back_after_the_session_ended_goes_nowhere() {
 fn a_loss_is_handled_once() {
     let (mut pool, one, _) = opened(8);
     let (two, _) = idle(&mut pool, 2, "two");
-    assert_eq!(lost(&mut pool, two, 0), retired_now(2));
+    lost_and_retired(&mut pool, two, 2);
     assert_eq!(lost(&mut pool, two, 1), Loss::Handled);
     let unknown = Place {
         index: 9,
@@ -857,9 +863,10 @@ fn losing_the_subscribed_connection_ends_its_subscription_and_the_session_lives(
     assert_eq!(
         lost(&mut pool, two, 0),
         Loss::SubscriptionEnded {
-            remaining: Remaining::Retire(Retire { connection_id: 2 }),
+            remaining: Remaining::Retire,
         }
     );
+    assert_eq!(take_retire(&mut pool), Some(Retire { connection_id: 2 }));
     assert_eq!(pool.subscribed(), None);
     assert_eq!(pool.connections(), 1);
 }
@@ -958,7 +965,7 @@ fn a_lost_idle_connection_is_retired_at_once_or_once_its_forgets_are_settled() {
     let (mut pool, _, _) = opened(8);
     let (two, _) = idle(&mut pool, 2, "two");
     let (three, _) = idle(&mut pool, 3, "three");
-    assert_eq!(lost(&mut pool, two, 0), retired_now(2));
+    lost_and_retired(&mut pool, two, 2);
     assert_eq!(lost(&mut pool, three, 1), left(Remaining::Forgets));
     assert_eq!(
         forgets_settled(&mut pool, three),
@@ -1068,10 +1075,11 @@ fn a_subscription_is_used_only_while_its_connection_lives() {
     assert_eq!(
         lost(&mut pool, two, 0),
         Loss::SubscriptionEnded {
-            remaining: Remaining::Retire(Retire { connection_id: 2 }),
+            remaining: Remaining::Retire,
         },
         "reporting the loss ends the subscription"
     );
+    assert_eq!(take_retire(&mut pool), Some(Retire { connection_id: 2 }));
     assert_eq!(pool.subscription(), Subscription::Vacant);
 
     let _subscription = subscribed(&mut pool, 3, "again");
@@ -1185,9 +1193,10 @@ fn an_ended_subscription_leaves_a_subscription_installed_since_in_place() {
     assert_eq!(
         lost(&mut pool, two, 0),
         Loss::SubscriptionEnded {
-            remaining: Remaining::Retire(Retire { connection_id: 2 }),
+            remaining: Remaining::Retire,
         }
     );
+    assert_eq!(take_retire(&mut pool), Some(Retire { connection_id: 2 }));
     let (three, again) = subscribed(&mut pool, 3, "again");
     assert_eq!(unsubscribed(&mut pool, two), Unsubscribed::Unchanged);
     assert_eq!(pool.subscribed(), Some(open(three, &again)));
@@ -1203,7 +1212,7 @@ fn an_ended_subscription_whose_connection_died_leaves_it_out_of_the_pool() {
     assert_eq!(pool.connections(), 1);
     assert_eq!(take_idle(&mut pool).1, "one");
     assert_eq!(fresh(&mut pool), Next::Dial);
-    assert_eq!(lost(&mut pool, two, 0), retired_now(2));
+    lost_and_retired(&mut pool, two, 2);
 
     let (mut pool, two, subscription) = only_subscribed_left();
     subscription.died.set(true);
@@ -1294,4 +1303,134 @@ fn a_pool_with_no_pooled_connections_still_dials_regardless_of_limit() {
     assert_eq!(pool.take(&mut second, NOW), Ok(Take::Next(Next::Wait)));
     assert_eq!(pool.dial_ended(), Ok(()));
     assert_eq!(pool.take(&mut second, NOW), Ok(Take::Next(Next::Dial)));
+}
+
+#[test]
+fn open_connections_lists_only_live_open_cells_and_none_after_end() {
+    let (mut pool, _, _) = opened(8);
+    let _idle = idle(&mut pool, 2, "idle");
+    let _subscribed = subscribed(&mut pool, 3, "subscribed");
+    let _busy = joined(&mut pool, 4, "busy");
+    let (resting, rested) = joined(&mut pool, 5, "resting");
+    rested.died.set(true);
+    assert_eq!(given_back(&mut pool, resting), None);
+    let (settling, _) = joined(&mut pool, 6, "settling");
+    assert_eq!(lost(&mut pool, settling, 0), left(Remaining::Nothing));
+    let (retiring, _) = idle(&mut pool, 7, "retiring");
+    assert_eq!(lost(&mut pool, retiring, 0), left(Remaining::Retire));
+
+    let mut names: Vec<&'static str> = pool
+        .open_connections()
+        .map(|open| open.connection.name)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["busy", "idle", "one", "resting", "subscribed"]);
+
+    pool.end();
+    assert_eq!(pool.open_connections().count(), 0);
+}
+
+#[test]
+fn retires_queue_in_cells_fifo_and_vacate_cells_when_taken() {
+    let (mut pool, _, _) = opened(4);
+    let (two, _) = idle(&mut pool, 2, "two");
+    let (three, _) = idle(&mut pool, 3, "three");
+    let (four, _) = joined(&mut pool, 4, "four");
+
+    assert_eq!(lost(&mut pool, two, 0), left(Remaining::Retire));
+    assert_eq!(lost(&mut pool, three, 0), left(Remaining::Retire));
+    assert_eq!(lost(&mut pool, four, 0), left(Remaining::Nothing));
+    assert_eq!(pool.give_back(four), Ok(()));
+
+    assert_eq!(
+        pool.join(5, link("five")),
+        Ok(Joined::NoRoom { wanted: 8 }),
+        "retiring cells remain occupied until taken"
+    );
+
+    assert_eq!(take_retire(&mut pool), Some(Retire { connection_id: 2 }));
+    assert_eq!(take_retire(&mut pool), Some(Retire { connection_id: 3 }));
+    assert_eq!(take_retire(&mut pool), Some(Retire { connection_id: 4 }));
+    assert_eq!(take_retire(&mut pool), None);
+
+    let (five, _) = joined(&mut pool, 5, "five");
+    let (six, _) = joined(&mut pool, 6, "six");
+    let (seven, _) = joined(&mut pool, 7, "seven");
+    assert_eq!(
+        (five.index, six.index, seven.index),
+        (four.index, three.index, two.index)
+    );
+}
+
+#[test]
+fn take_retire_at_unlinks_any_position_and_ignores_stale_places() {
+    let (mut pool, one, _) = opened(8);
+    let (two, _) = idle(&mut pool, 2, "two");
+    let (three, _) = idle(&mut pool, 3, "three");
+    let (four, _) = idle(&mut pool, 4, "four");
+
+    assert_eq!(take_retire_at(&mut pool, one), None);
+    assert_eq!(lost(&mut pool, two, 0), left(Remaining::Retire));
+    assert_eq!(lost(&mut pool, three, 0), left(Remaining::Retire));
+    assert_eq!(lost(&mut pool, four, 0), left(Remaining::Retire));
+
+    assert_eq!(
+        take_retire_at(&mut pool, three),
+        Some(Retire { connection_id: 3 })
+    );
+    assert_eq!(take_retire_at(&mut pool, three), None);
+    assert_eq!(
+        take_retire_at(&mut pool, four),
+        Some(Retire { connection_id: 4 })
+    );
+    assert_eq!(
+        take_retire_at(&mut pool, two),
+        Some(Retire { connection_id: 2 })
+    );
+    assert_eq!(take_retire(&mut pool), None);
+
+    let (reused, _) = joined(&mut pool, 5, "reused");
+    assert_eq!(reused.index, two.index);
+    assert_eq!(take_retire_at(&mut pool, two), None);
+}
+
+#[test]
+fn ending_the_pool_drops_queued_retires() {
+    let (mut pool, _, _) = opened(8);
+    let (two, _) = idle(&mut pool, 2, "two");
+    assert_eq!(lost(&mut pool, two, 0), left(Remaining::Retire));
+    pool.end();
+    assert_eq!(take_retire(&mut pool), None);
+    assert_eq!(take_retire_at(&mut pool, two), None);
+}
+
+#[test]
+fn a_dial_locally_refused_spaces_retries_without_ending_the_session() {
+    let (mut pool, one, first) = opened(8);
+    assert_eq!(take_idle(&mut pool), (one, "one"));
+    let mut schedule = Pauses::seeded(SEED);
+    let mut taking = Taking::default();
+    let mut now = NOW;
+    for refused in 1..=3 {
+        assert_eq!(
+            next(&mut pool, &mut taking, now),
+            Next::Dial,
+            "dial {refused}"
+        );
+        taking.dial_locally_refused(now, SEED);
+        let at = now.saturating_add(schedule.draw().pause.duration());
+        let before = Instant::from_nanos(at.as_nanos() - 1);
+        assert_eq!(
+            next(&mut pool, &mut taking, before),
+            Next::WaitForThePoolUntil(at),
+            "dial {refused}"
+        );
+        now = at;
+    }
+    assert_eq!(given_back(&mut pool, one), None);
+    assert_eq!(
+        pool.take(&mut taking, now),
+        Ok(Take::Idle(open(one, &first)))
+    );
+    assert!(!pool.is_ended());
 }

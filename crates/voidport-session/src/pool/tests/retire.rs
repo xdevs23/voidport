@@ -22,7 +22,7 @@ fn a_connection_idle_for_a_whole_renewal_period_is_closed_while_another_stays_id
         "the closed connection is never taken again"
     );
     assert_eq!(pool.connections(), 2, "it rests until its loss is reported");
-    assert_eq!(lost(&mut pool, one, 0), retired_now(1));
+    lost_and_retired(&mut pool, one, 1);
     assert_eq!(pool.connections(), 1);
 }
 

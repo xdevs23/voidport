@@ -70,6 +70,7 @@ enum Dials {
     Failed,
     Spaced(Spacing),
     Refused(Spacing),
+    LocallyRefused(Spacing),
 }
 
 #[derive(Clone, Debug)]
@@ -81,7 +82,9 @@ struct Spacing {
 impl Spacing {
     fn after(dials: Dials, now: Instant, seed: u64) -> Self {
         let mut pauses = match dials {
-            Dials::Spaced(spacing) | Dials::Refused(spacing) => spacing.pauses,
+            Dials::Spaced(spacing) | Dials::Refused(spacing) | Dials::LocallyRefused(spacing) => {
+                spacing.pauses
+            }
             Dials::Undialed | Dials::Failed => Pauses::seeded(seed),
         };
         let pause = pauses.draw().pause.duration();
@@ -103,8 +106,12 @@ impl Taking {
     pub(super) fn next(&self, pooled: usize, now: Instant) -> Next {
         match &self.dials {
             Dials::Undialed => Next::Dial,
-            Dials::Refused(spacing) if pooled != 0 => spacing.next(now, Next::WaitForThePoolUntil),
-            Dials::Refused(spacing) => spacing.next(now, Next::WaitUntil),
+            Dials::Refused(spacing) | Dials::LocallyRefused(spacing) if pooled != 0 => {
+                spacing.next(now, Next::WaitForThePoolUntil)
+            }
+            Dials::Refused(spacing) | Dials::LocallyRefused(spacing) => {
+                spacing.next(now, Next::WaitUntil)
+            }
             _ if pooled != 0 => Next::Wait,
             Dials::Failed => Next::Dial,
             Dials::Spaced(spacing) => spacing.next(now, Next::WaitUntil),
@@ -121,5 +128,35 @@ impl Taking {
 
     pub fn dial_refused(&mut self, now: Instant, seed: u64) {
         self.dials = Dials::Refused(Spacing::after(core::mem::take(&mut self.dials), now, seed));
+    }
+
+    pub fn dial_locally_refused(&mut self, now: Instant, seed: u64) {
+        self.dials =
+            Dials::LocallyRefused(Spacing::after(core::mem::take(&mut self.dials), now, seed));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: Instant = Instant::from_nanos(1_000_000_000);
+    const SEED: u64 = 0x5EED;
+
+    #[test]
+    fn dial_locally_refused_is_distinct_from_server_refusal_and_spaces_retries() {
+        let mut local = Taking::default();
+        local.dial_locally_refused(NOW, SEED);
+        assert!(matches!(local.dials, Dials::LocallyRefused(_)));
+
+        let mut server = Taking::default();
+        server.dial_refused(NOW, SEED);
+        assert!(matches!(server.dials, Dials::Refused(_)));
+
+        let at = NOW.saturating_add(Pauses::seeded(SEED).draw().pause.duration());
+        assert_eq!(local.next(1, NOW), Next::WaitForThePoolUntil(at));
+        assert_eq!(local.next(0, NOW), Next::WaitUntil(at));
+        assert_eq!(local.next(1, at), Next::Dial);
+        assert_eq!(local.next(0, at), Next::Dial);
     }
 }
