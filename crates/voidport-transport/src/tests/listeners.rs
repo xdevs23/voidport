@@ -70,7 +70,7 @@ fn loopback_ephemeral() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn bind_all_and_reconcile_with_rollback() -> TestResult {
     let dir = tempfile::tempdir()?;
     let unix_path = dir.path().join("data.sock");
@@ -99,7 +99,7 @@ async fn bind_all_and_reconcile_with_rollback() -> TestResult {
     drop(sockets);
 
     let (closed_tx, mut closed_rx) = mpsc::unbounded_channel();
-    let (keep_alive_tx, _keep_alive_rx) = mpsc::unbounded_channel();
+    let (keep_alive_tx, keep_alive_rx) = mpsc::unbounded_channel();
     let mock = MockSockets {
         next_id: AtomicU64::new(100),
         closed_tx,
@@ -132,6 +132,7 @@ async fn bind_all_and_reconcile_with_rollback() -> TestResult {
     assert!(failed.is_err());
     let rolled_back_id = closed_rx.try_recv()?;
     assert!(rolled_back_id >= HeldId::new(100));
+    drop(keep_alive_rx);
     Ok(())
 }
 
@@ -207,11 +208,11 @@ impl RequestHandler for PreDrainHandler {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn ordered_shutdown_runs_pre_drain_while_connection_live() -> TestResult {
     let io_pool = IoPool::new()?;
-    let (closed_tx, _closed_rx) = mpsc::unbounded_channel();
-    let (keep_alive_tx, _keep_alive_rx) = mpsc::unbounded_channel();
+    let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+    let (keep_alive_tx, keep_alive_rx) = mpsc::unbounded_channel();
     let sockets: Arc<dyn ListenerSockets> = Arc::new(MockSockets {
         next_id: AtomicU64::new(1),
         closed_tx,
@@ -259,7 +260,7 @@ async fn ordered_shutdown_runs_pre_drain_while_connection_live() -> TestResult {
 
     assert!(shutdown_tx.send(()).is_ok());
 
-    let _started = pre_drain_started_rx.recv().await;
+    assert_eq!(pre_drain_started_rx.recv().await, Some(()));
     let release_pre_drain = release_tx_rx
         .recv()
         .await
@@ -270,7 +271,10 @@ async fn ordered_shutdown_runs_pre_drain_while_connection_live() -> TestResult {
     client.write_all(&encode_ping_request(2)?).await?;
     let pong_bytes = read_next_frame(&mut client).await?;
     let pong_frame = Frame::parse(&pong_bytes, &LIMITS)?;
-    let _pong = pong_frame.response::<PingResponse>()?;
+    assert!(matches!(
+        pong_frame.response::<PingResponse>()?,
+        ResponseOutcome::Success(_)
+    ));
     assert_eq!(pong_frame.request_id(), 2);
 
     assert!(release_pre_drain.send(()).is_ok());
@@ -279,13 +283,14 @@ async fn ordered_shutdown_runs_pre_drain_while_connection_live() -> TestResult {
     assert!(handler.disconnect_seen.load(Ordering::SeqCst));
     host_io.shutdown().await;
     io_pool.close().await;
+    drop((closed_rx, keep_alive_rx));
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn transient_accept_errors_do_not_kill_accept_loop() -> TestResult {
     let gate = AcceptGate::new(Arc::new(NoopEviction));
-    let (_stop_tx, stopped) = watch::channel(false);
+    let (stop_tx, stopped) = watch::channel(false);
     let step = AtomicUsize::new(0);
 
     let accepted = gate
@@ -303,6 +308,7 @@ async fn transient_accept_errors_do_not_kill_accept_loop() -> TestResult {
         .await?;
     assert_eq!(accepted, Some(99));
     assert_eq!(step.load(Ordering::SeqCst), 4);
+    drop(stop_tx);
     Ok(())
 }
 
@@ -369,13 +375,13 @@ impl RequestHandler for VhostHandoffHandler {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn vhost_user_route_hands_off_owned_fd_without_leaking() -> TestResult {
     let dir = tempfile::tempdir()?;
     let vhost_path = dir.path().join("vhost-handoff.sock");
     let io_pool = IoPool::new()?;
-    let (closed_tx, _closed_rx) = mpsc::unbounded_channel();
-    let (keep_alive_tx, _keep_alive_rx) = mpsc::unbounded_channel();
+    let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+    let (keep_alive_tx, keep_alive_rx) = mpsc::unbounded_channel();
     let sockets: Arc<dyn ListenerSockets> = Arc::new(MockSockets {
         next_id: AtomicU64::new(1),
         closed_tx,
@@ -404,7 +410,7 @@ async fn vhost_user_route_hands_off_owned_fd_without_leaking() -> TestResult {
             })
             .await;
     });
-    let _info = controller.info().await?;
+    assert_eq!(controller.info().await?.len(), 1);
 
     let mut client = UnixStream::connect(&vhost_path).await?;
     client.write_all(b"hello-vhost").await?;
@@ -421,13 +427,13 @@ async fn vhost_user_route_hands_off_owned_fd_without_leaking() -> TestResult {
     let mut worker_sock = UnixStream::from_std(std_stream)?;
 
     let mut buf = [0u8; 11];
-    let _read = worker_sock.read_exact(&mut buf).await?;
+    assert_eq!(worker_sock.read_exact(&mut buf).await?, 11);
     assert_eq!(&buf, b"hello-vhost");
     worker_sock.write_all(b"ack").await?;
     drop(worker_sock);
 
     let mut ack = [0u8; 3];
-    let _read = client.read_exact(&mut ack).await?;
+    assert_eq!(client.read_exact(&mut ack).await?, 3);
     assert_eq!(&ack, b"ack");
     let mut eof = [0u8; 1];
     assert_eq!(
@@ -440,5 +446,488 @@ async fn vhost_user_route_hands_off_owned_fd_without_leaking() -> TestResult {
     server.await?;
     host_io.shutdown().await;
     io_pool.close().await;
+    drop((closed_rx, keep_alive_rx));
+    Ok(())
+}
+
+struct StalledFirstVhostHandler {
+    calls: AtomicUsize,
+    first_entered_tx: mpsc::UnboundedSender<()>,
+    first_release: Arc<tokio::sync::Notify>,
+    handed_tx: mpsc::UnboundedSender<(u64, OwnedFd)>,
+}
+
+impl RequestHandler for StalledFirstVhostHandler {
+    fn on_hello(
+        &self,
+        _peer: &Peer,
+        _request_id: u64,
+        _frame_bytes: Vec<u8>,
+        _dax: Option<DaxShmemBackend>,
+    ) -> impl Future<Output = HelloOutcome> + Send {
+        std::future::ready(HelloOutcome::Refused(Errno::NOSYS))
+    }
+
+    fn on_frame(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _opcode: Opcode,
+        _frame_bytes: Vec<u8>,
+    ) -> impl Future<Output = FrameOutcome> + Send {
+        std::future::ready(FrameOutcome::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_read(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _request: ReadRequest,
+    ) -> impl Future<Output = ReadPlan> + Send {
+        std::future::ready(ReadPlan::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_write(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _node_id: u64,
+        _request: WriteRequest,
+    ) -> impl Future<Output = WritePlan> + Send {
+        std::future::ready(WritePlan::Error(Errno::NOSYS))
+    }
+
+    async fn route_vhost_user(&self, _peer: &Peer) -> Option<u64> {
+        let index = self.calls.fetch_add(1, Ordering::AcqRel);
+        if index == 0 {
+            let notified = self.first_release.notified();
+            tokio::pin!(notified);
+            assert!(!notified.as_mut().enable());
+            assert!(self.first_entered_tx.send(()).is_ok());
+            notified.await;
+            return Some(1);
+        }
+        Some(2)
+    }
+
+    fn handoff_vhost_user(
+        &self,
+        target: u64,
+        _peer: Peer,
+        fd: OwnedFd,
+    ) -> impl Future<Output = Result<(), Errno>> + Send {
+        let res = self.handed_tx.send((target, fd)).map_err(|_| Errno::IO);
+        std::future::ready(res)
+    }
+}
+
+struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_waiters();
+    }
+}
+
+#[tokio::test]
+async fn stalled_vhost_user_route_does_not_block_accepting_second_connection() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let vhost_path = dir.path().join("vhost-nonblocking.sock");
+    let io_pool = IoPool::new()?;
+    let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+    let (keep_alive_tx, keep_alive_rx) = mpsc::unbounded_channel();
+    let sockets: Arc<dyn ListenerSockets> = Arc::new(MockSockets {
+        next_id: AtomicU64::new(1),
+        closed_tx,
+        keep_alive_tx,
+    });
+    let bound = sockets.bind(&Listener::VhostUser {
+        path: vhost_path.clone(),
+    })?;
+
+    let (first_entered_tx, mut first_entered_rx) = mpsc::unbounded_channel();
+    let first_release = Arc::new(tokio::sync::Notify::new());
+    let release_guard = NotifyOnDrop(Arc::clone(&first_release));
+    let (handed_tx, mut handed_rx) = mpsc::unbounded_channel();
+    let handler = Arc::new(StalledFirstVhostHandler {
+        calls: AtomicUsize::new(0),
+        first_entered_tx,
+        first_release: Arc::clone(&first_release),
+        handed_tx,
+    });
+    let host_io = HostIo::new(io_pool.clone());
+    let gate = AcceptGate::new(Arc::new(NoopEviction));
+    let services = ListenerServices::new(handler, sockets, host_io.clone(), gate);
+    let listeners = DataListeners::new(vec![bound], services);
+    let controller = listeners.controller();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        listeners
+            .serve(async move {
+                drop(shutdown_rx.await);
+            })
+            .await;
+    });
+    assert_eq!(controller.info().await?.len(), 1);
+
+    let mut client1 = UnixStream::connect(&vhost_path).await?;
+    client1.write_all(b"first!").await?;
+    assert_eq!(first_entered_rx.recv().await, Some(()));
+
+    let mut client2 = UnixStream::connect(&vhost_path).await?;
+    client2.write_all(b"second").await?;
+
+    let (target2, fd2) = handed_rx
+        .recv()
+        .await
+        .ok_or("second vhost-user connection blocked behind first")?;
+    assert_eq!(target2, 2);
+    let std_stream2 = std::os::unix::net::UnixStream::from(fd2);
+    std_stream2.set_nonblocking(true)?;
+    let mut worker2 = UnixStream::from_std(std_stream2)?;
+    let mut buf2 = [0u8; 6];
+    assert_eq!(worker2.read_exact(&mut buf2).await?, 6);
+    assert_eq!(&buf2, b"second");
+
+    drop(release_guard);
+    let (target1, fd1) = handed_rx
+        .recv()
+        .await
+        .ok_or("first vhost-user connection did not hand off after release")?;
+    assert_eq!(target1, 1);
+    let std_stream1 = std::os::unix::net::UnixStream::from(fd1);
+    std_stream1.set_nonblocking(true)?;
+    let mut worker1 = UnixStream::from_std(std_stream1)?;
+    let mut buf1 = [0u8; 6];
+    assert_eq!(worker1.read_exact(&mut buf1).await?, 6);
+    assert_eq!(&buf1, b"first!");
+
+    drop((client1, client2, worker1, worker2));
+    assert!(shutdown_tx.send(()).is_ok());
+    server.await?;
+    host_io.shutdown().await;
+    io_pool.close().await;
+    drop((closed_rx, keep_alive_rx));
+    Ok(())
+}
+
+struct GatedVhostHandler {
+    route_result: Option<u64>,
+    route_entered_tx: mpsc::UnboundedSender<()>,
+    route_release: Arc<tokio::sync::Notify>,
+    pre_drain_entered_tx: Option<mpsc::UnboundedSender<()>>,
+    pre_drain_release: Option<Arc<tokio::sync::Notify>>,
+    handed_tx: mpsc::UnboundedSender<(u64, OwnedFd)>,
+    cancelled_tx: mpsc::UnboundedSender<u64>,
+}
+
+impl RequestHandler for GatedVhostHandler {
+    fn on_hello(
+        &self,
+        _peer: &Peer,
+        _request_id: u64,
+        _frame_bytes: Vec<u8>,
+        _dax: Option<DaxShmemBackend>,
+    ) -> impl Future<Output = HelloOutcome> + Send {
+        std::future::ready(HelloOutcome::Refused(Errno::NOSYS))
+    }
+
+    fn on_frame(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _opcode: Opcode,
+        _frame_bytes: Vec<u8>,
+    ) -> impl Future<Output = FrameOutcome> + Send {
+        std::future::ready(FrameOutcome::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_read(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _request: ReadRequest,
+    ) -> impl Future<Output = ReadPlan> + Send {
+        std::future::ready(ReadPlan::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_write(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _node_id: u64,
+        _request: WriteRequest,
+    ) -> impl Future<Output = WritePlan> + Send {
+        std::future::ready(WritePlan::Error(Errno::NOSYS))
+    }
+
+    async fn route_vhost_user(&self, _peer: &Peer) -> Option<u64> {
+        let notified = self.route_release.notified();
+        tokio::pin!(notified);
+        assert!(!notified.as_mut().enable());
+        assert!(self.route_entered_tx.send(()).is_ok());
+        notified.await;
+        self.route_result
+    }
+
+    fn handoff_vhost_user(
+        &self,
+        target: u64,
+        _peer: Peer,
+        fd: OwnedFd,
+    ) -> impl Future<Output = Result<(), Errno>> + Send {
+        let res = self.handed_tx.send((target, fd)).map_err(|_| Errno::IO);
+        std::future::ready(res)
+    }
+
+    fn cancel_handoff(&self, target: u64) -> impl Future<Output = ()> + Send {
+        assert!(self.cancelled_tx.send(target).is_ok());
+        std::future::ready(())
+    }
+
+    async fn on_pre_drain(&self) {
+        if let (Some(entered_tx), Some(release)) =
+            (&self.pre_drain_entered_tx, &self.pre_drain_release)
+        {
+            let notified = release.notified();
+            tokio::pin!(notified);
+            assert!(!notified.as_mut().enable());
+            assert!(entered_tx.send(()).is_ok());
+            notified.await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn draining_during_vhost_user_route_cancels_handoff_and_drops_stream() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let vhost_path = dir.path().join("vhost-drain-cancel.sock");
+    let io_pool = IoPool::new()?;
+    let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+    let (keep_alive_tx, keep_alive_rx) = mpsc::unbounded_channel();
+    let sockets: Arc<dyn ListenerSockets> = Arc::new(MockSockets {
+        next_id: AtomicU64::new(1),
+        closed_tx,
+        keep_alive_tx,
+    });
+    let bound_vhost = sockets.bind(&Listener::VhostUser {
+        path: vhost_path.clone(),
+    })?;
+    let bound_tcp = sockets.bind(&Listener::Tcp {
+        addr: loopback_ephemeral(),
+    })?;
+    let tcp_addr: SocketAddr = bound_tcp.bound.endpoint().render().parse()?;
+
+    let (route_entered_tx, mut route_entered_rx) = mpsc::unbounded_channel();
+    let route_release = Arc::new(tokio::sync::Notify::new());
+    let release_guard = NotifyOnDrop(Arc::clone(&route_release));
+    let (handed_tx, mut handed_rx) = mpsc::unbounded_channel();
+    let (cancelled_tx, mut cancelled_rx) = mpsc::unbounded_channel();
+    let handler = Arc::new(GatedVhostHandler {
+        route_result: Some(77),
+        route_entered_tx,
+        route_release: Arc::clone(&route_release),
+        pre_drain_entered_tx: None,
+        pre_drain_release: None,
+        handed_tx,
+        cancelled_tx,
+    });
+
+    let host_io = HostIo::new(io_pool.clone());
+    let gate = AcceptGate::new(Arc::new(NoopEviction));
+    let released = gate.released();
+    let services = ListenerServices::new(handler, sockets, host_io.clone(), gate);
+    let listeners = DataListeners::new(vec![bound_vhost, bound_tcp], services);
+    let controller = listeners.controller();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        listeners
+            .serve(async move {
+                drop(shutdown_rx.await);
+            })
+            .await;
+    });
+    assert_eq!(controller.info().await?.len(), 2);
+
+    let mut drain_probe = TcpStream::connect(tcp_addr).await?;
+    let mut vhost_client = UnixStream::connect(&vhost_path).await?;
+    assert_eq!(route_entered_rx.recv().await, Some(()));
+
+    assert!(shutdown_tx.send(()).is_ok());
+    let mut probe_buf = [0u8; 1];
+    assert_eq!(drain_probe.read(&mut probe_buf).await?, 0);
+
+    let released_waiter = released.notified();
+    tokio::pin!(released_waiter);
+    assert!(!released_waiter.as_mut().enable());
+    drop(release_guard);
+
+    assert_eq!(cancelled_rx.recv().await, Some(77));
+    released_waiter.await;
+    let mut eof = [0u8; 1];
+    assert_eq!(vhost_client.read(&mut eof).await?, 0);
+    assert!(handed_rx.try_recv().is_err());
+
+    server.await?;
+    host_io.shutdown().await;
+    io_pool.close().await;
+    drop((closed_rx, keep_alive_rx));
+    Ok(())
+}
+
+#[tokio::test]
+async fn closing_vhost_user_listener_preserves_already_accepted_connection() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let vhost_path = dir.path().join("vhost-close-preserves.sock");
+    let io_pool = IoPool::new()?;
+    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel();
+    let (keep_alive_tx, keep_alive_rx) = mpsc::unbounded_channel();
+    let sockets: Arc<dyn ListenerSockets> = Arc::new(MockSockets {
+        next_id: AtomicU64::new(1),
+        closed_tx,
+        keep_alive_tx,
+    });
+    let bound_vhost = sockets.bind(&Listener::VhostUser {
+        path: vhost_path.clone(),
+    })?;
+    let endpoint = bound_vhost.bound.endpoint().render();
+
+    let (route_entered_tx, mut route_entered_rx) = mpsc::unbounded_channel();
+    let route_release = Arc::new(tokio::sync::Notify::new());
+    let release_guard = NotifyOnDrop(Arc::clone(&route_release));
+    let (handed_tx, mut handed_rx) = mpsc::unbounded_channel();
+    let (cancelled_tx, mut cancelled_rx) = mpsc::unbounded_channel();
+    let handler = Arc::new(GatedVhostHandler {
+        route_result: Some(33),
+        route_entered_tx,
+        route_release: Arc::clone(&route_release),
+        pre_drain_entered_tx: None,
+        pre_drain_release: None,
+        handed_tx,
+        cancelled_tx,
+    });
+
+    let host_io = HostIo::new(io_pool.clone());
+    let gate = AcceptGate::new(Arc::new(NoopEviction));
+    let services = ListenerServices::new(handler, sockets, host_io.clone(), gate);
+    let listeners = DataListeners::new(vec![bound_vhost], services);
+    let controller = listeners.controller();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        listeners
+            .serve(async move {
+                drop(shutdown_rx.await);
+            })
+            .await;
+    });
+    assert_eq!(controller.info().await?.len(), 1);
+
+    let mut vhost_client = UnixStream::connect(&vhost_path).await?;
+    vhost_client.write_all(b"still-live").await?;
+    assert_eq!(route_entered_rx.recv().await, Some(()));
+
+    assert!(controller.close(&endpoint).await?);
+    assert_eq!(closed_rx.recv().await, Some(HeldId::new(1)));
+
+    drop(release_guard);
+    let (target, fd) = handed_rx
+        .recv()
+        .await
+        .ok_or("closing listener dropped already-accepted vhost-user connection")?;
+    assert_eq!(target, 33);
+    assert!(cancelled_rx.try_recv().is_err());
+
+    let std_stream = std::os::unix::net::UnixStream::from(fd);
+    std_stream.set_nonblocking(true)?;
+    let mut worker_sock = UnixStream::from_std(std_stream)?;
+    let mut buf = [0u8; 10];
+    assert_eq!(worker_sock.read_exact(&mut buf).await?, 10);
+    assert_eq!(&buf, b"still-live");
+
+    drop((vhost_client, worker_sock));
+    assert!(shutdown_tx.send(()).is_ok());
+    server.await?;
+    host_io.shutdown().await;
+    io_pool.close().await;
+    drop((closed_rx, keep_alive_rx));
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_vhost_user_conversation_registration_ends_and_joins_thread() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let vhost_path = dir.path().join("vhost-late-register.sock");
+    let io_pool = IoPool::new()?;
+    let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+    let (keep_alive_tx, keep_alive_rx) = mpsc::unbounded_channel();
+    let sockets: Arc<dyn ListenerSockets> = Arc::new(MockSockets {
+        next_id: AtomicU64::new(1),
+        closed_tx,
+        keep_alive_tx,
+    });
+    let bound_vhost = sockets.bind(&Listener::VhostUser {
+        path: vhost_path.clone(),
+    })?;
+
+    let (route_entered_tx, mut route_entered_rx) = mpsc::unbounded_channel();
+    let route_release = Arc::new(tokio::sync::Notify::new());
+    let route_guard = NotifyOnDrop(Arc::clone(&route_release));
+    let (pre_drain_entered_tx, mut pre_drain_entered_rx) = mpsc::unbounded_channel();
+    let pre_drain_release = Arc::new(tokio::sync::Notify::new());
+    let pre_drain_guard = NotifyOnDrop(Arc::clone(&pre_drain_release));
+    let (handed_tx, mut handed_rx) = mpsc::unbounded_channel();
+    let (cancelled_tx, mut cancelled_rx) = mpsc::unbounded_channel();
+    let handler = Arc::new(GatedVhostHandler {
+        route_result: None,
+        route_entered_tx,
+        route_release: Arc::clone(&route_release),
+        pre_drain_entered_tx: Some(pre_drain_entered_tx),
+        pre_drain_release: Some(Arc::clone(&pre_drain_release)),
+        handed_tx,
+        cancelled_tx,
+    });
+
+    let host_io = HostIo::new(io_pool.clone());
+    let gate = AcceptGate::new(Arc::new(NoopEviction));
+    let released = gate.released();
+    let services = ListenerServices::new(handler, sockets, host_io.clone(), gate);
+    let listeners = DataListeners::new(vec![bound_vhost], services);
+    let controller = listeners.controller();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        listeners
+            .serve(async move {
+                drop(shutdown_rx.await);
+            })
+            .await;
+    });
+    assert_eq!(controller.info().await?.len(), 1);
+
+    let mut vhost_client = UnixStream::connect(&vhost_path).await?;
+    assert_eq!(route_entered_rx.recv().await, Some(()));
+
+    assert!(shutdown_tx.send(()).is_ok());
+    assert_eq!(pre_drain_entered_rx.recv().await, Some(()));
+
+    let released_waiter = released.notified();
+    tokio::pin!(released_waiter);
+    assert!(!released_waiter.as_mut().enable());
+    drop(route_guard);
+
+    released_waiter.await;
+    let mut eof = [0u8; 1];
+    assert_eq!(vhost_client.read(&mut eof).await?, 0);
+    assert!(handed_rx.try_recv().is_err());
+    assert!(cancelled_rx.try_recv().is_err());
+
+    drop(pre_drain_guard);
+    server.await?;
+    host_io.shutdown().await;
+    io_pool.close().await;
+    drop((closed_rx, keep_alive_rx));
     Ok(())
 }

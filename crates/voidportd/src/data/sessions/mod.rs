@@ -68,7 +68,7 @@ pub struct ConnectionRoute {
 #[derive(Clone, Debug)]
 pub struct SessionsHandle {
     inner: ActorHandle<SessionsMsg>,
-    routes: watch::Receiver<Arc<HashMap<u64, ConnectionRoute>>>,
+    routes: watch::Receiver<HashMap<u64, ConnectionRoute>>,
     sessions: watch::Receiver<Arc<Vec<SessionHandle>>>,
 }
 
@@ -85,7 +85,7 @@ macro_rules! sessions_fire {
 impl SessionsHandle {
     #[must_use]
     pub fn spawn(memory: &MemoryHandle) -> (Self, ActorRunner) {
-        let (routes_tx, routes) = watch::channel(Arc::new(HashMap::new()));
+        let (routes_tx, routes) = watch::channel(HashMap::new());
         let (sessions_tx, sessions) = watch::channel(Arc::new(Vec::new()));
         let actor = SessionsActor::new(sessions_tx, routes_tx, memory.clone());
         let (inner, runner) = spawn_actor_with_memory(actor, memory);
@@ -123,7 +123,7 @@ impl SessionsHandle {
     }
 
     #[must_use]
-    pub fn subscribe_routes(&self) -> watch::Receiver<Arc<HashMap<u64, ConnectionRoute>>> {
+    pub(crate) fn subscribe_routes(&self) -> watch::Receiver<HashMap<u64, ConnectionRoute>> {
         self.routes.clone()
     }
 

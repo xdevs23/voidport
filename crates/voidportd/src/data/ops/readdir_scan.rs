@@ -293,6 +293,120 @@ pub(super) async fn pin_cold_entries(
     }
 }
 
+struct BlockingScanArgs {
+    namespace: Arc<Namespace>,
+    parent_ctx: DirContext,
+    parent_host_path: Option<HostBacking>,
+    parent_fd: Arc<OwnedFd>,
+    list_fd: Option<Arc<OwnedFd>>,
+    child_xattr: ChildXattrProbe,
+    start_offset: u64,
+    budget_bytes: usize,
+    fd_released: Arc<tokio::sync::Notify>,
+}
+
+fn scan_host_batch_blocking(args: BlockingScanArgs) -> Result<ScanOutcome, Errno> {
+    let BlockingScanArgs {
+        namespace: ns,
+        parent_ctx,
+        parent_host_path,
+        parent_fd,
+        list_fd,
+        child_xattr,
+        start_offset,
+        budget_bytes,
+        fd_released,
+    } = args;
+    let mut opened = None;
+    let (dir_fd, freshly_opened) = match list_fd.as_deref() {
+        Some(fd) => (fd, false),
+        None => match reopen(parent_fd.as_fd(), OFlags::RDONLY | OFlags::DIRECTORY) {
+            Ok(fd) => (&*opened.insert(fd), true),
+            Err(Errno::NOENT) if HostAttr::of(parent_fd.as_fd()).is_ok_and(|a| a.has_no_name()) => {
+                return Ok(ScanOutcome {
+                    entries: Vec::new(),
+                    exhausted: true,
+                    opened_list_fd: None,
+                });
+            }
+            Err(err) => return Err(err),
+        },
+    };
+    if (!freshly_opened || start_offset != 0)
+        && seek_dir(dir_fd.as_fd(), start_offset.cast_signed())? < 0
+    {
+        return Err(Errno::IO);
+    }
+    let parent_before = HostAttr::of(parent_fd.as_fd())?;
+    let (mut raw_buf, mut entries, mut used, mut exhausted) =
+        (Vec::new(), Vec::new(), 0usize, false);
+    'scan: loop {
+        let chunk = match read_dir_chunk(dir_fd.as_fd(), &mut raw_buf) {
+            Ok(chunk) => chunk,
+            Err(DirReadError::Errno(Errno::NOENT))
+                if HostAttr::of(dir_fd.as_fd()).is_ok_and(|a| a.has_no_name()) =>
+            {
+                exhausted = true;
+                break;
+            }
+            Err(DirReadError::Errno(e)) => return Err(e),
+            Err(DirReadError::Oom(_)) => return Err(Errno::NOMEM),
+            Err(DirReadError::MalformedRecord) => return Err(Errno::IO),
+        };
+        if chunk.is_empty() {
+            exhausted = true;
+            break;
+        }
+        for raw in chunk {
+            let entry = match scan_chunk_entry(
+                &ns,
+                &parent_ctx,
+                &parent_fd,
+                parent_host_path.as_ref(),
+                child_xattr,
+                raw,
+            ) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => continue,
+                Err(err) if out_of_descriptors(err) && !entries.is_empty() => break 'scan,
+                Err(err) => return Err(err),
+            };
+            let needed = entry_wire_len(&entry.name);
+            if used.saturating_add(needed) > budget_bytes {
+                if entries.is_empty() {
+                    return Err(Errno::OVERFLOW);
+                }
+                break 'scan;
+            }
+            used += needed;
+            try_push_vec(&mut entries, entry).map_err(|_| Errno::NOMEM)?;
+        }
+    }
+    if !entries.is_empty() {
+        let parent_after = HostAttr::of(parent_fd.as_fd())?;
+        let dir_changed = parent_before.ctime() != parent_after.ctime()
+            || parent_before.mtime() != parent_after.mtime()
+            || parent_before.size() != parent_after.size();
+        if dir_changed || entries.iter().any(|e| e.fd.is_none() && e.vmode.is_some()) {
+            verify_unpinned_entries(&ns, &parent_fd, &mut entries, dir_changed)?;
+        }
+    }
+    let opened_list_fd = if exhausted {
+        if let Some(fd) = opened.take() {
+            drop(fd);
+            fd_released.notify_waiters();
+        }
+        None
+    } else {
+        opened.map(Arc::new)
+    };
+    Ok(ScanOutcome {
+        entries,
+        exhausted,
+        opened_list_fd,
+    })
+}
+
 pub(super) async fn scan_host_batch(
     ctx: &OpCtx<'_>,
     namespace: &Arc<Namespace>,
@@ -303,101 +417,22 @@ pub(super) async fn scan_host_batch(
     budget_bytes: usize,
 ) -> Result<ScanOutcome, Errno> {
     let child_xattr = ctx.plane.child_xattr;
+    let fd_released = ctx.plane.accept_gate.released();
     ctx.plane
         .budget
         .open_making_room(|| {
-            let (ns, parent_ctx, parent_host_path, parent_fd, list_fd) = (
-                Arc::clone(namespace),
-                parent.context.clone(),
-                parent.host_path.clone(),
-                Arc::clone(parent_fd),
-                list_fd.cloned(),
-            );
-            move || {
-                let mut opened = None;
-                let (dir_fd, freshly_opened) = match list_fd.as_deref() {
-                    Some(fd) => (fd, false),
-                    None => match reopen(parent_fd.as_fd(), OFlags::RDONLY | OFlags::DIRECTORY) {
-                        Ok(fd) => (&*opened.insert(fd), true),
-                        Err(Errno::NOENT)
-                            if HostAttr::of(parent_fd.as_fd()).is_ok_and(|a| a.has_no_name()) =>
-                        {
-                            return Ok(ScanOutcome {
-                                entries: Vec::new(),
-                                exhausted: true,
-                                opened_list_fd: None,
-                            });
-                        }
-                        Err(err) => return Err(err),
-                    },
-                };
-                if (!freshly_opened || start_offset != 0)
-                    && seek_dir(dir_fd.as_fd(), start_offset.cast_signed())? < 0
-                {
-                    return Err(Errno::IO);
-                }
-                let parent_before = HostAttr::of(parent_fd.as_fd())?;
-                let (mut raw_buf, mut entries, mut used, mut exhausted) =
-                    (Vec::new(), Vec::new(), 0usize, false);
-                'scan: loop {
-                    let chunk = match read_dir_chunk(dir_fd.as_fd(), &mut raw_buf) {
-                        Ok(chunk) => chunk,
-                        Err(DirReadError::Errno(Errno::NOENT))
-                            if HostAttr::of(dir_fd.as_fd()).is_ok_and(|a| a.has_no_name()) =>
-                        {
-                            exhausted = true;
-                            break;
-                        }
-                        Err(DirReadError::Errno(e)) => return Err(e),
-                        Err(DirReadError::Oom(_)) => return Err(Errno::NOMEM),
-                        Err(DirReadError::MalformedRecord) => return Err(Errno::IO),
-                    };
-                    if chunk.is_empty() {
-                        exhausted = true;
-                        break;
-                    }
-                    for raw in chunk {
-                        let entry = match scan_chunk_entry(
-                            &ns,
-                            &parent_ctx,
-                            &parent_fd,
-                            parent_host_path.as_ref(),
-                            child_xattr,
-                            raw,
-                        ) {
-                            Ok(Some(entry)) => entry,
-                            Ok(None) => continue,
-                            Err(err) if out_of_descriptors(err) && !entries.is_empty() => {
-                                break 'scan;
-                            }
-                            Err(err) => return Err(err),
-                        };
-                        let needed = entry_wire_len(&entry.name);
-                        if used.saturating_add(needed) > budget_bytes {
-                            if entries.is_empty() {
-                                return Err(Errno::OVERFLOW);
-                            }
-                            break 'scan;
-                        }
-                        used += needed;
-                        try_push_vec(&mut entries, entry).map_err(|_| Errno::NOMEM)?;
-                    }
-                }
-                if !entries.is_empty() {
-                    let parent_after = HostAttr::of(parent_fd.as_fd())?;
-                    let dir_changed = parent_before.ctime() != parent_after.ctime()
-                        || parent_before.mtime() != parent_after.mtime()
-                        || parent_before.size() != parent_after.size();
-                    if dir_changed || entries.iter().any(|e| e.fd.is_none() && e.vmode.is_some()) {
-                        verify_unpinned_entries(&ns, &parent_fd, &mut entries, dir_changed)?;
-                    }
-                }
-                Ok(ScanOutcome {
-                    entries,
-                    exhausted,
-                    opened_list_fd: opened.filter(|_| !exhausted).map(Arc::new),
-                })
-            }
+            let args = BlockingScanArgs {
+                namespace: Arc::clone(namespace),
+                parent_ctx: parent.context.clone(),
+                parent_host_path: parent.host_path.clone(),
+                parent_fd: Arc::clone(parent_fd),
+                list_fd: list_fd.cloned(),
+                child_xattr,
+                start_offset,
+                budget_bytes,
+                fd_released: Arc::clone(&fd_released),
+            };
+            move || scan_host_batch_blocking(args)
         })
         .await
 }

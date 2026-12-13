@@ -6,7 +6,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use voidport_actor::{
     Actor, ActorContext, Control, IoPool, PressureLevel, Reply, try_reserve_map, try_reserve_vec,
     try_vec_with_capacity,
@@ -109,6 +109,9 @@ pub(super) struct DescriptorBudgetActor {
     pressure_tx: watch::Sender<BudgetPressure>,
     emfile: bool,
     releases: ReleaseSignal,
+    fd_released: Arc<Notify>,
+    close_notify_pending: bool,
+    close_notify_dirty: bool,
 }
 
 impl DescriptorBudgetActor {
@@ -119,6 +122,7 @@ impl DescriptorBudgetActor {
         io_pool: IoPool,
         pressure_tx: watch::Sender<BudgetPressure>,
         releases: ReleaseSignal,
+        fd_released: Arc<Notify>,
     ) -> Self {
         Self {
             configured,
@@ -136,7 +140,57 @@ impl DescriptorBudgetActor {
             pressure_tx,
             emfile: false,
             releases,
+            fd_released,
+            close_notify_pending: false,
+            close_notify_dirty: false,
         }
+    }
+
+    fn spawn_close_notify(&mut self, ctx: &mut ActorContext<BudgetMsg>) {
+        let io_pool = self.io_pool.clone();
+        let fd_released = Arc::clone(&self.fd_released);
+        let weak_self = ctx.weak_self();
+        ctx.spawn(async move {
+            io_pool.flush_closes().await;
+            fd_released.notify_waiters();
+            if let Some(handle) = weak_self.upgrade() {
+                handle
+                    .send(BudgetMsg::CloseNotifyDone)
+                    .or_trace("descriptor budget stopped before CloseNotifyDone");
+            }
+        });
+    }
+
+    fn schedule_close_notify(&mut self, ctx: &mut ActorContext<BudgetMsg>) {
+        if self.close_notify_pending {
+            self.close_notify_dirty = true;
+            return;
+        }
+        self.close_notify_pending = true;
+        self.close_notify_dirty = false;
+        self.spawn_close_notify(ctx);
+    }
+
+    fn handle_close_notify_done(&mut self, ctx: &mut ActorContext<BudgetMsg>) {
+        if self.close_notify_dirty {
+            self.close_notify_dirty = false;
+            self.spawn_close_notify(ctx);
+        } else {
+            self.close_notify_pending = false;
+        }
+    }
+
+    fn defer_close(&mut self, fd: OwnedFd, ctx: &mut ActorContext<BudgetMsg>) {
+        self.io_pool.defer_close(fd);
+        self.schedule_close_notify(ctx);
+    }
+
+    fn defer_close_batch(&mut self, fds: Vec<OwnedFd>, ctx: &mut ActorContext<BudgetMsg>) {
+        if fds.is_empty() {
+            return;
+        }
+        self.io_pool.defer_close_batch(fds);
+        self.schedule_close_notify(ctx);
     }
 
     fn publish_counts(&self) {
@@ -201,8 +255,8 @@ impl DescriptorBudgetActor {
         None
     }
 
-    fn enforce_budget(&mut self) {
-        let evicted = self.evict_count(self.resident_count.saturating_sub(self.budget), false);
+    fn enforce_budget(&mut self, ctx: &mut ActorContext<BudgetMsg>) {
+        let evicted = self.evict_count(self.resident_count.saturating_sub(self.budget), false, ctx);
         if evicted > 0 && self.configured.is_none() && self.budget < self.ceiling {
             self.budget = self.budget.saturating_add(evicted).min(self.ceiling);
             self.publish_counts();
@@ -213,7 +267,12 @@ impl DescriptorBudgetActor {
         (self.resident_count / 8).max(1)
     }
 
-    fn evict_count(&mut self, want: usize, lower_budget: bool) -> usize {
+    fn evict_count(
+        &mut self,
+        want: usize,
+        lower_budget: bool,
+        ctx: &mut ActorContext<BudgetMsg>,
+    ) -> usize {
         let mut evicted = Vec::new();
         for _ in 0..want {
             let Some(owned) = self.evict_one_lru() else {
@@ -222,9 +281,7 @@ impl DescriptorBudgetActor {
             evicted.push(owned);
         }
         let freed = evicted.len();
-        if !evicted.is_empty() {
-            self.io_pool.defer_close_batch(evicted);
-        }
+        self.defer_close_batch(evicted, ctx);
         if lower_budget && self.configured.is_none() && freed > 0 {
             self.budget = self.resident_count.max(1);
         }
@@ -232,7 +289,7 @@ impl DescriptorBudgetActor {
         freed
     }
 
-    fn admit_resident(&mut self, pin: PinId, fd: Arc<OwnedFd>) {
+    fn admit_resident(&mut self, pin: PinId, fd: Arc<OwnedFd>, ctx: &mut ActorContext<BudgetMsg>) {
         let tick = self.bump_tick();
         let mut defer = None;
         if let Some(slot) = self.pins.get_mut(&pin) {
@@ -259,9 +316,9 @@ impl DescriptorBudgetActor {
         if let Some(fd) = defer
             && let Ok(owned) = Arc::try_unwrap(fd)
         {
-            self.io_pool.defer_close(owned);
+            self.defer_close(owned, ctx);
         }
-        self.enforce_budget();
+        self.enforce_budget(ctx);
     }
 
     fn shrink_if_sparse(&mut self) -> bool {
@@ -296,17 +353,21 @@ impl DescriptorBudgetActor {
         (id, arc_fd)
     }
 
-    fn try_install_pin(&mut self, spec: PinSpec) -> Result<(PinId, Arc<OwnedFd>), Errno> {
+    fn try_install_pin(
+        &mut self,
+        spec: PinSpec,
+        ctx: &mut ActorContext<BudgetMsg>,
+    ) -> Result<(PinId, Arc<OwnedFd>), Errno> {
         let host_id = spec.identity.host_identity();
         if try_reserve_map(&mut self.pins, 1).is_err()
             || (!self.by_identity.contains_key(&host_id)
                 && try_reserve_map(&mut self.by_identity, 1).is_err())
         {
-            self.io_pool.defer_close(spec.fd);
+            self.defer_close(spec.fd, ctx);
             return Err(Errno::NOMEM);
         }
         let installed = self.insert_pin_slot(spec);
-        self.enforce_budget();
+        self.enforce_budget(ctx);
         Ok(installed)
     }
 
@@ -314,14 +375,16 @@ impl DescriptorBudgetActor {
         &mut self,
         spec: PinSpec,
         reply: Reply<Result<(PinId, Arc<OwnedFd>), Errno>>,
+        ctx: &mut ActorContext<BudgetMsg>,
     ) {
-        reply.send(self.try_install_pin(spec));
+        reply.send(self.try_install_pin(spec, ctx));
     }
 
     fn handle_install_batch(
         &mut self,
         specs: Vec<PinSpec>,
         reply: Reply<Result<Vec<PinId>, Errno>>,
+        ctx: &mut ActorContext<BudgetMsg>,
     ) {
         let count = specs.len();
         if count == 0 {
@@ -329,21 +392,21 @@ impl DescriptorBudgetActor {
         }
         let Ok(mut ids) = try_vec_with_capacity(count) else {
             let fds = specs.into_iter().map(|s| s.fd).collect();
-            self.io_pool.defer_close_batch(fds);
+            self.defer_close_batch(fds, ctx);
             return reply.send(Err(Errno::NOMEM));
         };
         if try_reserve_map(&mut self.pins, count).is_err()
             || try_reserve_map(&mut self.by_identity, count).is_err()
         {
             let fds = specs.into_iter().map(|s| s.fd).collect();
-            self.io_pool.defer_close_batch(fds);
+            self.defer_close_batch(fds, ctx);
             return reply.send(Err(Errno::NOMEM));
         }
         for spec in specs {
             let (id, _) = self.insert_pin_slot(spec);
             ids.push(id);
         }
-        self.enforce_budget();
+        self.enforce_budget(ctx);
         reply.send(Ok(ids));
     }
 
@@ -425,7 +488,12 @@ impl DescriptorBudgetActor {
         );
     }
 
-    fn handle_reopen_finished(&mut self, pin: PinId, result: Result<ReopenResult, Errno>) {
+    fn handle_reopen_finished(
+        &mut self,
+        pin: PinId,
+        result: Result<ReopenResult, Errno>,
+        ctx: &mut ActorContext<BudgetMsg>,
+    ) {
         let waiters = self.in_flight.remove(&pin).unwrap_or_default();
         match result {
             Ok(reopened) => {
@@ -443,7 +511,7 @@ impl DescriptorBudgetActor {
                     self.unindex_pin(old_host, pin);
                     self.index_pin(new_host, pin);
                 }
-                self.admit_resident(pin, Arc::clone(&arc_fd));
+                self.admit_resident(pin, Arc::clone(&arc_fd), ctx);
                 for waiter in waiters {
                     waiter.send_ok(Arc::clone(&arc_fd));
                 }
@@ -452,7 +520,7 @@ impl DescriptorBudgetActor {
                 if out_of_descriptors(errno) {
                     self.emfile = true;
                     let step = self.default_evict_batch();
-                    let evicted = self.evict_count(step, true);
+                    let evicted = self.evict_count(step, true, ctx);
                     tracing::trace!(evicted, "evicted pins after EMFILE reopen");
                 }
                 for waiter in waiters {
@@ -496,14 +564,17 @@ impl DescriptorBudgetActor {
         self.publish_counts();
     }
 
-    fn handle_drop_pin(&mut self, pin: PinId) {
-        let io_pool = self.io_pool.clone();
-        if self.remove_pin_slot(pin, |fd| io_pool.defer_close(fd)) {
+    fn handle_drop_pin(&mut self, pin: PinId, ctx: &mut ActorContext<BudgetMsg>) {
+        let mut closed = None;
+        if self.remove_pin_slot(pin, |fd| closed = Some(fd)) {
+            if let Some(fd) = closed {
+                self.defer_close(fd, ctx);
+            }
             self.finish_drop_pins();
         }
     }
 
-    fn handle_drop_pins(&mut self, pins: Vec<PinId>) {
+    fn handle_drop_pins(&mut self, pins: Vec<PinId>, ctx: &mut ActorContext<BudgetMsg>) {
         if pins.is_empty() {
             return;
         }
@@ -515,17 +586,21 @@ impl DescriptorBudgetActor {
         if !removed_any {
             return;
         }
-        if !to_close.is_empty() {
-            self.io_pool.defer_close_batch(to_close);
-        }
+        self.defer_close_batch(to_close, ctx);
         self.finish_drop_pins();
     }
 
-    fn handle_adopt_unnamed(&mut self, identity: NodeIdentity, fd: &Arc<OwnedFd>) {
+    fn handle_adopt_unnamed(
+        &mut self,
+        identity: NodeIdentity,
+        fd: &Arc<OwnedFd>,
+        ctx: &mut ActorContext<BudgetMsg>,
+    ) {
         let Some(pin_ids) = self.by_identity.get(&identity.host_identity()).cloned() else {
             return;
         };
         let mut changed = false;
+        let mut to_close = Vec::new();
         for &pin_id in pin_ids.iter() {
             let Some(slot) = self.pins.get_mut(&pin_id) else {
                 continue;
@@ -545,13 +620,14 @@ impl DescriptorBudgetActor {
                     del_btree(&mut self.lru, &slot.tick);
                     self.resident_count = self.resident_count.saturating_sub(1);
                     if let Ok(owned) = Arc::try_unwrap(res_fd) {
-                        self.io_pool.defer_close(owned);
+                        to_close.push(owned);
                     }
                 }
                 self.unnamed_count += 1;
                 changed = true;
             }
         }
+        self.defer_close_batch(to_close, ctx);
         if changed {
             self.publish_counts();
         }
@@ -608,18 +684,18 @@ impl Actor for DescriptorBudgetActor {
         ctx: &mut ActorContext<Self::Message>,
     ) -> impl Future<Output = Control<Self::Message>> + Send {
         match msg {
-            BudgetMsg::InstallWithFd(spec, reply) => self.handle_install_with_fd(spec, reply),
-            BudgetMsg::InstallBatch(specs, reply) => self.handle_install_batch(specs, reply),
+            BudgetMsg::InstallWithFd(spec, reply) => self.handle_install_with_fd(spec, reply, ctx),
+            BudgetMsg::InstallBatch(specs, reply) => self.handle_install_batch(specs, reply, ctx),
             BudgetMsg::Descriptor(pin, ns, reply) => {
                 self.dispatch_descriptor(pin, ns, DescriptorWaiter::Fd(reply), ctx);
             }
             BudgetMsg::DescriptorForGraft(pin, graft, ns, reply) => {
                 self.handle_descriptor_for_graft(pin, &graft, ns, reply, ctx);
             }
-            BudgetMsg::ReopenFinished(pin, result) => self.handle_reopen_finished(pin, result),
-            BudgetMsg::DropPin(pin) => self.handle_drop_pin(pin),
-            BudgetMsg::DropPins(pins) => self.handle_drop_pins(pins),
-            BudgetMsg::AdoptUnnamed(id, fd) => self.handle_adopt_unnamed(id, &fd),
+            BudgetMsg::ReopenFinished(pin, result) => self.handle_reopen_finished(pin, result, ctx),
+            BudgetMsg::DropPin(pin) => self.handle_drop_pin(pin, ctx),
+            BudgetMsg::DropPins(pins) => self.handle_drop_pins(pins, ctx),
+            BudgetMsg::AdoptUnnamed(id, fd) => self.handle_adopt_unnamed(id, &fd, ctx),
             BudgetMsg::UpdatePaths(updates) => self.handle_update_paths(updates),
             BudgetMsg::RewriteHostPaths(swaps) => self.handle_rewrite_host_paths(&swaps),
             BudgetMsg::AddHostPath(pin, hp) => {
@@ -629,7 +705,7 @@ impl Actor for DescriptorBudgetActor {
             }
             BudgetMsg::EvictForRoom(count, reply) => {
                 let want = count.unwrap_or_else(|| self.default_evict_batch()).max(1);
-                reply.send(self.evict_count(want, true));
+                reply.send(self.evict_count(want, true, ctx));
             }
             BudgetMsg::SnapshotPaths(pin, reply) => reply.send(
                 self.pins
@@ -664,6 +740,7 @@ impl Actor for DescriptorBudgetActor {
                     self.publish_counts();
                 }
             }
+            BudgetMsg::CloseNotifyDone => self.handle_close_notify_done(ctx),
         }
         std::future::ready(Control::Continue)
     }
@@ -671,10 +748,10 @@ impl Actor for DescriptorBudgetActor {
     fn on_reclaim(
         &mut self,
         level: PressureLevel,
-        _ctx: &mut ActorContext<Self::Message>,
+        ctx: &mut ActorContext<Self::Message>,
     ) -> impl Future<Output = bool> + Send {
         let freed = level > PressureLevel::Normal && self.resident_count > 0 && {
-            let evicted = self.evict_count((self.resident_count / 2).max(1), false) > 0;
+            let evicted = self.evict_count((self.resident_count / 2).max(1), false, ctx) > 0;
             if self.shrink_if_sparse() {
                 self.releases.notify();
             }
@@ -692,6 +769,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    use tokio::sync::Notify;
     use voidport_actor::{IoPool, ManualPressure, MemoryCoordinator, PressureLevel};
     use voidport_host::HostAttr;
     use voidport_rules::{NamespacePath, Resolution};
@@ -751,15 +829,17 @@ mod tests {
 
         let ns = test_namespace(dir.path())?;
         let io_pool = IoPool::new()?;
-        let (_pressure, source) = ManualPressure::new();
+        let (pressure, source) = ManualPressure::new();
         let (memory, coord) = MemoryCoordinator::start(source);
-        let (releases, _rx) = ReleaseSignal::new();
+        let (releases, rel_rx) = ReleaseSignal::new();
+        let fd_released = Arc::new(Notify::new());
         let (budget, runner) = DescriptorBudget::spawn(
             None,
             DescriptorLimit::reached(32),
             io_pool.clone(),
             &memory,
             releases,
+            Arc::clone(&fd_released),
         );
 
         let pin_a = budget
@@ -776,7 +856,11 @@ mod tests {
         assert_eq!(budget.counts().await.resident, 2);
 
         drop(held_b);
+        let evicted_waiter = fd_released.notified();
+        tokio::pin!(evicted_waiter);
+        assert!(!evicted_waiter.as_mut().enable());
         assert_eq!(budget.evict_for_room(Some(2)).await, 1);
+        evicted_waiter.await;
         assert_eq!(budget.counts().await.resident, 1);
 
         drop(held_a);
@@ -788,6 +872,7 @@ mod tests {
         runner.stop().await?;
         coord.stop().await;
         io_pool.close().await;
+        drop((pressure, rel_rx));
         Ok(())
     }
 
@@ -806,15 +891,16 @@ mod tests {
 
         let ns = test_namespace(dir.path())?;
         let io_pool = IoPool::new()?;
-        let (_pressure, source) = ManualPressure::new();
+        let (pressure, source) = ManualPressure::new();
         let (memory, coord) = MemoryCoordinator::start(source);
-        let (releases, _rx) = ReleaseSignal::new();
+        let (releases, rel_rx) = ReleaseSignal::new();
         let (budget, runner) = DescriptorBudget::spawn(
             NonZeroUsize::new(4),
             DescriptorLimit::reached(32),
             io_pool.clone(),
             &memory,
             releases,
+            Arc::new(Notify::new()),
         );
 
         let initial_specs = vec![
@@ -862,6 +948,7 @@ mod tests {
         runner.stop().await?;
         coord.stop().await;
         io_pool.close().await;
+        drop((pressure, rel_rx));
         Ok(())
     }
 
@@ -874,15 +961,17 @@ mod tests {
 
         let ns = test_namespace(dir.path())?;
         let io_pool = IoPool::new()?;
-        let (_pressure, source) = ManualPressure::new();
+        let (pressure, source) = ManualPressure::new();
         let (memory, coord) = MemoryCoordinator::start(source);
-        let (releases, _rx) = ReleaseSignal::new();
+        let (releases, rel_rx) = ReleaseSignal::new();
+        let fd_released = Arc::new(Notify::new());
         let (budget, runner) = DescriptorBudget::spawn(
             None,
             DescriptorLimit::reached(32),
             io_pool.clone(),
             &memory,
             releases,
+            Arc::clone(&fd_released),
         );
 
         let (pin, installed_fd) = budget
@@ -894,11 +983,16 @@ mod tests {
         assert!(Arc::ptr_eq(&installed_fd, &fetched_second));
 
         drop((installed_fd, fetched_first, fetched_second));
+        let dropped_waiter = fd_released.notified();
+        tokio::pin!(dropped_waiter);
+        assert!(!dropped_waiter.as_mut().enable());
         budget.drop_pin(pin);
+        dropped_waiter.await;
         budget.flush_drops().await;
         runner.stop().await?;
         coord.stop().await;
         io_pool.close().await;
+        drop((pressure, rel_rx));
         Ok(())
     }
 
@@ -917,13 +1011,14 @@ mod tests {
         let io_pool = IoPool::new()?;
         let (pressure, source) = ManualPressure::new();
         let (memory, coord) = MemoryCoordinator::start(source);
-        let (releases, _rx) = ReleaseSignal::new();
+        let (releases, rel_rx) = ReleaseSignal::new();
         let (budget, runner) = DescriptorBudget::spawn(
             None,
             DescriptorLimit::reached(64),
             io_pool.clone(),
             &memory,
             releases,
+            Arc::new(Notify::new()),
         );
         let mut pressure_rx = budget.subscribe_pressure();
 
@@ -979,6 +1074,7 @@ mod tests {
         runner.stop().await?;
         coord.stop().await;
         io_pool.close().await;
+        drop(rel_rx);
         Ok(())
     }
 }

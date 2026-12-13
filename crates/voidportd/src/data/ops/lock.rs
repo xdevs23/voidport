@@ -452,8 +452,12 @@ pub async fn release(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
                         .await
                         .or_trace("close_handle");
                 }
-                if let Some(fd) = f.pin_fd.and_then(Arc::into_inner) {
-                    ctx.plane.host_io.pool().defer_close(fd);
+                for fd in [f.own_fd, f.pin_fd]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Arc::into_inner)
+                {
+                    ctx.plane.defer_close(fd);
                 }
             }
             OpenHandle::Directory(d) => {
@@ -477,7 +481,7 @@ pub async fn release(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
                     .flatten()
                     .filter_map(Arc::into_inner)
                 {
-                    ctx.plane.host_io.pool().defer_close(fd);
+                    ctx.plane.defer_close(fd);
                 }
             }
         }

@@ -180,7 +180,7 @@ impl Daemon {
 
     pub async fn serve(self, shutdown: impl Future<Output = ()> + Send) -> io::Result<()> {
         let Self {
-            service: _service,
+            service,
             state,
             control,
             data,
@@ -193,11 +193,12 @@ impl Daemon {
             shutdown.await;
             stop.send_modify(|stopped| *stopped = true);
         };
-        let control_fut = voidport_state::serve(control, state, stopped(control_stop));
+        let control_fut =
+            voidport_state::serve(control, state, actors.fd_recovery(), stopped(control_stop));
         let data_fut = data.serve(stopped(data_stop));
         let (control_res, (), ()) = tokio::join!(control_fut, data_fut, signal);
         actors.stop().await;
-        drop(lock);
+        drop((service, lock));
         control_res
     }
 }

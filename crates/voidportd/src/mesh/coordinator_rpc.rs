@@ -12,7 +12,7 @@ use voidport_host::{
 };
 use voidport_state::{DescriptorCounts, Refused};
 
-use super::coordinator::{CoordMsg, WorkerReservation};
+use super::coordinator::CoordMsg;
 use super::coordinator_actor::MeshCoordinatorActor;
 use super::protocol::{
     FromWorker, HostLocatorWire, MetadataErrorWire, NodeIdentityWire, NumberedWire,
@@ -20,7 +20,7 @@ use super::protocol::{
 };
 use super::should_spill_local;
 use crate::data::ino::{InoHandle, Numbered};
-use crate::data::{ResultTraceExt as _, del_map, del_set, put_map, put_set};
+use crate::data::{ResultTraceExt as _, del_map, del_set};
 
 struct MetadataSetArgs {
     wid: WorkerId,
@@ -62,7 +62,7 @@ impl MeshCoordinatorActor {
         ctx: &mut ActorContext<CoordMsg>,
     ) {
         match msg {
-            FromWorker::Ready { soft_nofile } => self.handle_worker_ready(wid, soft_nofile, ctx),
+            FromWorker::Ready { soft_nofile } => self.handle_worker_ready(wid, soft_nofile),
             FromWorker::AllocateSession { req_id } => self.spawn_allocate_session(wid, req_id, ctx),
             FromWorker::VerifyJoin { req_id, token } => {
                 let result = self
@@ -219,20 +219,19 @@ impl MeshCoordinatorActor {
         }
     }
 
-    fn handle_worker_ready(
-        &mut self,
-        wid: WorkerId,
-        soft_nofile: u64,
-        ctx: &ActorContext<CoordMsg>,
-    ) {
-        if let Some(entry) = self.workers.get_mut(&wid) {
+    fn handle_worker_ready(&mut self, wid: WorkerId, soft_nofile: u64) {
+        let waiters = if let Some(entry) = self.workers.get_mut(&wid) {
             entry.ready = true;
             entry.soft_nofile = soft_nofile;
-            let weak = ctx.weak_self();
-            for waiter in entry.ready_waiters.drain(..) {
-                entry.reserved_handoffs += 1;
-                waiter.send(Ok(Some(WorkerReservation::new(wid, weak.clone()))));
+            std::mem::take(&mut entry.ready_waiters)
+        } else {
+            return;
+        };
+        for waiter in waiters {
+            if waiter.is_closed() {
+                continue;
             }
+            waiter.send(self.park_worker_reservation(wid).map(Some));
         }
         self.maybe_retire_idle(wid);
     }
@@ -261,21 +260,20 @@ impl MeshCoordinatorActor {
     }
 
     fn handle_session_attached(&mut self, wid: WorkerId, session_id: u64) {
-        if let Some(entry) = self.workers.get_mut(&wid) {
-            put_set(&mut entry.sessions, session_id);
+        if self.record_worker_session(wid, session_id).is_err() {
+            tracing::warn!(
+                worker = wid.0,
+                session_id,
+                "OOM recording remote session owner"
+            );
         }
-        put_map(&mut self.session_owners, session_id, wid);
-        self.publish_session_owners();
     }
 
     fn handle_session_ended(&mut self, wid: WorkerId, session_id: u64) {
         if let Some(entry) = self.workers.get_mut(&wid) {
             del_set(&mut entry.sessions, &session_id);
         }
-        if self.session_owners.get(&session_id) == Some(&wid) {
-            del_map(&mut self.session_owners, &session_id);
-            self.publish_session_owners();
-        }
+        self.remove_session_owner(session_id, wid);
         self.maybe_retire_idle(wid);
     }
 

@@ -3,9 +3,11 @@
 mod accept;
 mod actor;
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use thiserror::Error;
 use tokio::sync::watch;
@@ -233,7 +235,9 @@ impl<H: RequestHandler> DataListeners<H> {
             serving: false,
             live,
             stream_tasks: Vec::new(),
-            conversations: Vec::new(),
+            next_conversation_id: Arc::new(AtomicU64::new(1)),
+            conversations: HashMap::new(),
+            finished_before_register: HashSet::new(),
         };
         let (handle, runner) = spawn_actor(actor);
         Self {

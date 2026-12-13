@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use voidport_actor::{
     ActorHandle, ActorRunner, IoPool, MemoryHandle, Reply, spawn_actor_with_memory,
 };
@@ -18,7 +18,7 @@ use voidport_host::open::{
 };
 use voidport_host::{HostAttr, NodeIdentity};
 use voidport_rules::{HostBacking, HostTarget, NamespacePath, Resolution};
-use voidport_state::{DescriptorCounts, Namespace};
+use voidport_state::{DescriptorCounts, FdEvictionFuture, FdEvictor, Namespace};
 use voidport_transport::scale::{EvictionCallback, EvictionFuture};
 
 use self::actor::DescriptorBudgetActor;
@@ -70,6 +70,7 @@ pub(super) enum BudgetMsg {
     Counts(Reply<DescriptorCounts>),
     NoteEmfile,
     ClearEmfile(usize, u64),
+    CloseNotifyDone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +120,7 @@ pub(crate) struct DescriptorBudget {
     io_pool: IoPool,
     pressure: watch::Receiver<BudgetPressure>,
     coherence_tx: watch::Sender<Option<CoherenceHandle>>,
+    fd_released: Arc<Notify>,
 }
 
 impl DescriptorBudget {
@@ -129,6 +131,7 @@ impl DescriptorBudget {
         io_pool: IoPool,
         memory: &MemoryHandle,
         releases: ReleaseSignal,
+        fd_released: Arc<Notify>,
     ) -> (Self, ActorRunner) {
         let initial_budget = configured.map_or_else(|| limit.get(), NonZeroUsize::get);
         let initial_pressure = BudgetPressure {
@@ -149,6 +152,7 @@ impl DescriptorBudget {
             io_pool.clone(),
             pressure_tx,
             releases,
+            Arc::clone(&fd_released),
         );
         let (inner, runner) = spawn_actor_with_memory(actor, memory);
         (
@@ -157,6 +161,7 @@ impl DescriptorBudget {
                 io_pool,
                 pressure,
                 coherence_tx,
+                fd_released,
             },
             runner,
         )
@@ -327,6 +332,7 @@ impl DescriptorBudget {
             .unwrap_or(0);
         if evicted_pins > 0 {
             self.io_pool.flush_closes().await;
+            self.fd_released.notify_waiters();
             return evicted_pins;
         }
         let coherence = self.coherence_tx.borrow().clone();
@@ -335,6 +341,7 @@ impl DescriptorBudget {
             let evicted_leases = coherence.evict_idle_leases(want).await.unwrap_or(0);
             if evicted_leases > 0 {
                 self.io_pool.flush_closes().await;
+                self.fd_released.notify_waiters();
                 return evicted_leases;
             }
         }
@@ -356,6 +363,13 @@ impl DescriptorBudget {
 
 impl EvictionCallback for DescriptorBudget {
     fn evict_descriptors(&self) -> EvictionFuture {
+        let budget = self.clone();
+        Box::pin(async move { budget.evict_for_room(None).await })
+    }
+}
+
+impl FdEvictor for DescriptorBudget {
+    fn evict_descriptors(&self) -> FdEvictionFuture {
         let budget = self.clone();
         Box::pin(async move { budget.evict_for_room(None).await })
     }

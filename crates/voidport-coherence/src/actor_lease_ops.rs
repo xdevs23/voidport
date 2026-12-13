@@ -402,7 +402,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         let mut lingering = None;
         let prev_state = std::mem::replace(&mut e.state, Ls::Closed);
         if let Some(fd) = probed_fd {
-            self.pool.defer_close(fd);
+            self.defer_close(fd);
         }
         match prev_state {
             Ls::Opening { prev, .. } => {

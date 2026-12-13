@@ -11,6 +11,7 @@ use std::time::Duration;
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use thiserror::Error;
+use tokio::sync::Notify;
 use voidport_actor::{ActorError, IoPoolError, OomError, WeakActorHandle};
 use voidport_host::{HostIdentity, LeaseKind, Transfer};
 use voidport_proto::ops::dax::WindowAccess;
@@ -358,6 +359,7 @@ pub type BreakTimeReader = Arc<dyn Fn() -> std::io::Result<Duration> + Send + Sy
 pub struct CoherenceConfig {
     pub break_time_reader: BreakTimeReader,
     pub shard_count: Option<NonZeroUsize>,
+    pub fd_released: Option<Arc<Notify>>,
 }
 
 impl fmt::Debug for CoherenceConfig {
@@ -373,6 +375,7 @@ impl Default for CoherenceConfig {
         Self {
             break_time_reader: Arc::new(voidport_host::lease::break_time),
             shard_count: None,
+            fd_released: None,
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::watch;
 use voidport_actor::{ActorHandle, MemoryHandle};
@@ -24,7 +25,14 @@ pub(super) struct AcceptContext<H> {
     pub(super) window_files: Arc<dyn WindowFiles + Send + Sync>,
     pub(super) dax_window_len: u64,
     pub(super) draining: watch::Receiver<bool>,
+    pub(super) next_conversation_id: Arc<AtomicU64>,
     pub(super) actor: ActorHandle<ListenersMsg>,
+}
+
+impl<H> AcceptContext<H> {
+    fn next_conversation_id(&self) -> u64 {
+        self.next_conversation_id.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 impl<H> Clone for AcceptContext<H> {
@@ -37,6 +45,7 @@ impl<H> Clone for AcceptContext<H> {
             window_files: Arc::clone(&self.window_files),
             dax_window_len: self.dax_window_len,
             draining: self.draining.clone(),
+            next_conversation_id: Arc::clone(&self.next_conversation_id),
             actor: self.actor.clone(),
         }
     }
@@ -71,7 +80,16 @@ pub(super) async fn run_accept<H: RequestHandler>(
             .await;
         }
         BoundListener::VhostUser(socket) => {
-            accept_vhost_user(socket, stopped, &ctx).await;
+            accept_unix(
+                socket,
+                Transport::VhostUser,
+                stopped,
+                &ctx,
+                |stream, peer| {
+                    spawn_vhost_user(stream, peer, &ctx);
+                },
+            )
+            .await;
         }
         BoundListener::Vsock {
             listener,
@@ -118,36 +136,69 @@ async fn accept_unix<H: RequestHandler>(
     }
 }
 
-async fn accept_vhost_user<H: RequestHandler>(
-    socket: HandedUnixSocket,
-    stopped: watch::Receiver<bool>,
-    ctx: &AcceptContext<H>,
-) {
-    let path = socket.path().display().to_string();
-    let Ok(listener) = tokio::net::UnixListener::from_std(socket.into_listener()) else {
-        tracing::error!(transport = %Transport::VhostUser, "unix data listener failed to register");
-        return;
-    };
-    while let Ok(Some((stream, _))) = ctx
-        .accept_gate
-        .accept_with_recovery(stopped.clone(), || listener.accept())
-        .await
-    {
-        let peer = Peer::new(Transport::VhostUser, path.clone());
-        if let Some(target) = ctx.handler.route_vhost_user(&peer).await {
-            spawn_vhost_user_handoff(stream, peer, target, ctx);
-        } else {
-            start_local_vhost_user(stream, peer, ctx);
-        }
+fn reap_finished(actor: &ActorHandle<ListenersMsg>) {
+    if actor.send(ListenersMsg::ReapFinished).is_err() {
+        tracing::trace!("listeners actor stopped before reaping finished task");
     }
 }
 
-fn start_local_vhost_user<H: RequestHandler>(
+fn spawn_vhost_user<H: RequestHandler>(
     stream: tokio::net::UnixStream,
     peer: Peer,
     ctx: &AcceptContext<H>,
 ) {
-    let gate = ctx.accept_gate.clone();
+    let ctx = ctx.clone();
+    let actor = ctx.actor.clone();
+    let task = tokio::spawn(async move {
+        let route = ctx.handler.route_vhost_user(&peer).await;
+        if *ctx.draining.borrow() {
+            if let Some(target) = route {
+                ctx.handler.cancel_handoff(target).await;
+            }
+            drop(stream);
+            ctx.accept_gate.notify_released();
+            reap_finished(&ctx.actor);
+            return;
+        }
+        if let Some(target) = route {
+            match stream.into_std() {
+                Ok(std_stream) => {
+                    let fd = OwnedFd::from(std_stream);
+                    if let Err(errno) = ctx.handler.handoff_vhost_user(target, peer, fd).await {
+                        tracing::warn!(target, %errno, "vhost-user handoff failed");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "vhost-user socket conversion for handoff failed");
+                    ctx.handler.cancel_handoff(target).await;
+                }
+            }
+            ctx.accept_gate.notify_released();
+            reap_finished(&ctx.actor);
+            return;
+        }
+        start_local_vhost_user(stream, peer, &ctx).await;
+        reap_finished(&ctx.actor);
+    });
+    if actor
+        .send(ListenersMsg::RegisterStreamTask { task })
+        .is_err()
+    {
+        tracing::debug!("listeners actor stopped before registering vhost-user task");
+    }
+}
+
+async fn start_local_vhost_user<H: RequestHandler>(
+    stream: tokio::net::UnixStream,
+    peer: Peer,
+    ctx: &AcceptContext<H>,
+) {
+    if *ctx.draining.borrow() {
+        drop(stream);
+        ctx.accept_gate.notify_released();
+        return;
+    }
+    let id = ctx.next_conversation_id();
     let actor = ctx.actor.clone();
     let config = VhostUserConfig {
         host_io: ctx.host_io.clone(),
@@ -157,60 +208,44 @@ fn start_local_vhost_user<H: RequestHandler>(
         dax_window_len: ctx.dax_window_len,
     };
     match serve_vhost_user(stream, peer, Arc::clone(&ctx.handler), config, move || {
-        gate.notify_released();
-        if actor.send(ListenersMsg::ReapFinished).is_err() {
-            tracing::trace!("listeners actor stopped before reaping conversation");
+        if actor
+            .send(ListenersMsg::ConversationFinished { id })
+            .is_err()
+        {
+            tracing::trace!(
+                id,
+                "listeners actor stopped before vhost-user conversation ended"
+            );
         }
     }) {
-        Ok(conversation) => {
-            if ctx
-                .actor
-                .send(ListenersMsg::RegisterConversation { conversation })
-                .is_err()
-            {
-                tracing::debug!("listeners actor stopped before registering conversation");
+        Ok(conversation) => match ctx
+            .actor
+            .ask(|reply| ListenersMsg::RegisterConversation {
+                id,
+                conversation,
+                reply,
+            })
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(conversation)) => {
+                if let Err(err) = ctx.host_io.pool().spawn(move || conversation.end()).await {
+                    tracing::debug!(
+                        %err,
+                        "io pool closed while stopping late vhost-user conversation"
+                    );
+                }
+                ctx.accept_gate.notify_released();
             }
-        }
+            Err(err) => {
+                tracing::debug!(%err, "listeners actor stopped before registering conversation");
+                ctx.accept_gate.notify_released();
+            }
+        },
         Err(error) => {
             tracing::warn!(%error, "vhost-user connection failed to start");
             ctx.accept_gate.notify_released();
         }
-    }
-}
-
-fn spawn_vhost_user_handoff<H: RequestHandler>(
-    stream: tokio::net::UnixStream,
-    peer: Peer,
-    target: u64,
-    ctx: &AcceptContext<H>,
-) {
-    let handler = Arc::clone(&ctx.handler);
-    let gate = ctx.accept_gate.clone();
-    let actor = ctx.actor.clone();
-    let task = tokio::spawn(async move {
-        match stream.into_std() {
-            Ok(std_stream) => {
-                let fd = OwnedFd::from(std_stream);
-                if let Err(errno) = handler.handoff_vhost_user(target, peer, fd).await {
-                    tracing::warn!(target, %errno, "vhost-user handoff failed");
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "vhost-user socket conversion for handoff failed");
-                handler.cancel_handoff(target).await;
-            }
-        }
-        gate.notify_released();
-        if actor.send(ListenersMsg::ReapFinished).is_err() {
-            tracing::trace!("listeners actor stopped before reaping vhost-user handoff task");
-        }
-    });
-    if ctx
-        .actor
-        .send(ListenersMsg::RegisterStreamTask { task })
-        .is_err()
-    {
-        tracing::debug!("listeners actor stopped before registering vhost-user handoff task");
     }
 }
 
@@ -233,9 +268,7 @@ fn spawn_stream<S: DataStream, H: RequestHandler>(stream: S, peer: Peer, ctx: &A
             );
         }
         gate.notify_released();
-        if actor.send(ListenersMsg::ReapFinished).is_err() {
-            tracing::trace!("listeners actor stopped before reaping stream task");
-        }
+        reap_finished(&actor);
     });
     if ctx
         .actor

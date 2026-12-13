@@ -399,7 +399,7 @@ async fn admit_pinned_with_fd(
     let attr = match present_attr(child.host_attr, ino, namespace, privileged, child.vmode) {
         Ok(a) => a,
         Err(err) => {
-            ctx.plane.host_io.pool().defer_close(child.fd);
+            ctx.plane.defer_close(child.fd);
             return Err(err);
         }
     };
@@ -415,7 +415,7 @@ async fn admit_pinned_with_fd(
     )
     .await
     {
-        ctx.plane.host_io.pool().defer_close(child.fd);
+        ctx.plane.defer_close(child.fd);
         return Ok((resolved, None));
     }
     let immutable_fingerprint = (child.mode.is_immutable() && identity.kind == FileKind::Regular)

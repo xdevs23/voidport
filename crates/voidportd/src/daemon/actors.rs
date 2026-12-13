@@ -6,7 +6,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use voidport_actor::{ActorRunner, IoPool, MemoryCoordinator, MemoryHandle};
 use voidport_coherence::{
@@ -15,7 +15,8 @@ use voidport_coherence::{
 use voidport_host::{HostIo, SynthesizedTimes};
 use voidport_locks::{LinuxHostLockBackend, LockHandle, LockRunner, spawn_lock_actor_with_op_pool};
 use voidport_state::{
-    LoadedState, NoopBridge, RecordHome, RuntimeBridge, Signer, Snapshot, StateConfig, StateService,
+    FdRecovery, LoadedState, NoopBridge, RecordHome, RuntimeBridge, Signer, Snapshot, StateConfig,
+    StateService,
 };
 use voidport_transport::{
     AcceptGate, DataListeners, HeldListener, ListenerServices, ListenerSockets,
@@ -49,6 +50,7 @@ pub(super) struct DaemonActors {
     memory_coordinator: MemoryCoordinator,
     reclaim_stop: watch::Sender<bool>,
     reclaim_task: JoinHandle<()>,
+    fd_recovery: FdRecovery,
 }
 
 async fn stop_runner(name: &'static str, runner: ActorRunner) {
@@ -78,6 +80,7 @@ fn spawn_core(
     io_pool: &IoPool,
     memory: &MemoryHandle,
     releases: &ReleaseSignal,
+    fd_released: &Arc<Notify>,
 ) -> Result<SpawnedCore, StartupError> {
     let soft = current_soft_nofile();
     let (sessions, sessions_runner) = SessionsHandle::spawn(memory);
@@ -86,7 +89,10 @@ fn spawn_core(
         io_pool.clone(),
         Arc::new(sessions.clone()),
         Arc::new(dax.clone()),
-        CoherenceConfig::default(),
+        CoherenceConfig {
+            fd_released: Some(Arc::clone(fd_released)),
+            ..CoherenceConfig::default()
+        },
         Some(memory),
     )
     .map_err(StartupError::Runtime)?;
@@ -101,6 +107,7 @@ fn spawn_core(
         io_pool.clone(),
         memory,
         releases.clone(),
+        Arc::clone(fd_released),
     );
     budget.attach_coherence(coherence.clone());
     Ok(SpawnedCore {
@@ -132,6 +139,7 @@ struct MeshPlaneInputs<'a> {
     host_io: &'a HostIo,
     memory: &'a MemoryHandle,
     releases: ReleaseSignal,
+    fd_released: Arc<Notify>,
 }
 
 struct BuiltMeshPlane {
@@ -139,6 +147,7 @@ struct BuiltMeshPlane {
     mesh_runner: ActorRunner,
     plane: Arc<DataPlane>,
     accept_gate: AcceptGate,
+    fd_recovery: FdRecovery,
     listeners_info_rx: watch::Receiver<Vec<voidport_control::ListenerInfo>>,
 }
 
@@ -155,6 +164,7 @@ fn build_mesh_and_plane(inputs: MeshPlaneInputs<'_>) -> BuiltMeshPlane {
         host_io,
         memory,
         releases,
+        fd_released,
     } = inputs;
     let synthesized_times = SynthesizedTimes::at_startup();
     let (mesh, mesh_runner) = MeshCoordinator::spawn(
@@ -171,12 +181,15 @@ fn build_mesh_and_plane(inputs: MeshPlaneInputs<'_>) -> BuiltMeshPlane {
             synthesized_times,
             node_descriptor_budget,
             soft_nofile: core.soft_nofile,
+            fd_released: Arc::clone(&fd_released),
         },
         memory,
     );
     core.coherence.attach_peer_coherence(Arc::new(mesh.clone()));
     metadata.attach_observer(Arc::new(mesh.clone()));
-    let accept_gate = AcceptGate::new(Arc::new(core.budget.clone()));
+    let fd_recovery =
+        FdRecovery::with_evictor(Arc::clone(&fd_released), Arc::new(core.budget.clone()));
+    let accept_gate = AcceptGate::with_notify(Arc::new(core.budget.clone()), fd_released);
     let (listeners_slot, _) = watch::channel(None);
     let (listeners_info_tx, listeners_info_rx) = watch::channel(Vec::new());
     let max_token_len = signer.longest();
@@ -205,6 +218,7 @@ fn build_mesh_and_plane(inputs: MeshPlaneInputs<'_>) -> BuiltMeshPlane {
         mesh_runner,
         plane,
         accept_gate,
+        fd_recovery,
         listeners_info_rx,
     }
 }
@@ -217,7 +231,7 @@ impl SpawnedCore {
         host_io: HostIo,
         state_runner: ActorRunner,
         memory_coordinator: MemoryCoordinator,
-        reclaim: (watch::Sender<bool>, JoinHandle<()>),
+        reclaim: (watch::Sender<bool>, JoinHandle<()>, FdRecovery),
     ) -> DaemonActors {
         DaemonActors {
             mesh: mesh.0,
@@ -236,6 +250,7 @@ impl SpawnedCore {
             memory_coordinator,
             reclaim_stop: reclaim.0,
             reclaim_task: reclaim.1,
+            fd_recovery: reclaim.2,
         }
     }
 }
@@ -263,6 +278,7 @@ impl DaemonActors {
             registry: loaded.registry.clone(),
         });
         let (releases, released_rx) = ReleaseSignal::new();
+        let fd_released = Arc::new(Notify::new());
         let dax_window_len = u64::try_from(rustix::param::page_size())
             .map_err(|_| StartupError::Runtime(io::Error::other("invalid page size")))?;
         let core = spawn_core(
@@ -270,6 +286,7 @@ impl DaemonActors {
             &io_pool,
             &memory,
             &releases,
+            &fd_released,
         )?;
         let (metadata, metadata_runner) =
             MetadataHandle::spawn(record_home, io_pool.clone(), &memory);
@@ -299,6 +316,7 @@ impl DaemonActors {
             host_io: &host_io,
             memory: &memory,
             releases,
+            fd_released,
         });
         if state
             .attach_bridge(Arc::clone(&built.plane) as Arc<dyn RuntimeBridge>)
@@ -342,9 +360,13 @@ impl DaemonActors {
             host_io,
             state_runner,
             memory_coordinator,
-            (reclaim_stop, reclaim_task),
+            (reclaim_stop, reclaim_task, built.fd_recovery),
         );
         Ok((service, state, data, actors))
+    }
+
+    pub(super) fn fd_recovery(&self) -> FdRecovery {
+        self.fd_recovery.clone()
     }
 
     pub(super) async fn stop(self) {

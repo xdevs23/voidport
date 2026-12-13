@@ -129,7 +129,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     ) {
         if self.lease(k).is_none_or(|e| e.reopen_op != Some(op)) {
             if let Ok(Ok(fd)) = result {
-                self.pool.defer_close(fd);
+                self.defer_close(fd);
             }
             return self.advance_stop(ctx);
         }
@@ -153,7 +153,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
         };
         if self.is_stopping() || self.lease(k).is_none_or(|e| e.handles == 0) {
-            self.pool.defer_close(fd);
+            self.defer_close(fd);
             if let Some(e) = self.lease_mut(k) {
                 e.fail_parked(CoherenceError::Stopping);
             }
@@ -226,7 +226,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         let stopping = self.is_stopping();
         let Some(entry) = self.lease_mut(k).filter(|e| e.probe_op == Some(op)) else {
             if let Ok((fd, _)) = result {
-                self.pool.defer_close(fd);
+                self.defer_close(fd);
             }
             return self.advance_stop(ctx);
         };
@@ -238,15 +238,15 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
             Ok((fd, access)) => {
                 if stopping {
-                    self.pool.defer_close(fd);
+                    self.defer_close(fd);
                 } else {
                     let old = entry.probed_fd.replace((fd, access));
                     if let Some((old_fd, _)) = old {
-                        self.pool.defer_close(old_fd);
+                        self.defer_close(old_fd);
                     }
                     self.wake_identity(k.1, ctx);
                     if let Some(leftover) = self.lease_mut(k).and_then(|e| e.probed_fd.take()) {
-                        self.pool.defer_close(leftover.0);
+                        self.defer_close(leftover.0);
                     }
                 }
             }

@@ -130,10 +130,21 @@ struct Lifecycle {
 
 struct CloseQueue {
     fds: VecDeque<OwnedFd>,
+    notifies: Vec<Arc<Notify>>,
     submitted_seq: u64,
     closed_seq: u64,
     waiters: Vec<(u64, Reply<()>)>,
     scheduled: bool,
+}
+
+fn push_close_notify(notifies: &mut Vec<Arc<Notify>>, notify: &Arc<Notify>) {
+    if !notifies
+        .iter()
+        .any(|existing| Arc::ptr_eq(existing, notify))
+        && notifies.try_reserve(1).is_ok()
+    {
+        notifies.push(Arc::clone(notify));
+    }
 }
 
 struct PoolShared {
@@ -320,6 +331,7 @@ impl IoPool {
             shrink_notify: Notify::new(),
             close_queue: Mutex::new(CloseQueue {
                 fds: VecDeque::new(),
+                notifies: Vec::new(),
                 submitted_seq: 0,
                 closed_seq: 0,
                 waiters: Vec::new(),
@@ -459,14 +471,25 @@ impl IoPool {
     }
 
     pub fn defer_close(&self, fd: OwnedFd) {
+        self.defer_close_inner(fd, None);
+    }
+
+    pub fn defer_close_notify(&self, fd: OwnedFd, notify: &Arc<Notify>) {
+        self.defer_close_inner(fd, Some(notify));
+    }
+
+    fn defer_close_inner(&self, fd: OwnedFd, notify: Option<&Arc<Notify>>) {
         let need_schedule = {
             let mut cq = self.handle.shared.lock_close_queue();
             if cq.fds.try_reserve(1).is_err() {
                 drop(cq);
-                self.submit_close_fallback(Box::new(move || drop(fd)));
+                self.submit_close_fallback(fd, notify);
                 return;
             }
             cq.fds.push_back(fd);
+            if let Some(notify) = notify {
+                push_close_notify(&mut cq.notifies, notify);
+            }
             cq.submitted_seq = cq.submitted_seq.saturating_add(1);
             if cq.scheduled {
                 false
@@ -481,6 +504,14 @@ impl IoPool {
     }
 
     pub fn defer_close_batch(&self, fds: Vec<OwnedFd>) {
+        self.defer_close_batch_inner(fds, None);
+    }
+
+    pub fn defer_close_batch_notify(&self, fds: Vec<OwnedFd>, notify: &Arc<Notify>) {
+        self.defer_close_batch_inner(fds, Some(notify));
+    }
+
+    fn defer_close_batch_inner(&self, fds: Vec<OwnedFd>, notify: Option<&Arc<Notify>>) {
         if fds.is_empty() {
             return;
         }
@@ -488,10 +519,13 @@ impl IoPool {
             let mut cq = self.handle.shared.lock_close_queue();
             if cq.fds.try_reserve(fds.len()).is_err() {
                 drop(cq);
-                self.submit_close_fallback(Box::new(move || drop(fds)));
+                self.submit_close_fallback(fds, notify);
                 return;
             }
             cq.fds.extend(fds);
+            if let Some(notify) = notify {
+                push_close_notify(&mut cq.notifies, notify);
+            }
             cq.submitted_seq = cq.submitted_seq.saturating_add(1);
             if cq.scheduled {
                 false
@@ -553,9 +587,22 @@ impl IoPool {
         }
     }
 
-    fn submit_close_fallback(&self, job: BoxedJob) {
-        if self.submit_raw(job).is_err() {
+    fn submit_close_fallback<T: Send + 'static>(&self, owned: T, notify: Option<&Arc<Notify>>) {
+        let notify_in_job = notify.cloned();
+        let notify_on_err = notify.cloned();
+        if self
+            .submit_raw(Box::new(move || {
+                drop(owned);
+                if let Some(notify) = notify_in_job {
+                    notify.notify_waiters();
+                }
+            }))
+            .is_err()
+        {
             tracing::warn!("io_pool rejected fallback close job");
+            if let Some(notify) = notify_on_err {
+                notify.notify_waiters();
+            }
         }
     }
 
@@ -989,16 +1036,29 @@ fn close_blocking(shared: &PoolShared) {
 
 fn drain_close_queue(shared: &PoolShared) {
     loop {
-        let (batch, end_seq) = {
+        let (batch, notifies, end_seq) = {
             let mut cq = shared.lock_close_queue();
             if cq.fds.is_empty() {
                 cq.scheduled = false;
+                let leftover = std::mem::take(&mut cq.notifies);
+                drop(cq);
+                for notify in leftover {
+                    notify.notify_waiters();
+                }
                 return;
             }
-            (std::mem::take(&mut cq.fds), cq.submitted_seq)
+            (
+                std::mem::take(&mut cq.fds),
+                std::mem::take(&mut cq.notifies),
+                cq.submitted_seq,
+            )
         };
 
         drop(batch);
+
+        for notify in notifies {
+            notify.notify_waiters();
+        }
 
         let ready = {
             let mut cq = shared.lock_close_queue();

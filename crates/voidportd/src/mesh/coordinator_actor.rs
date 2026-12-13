@@ -2,13 +2,16 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use tokio::sync::{mpsc, watch};
-use voidport_actor::{Actor, ActorContext, Control, IoPool, Reply};
+use tokio::sync::{Notify, mpsc, watch};
+use voidport_actor::{
+    Actor, ActorContext, Control, IoPool, OomError, Reply, try_push_vec, try_reserve_map,
+};
 use voidport_coherence::CoherenceHandle;
 use voidport_control::{NamespaceName, SessionSummary};
 use voidport_host::{LeaseKind, SynthesizedTimes};
@@ -22,7 +25,7 @@ use super::protocol::{ToWorker, WorkerId, encode_outgoing, encode_privileged_map
 use crate::data::ino::{InoHandle, Numbered};
 use crate::data::metadata::{MetadataHandle, PrivilegedMap};
 use crate::data::sessions::SessionsHandle;
-use crate::data::{ResultTraceExt as _, del_map, del_set, put_map, put_set};
+use crate::data::{ResultTraceExt as _, del_set, put_map, put_set};
 
 pub(super) struct WorkerEntry {
     pub(super) tx: mpsc::UnboundedSender<WorkerOut>,
@@ -34,7 +37,7 @@ pub(super) struct WorkerEntry {
     pub(super) counted_inos: HashMap<Numbered, usize>,
     pub(super) reserved_handoffs: usize,
     pub(super) vhost_conversations: usize,
-    pub(super) ready_waiters: Vec<Reply<Result<Option<WorkerReservation>, Errno>>>,
+    pub(super) ready_waiters: Vec<Reply<Result<Option<u64>, Errno>>>,
 }
 
 impl WorkerEntry {
@@ -80,8 +83,10 @@ pub(super) struct MeshCoordinatorActor {
     pub(super) synthesized_times: SynthesizedTimes,
     pub(super) node_descriptor_budget: Option<usize>,
     pub(super) soft_nofile: u64,
+    target_workers: usize,
+    fd_released: Arc<Notify>,
     has_workers_tx: watch::Sender<bool>,
-    session_owners_tx: watch::Sender<Arc<HashMap<u64, WorkerId>>>,
+    session_owners_tx: watch::Sender<HashMap<u64, WorkerId>>,
     next_worker_id: u64,
     next_req_id: u64,
     next_cut_id: u64,
@@ -89,7 +94,6 @@ pub(super) struct MeshCoordinatorActor {
     pub(super) doc_version: u64,
     pub(super) workers: HashMap<WorkerId, WorkerEntry>,
     pub(super) pending_reservations: HashMap<u64, WorkerId>,
-    pub(super) session_owners: HashMap<u64, WorkerId>,
     pub(super) active_cuts: HashMap<u64, ActiveCut>,
     pub(super) session_queries: HashMap<u64, PendingSessionsQuery>,
     pub(super) descriptor_queries: HashMap<u64, PendingDescriptorsQuery>,
@@ -101,7 +105,7 @@ impl MeshCoordinatorActor {
     pub(super) fn new(
         config: MeshCoordinatorConfig,
         has_workers_tx: watch::Sender<bool>,
-        session_owners_tx: watch::Sender<Arc<HashMap<u64, WorkerId>>>,
+        session_owners_tx: watch::Sender<HashMap<u64, WorkerId>>,
     ) -> Self {
         Self {
             worker_program: config.worker_program,
@@ -116,6 +120,8 @@ impl MeshCoordinatorActor {
             synthesized_times: config.synthesized_times,
             node_descriptor_budget: config.node_descriptor_budget,
             soft_nofile: config.soft_nofile,
+            target_workers: std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+            fd_released: config.fd_released,
             has_workers_tx,
             session_owners_tx,
             next_worker_id: 1,
@@ -125,7 +131,6 @@ impl MeshCoordinatorActor {
             doc_version: 1,
             workers: HashMap::new(),
             pending_reservations: HashMap::new(),
-            session_owners: HashMap::new(),
             active_cuts: HashMap::new(),
             session_queries: HashMap::new(),
             descriptor_queries: HashMap::new(),
@@ -162,11 +167,85 @@ impl MeshCoordinatorActor {
             .send_modify(|flag| *flag = !self.workers.is_empty());
     }
 
-    pub(super) fn publish_session_owners(&self) {
-        drop(
-            self.session_owners_tx
-                .send_replace(Arc::new(self.session_owners.clone())),
-        );
+    pub(super) fn session_owner(&self, session_id: u64) -> Option<WorkerId> {
+        self.session_owners_tx.borrow().get(&session_id).copied()
+    }
+
+    fn reserve_session_owner(&self, session_id: u64) -> bool {
+        let mut reserved = false;
+        let notified = self.session_owners_tx.send_if_modified(|owners| {
+            reserved = owners.contains_key(&session_id) || try_reserve_map(owners, 1).is_ok();
+            false
+        });
+        debug_assert!(!notified);
+        reserved
+    }
+
+    pub(super) fn record_worker_session(
+        &mut self,
+        wid: WorkerId,
+        session_id: u64,
+    ) -> Result<(), OomError> {
+        let Some(entry) = self.workers.get_mut(&wid) else {
+            return Ok(());
+        };
+        if !entry.sessions.contains(&session_id) && entry.sessions.try_reserve(1).is_err() {
+            return Err(OomError::new());
+        }
+        let mut inserted = false;
+        if self.session_owners_tx.send_if_modified(|owners| {
+            if !owners.contains_key(&session_id) && try_reserve_map(owners, 1).is_err() {
+                return false;
+            }
+            let changed = owners.insert(session_id, wid) != Some(wid);
+            inserted = true;
+            changed
+        }) {
+            tracing::trace!(worker = wid.0, session_id, "recorded remote session owner");
+        }
+        if !inserted {
+            return Err(OomError::new());
+        }
+        put_set(&mut entry.sessions, session_id);
+        Ok(())
+    }
+
+    pub(super) fn remove_session_owner(&self, session_id: u64, wid: WorkerId) {
+        if self.session_owners_tx.send_if_modified(|owners| {
+            if owners.get(&session_id) != Some(&wid) {
+                return false;
+            }
+            owners.remove(&session_id).is_some()
+        }) {
+            tracing::trace!(worker = wid.0, session_id, "removed remote session owner");
+        }
+    }
+
+    fn remove_worker_session_owners(&self, sids: impl IntoIterator<Item = u64>, wid: WorkerId) {
+        if self.session_owners_tx.send_if_modified(|owners| {
+            let mut changed = false;
+            for sid in sids {
+                if owners.get(&sid) == Some(&wid) && owners.remove(&sid).is_some() {
+                    changed = true;
+                }
+            }
+            changed
+        }) {
+            tracing::trace!(worker = wid.0, "cleared exited worker session owners");
+        }
+    }
+
+    pub(super) fn park_worker_reservation(&mut self, wid: WorkerId) -> Result<u64, Errno> {
+        if try_reserve_map(&mut self.pending_reservations, 1).is_err() {
+            return Err(Errno::NOMEM);
+        }
+        let Some(entry) = self.workers.get_mut(&wid) else {
+            return Err(Errno::AGAIN);
+        };
+        entry.reserved_handoffs += 1;
+        let token = self.alloc_reservation_token();
+        put_map(&mut self.pending_reservations, token, wid);
+        Ok(token)
     }
 
     pub(super) fn send_to_worker(
@@ -264,32 +343,49 @@ impl MeshCoordinatorActor {
         }
     }
 
-    fn handle_select_worker(
+    fn handle_reserve_spillover_token(
         &mut self,
-        reply: Reply<Result<Option<WorkerReservation>, Errno>>,
+        reply: Reply<Result<Option<u64>, Errno>>,
         ctx: &mut ActorContext<CoordMsg>,
     ) {
+        if reply.is_closed() {
+            return;
+        }
         if self.stopping_all {
             return reply.send(Ok(None));
         }
         let Some(program) = self.worker_program.clone() else {
             return reply.send(Ok(None));
         };
+        let idle = self
+            .workers
+            .iter()
+            .filter(|(_, w)| !w.stopping && !w.pressured && w.ready && w.load() == 0)
+            .min_by_key(|(wid, _)| wid.0)
+            .map(|(&wid, _)| wid);
+        if let Some(wid) = idle {
+            return reply.send(self.park_worker_reservation(wid).map(Some));
+        }
+        let active_workers = self.workers.values().filter(|w| !w.stopping).count();
+        if active_workers < self.target_workers {
+            return self.spawn_new_worker(program, reply, ctx);
+        }
         let candidate = self
             .workers
             .iter()
             .filter(|(_, w)| !w.stopping && !w.pressured)
-            .min_by_key(|(_, w)| w.load())
+            .min_by_key(|(wid, w)| (w.load(), wid.0))
             .map(|(&wid, _)| wid);
-        if let Some(wid) = candidate
-            && let Some(entry) = self.workers.get_mut(&wid)
-        {
-            if entry.ready {
-                entry.reserved_handoffs += 1;
-                return reply.send(Ok(Some(WorkerReservation::new(wid, ctx.weak_self()))));
+        if let Some(wid) = candidate {
+            if self.workers.get(&wid).is_some_and(|entry| entry.ready) {
+                return reply.send(self.park_worker_reservation(wid).map(Some));
             }
-            entry.ready_waiters.push(reply);
-            return;
+            if let Some(entry) = self.workers.get_mut(&wid) {
+                if try_push_vec(&mut entry.ready_waiters, reply).is_err() {
+                    tracing::warn!(worker = wid.0, "OOM queuing worker ready waiter");
+                }
+                return;
+            }
         }
         self.spawn_new_worker(program, reply, ctx);
     }
@@ -297,7 +393,7 @@ impl MeshCoordinatorActor {
     fn spawn_new_worker(
         &mut self,
         program: PathBuf,
-        reply: Reply<Result<Option<WorkerReservation>, Errno>>,
+        reply: Reply<Result<Option<u64>, Errno>>,
         ctx: &mut ActorContext<CoordMsg>,
     ) {
         let wid = WorkerId(self.next_worker_id);
@@ -369,26 +465,19 @@ impl MeshCoordinatorActor {
     }
 
     fn handle_reserve_join_worker(&mut self, session_id: u64, reply: Reply<Option<u64>>) {
-        let Some(&wid) = self.session_owners.get(&session_id) else {
+        if reply.is_closed() {
+            return;
+        }
+        let Some(wid) = self.session_owner(session_id) else {
             return reply.send(None);
         };
-        let Some(entry) = self.workers.get_mut(&wid) else {
-            return reply.send(None);
-        };
-        if !entry.ready || entry.stopping || !entry.sessions.contains(&session_id) {
+        let valid = self.workers.get(&wid).is_some_and(|entry| {
+            entry.ready && !entry.stopping && entry.sessions.contains(&session_id)
+        });
+        if !valid {
             return reply.send(None);
         }
-        entry.reserved_handoffs += 1;
-        let token = self.alloc_reservation_token();
-        put_map(&mut self.pending_reservations, token, wid);
-        reply.send(Some(token));
-    }
-
-    fn handle_park_reservation(&mut self, reservation: WorkerReservation, reply: Reply<u64>) {
-        let wid = reservation.consume();
-        let token = self.alloc_reservation_token();
-        put_map(&mut self.pending_reservations, token, wid);
-        reply.send(token);
+        reply.send(self.park_worker_reservation(wid).ok());
     }
 
     fn handle_take_reservation(
@@ -429,6 +518,14 @@ impl MeshCoordinatorActor {
                 self.maybe_retire_idle(reserved_wid);
                 return reply.send(Err(Errno::AGAIN));
             };
+            let reserved_owner = self.reserve_session_owner(args.session_id);
+            let reserved_entry = self.workers.get_mut(&wid).is_some_and(|entry| {
+                entry.sessions.contains(&args.session_id) || entry.sessions.try_reserve(1).is_ok()
+            });
+            if !reserved_owner || !reserved_entry {
+                self.maybe_retire_idle(reserved_wid);
+                return reply.send(Err(Errno::NOMEM));
+            }
             let msg = ToWorker::HandOffStream {
                 transport: args.peer.transport().into(),
                 address: args.peer.address().to_owned(),
@@ -447,15 +544,19 @@ impl MeshCoordinatorActor {
             if wid != reserved_wid {
                 self.maybe_retire_idle(reserved_wid);
             }
-            put_map(&mut self.session_owners, args.session_id, wid);
-            self.publish_session_owners();
+            if self
+                .session_owners_tx
+                .send_if_modified(|owners| owners.insert(args.session_id, wid) != Some(wid))
+            {
+                tracing::trace!(
+                    worker = wid.0,
+                    session_id = args.session_id,
+                    "recorded handed-off session owner"
+                );
+            }
             reply.send(Ok(()));
         } else {
-            let wid = self
-                .session_owners
-                .get(&args.session_id)
-                .copied()
-                .unwrap_or(reserved_wid);
+            let wid = self.session_owner(args.session_id).unwrap_or(reserved_wid);
             let can_send = self
                 .workers
                 .get(&wid)
@@ -554,7 +655,9 @@ impl MeshCoordinatorActor {
         let req_id = self.alloc_req_id();
         let mut remaining = HashSet::new();
         for wid in peers {
-            if self.send_to_worker(wid, &ToWorker::QuerySessions { req_id }, None) {
+            if self.send_to_worker(wid, &ToWorker::QuerySessions { req_id }, None)
+                || self.workers.get(&wid).is_some_and(|w| w.tx.is_closed())
+            {
                 put_set(&mut remaining, wid);
             }
         }
@@ -582,7 +685,9 @@ impl MeshCoordinatorActor {
         let req_id = self.alloc_req_id();
         let mut remaining = HashSet::new();
         for wid in peers {
-            if self.send_to_worker(wid, &ToWorker::QueryDescriptors { req_id }, None) {
+            if self.send_to_worker(wid, &ToWorker::QueryDescriptors { req_id }, None)
+                || self.workers.get(&wid).is_some_and(|w| w.tx.is_closed())
+            {
                 put_set(&mut remaining, wid);
             }
         }
@@ -608,12 +713,11 @@ impl MeshCoordinatorActor {
     ) {
         let wire_res = match result {
             Ok((id, token)) => {
-                if let Some(entry) = self.workers.get_mut(&worker_id) {
-                    put_set(&mut entry.sessions, id);
-                    put_map(&mut self.session_owners, id, worker_id);
-                    self.publish_session_owners();
+                if self.record_worker_session(worker_id, id).is_ok() {
+                    Ok((id, token))
+                } else {
+                    Err(errno_to_i32(Errno::NOMEM))
                 }
-                Ok((id, token))
             }
             Err(err) => Err(errno_to_i32(err)),
         };
@@ -752,16 +856,8 @@ impl MeshCoordinatorActor {
         for waiter in entry.ready_waiters {
             waiter.send(Err(Errno::IO));
         }
-        let mut owners_changed = false;
-        for sid in entry.sessions {
-            if self.session_owners.get(&sid) == Some(&wid) {
-                del_map(&mut self.session_owners, &sid);
-                owners_changed = true;
-            }
-        }
-        if owners_changed {
-            self.publish_session_owners();
-        }
+        self.remove_worker_session_owners(entry.sessions, wid);
+        self.fd_released.notify_waiters();
         self.cleanup_worker_cuts(wid);
         let done_session_queries: Vec<u64> = self
             .session_queries
@@ -868,12 +964,11 @@ impl Actor for MeshCoordinatorActor {
         ctx: &mut ActorContext<Self::Message>,
     ) -> impl Future<Output = Control<Self::Message>> + Send {
         match msg {
-            CoordMsg::SelectSpilloverWorker { reply } => self.handle_select_worker(reply, ctx),
+            CoordMsg::ReserveSpilloverToken { reply } => {
+                self.handle_reserve_spillover_token(reply, ctx);
+            }
             CoordMsg::ReserveJoinWorker { session_id, reply } => {
                 self.handle_reserve_join_worker(session_id, reply);
-            }
-            CoordMsg::ParkReservation { reservation, reply } => {
-                self.handle_park_reservation(reservation, reply);
             }
             CoordMsg::TakeReservation { token, reply } => {
                 self.handle_take_reservation(token, reply, ctx);

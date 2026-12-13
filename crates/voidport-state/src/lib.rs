@@ -30,7 +30,7 @@ pub use bridge::{
     RuntimeBridge, RuntimeEvent,
 };
 pub use build::{NamespaceError, build_namespace, build_ownership, build_rules, build_xattr_rules};
-pub use control_listener::serve;
+pub use control_listener::{FdEvictionFuture, FdEvictor, FdRecovery, serve};
 pub use document::{
     Environment, ServerSettings, ServerSettingsError, StateDocument, containing_directory,
     render_error,

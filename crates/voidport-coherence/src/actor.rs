@@ -7,7 +7,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::process::Pid;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use voidport_actor::{
     Actor, ActorHandle, Control, IoPool, IoPoolError, PressureLevel, Reply, try_push_vec,
     try_reserve_deque,
@@ -77,6 +77,7 @@ pub(crate) struct CoherenceActor<N: NoticeSink, D: DaxWindowBackend> {
     pub(crate) dax_backend: Arc<D>,
     pub(crate) peer_coherence: Arc<dyn PeerCoherence>,
     pub(crate) pool: IoPool,
+    pub(crate) fd_released: Option<Arc<Notify>>,
     pub(crate) bridge: BridgePhase,
     pub(crate) pending_startup: VecDeque<M>,
     pub(crate) recalls: RecallsState,
@@ -100,6 +101,7 @@ pub(crate) struct ShardWiring {
     pub(crate) coord: ActorHandle<CoordMsg>,
     pub(crate) fd_reg_tx: mpsc::UnboundedSender<FdReg>,
     pub(crate) page_size: u64,
+    pub(crate) fd_released: Option<Arc<Notify>>,
 }
 
 impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
@@ -110,6 +112,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             dax_backend,
             peer_coherence: Arc::new(NoopPeerCoherence),
             pool,
+            fd_released: wiring.fd_released,
             bridge: BridgePhase::default(),
             pending_startup: VecDeque::new(),
             recalls: RecallsState::for_shard(wiring.shard_id, wiring.shard_count),
@@ -192,8 +195,21 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
     }
 
+    pub(crate) fn defer_close(&self, fd: OwnedFd) {
+        match &self.fd_released {
+            Some(released) => self.pool.defer_close_notify(fd, released),
+            None => self.pool.defer_close(fd),
+        }
+    }
+
     pub(crate) fn wrap_fd(&self, fd: OwnedFd, direct: bool, k: Key, ctx: &Ctx) -> SharedFd {
-        DeferredFd::new(fd, direct, self.pool.clone(), Some((ctx.weak_self(), k)))
+        DeferredFd::new(
+            fd,
+            direct,
+            self.pool.clone(),
+            Some((ctx.weak_self(), k)),
+            self.fd_released.clone(),
+        )
     }
 
     pub(crate) fn run_in_pool<R, F, IntoMsg>(&self, ctx: &mut Ctx, job: F, into_msg: IntoMsg)

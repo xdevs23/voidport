@@ -51,8 +51,13 @@ impl DataPlane {
             .resident
             .saturating_add(counts.unnamed)
             .saturating_add(active_conns);
-        if !pressure.emfile && !pressure.lowered && tracked < half_soft / 2 {
-            return false;
+        if !pressure.emfile && !pressure.lowered {
+            if tracked < half_soft / 2 {
+                return false;
+            }
+            if tracked >= half_soft {
+                return true;
+            }
         }
         let open_fds = self
             .host_io

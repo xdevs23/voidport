@@ -820,6 +820,7 @@ fn new_single_shard_actor(
             coord,
             fd_reg_tx,
             page_size: must(host_page_size(), "page size"),
+            fd_released: None,
         },
         sink,
         dax,
@@ -863,7 +864,7 @@ async fn uncached_io_waits_for_acquiring_and_serves_waiting_only_when_host_block
     let (pinned, identity) = create_ext4_file(dir.path(), "acquiring_uncached.bin", 4096);
     let raw_fd = must(reopen(pinned.as_fd(), OFlags::RDWR), "open rw");
     let io_pool = must(IoPool::new(), "io pool");
-    let shared_fd = DeferredFd::new(raw_fd, false, io_pool.clone(), None);
+    let shared_fd = DeferredFd::new(raw_fd, false, io_pool.clone(), None, None);
     let (watch_tx, _watch_rx) = mpsc::unbounded_channel();
     let (mut actor, coord_runner) = new_single_shard_actor(io_pool);
     actor.bridge = BridgePhase::Ready(BridgeReadyInfo {
@@ -1016,7 +1017,7 @@ async fn lost_inotify_watch_reinstalls_and_recovers_waiting_entry() {
     let host_blocker = must(reopen(pinned.as_fd(), OFlags::RDWR), "host blocker");
     let io_pool = must(IoPool::new(), "io pool");
     let raw_fd = must(reopen(pinned.as_fd(), OFlags::RDWR), "open rw");
-    let shared_fd = DeferredFd::new(raw_fd, false, io_pool.clone(), None);
+    let shared_fd = DeferredFd::new(raw_fd, false, io_pool.clone(), None, None);
     let (mut actor, coord_runner) = new_single_shard_actor(io_pool);
     let mut closes = must(Closes::new(), "closes");
     let stale_watch = must(closes.watch(pinned.as_fd(), LeaseKind::Write), "watch");

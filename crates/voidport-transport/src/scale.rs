@@ -60,10 +60,17 @@ impl std::fmt::Debug for AcceptGate {
 impl AcceptGate {
     #[must_use]
     pub fn new(evictor: Arc<dyn EvictionCallback>) -> Self {
-        Self {
-            evictor,
-            released: Arc::new(Notify::new()),
-        }
+        Self::with_notify(evictor, Arc::new(Notify::new()))
+    }
+
+    #[must_use]
+    pub fn with_notify(evictor: Arc<dyn EvictionCallback>, released: Arc<Notify>) -> Self {
+        Self { evictor, released }
+    }
+
+    #[must_use]
+    pub fn released(&self) -> Arc<Notify> {
+        Arc::clone(&self.released)
     }
 
     pub fn notify_released(&self) {
@@ -80,6 +87,8 @@ impl AcceptGate {
         Fut: Future<Output = io::Result<T>>,
     {
         loop {
+            let mut notified = std::pin::pin!(self.released.notified());
+            let already_notified = notified.as_mut().enable();
             let result = tokio::select! {
                 biased;
                 _ = stopped.wait_for(|flag| *flag) => return Ok(None),
@@ -91,10 +100,11 @@ impl AcceptGate {
                     tracing::debug!(%err, "ignoring transient accept error");
                 }
                 Err(err) if Errno::from_io_error(&err).is_some_and(out_of_descriptors) => {
-                    let mut notified = std::pin::pin!(self.released.notified());
-                    let already_notified = notified.as_mut().enable();
+                    if already_notified || notified.as_mut().enable() {
+                        continue;
+                    }
                     let evicted = self.evictor.evict_descriptors().await;
-                    if evicted > 0 || already_notified {
+                    if evicted > 0 {
                         continue;
                     }
                     tracing::warn!(

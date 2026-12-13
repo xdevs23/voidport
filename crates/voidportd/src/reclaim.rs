@@ -114,11 +114,11 @@ mod tests {
 
     #[tokio::test]
     async fn multiple_releases_while_busy_coalesce_into_one_trim() {
-        let (_pressure, source) = ManualPressure::new();
+        let (pressure, source) = ManualPressure::new();
         let (memory, coord) = MemoryCoordinator::start(source);
         let (releases, released_rx) = ReleaseSignal::new();
         let (stop_tx, stop_rx) = watch::channel(false);
-        let (idle_tx, _idle_rx) = watch::channel(false);
+        let (idle_tx, idle_rx) = watch::channel(false);
         let trims = Arc::new(AtomicUsize::new(0));
 
         let trims_ref = Arc::clone(&trims);
@@ -146,15 +146,16 @@ mod tests {
         stop_tx.send_modify(|stopped| *stopped = true);
         loop_fut.await;
         coord.stop().await;
+        drop((pressure, idle_rx));
     }
 
     #[tokio::test]
     async fn idle_pool_with_no_releases_performs_zero_trims() {
-        let (_pressure, source) = ManualPressure::new();
+        let (pressure, source) = ManualPressure::new();
         let (memory, coord) = MemoryCoordinator::start(source);
-        let (_releases, released_rx) = ReleaseSignal::new();
+        let (releases, released_rx) = ReleaseSignal::new();
         let (stop_tx, stop_rx) = watch::channel(false);
-        let (idle_tx, _idle_rx) = watch::channel(true);
+        let (idle_tx, idle_rx) = watch::channel(true);
         let trims = Arc::new(AtomicUsize::new(0));
 
         let trims_ref = Arc::clone(&trims);
@@ -179,15 +180,16 @@ mod tests {
         stop_tx.send_modify(|stopped| *stopped = true);
         loop_fut.await;
         coord.stop().await;
+        drop((pressure, releases, idle_rx));
     }
 
     #[tokio::test]
     async fn release_during_trim_owes_exactly_one_more_trim() {
-        let (_pressure, source) = ManualPressure::new();
+        let (pressure, source) = ManualPressure::new();
         let (memory, coord) = MemoryCoordinator::start(source);
         let (releases, released_rx) = ReleaseSignal::new();
         let (stop_tx, stop_rx) = watch::channel(false);
-        let (idle_tx, _idle_rx) = watch::channel(true);
+        let (idle_tx, idle_rx) = watch::channel(true);
         let trims = Arc::new(AtomicUsize::new(0));
 
         let trims_ref = Arc::clone(&trims);
@@ -212,6 +214,7 @@ mod tests {
         stop_tx.send_modify(|stopped| *stopped = true);
         loop_fut.await;
         coord.stop().await;
+        drop((pressure, idle_rx));
     }
 
     #[tokio::test]
@@ -220,7 +223,7 @@ mod tests {
         let (memory, coord) = MemoryCoordinator::start(source);
         let (releases, released_rx) = ReleaseSignal::new();
         let (stop_tx, stop_rx) = watch::channel(false);
-        let (idle_tx, _idle_rx) = watch::channel(false);
+        let (idle_tx, idle_rx) = watch::channel(false);
         let trims = Arc::new(AtomicUsize::new(0));
 
         let trims_ref = Arc::clone(&trims);
@@ -251,5 +254,6 @@ mod tests {
         stop_tx.send_modify(|stopped| *stopped = true);
         assert!(task.await.is_ok());
         coord.stop().await;
+        drop(idle_rx);
     }
 }

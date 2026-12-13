@@ -22,7 +22,9 @@ use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request, Rule, Share
 use voidport_proto::ops::file::lock_type;
 use voidport_proto::ops::node::setattr_valid;
 use voidport_spawn::{Program, Stream};
-use voidport_test_support::{KilledOnDrop, Pidfd, ReadinessSocket, Startup, only_child};
+use voidport_test_support::{
+    KilledOnDrop, Pidfd, ReadinessSocket, Startup, children_of, only_child,
+};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 const S_ISUID: u32 = 0o4000;
@@ -181,28 +183,25 @@ fn wait_pidfd_exit(pidfd: &Pidfd, timeout: Duration, label: &str, log: &std::pat
     wait_fd_readable(pidfd.as_fd(), timeout, label, log);
 }
 
-fn fill_primary_budget(client: &mut WireClient) -> (u64, u64, u64, u64) {
+fn fill_primary_budget(client: &mut WireClient) -> (u64, u64, u64) {
     client
         .hello("work", "/work")
         .map(drop)
         .expect("primary hello");
     for name in [".spill-pin-1", ".spill-pin-2"] {
-        let (entry, _fh) = client
+        let (entry, fh) = client
             .create(ROOT, name, OFlags::RDWR, 0o600)
             .expect("create spill pin");
         assert_ne!(entry.node_id, ROOT);
+        assert_ne!(fh, 0);
         client
             .unlink(ROOT, name)
             .expect("unlink spill pin to hold unnamed descriptor");
     }
     let alpha = client.lookup(ROOT, "alpha.txt").expect("lookup alpha");
     let beta = client.lookup(ROOT, "beta.txt").expect("lookup beta");
-    (
-        alpha.node_id,
-        alpha.attr.ino.get(),
-        beta.node_id,
-        beta.attr.ino.get(),
-    )
+    assert_ne!(beta.node_id, ROOT);
+    (alpha.node_id, alpha.attr.ino.get(), beta.attr.ino.get())
 }
 
 fn assert_cross_worker_privileged_bits(
@@ -308,8 +307,7 @@ fn spillover_spawns_worker_preserves_inodes_joins_metadata_and_retires_cleanly()
     assert_eq!(only_child(serving.pid()).err(), Some(0));
 
     let mut primary_client = WireClient::unix(&case.data).expect("client 1 connects");
-    let (alpha_p_id, alpha_p_ino, _beta_p_id, beta_p_ino) =
-        fill_primary_budget(&mut primary_client);
+    let (alpha_p_id, alpha_p_ino, beta_p_ino) = fill_primary_budget(&mut primary_client);
 
     let mut worker_client = WireClient::unix(&case.data).expect("client 2 connects");
     worker_client
@@ -407,7 +405,7 @@ fn cross_worker_lease_give_way_truncate_cut_and_active_shutdown() {
     let serving = daemon.serving();
 
     let mut primary_client = WireClient::unix(&case.data).expect("primary connects");
-    let (alpha_p_id, _, _, _) = fill_primary_budget(&mut primary_client);
+    let (alpha_p_id, _, _) = fill_primary_budget(&mut primary_client);
     primary_client.lease_files();
     let read_fh = primary_client
         .open(alpha_p_id, OFlags::RDONLY)
@@ -500,7 +498,7 @@ fn worker_sigkill_isolates_fault_and_releases_active_cut() {
     let mut control = ControlClient::connect(&case.control).expect("control connects");
 
     let mut primary_client = WireClient::unix(&case.data).expect("primary connects");
-    let (alpha_p_id, _, _, _) = fill_primary_budget(&mut primary_client);
+    let (alpha_p_id, _, _) = fill_primary_budget(&mut primary_client);
 
     let mut worker_client = WireClient::unix(&case.data).expect("worker client connects");
     worker_client
@@ -595,7 +593,7 @@ fn primary_sigkill_causes_worker_to_exit_without_orphans() {
     let serving = daemon.serving();
 
     let mut primary_client = WireClient::unix(&case.data).expect("primary connects");
-    let (alpha_p_id, _, _, _) = fill_primary_budget(&mut primary_client);
+    let (alpha_p_id, _, _) = fill_primary_budget(&mut primary_client);
     assert_ne!(alpha_p_id, ROOT);
 
     let mut worker_client = WireClient::unix(&case.data).expect("worker client connects");
@@ -630,7 +628,7 @@ fn graceful_shutdown_unblocks_worker_waiting_on_mesh_cut() {
     let serving = daemon.serving();
 
     let mut primary_client = WireClient::unix(&case.data).expect("primary connects");
-    let (alpha_p_id, _, _, _) = fill_primary_budget(&mut primary_client);
+    let (alpha_p_id, _, _) = fill_primary_budget(&mut primary_client);
     primary_client.lease_files();
     let read_fh = primary_client
         .open(alpha_p_id, OFlags::RDONLY)
@@ -704,7 +702,7 @@ fn namespace_deleted_propagates_to_worker_and_stays_deleted() {
     drop(control.expect_ok(&Request::NamespaceCreate { namespace: spec }));
 
     let mut primary_client = WireClient::unix(&case.data).expect("primary connects");
-    let (alpha_p_id, _, _, _) = fill_primary_budget(&mut primary_client);
+    let (alpha_p_id, _, _) = fill_primary_budget(&mut primary_client);
 
     let mut worker_client = WireClient::unix(&case.data).expect("worker client connects");
     worker_client
@@ -775,7 +773,7 @@ fn cross_worker_tcp_join_and_posix_flock_record_lock_contention() {
     let tcp_addr = bound_tcp_addr(&mut control);
 
     let mut primary_client = WireClient::tcp(tcp_addr).expect("primary tcp connects");
-    let (alpha_p_id, _, _, _) = fill_primary_budget(&mut primary_client);
+    let (alpha_p_id, _, _) = fill_primary_budget(&mut primary_client);
 
     let mut worker_client = WireClient::tcp(tcp_addr).expect("worker tcp connects");
     worker_client
@@ -871,6 +869,195 @@ fn cross_worker_tcp_join_and_posix_flock_record_lock_contention() {
         &daemon.log,
     );
     drop(primary_client);
+    drop(control);
+    daemon.stop();
+}
+
+fn assert_worker_to_worker_coherence(
+    first_client: &mut WireClient,
+    first_node: u64,
+    mut second_client: WireClient,
+    second_node: u64,
+) -> WireClient {
+    first_client.lease_files();
+    let read_fh = first_client
+        .open(first_node, OFlags::RDONLY)
+        .expect("worker 1 opens alpha read-only");
+    assert_eq!(
+        first_client
+            .read(read_fh, 0, 64)
+            .expect("worker 1 reads alpha"),
+        b"initial-content-12345"
+    );
+
+    let writer_thread = std::thread::spawn(move || {
+        let fh = second_client
+            .open(second_node, OFlags::RDWR | OFlags::TRUNC)
+            .expect("worker 2 opens alpha RDWR|TRUNC");
+        let written = second_client
+            .write(fh, 0, b"written-by-worker-2")
+            .expect("worker 2 writes alpha");
+        assert_eq!(written, 19);
+        second_client.release(fh).expect("worker 2 releases alpha");
+        second_client
+    });
+
+    let recall_id = recall_of(first_client, first_node);
+    first_client
+        .recalled(first_node, recall_id)
+        .expect("worker 1 acknowledges lease recall");
+
+    let second_client = writer_thread.join().expect("worker 2 writer thread");
+    let stale_recall = recall_of(first_client, first_node);
+    first_client
+        .recalled(first_node, stale_recall)
+        .expect("worker 1 acknowledges stale-pages recall");
+    assert_eq!(
+        first_client
+            .read(read_fh, 0, 64)
+            .expect("worker 1 reads updated content from worker 2"),
+        b"written-by-worker-2"
+    );
+    first_client
+        .release(read_fh)
+        .expect("worker 1 releases alpha");
+    second_client
+}
+
+fn lookup_matching_inodes(client: &mut WireClient, alpha_ino: u64, beta_ino: u64) -> u64 {
+    let alpha = client.lookup(ROOT, "alpha.txt").expect("lookup alpha");
+    let beta = client.lookup(ROOT, "beta.txt").expect("lookup beta");
+    assert_eq!(alpha.attr.ino.get(), alpha_ino);
+    assert_eq!(beta.attr.ino.get(), beta_ino);
+    alpha.node_id
+}
+
+fn assert_all_workers_retired(control: &mut ControlClient, serving: &Pidfd, daemon: &RunningMesh) {
+    let Reply::SessionList { sessions } =
+        control.expect_ok(&Request::SessionListOnceDisconnected {})
+    else {
+        panic!("expected SessionList");
+    };
+    assert!(
+        sessions.is_empty(),
+        "expected no active sessions after disconnect, found {sessions:?}"
+    );
+    let Reply::ServerInfo {
+        node_descriptor_budget,
+        ..
+    } = control.expect_ok(&Request::ServerInfo {})
+    else {
+        panic!("expected ServerInfo");
+    };
+    assert_eq!(node_descriptor_budget, 2);
+    assert!(
+        children_of(serving.pid()).is_empty(),
+        "all scaled workers must retire when idle:\n{}",
+        daemon.log()
+    );
+}
+
+#[test]
+fn concurrent_spilled_sessions_scale_across_distinct_workers_with_coherence_and_retire() {
+    let case = MeshCase::new("mesh-horizontal-scale");
+    let daemon = RunningMesh::start(&case);
+    let serving = daemon.serving();
+    let mut control = ControlClient::connect(&case.control).expect("control connects");
+
+    let mut primary_client = WireClient::unix(&case.data).expect("primary connects");
+    let (alpha_p_id, alpha_p_ino, beta_p_ino) = fill_primary_budget(&mut primary_client);
+
+    let mut first_client = WireClient::unix(&case.data).expect("worker 1 client connects");
+    first_client
+        .hello("work", "/work")
+        .map(drop)
+        .expect("worker 1 hello");
+    let first_child = only_child(serving.pid()).unwrap_or_else(|found| {
+        panic!(
+            "expected 1 spillover worker after first spilled session, found {found}:\n{}",
+            daemon.log()
+        )
+    });
+
+    let mut second_client = WireClient::unix(&case.data).expect("worker 2 client connects");
+    second_client
+        .hello("work", "/work")
+        .map(drop)
+        .expect("worker 2 hello");
+    let workers = children_of(serving.pid());
+    let expected_workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(2);
+    assert_eq!(
+        workers.len(),
+        expected_workers,
+        "expected {expected_workers} worker(s) for 2 concurrent spilled sessions, found {}:\n{}",
+        workers.len(),
+        daemon.log()
+    );
+    if expected_workers == 2 {
+        assert_ne!(
+            workers[0].pid(),
+            workers[1].pid(),
+            "two spilled sessions must run on distinct worker processes"
+        );
+        assert!(
+            workers.iter().any(|w| w.pid() == first_child.pid()),
+            "first worker must remain live alongside second worker"
+        );
+    }
+
+    let Reply::ServerInfo {
+        node_descriptor_budget,
+        ..
+    } = control.expect_ok(&Request::ServerInfo {})
+    else {
+        panic!("expected ServerInfo");
+    };
+    assert_eq!(node_descriptor_budget, 2 * (1 + expected_workers));
+
+    let Reply::SessionList { sessions } = control.expect_ok(&Request::SessionList {}) else {
+        panic!("expected SessionList");
+    };
+    assert_eq!(sessions.len(), 3);
+
+    let alpha_first_id = lookup_matching_inodes(&mut first_client, alpha_p_ino, beta_p_ino);
+    let alpha_second_id = lookup_matching_inodes(&mut second_client, alpha_p_ino, beta_p_ino);
+
+    let second_client = assert_worker_to_worker_coherence(
+        &mut first_client,
+        alpha_first_id,
+        second_client,
+        alpha_second_id,
+    );
+
+    drop(first_client);
+    drop(second_client);
+    for worker in &workers {
+        wait_pidfd_exit(
+            worker,
+            EXIT_TIMEOUT,
+            "scaled worker idle retirement",
+            &daemon.log,
+        );
+    }
+
+    let primary_fh = primary_client
+        .open(alpha_p_id, OFlags::RDONLY)
+        .expect("primary survives multi-worker retirement");
+    assert_eq!(
+        primary_client
+            .read(primary_fh, 0, 64)
+            .expect("primary reads final content"),
+        b"written-by-worker-2"
+    );
+    primary_client
+        .release(primary_fh)
+        .expect("primary releases alpha");
+
+    drop(primary_client);
+    assert_all_workers_retired(&mut control, &serving, &daemon);
+
     drop(control);
     daemon.stop();
 }

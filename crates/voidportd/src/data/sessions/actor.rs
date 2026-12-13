@@ -32,8 +32,7 @@ pub(super) struct SessionsActor {
     next_global_conn_id: u64,
     sessions: BTreeMap<u64, RegisteredSession>,
     sessions_tx: watch::Sender<Arc<Vec<SessionHandle>>>,
-    routes: HashMap<u64, ConnectionRoute>,
-    routes_tx: watch::Sender<Arc<HashMap<u64, ConnectionRoute>>>,
+    routes_tx: watch::Sender<HashMap<u64, ConnectionRoute>>,
     memory: MemoryHandle,
     coherence: Option<CoherenceHandle>,
     locks: Option<LockHandle>,
@@ -47,7 +46,7 @@ pub(super) struct SessionsActor {
 impl SessionsActor {
     pub(super) fn new(
         sessions_tx: watch::Sender<Arc<Vec<SessionHandle>>>,
-        routes_tx: watch::Sender<Arc<HashMap<u64, ConnectionRoute>>>,
+        routes_tx: watch::Sender<HashMap<u64, ConnectionRoute>>,
         memory: MemoryHandle,
     ) -> Self {
         Self {
@@ -55,7 +54,6 @@ impl SessionsActor {
             next_global_conn_id: 0,
             sessions: BTreeMap::new(),
             sessions_tx,
-            routes: HashMap::new(),
             routes_tx,
             memory,
             coherence: None,
@@ -68,8 +66,8 @@ impl SessionsActor {
         }
     }
 
-    fn publish_routes(&self) {
-        drop(self.routes_tx.send_replace(Arc::new(self.routes.clone())));
+    fn routes_is_empty(&self) -> bool {
+        self.routes_tx.borrow().is_empty()
     }
 
     fn publish_sessions(&self) {
@@ -78,7 +76,7 @@ impl SessionsActor {
     }
 
     fn flush_disconnect_waiters(&mut self, ctx: &mut ActorContext<SessionsMsg>) {
-        if !self.routes.is_empty()
+        if !self.routes_is_empty()
             || self.in_flight_disconnects > 0
             || self.disconnect_waiters.is_empty()
         {
@@ -95,27 +93,29 @@ impl SessionsActor {
         });
     }
 
-    fn install_route(
+    fn insert_route(
         &mut self,
-        handle: SessionHandle,
-        attached: AttachedConnection,
+        handle: &SessionHandle,
+        session_conn_id: u64,
         dax_window: Option<ChannelId>,
-        reply: AttachReply,
-    ) {
-        self.next_global_conn_id = self.next_global_conn_id.wrapping_add(1).max(1);
-        let global_cid = self.next_global_conn_id;
-        put_map(
-            &mut self.routes,
-            global_cid,
-            ConnectionRoute {
-                session: handle.clone(),
-                session_conn_id: attached.connection_id,
-                dax_window,
-            },
-        );
-        self.publish_sessions();
-        self.publish_routes();
-        reply.send(Ok((handle, global_cid, attached)));
+    ) -> Result<u64, Errno> {
+        let global_cid = self.next_global_conn_id.wrapping_add(1).max(1);
+        let route = ConnectionRoute {
+            session: handle.clone(),
+            session_conn_id,
+            dax_window,
+        };
+        if !self.routes_tx.send_if_modified(|routes| {
+            if !routes.contains_key(&global_cid) && try_reserve_map(routes, 1).is_err() {
+                return false;
+            }
+            put_map(routes, global_cid, route);
+            true
+        }) {
+            return Err(Errno::NOMEM);
+        }
+        self.next_global_conn_id = global_cid;
+        Ok(global_cid)
     }
 
     fn handle_register(
@@ -123,16 +123,28 @@ impl SessionsActor {
         init: SessionInit,
         dax_window: Option<ChannelId>,
         reply: AttachReply,
+        ctx: &mut ActorContext<SessionsMsg>,
     ) {
-        if try_reserve_map(&mut self.routes, 1).is_err() {
-            return reply.send(Err(Errno::NOMEM));
-        }
         let sid = init.id;
         let (handle, runner, attached) =
             match SessionHandle::spawn_with_connection(init, &self.memory) {
                 Ok(created) => created,
                 Err(err) => return reply.send(Err(err)),
             };
+        let global_cid = match self.insert_route(&handle, attached.connection_id, dax_window) {
+            Ok(cid) => cid,
+            Err(err) => {
+                let (coherence, locks) = (self.coherence.clone(), self.locks.clone());
+                ctx.spawn(async move {
+                    handle.teardown(coherence, locks).await;
+                    runner
+                        .stop()
+                        .await
+                        .or_trace("session runner stop after OOM");
+                });
+                return reply.send(Err(err));
+            }
+        };
         drop(self.sessions.insert(
             sid,
             RegisteredSession {
@@ -140,7 +152,8 @@ impl SessionsActor {
                 runner: Some(runner),
             },
         ));
-        self.install_route(handle, attached, dax_window, reply);
+        self.publish_sessions();
+        reply.send(Ok((handle, global_cid, attached)));
     }
 
     fn handle_complete_join(
@@ -164,26 +177,30 @@ impl SessionsActor {
             });
             return reply.send(Err(Errno::NOENT));
         }
-        if try_reserve_map(&mut self.routes, 1).is_err() {
-            let cid = attached.connection_id;
-            self.in_flight_disconnects += 1;
-            let self_handle = ctx.weak_self();
-            ctx.spawn(async move {
-                let session_ended = handle.detach_connection(cid).await;
-                if let Some(self_handle) = self_handle.upgrade() {
-                    self_handle
-                        .send(SessionsMsg::CompleteDisconnect(DisconnectDone {
-                            session_id,
-                            session_ended,
-                            session: handle,
-                            reply: None,
-                        }))
-                        .or_trace("sessions actor stopped during join OOM rollback");
-                }
-            });
-            return reply.send(Err(Errno::NOMEM));
-        }
-        self.install_route(handle, attached, dax_window, reply);
+        let global_cid = match self.insert_route(&handle, attached.connection_id, dax_window) {
+            Ok(cid) => cid,
+            Err(err) => {
+                let cid = attached.connection_id;
+                self.in_flight_disconnects += 1;
+                let self_handle = ctx.weak_self();
+                ctx.spawn(async move {
+                    let session_ended = handle.detach_connection(cid).await;
+                    if let Some(self_handle) = self_handle.upgrade() {
+                        self_handle
+                            .send(SessionsMsg::CompleteDisconnect(DisconnectDone {
+                                session_id,
+                                session_ended,
+                                session: handle,
+                                reply: None,
+                            }))
+                            .or_trace("sessions actor stopped during join OOM rollback");
+                    }
+                });
+                return reply.send(Err(err));
+            }
+        };
+        self.publish_sessions();
+        reply.send(Ok((handle, global_cid, attached)));
     }
 
     fn handle_namespaces_changed(
@@ -273,11 +290,21 @@ impl SessionsActor {
         reply: Reply<()>,
         ctx: &mut ActorContext<SessionsMsg>,
     ) {
-        let Some(route) = self.routes.remove(&global_conn_id) else {
+        let mut removed = None;
+        if !self.routes_tx.send_if_modified(|routes| {
+            removed = routes.remove(&global_conn_id);
+            if removed.is_some() {
+                shrink_map_if_sparse(routes);
+                true
+            } else {
+                false
+            }
+        }) {
+            return reply.send(());
+        }
+        let Some(route) = removed else {
             return reply.send(());
         };
-        shrink_map_if_sparse(&mut self.routes);
-        self.publish_routes();
         self.in_flight_disconnects += 1;
         let session_id = route.session.id();
         let (session, session_conn_id, self_handle) =
@@ -353,9 +380,14 @@ impl SessionsActor {
         }
         let drained: Vec<_> = std::mem::take(&mut self.sessions).into_values().collect();
         self.publish_sessions();
-        self.routes.clear();
-        self.routes.shrink_to_fit();
-        self.publish_routes();
+        if self.routes_tx.send_if_modified(|routes| {
+            let had_any = !routes.is_empty();
+            routes.clear();
+            routes.shrink_to_fit();
+            had_any
+        }) {
+            tracing::trace!("cleared connection routes on stop");
+        }
         let (coherence, locks) = (self.coherence.clone(), self.locks.clone());
         ctx.spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
@@ -466,7 +498,9 @@ impl Actor for SessionsActor {
                 }
                 None => reply.send(Err(Errno::OVERFLOW)),
             },
-            SessionsMsg::RegisterAndAttach(init, dax, r) => self.handle_register(*init, dax, r),
+            SessionsMsg::RegisterAndAttach(init, dax, r) => {
+                self.handle_register(*init, dax, r, ctx);
+            }
             SessionsMsg::JoinAndAttach(sid, dax, r) => self.handle_join(sid, dax, r, ctx),
             SessionsMsg::CompleteJoin(sid, h, dax, att, r) => {
                 self.handle_complete_join(sid, h, dax, att, r, ctx);
@@ -482,7 +516,7 @@ impl Actor for SessionsActor {
                 ctx.spawn(async move { reply.send(collect_summaries(handles).await) });
             }
             SessionsMsg::ListOnceDisconnected(reply) => {
-                if self.routes.is_empty() && self.in_flight_disconnects == 0 {
+                if self.routes_is_empty() && self.in_flight_disconnects == 0 {
                     let handles = self.sessions.values().map(|s| s.handle.clone()).collect();
                     ctx.spawn(async move { reply.send(Some(collect_summaries(handles).await)) });
                 } else if let Err(err) = try_push_vec(&mut self.disconnect_waiters, reply) {
@@ -510,12 +544,13 @@ impl Actor for SessionsActor {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs::File;
     use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tokio::sync::{Barrier, watch};
+    use tokio::sync::{Barrier, Notify, watch};
     use voidport_actor::{IoPool, ManualPressure, MemoryCoordinator};
     use voidport_coherence::{
         CoherenceConfig, DaxMapRequest, DaxWindowBackend, spawn_coherence_actor_with_pool,
@@ -657,6 +692,7 @@ mod tests {
             io_pool.clone(),
             &memory,
             releases.clone(),
+            Arc::new(Notify::new()),
         );
         let (sessions, sessions_runner) = SessionsHandle::spawn(&memory);
         let dax_backend = Arc::new(BarrierDaxBackend {

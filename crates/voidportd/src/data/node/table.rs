@@ -622,6 +622,7 @@ mod tests {
     use std::fs::File;
     use std::os::fd::{AsFd as _, OwnedFd};
     use std::path::Path;
+    use std::sync::Arc;
 
     use voidport_actor::{IoPool, ManualPressure, MemoryCoordinator};
     use voidport_host::HostAttr;
@@ -734,6 +735,7 @@ mod tests {
             io_pool.clone(),
             &memory,
             releases,
+            Arc::new(tokio::sync::Notify::new()),
         );
 
         let path = NamespacePath::parse("/share/note.txt")?;
@@ -874,6 +876,7 @@ mod tests {
             io_pool.clone(),
             &memory,
             releases,
+            Arc::new(tokio::sync::Notify::new()),
         );
 
         let p = NamespacePath::parse;

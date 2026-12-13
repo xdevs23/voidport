@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use voidport_actor::{
     ActorHandle, ActorRunner, IoPool, MemoryHandle, Reply, WeakActorHandle, spawn_actor_with_memory,
 };
@@ -36,6 +36,7 @@ pub struct MeshCoordinatorConfig {
     pub synthesized_times: SynthesizedTimes,
     pub node_descriptor_budget: Option<usize>,
     pub soft_nofile: u64,
+    pub fd_released: Arc<Notify>,
 }
 
 pub(crate) struct HandoffStreamArgs {
@@ -87,16 +88,12 @@ impl Drop for WorkerReservation {
 pub(super) type CountedInoBatchEntry = (Option<Numbered>, Result<u64, Errno>);
 
 pub(super) enum CoordMsg {
-    SelectSpilloverWorker {
-        reply: Reply<Result<Option<WorkerReservation>, Errno>>,
+    ReserveSpilloverToken {
+        reply: Reply<Result<Option<u64>, Errno>>,
     },
     ReserveJoinWorker {
         session_id: u64,
         reply: Reply<Option<u64>>,
-    },
-    ParkReservation {
-        reservation: WorkerReservation,
-        reply: Reply<u64>,
     },
     TakeReservation {
         token: u64,
@@ -224,7 +221,7 @@ pub struct MeshCoordinator {
     has_program: bool,
     soft_nofile: u64,
     has_workers: watch::Receiver<bool>,
-    session_owners: watch::Receiver<Arc<HashMap<u64, WorkerId>>>,
+    session_owners: watch::Receiver<HashMap<u64, WorkerId>>,
 }
 
 impl MeshCoordinator {
@@ -233,7 +230,7 @@ impl MeshCoordinator {
         let has_program = config.worker_program.is_some();
         let soft_nofile = config.soft_nofile;
         let (has_workers_tx, has_workers) = watch::channel(false);
-        let (session_owners_tx, session_owners) = watch::channel(Arc::new(HashMap::new()));
+        let (session_owners_tx, session_owners) = watch::channel(HashMap::new());
         let actor = MeshCoordinatorActor::new(config, has_workers_tx, session_owners_tx);
         let (inner, runner) = spawn_actor_with_memory(actor, memory);
         (
@@ -265,37 +262,29 @@ impl MeshCoordinator {
 
     pub async fn wait_no_remote_sessions(&self) {
         let mut rx = self.session_owners.clone();
-        if rx.wait_for(|owners| owners.is_empty()).await.is_err() {
+        if rx.wait_for(HashMap::is_empty).await.is_err() {
             tracing::trace!("mesh session owners watch closed");
         }
     }
 
-    pub async fn select_spillover_worker(&self) -> Result<Option<WorkerReservation>, Errno> {
+    #[must_use]
+    fn session_owner(&self, session_id: u64) -> Option<WorkerId> {
+        self.session_owners.borrow().get(&session_id).copied()
+    }
+
+    pub async fn reserve_spillover_token(&self) -> Result<Option<u64>, Errno> {
         if !self.has_program {
             return Ok(None);
         }
         self.inner
-            .ask(|reply| CoordMsg::SelectSpilloverWorker { reply })
+            .ask(|reply| CoordMsg::ReserveSpilloverToken { reply })
             .await
             .map_err(|_| Errno::NODEV)?
     }
 
-    pub async fn reserve_spillover_token(&self) -> Result<Option<u64>, Errno> {
-        let Some(reservation) = self.select_spillover_worker().await? else {
-            return Ok(None);
-        };
-        let token = self
-            .inner
-            .ask(|reply| CoordMsg::ParkReservation { reservation, reply })
-            .await
-            .map_err(|_| Errno::NODEV)?;
-        Ok(Some(token))
-    }
-
     pub async fn reserve_join_token(&self, session_id: u64) -> Option<u64> {
-        if !self.session_owners.borrow().contains_key(&session_id) {
-            return None;
-        }
+        let worker = self.session_owner(session_id)?;
+        tracing::trace!(session_id, worker = worker.0, "reserving join worker");
         self.inner
             .ask(|reply| CoordMsg::ReserveJoinWorker { session_id, reply })
             .await

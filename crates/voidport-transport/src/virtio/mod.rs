@@ -40,25 +40,56 @@ pub struct VhostUserConfig {
 
 #[derive(Debug)]
 pub struct Conversation {
-    shutdown_stream: UnixStream,
-    thread: JoinHandle<()>,
+    shutdown_stream: Option<UnixStream>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Conversation {
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.thread.is_finished()
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
-    pub fn end(self) {
-        if !self.thread.is_finished()
-            && let Err(error) = self.shutdown_stream.shutdown(Shutdown::Read)
+    pub fn end(mut self) {
+        self.shutdown_read();
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
         {
-            tracing::debug!(%error, "vhost-user socket read shutdown returned error");
-        }
-        drop(self.shutdown_stream);
-        if self.thread.join().is_err() {
             tracing::error!("vhost-user conversation thread panicked");
+        }
+    }
+
+    fn shutdown_read(&mut self) {
+        if let Some(stream) = self.shutdown_stream.take() {
+            let running = self.thread.as_ref().is_some_and(|t| !t.is_finished());
+            if running && let Err(error) = stream.shutdown(Shutdown::Read) {
+                tracing::debug!(%error, "vhost-user socket read shutdown returned error");
+            }
+            drop(stream);
+        }
+    }
+}
+
+impl Drop for Conversation {
+    fn drop(&mut self) {
+        self.shutdown_read();
+    }
+}
+
+struct OnCloseGuard<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> OnCloseGuard<F> {
+    fn finish(mut self) {
+        if let Some(on_close) = self.0.take() {
+            on_close();
+        }
+    }
+}
+
+impl<F: FnOnce()> Drop for OnCloseGuard<F> {
+    fn drop(&mut self) {
+        if let Some(on_close) = self.0.take() {
+            on_close();
         }
     }
 }
@@ -94,6 +125,7 @@ pub fn serve_vhost_user<H: RequestHandler>(
     let thread = std::thread::Builder::new()
         .name("voidport-vhost-user".to_owned())
         .spawn(move || {
+            let on_close_guard = OnCloseGuard(Some(on_close));
             let mut req_handler = BackendReqHandler::from_stream(std_stream, Arc::clone(&proxy));
             let ended = loop {
                 if let Err(error) = req_handler.handle_request() {
@@ -121,11 +153,11 @@ pub fn serve_vhost_user<H: RequestHandler>(
                 tracing::trace!(%error, "vhost-user socket write shutdown returned error");
             }
             drop(eof_stream);
-            on_close();
+            on_close_guard.finish();
         })?;
 
     Ok(Conversation {
-        shutdown_stream,
-        thread,
+        shutdown_stream: Some(shutdown_stream),
+        thread: Some(thread),
     })
 }

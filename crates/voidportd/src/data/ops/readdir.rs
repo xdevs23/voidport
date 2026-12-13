@@ -109,13 +109,13 @@ fn push_close_fd(ctx: &OpCtx<'_>, out: &mut Vec<OwnedFd>, fd: OwnedFd) {
         out.push(fd);
     } else {
         defer_close_vec(ctx, std::mem::take(out));
-        ctx.plane.host_io.pool().defer_close(fd);
+        ctx.plane.defer_close(fd);
     }
 }
 
 fn defer_close_vec(ctx: &OpCtx<'_>, fds: Vec<OwnedFd>) {
     if !fds.is_empty() {
-        ctx.plane.host_io.pool().defer_close_batch(fds);
+        ctx.plane.defer_close_batch(fds);
     }
 }
 

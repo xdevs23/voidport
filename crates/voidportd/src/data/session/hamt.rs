@@ -326,7 +326,8 @@ where
                 }));
                 return Ok(Some((Some(leaf), removed)));
             }
-            let mut remaining = try_vec_with_capacity(col.entries.len().saturating_sub(1))?;
+            debug_assert!(col.entries.len() > 2);
+            let mut remaining = try_vec_with_capacity(col.entries.len() - 1)?;
             remaining.extend_from_slice(&col.entries[..pos]);
             remaining.extend_from_slice(&col.entries[pos + 1..]);
             Ok(Some((
@@ -379,7 +380,8 @@ where
             {
                 return Ok(Some((Some(other.clone()), removed)));
             }
-            let mut children = try_vec_with_capacity(branch.children.len().saturating_sub(1))?;
+            debug_assert!(branch.children.len() > 1);
+            let mut children = try_vec_with_capacity(branch.children.len() - 1)?;
             children.extend_from_slice(&branch.children[..idx]);
             children.extend_from_slice(&branch.children[idx + 1..]);
             Ok(Some((
@@ -400,13 +402,21 @@ mod tests {
 
     use super::*;
 
+    fn count_entries<K, V>(map: &Hamt<K, V>) -> usize {
+        let mut count = 0usize;
+        map.for_each(&mut |_, _| count += 1);
+        count
+    }
+
     #[test]
     fn insert_lookup_overwrite_remove_and_structural_sharing() -> Result<(), OomError> {
         let hasher = RandomState::new();
         let mut map = Hamt::new();
+        assert_eq!(count_entries(&map), 0);
         for i in 0u64..2000 {
             map.insert(hasher.hash_one(i), i, i * 10)?;
         }
+        assert_eq!(count_entries(&map), 2000);
         let snapshot = map.clone();
         for i in 0u64..2000 {
             assert_eq!(map.get(hasher.hash_one(i), &i), Some(&(i * 10)));
@@ -414,10 +424,13 @@ mod tests {
         for i in (0u64..2000).step_by(2) {
             map.insert(hasher.hash_one(i), i, i * 100)?;
         }
+        assert_eq!(count_entries(&map), 2000);
         for i in (1u64..2000).step_by(2) {
             assert_eq!(map.remove(hasher.hash_one(i), &i)?, Some(i * 10));
             assert_eq!(map.remove(hasher.hash_one(i), &i)?, None);
         }
+        assert_eq!(count_entries(&snapshot), 2000);
+        assert_eq!(count_entries(&map), 1000);
         for i in 0u64..2000 {
             assert_eq!(snapshot.get(hasher.hash_one(i), &i), Some(&(i * 10)));
             if i % 2 == 0 {
@@ -426,9 +439,9 @@ mod tests {
                 assert_eq!(map.get(hasher.hash_one(i), &i), None);
             }
         }
-        let mut count = 0usize;
-        map.for_each(&mut |_, _| count += 1);
-        assert_eq!(count, 1000);
+        map.clear();
+        assert_eq!(count_entries(&map), 0);
+        assert_eq!(count_entries(&snapshot), 2000);
         Ok(())
     }
 
@@ -440,6 +453,7 @@ mod tests {
         map.insert(colliding_hash, "beta".to_owned(), 2u64)?;
         map.insert(colliding_hash, "gamma".to_owned(), 3u64)?;
         map.insert(colliding_hash, "beta".to_owned(), 22u64)?;
+        assert_eq!(count_entries(&map), 3);
 
         assert_eq!(map.get(colliding_hash, "alpha"), Some(&1));
         assert_eq!(map.get(colliding_hash, "beta"), Some(&22));
@@ -447,10 +461,13 @@ mod tests {
         assert_eq!(map.get(colliding_hash, "delta"), None);
 
         assert_eq!(map.remove(colliding_hash, "beta")?, Some(22));
+        assert_eq!(count_entries(&map), 2);
         assert_eq!(map.get(colliding_hash, "beta"), None);
         assert_eq!(map.remove(colliding_hash, "alpha")?, Some(1));
+        assert_eq!(count_entries(&map), 1);
         assert_eq!(map.get(colliding_hash, "gamma"), Some(&3));
         assert_eq!(map.remove(colliding_hash, "gamma")?, Some(3));
+        assert_eq!(count_entries(&map), 0);
         assert_eq!(map.get(colliding_hash, "gamma"), None);
         Ok(())
     }

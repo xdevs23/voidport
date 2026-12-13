@@ -790,6 +790,7 @@ mod tests {
             io_pool.clone(),
             &memory,
             releases.clone(),
+            Arc::new(tokio::sync::Notify::new()),
         );
         let (priv_tx, priv_rx) = watch::channel(Arc::new(HashMap::new()));
         let subpath = NamespacePath::parse("/tree/sub")?;
@@ -866,6 +867,7 @@ mod tests {
             io_pool.clone(),
             &memory,
             releases.clone(),
+            Arc::new(tokio::sync::Notify::new()),
         );
         let (priv_tx, priv_rx) = watch::channel(Arc::new(HashMap::new()));
         let subpath = NamespacePath::parse("/tree")?;
@@ -1189,6 +1191,7 @@ mod tests {
             io_pool.clone(),
             &memory,
             releases.clone(),
+            Arc::new(tokio::sync::Notify::new()),
         );
         let (priv_tx, priv_rx) = watch::channel(Arc::new(HashMap::new()));
         let subpath = NamespacePath::parse("/tree/sub")?;

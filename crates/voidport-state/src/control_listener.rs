@@ -2,13 +2,15 @@
 
 use std::future::Future;
 use std::io;
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use rustix::io::Errno;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::watch;
+use tokio::sync::futures::Notified;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use voidport_actor::{MemoryHandle, PressureLevel, try_reserve_vec};
 use voidport_control::{ControlError, ErrorCode, Request, Response};
@@ -17,26 +19,87 @@ use voidport_host::out_of_descriptors;
 use crate::service::StateService;
 use crate::socket::HandedUnixSocket;
 
-const FD_EXHAUSTION_BACKOFF: Duration = Duration::from_millis(25);
+pub type FdEvictionFuture = Pin<Box<dyn Future<Output = usize> + Send>>;
+
+pub trait FdEvictor: Send + Sync + 'static {
+    fn evict_descriptors(&self) -> FdEvictionFuture;
+}
+
+#[derive(Clone)]
+pub struct FdRecovery {
+    released: Arc<Notify>,
+    evictor: Option<Arc<dyn FdEvictor>>,
+}
+
+impl std::fmt::Debug for FdRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FdRecovery").finish_non_exhaustive()
+    }
+}
+
+impl FdRecovery {
+    #[must_use]
+    pub fn new(released: Arc<Notify>) -> Self {
+        Self {
+            released,
+            evictor: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_evictor(released: Arc<Notify>, evictor: Arc<dyn FdEvictor>) -> Self {
+        Self {
+            released,
+            evictor: Some(evictor),
+        }
+    }
+
+    async fn evict(&self) -> usize {
+        match &self.evictor {
+            Some(evictor) => evictor.evict_descriptors().await,
+            None => 0,
+        }
+    }
+}
 
 pub async fn serve(
     socket: HandedUnixSocket,
     service: StateService,
+    fd_recovery: FdRecovery,
     shutdown: impl Future<Output = ()> + Send,
 ) -> io::Result<()> {
     let std_listener = socket.into_listener();
     std_listener.set_nonblocking(true)?;
     let listener = tokio::net::UnixListener::from_std(std_listener)?;
+    serve_with_acceptor(service, fd_recovery, shutdown, || async {
+        listener.accept().await.map(|(stream, _)| stream)
+    })
+    .await
+}
+
+async fn serve_with_acceptor<F, Fut>(
+    service: StateService,
+    fd_recovery: FdRecovery,
+    shutdown: impl Future<Output = ()> + Send,
+    mut accept_once: F,
+) -> io::Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<UnixStream>>,
+{
     let mut connections = JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
     let (stop, stop_signal) = watch::channel(false);
 
     loop {
         reap_finished(&mut connections);
+        let mut released = std::pin::pin!(fd_recovery.released.notified());
+        let already_released = released.as_mut().enable();
         tokio::select! {
+            biased;
             () = &mut shutdown => break,
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
+            accepted = accept_once() => match accepted {
+                Ok(stream) => {
                     drop(connections.spawn(serve_connection(
                         stream,
                         service.clone(),
@@ -46,7 +109,14 @@ pub async fn serve(
                 Err(error) => {
                     tracing::warn!(%error, "control connection could not be accepted");
                     if Errno::from_io_error(&error).is_some_and(out_of_descriptors)
-                        && wait_for_fd_room(&mut connections, &mut shutdown).await
+                        && recover_fd_room(
+                            &fd_recovery,
+                            released,
+                            already_released,
+                            &mut connections,
+                            &mut shutdown,
+                        )
+                        .await
                     {
                         break;
                     }
@@ -72,20 +142,30 @@ fn reap_finished(connections: &mut JoinSet<()>) {
     }
 }
 
-async fn wait_for_fd_room(
+async fn recover_fd_room(
+    fd_recovery: &FdRecovery,
+    mut released: Pin<&mut Notified<'_>>,
+    already_released: bool,
     connections: &mut JoinSet<()>,
-    shutdown: &mut std::pin::Pin<&mut (impl Future<Output = ()> + Send)>,
+    shutdown: &mut Pin<&mut (impl Future<Output = ()> + Send)>,
 ) -> bool {
+    if already_released || released.as_mut().enable() {
+        return false;
+    }
+    if fd_recovery.evict().await > 0 {
+        return false;
+    }
     if connections.is_empty() {
         tokio::select! {
             biased;
             () = shutdown.as_mut() => true,
-            () = tokio::time::sleep(FD_EXHAUSTION_BACKOFF) => false,
+            () = released => false,
         }
     } else {
         tokio::select! {
             biased;
             () = shutdown.as_mut() => true,
+            () = released => false,
             res = connections.join_next() => {
                 if let Some(Err(error)) = res {
                     tracing::error!(%error, "control connection task failed");
@@ -284,4 +364,269 @@ fn write_without_waiting(writer: &OwnedWriteHalf, mut rest: &[u8]) -> io::Result
         }
     }
     Ok(Delivery::Sent)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tempfile::TempDir;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::{mpsc, oneshot};
+    use voidport_actor::IoPool;
+    use voidport_control::Reply;
+
+    use super::*;
+    use crate::{Environment, LoadedState, NoopBridge, StateConfig};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    struct TestEvictor {
+        freed: usize,
+        calls: AtomicUsize,
+        entered_tx: Option<mpsc::UnboundedSender<()>>,
+    }
+
+    impl FdEvictor for TestEvictor {
+        fn evict_descriptors(&self) -> FdEvictionFuture {
+            let prev = self.calls.fetch_add(1, Ordering::AcqRel);
+            assert!(prev < usize::MAX);
+            if let Some(tx) = &self.entered_tx {
+                assert!(tx.send(()).is_ok());
+            }
+            let freed = self.freed;
+            Box::pin(std::future::ready(freed))
+        }
+    }
+
+    fn spawn_test_service(
+        dir: &TempDir,
+    ) -> Result<(StateService, voidport_actor::ActorRunner, IoPool), Box<dyn std::error::Error>>
+    {
+        let state_file = dir.path().join("state.toml");
+        let sock_path = dir.path().join("control.sock");
+        let config = StateConfig::new(
+            &state_file,
+            &sock_path,
+            Environment::new(1000, 100, dir.path()),
+            None,
+            "2.0.0-test",
+        );
+        let io = IoPool::new()?;
+        let (service, runner) = StateService::spawn(
+            config,
+            LoadedState::default(),
+            io.clone(),
+            Arc::new(NoopBridge),
+        )?;
+        Ok((service, runner, io))
+    }
+
+    async fn query_namespaces(client: &mut UnixStream) -> TestResult {
+        client.write_all(b"{\"op\":\"namespace-list\"}\n").await?;
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).await? > 0);
+        assert_eq!(
+            serde_json::from_str::<Response>(&line)?,
+            Response::ok(Reply::NamespaceList {
+                namespaces: Vec::new()
+            })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn emfile_recovery_evicts_and_immediately_serves_next_control_connection() -> TestResult {
+        let dir = TempDir::new()?;
+        let (service, runner, io) = spawn_test_service(&dir)?;
+        let (server_end, mut client_end) = UnixStream::pair()?;
+        let mut outcomes = VecDeque::from([
+            Err(io::Error::from_raw_os_error(Errno::MFILE.raw_os_error())),
+            Ok(server_end),
+        ]);
+        let evictor = Arc::new(TestEvictor {
+            freed: 2,
+            calls: AtomicUsize::new(0),
+            entered_tx: None,
+        });
+        let recovery = FdRecovery::with_evictor(
+            Arc::new(Notify::new()),
+            Arc::clone(&evictor) as Arc<dyn FdEvictor>,
+        );
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_with_acceptor(
+            service,
+            recovery,
+            async move {
+                drop(shutdown_rx.await);
+            },
+            move || {
+                let next = outcomes.pop_front();
+                async move {
+                    match next {
+                        Some(res) => res,
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+        ));
+
+        query_namespaces(&mut client_end).await?;
+        assert_eq!(evictor.calls.load(Ordering::Acquire), 1);
+
+        drop(client_end);
+        assert!(shutdown_tx.send(()).is_ok());
+        server_task.await??;
+        runner.stop().await?;
+        io.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn emfile_recovery_waits_for_fd_release_notify_and_serves_connection() -> TestResult {
+        let dir = TempDir::new()?;
+        let (service, runner, io) = spawn_test_service(&dir)?;
+        let (server_end, mut client_end) = UnixStream::pair()?;
+        let mut outcomes = VecDeque::from([
+            Err(io::Error::from_raw_os_error(Errno::NFILE.raw_os_error())),
+            Ok(server_end),
+        ]);
+        let (evict_tx, mut evict_rx) = mpsc::unbounded_channel();
+        let evictor = Arc::new(TestEvictor {
+            freed: 0,
+            calls: AtomicUsize::new(0),
+            entered_tx: Some(evict_tx),
+        });
+        let released = Arc::new(Notify::new());
+        let recovery = FdRecovery::with_evictor(Arc::clone(&released), evictor);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_with_acceptor(
+            service,
+            recovery,
+            async move {
+                drop(shutdown_rx.await);
+            },
+            move || {
+                let next = outcomes.pop_front();
+                async move {
+                    match next {
+                        Some(res) => res,
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+        ));
+
+        assert_eq!(evict_rx.recv().await, Some(()));
+        released.notify_waiters();
+        query_namespaces(&mut client_end).await?;
+
+        drop(client_end);
+        assert!(shutdown_tx.send(()).is_ok());
+        server_task.await??;
+        runner.stop().await?;
+        io.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn emfile_recovery_wakes_when_active_control_connection_closes() -> TestResult {
+        let dir = TempDir::new()?;
+        let (service, runner, io) = spawn_test_service(&dir)?;
+        let (first_server, mut first_client) = UnixStream::pair()?;
+        let (second_server, mut second_client) = UnixStream::pair()?;
+        let mut outcomes = VecDeque::from([
+            Ok(first_server),
+            Err(io::Error::from_raw_os_error(Errno::MFILE.raw_os_error())),
+            Ok(second_server),
+        ]);
+        let (evict_tx, mut evict_rx) = mpsc::unbounded_channel();
+        let evictor = Arc::new(TestEvictor {
+            freed: 0,
+            calls: AtomicUsize::new(0),
+            entered_tx: Some(evict_tx),
+        });
+        let recovery = FdRecovery::with_evictor(Arc::new(Notify::new()), evictor);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_with_acceptor(
+            service,
+            recovery,
+            async move {
+                drop(shutdown_rx.await);
+            },
+            move || {
+                let next = outcomes.pop_front();
+                async move {
+                    match next {
+                        Some(res) => res,
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+        ));
+
+        query_namespaces(&mut first_client).await?;
+        assert_eq!(evict_rx.recv().await, Some(()));
+        drop(first_client);
+        query_namespaces(&mut second_client).await?;
+
+        drop(second_client);
+        assert!(shutdown_tx.send(()).is_ok());
+        server_task.await??;
+        runner.stop().await?;
+        io.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn emfile_recovery_does_not_miss_release_fired_during_accept() -> TestResult {
+        let dir = TempDir::new()?;
+        let (service, runner, io) = spawn_test_service(&dir)?;
+        let (server_end, mut client_end) = UnixStream::pair()?;
+        let released = Arc::new(Notify::new());
+        let released_in_accept = Arc::clone(&released);
+        let mut outcomes = VecDeque::from([
+            Err(io::Error::from_raw_os_error(Errno::MFILE.raw_os_error())),
+            Ok(server_end),
+        ]);
+        let evictor = Arc::new(TestEvictor {
+            freed: 0,
+            calls: AtomicUsize::new(0),
+            entered_tx: None,
+        });
+        let recovery = FdRecovery::with_evictor(released, evictor);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve_with_acceptor(
+            service,
+            recovery,
+            async move {
+                drop(shutdown_rx.await);
+            },
+            move || {
+                let next = outcomes.pop_front();
+                let released_now = Arc::clone(&released_in_accept);
+                async move {
+                    match next {
+                        Some(Err(err)) => {
+                            released_now.notify_waiters();
+                            Err(err)
+                        }
+                        Some(Ok(stream)) => Ok(stream),
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+        ));
+
+        query_namespaces(&mut client_end).await?;
+
+        drop(client_end);
+        assert!(shutdown_tx.send(()).is_ok());
+        server_task.await??;
+        runner.stop().await?;
+        io.close().await;
+        Ok(())
+    }
 }

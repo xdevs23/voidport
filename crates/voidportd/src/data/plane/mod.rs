@@ -2,7 +2,7 @@
 
 mod handler;
 
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 
 use rustix::io::Errno;
@@ -63,6 +63,18 @@ impl std::fmt::Debug for DataPlane {
 }
 
 impl DataPlane {
+    pub fn defer_close(&self, fd: OwnedFd) {
+        self.host_io
+            .pool()
+            .defer_close_notify(fd, &self.accept_gate.released());
+    }
+
+    pub fn defer_close_batch(&self, fds: Vec<OwnedFd>) {
+        self.host_io
+            .pool()
+            .defer_close_batch_notify(fds, &self.accept_gate.released());
+    }
+
     pub fn attach_listeners(&self, listeners: ListenersController) {
         drop(self.listeners_slot.send_replace(Some(listeners)));
     }

@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Waker};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use voidport_actor::{
     Actor, ActorContext, Control, IoPool, ManualPressure, MemoryCoordinator, PressureLevel,
     Reply as ActorReply, spawn_actor_with_memory,
@@ -20,7 +20,7 @@ use voidport_control::{
 use super::mock_bridge::{MockBridge, spawn_service};
 use super::{TestResult, ns_name};
 use crate::{
-    Environment, HandedUnixSocket, LoadedState, NoopBridge, StateConfig, StateService,
+    Environment, FdRecovery, HandedUnixSocket, LoadedState, NoopBridge, StateConfig, StateService,
     load_document, serve,
 };
 
@@ -325,14 +325,20 @@ async fn ndjson_listener_cancels_wait_on_client_eof_and_shuts_down_gracefully() 
     let (tx_wait_1, rx_wait_1) = oneshot::channel();
     bridge.set_disconnect_waiter(Some(entered_tx), rx_wait_1)?;
 
-    let (service, runner, io, _state_file) = spawn_service(&dir, bridge.clone())?;
+    let (service, runner, io, state_file) = spawn_service(&dir, bridge.clone())?;
+    assert!(!state_file.exists());
     let sock_path = dir.path().join("control.sock");
     let handed = HandedUnixSocket::new(sock_path.clone(), StdUnixListener::bind(&sock_path)?);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let server_task = tokio::spawn(serve(handed, service.clone(), async move {
-        drop(shutdown_rx.await);
-    }));
+    let server_task = tokio::spawn(serve(
+        handed,
+        service.clone(),
+        FdRecovery::new(Arc::new(Notify::new())),
+        async move {
+            drop(shutdown_rx.await);
+        },
+    ));
 
     let mut c1 = UnixStream::connect(&sock_path).await?;
     c1.write_all(b"{\"op\":\"session-list-once-disconnected\"}\n")
@@ -426,9 +432,14 @@ async fn ndjson_listener_refuses_buffer_growth_under_critical_memory_pressure() 
 
     let handed = HandedUnixSocket::new(sock_path.clone(), StdUnixListener::bind(&sock_path)?);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let server_task = tokio::spawn(serve(handed, service, async move {
-        drop(shutdown_rx.await);
-    }));
+    let server_task = tokio::spawn(serve(
+        handed,
+        service,
+        FdRecovery::new(Arc::new(Notify::new())),
+        async move {
+            drop(shutdown_rx.await);
+        },
+    ));
 
     pressure_tx.set(PressureLevel::Critical)?;
     assert_eq!(
@@ -491,9 +502,14 @@ async fn ndjson_listener_returns_truthful_outcome_for_in_flight_mutation_during_
     let handed = HandedUnixSocket::new(sock_path.clone(), StdUnixListener::bind(&sock_path)?);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let server_task = tokio::spawn(serve(handed, service.clone(), async move {
-        drop(shutdown_rx.await);
-    }));
+    let server_task = tokio::spawn(serve(
+        handed,
+        service.clone(),
+        FdRecovery::new(Arc::new(Notify::new())),
+        async move {
+            drop(shutdown_rx.await);
+        },
+    ));
 
     let stream = UnixStream::connect(&sock_path).await?;
     let (read_half, mut write_half) = stream.into_split();
@@ -672,7 +688,7 @@ impl Actor for OomWakeProbe {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn state_actor_reclaim_prunes_closed_subscribers_and_stays_responsive() -> TestResult {
     let dir = TempDir::new()?;
-    let (_pressure_tx, pressure_src) = ManualPressure::new();
+    let (pressure_tx, pressure_src) = ManualPressure::new();
     let (memory, coordinator) = MemoryCoordinator::start(pressure_src);
 
     let state_file = dir.path().join("state.toml");
@@ -718,5 +734,6 @@ async fn state_actor_reclaim_prunes_closed_subscribers_and_stays_responsive() ->
     runner.stop().await?;
     coordinator.stop().await;
     io.close().await;
+    drop(pressure_tx);
     Ok(())
 }

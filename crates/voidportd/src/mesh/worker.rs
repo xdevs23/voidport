@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use rustix::io::Errno;
 use rustix::process::{Signal, set_parent_process_death_signal};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use voidport_actor::{ActorRunner, IoPool, MemoryCoordinator, PsiPressureSource};
 use voidport_coherence::{
@@ -180,6 +180,32 @@ type WorkerChannels = (
     mpsc::UnboundedReceiver<Outgoing>,
 );
 
+fn spawn_worker_state(
+    state_file: &PathBuf,
+    environment: &Environment,
+    document: StateDocument,
+    registry: Registry,
+    io_pool: &IoPool,
+    memory: &voidport_actor::MemoryHandle,
+) -> io::Result<(StateService, ActorRunner)> {
+    let config = StateConfig::new(
+        state_file,
+        PathBuf::new(),
+        environment.clone(),
+        None,
+        SERVER_VERSION,
+    );
+    let loaded = LoadedState { document, registry };
+    StateService::spawn_with_memory(
+        config,
+        loaded,
+        io_pool.clone(),
+        Arc::new(NoopBridge),
+        memory,
+    )
+    .map_err(io::Error::other)
+}
+
 fn spawn_worker_plane(
     state_file: &PathBuf,
     environment: &Environment,
@@ -200,6 +226,7 @@ fn spawn_worker_plane(
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Outgoing>();
     let (client, client_runner) = WorkerMeshClient::spawn(out_tx);
     let (releases, released_rx) = ReleaseSignal::new();
+    let fd_released = Arc::new(Notify::new());
     let (sessions, sessions_runner) = SessionsHandle::spawn(&memory);
     let (session_ended_tx, session_ended_rx) = mpsc::unbounded_channel::<u64>();
     sessions.attach_session_ended(session_ended_tx);
@@ -208,7 +235,10 @@ fn spawn_worker_plane(
         io_pool.clone(),
         Arc::new(sessions.clone()),
         Arc::new(dax.clone()),
-        CoherenceConfig::default(),
+        CoherenceConfig {
+            fd_released: Some(Arc::clone(&fd_released)),
+            ..CoherenceConfig::default()
+        },
         Some(&memory),
     )?;
     coherence.attach_peer_coherence(Arc::new(client.clone()));
@@ -226,27 +256,19 @@ fn spawn_worker_plane(
         io_pool.clone(),
         &memory,
         releases.clone(),
+        Arc::clone(&fd_released),
     );
     budget.attach_coherence(coherence.clone());
     let (metadata, metadata_runner) =
         MetadataHandle::spawn_remote(Arc::new(client.clone()), &memory);
-    let (state, state_runner) = StateService::spawn_with_memory(
-        StateConfig::new(
-            state_file,
-            PathBuf::new(),
-            environment.clone(),
-            None,
-            SERVER_VERSION,
-        ),
-        LoadedState {
-            document: init.document.clone(),
-            registry,
-        },
-        io_pool.clone(),
-        Arc::new(NoopBridge),
+    let (state, state_runner) = spawn_worker_state(
+        state_file,
+        environment,
+        init.document.clone(),
+        registry,
+        io_pool,
         &memory,
-    )
-    .map_err(io::Error::other)?;
+    )?;
     sessions.attach_services(
         coherence.clone(),
         locks.clone(),
@@ -272,7 +294,7 @@ fn spawn_worker_plane(
         coherence,
         locks,
         ino,
-        accept_gate: AcceptGate::new(Arc::new(budget.clone())),
+        accept_gate: AcceptGate::with_notify(Arc::new(budget.clone()), fd_released),
         budget,
         metadata,
         dax,

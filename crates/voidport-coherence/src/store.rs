@@ -6,6 +6,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
+use tokio::sync::Notify;
 use voidport_actor::{
     IoPool, OomError, WeakActorHandle, try_push_vec, try_reserve_map, try_reserve_vec,
     try_vec_with_capacity,
@@ -335,6 +336,7 @@ pub(crate) struct DeferredFd {
     pool: IoPool,
     hook: Option<(WeakActorHandle<CoherenceMsg>, Key)>,
     notify_on_close: AtomicU8,
+    fd_released: Option<Arc<Notify>>,
 }
 
 pub(crate) type SharedFd = Arc<DeferredFd>;
@@ -345,6 +347,7 @@ impl DeferredFd {
         direct: bool,
         pool: IoPool,
         hook: Option<(WeakActorHandle<CoherenceMsg>, Key)>,
+        fd_released: Option<Arc<Notify>>,
     ) -> SharedFd {
         Arc::new(Self {
             id: NEXT_DEFERRED_FD_ID.fetch_add(1, Ordering::Relaxed),
@@ -353,6 +356,7 @@ impl DeferredFd {
             pool,
             hook,
             notify_on_close: AtomicU8::new(NOTIFY_NONE),
+            fd_released,
         })
     }
 
@@ -400,6 +404,9 @@ impl DeferredFd {
                 let mode = inner.notify_on_close.swap(NOTIFY_NONE, Ordering::AcqRel);
                 let hook = (mode != NOTIFY_NONE).then(|| inner.hook.take()).flatten();
                 let closed = inner.fd.take().is_some();
+                if closed && let Some(released) = inner.fd_released.as_ref() {
+                    released.notify_waiters();
+                }
                 if let Some((actor, key)) = hook {
                     send_to(&actor, close_msg(mode, key));
                 }
@@ -429,19 +436,30 @@ impl Drop for DeferredFd {
     fn drop(&mut self) {
         let Some(owned) = self.fd.take() else { return };
         let mode = self.notify_on_close.load(Ordering::Acquire);
+        let fd_released = self.fd_released.take();
         if mode != NOTIFY_NONE
             && let Some((actor, key)) = self.hook.take()
         {
             let weak = actor.clone();
+            let notify_on_err = fd_released.clone();
             if let Err(err) = self.pool.submit_detached(move || {
                 drop(owned);
+                if let Some(released) = fd_released {
+                    released.notify_waiters();
+                }
                 send_to(&weak, close_msg(mode, key));
             }) {
                 tracing::debug!(error = %err, "io_pool closed during deferred give_way close");
+                if let Some(released) = notify_on_err {
+                    released.notify_waiters();
+                }
                 send_to(&actor, close_msg(mode, key));
             }
             return;
         }
-        self.pool.defer_close(owned);
+        match fd_released {
+            Some(released) => self.pool.defer_close_notify(owned, &released),
+            None => self.pool.defer_close(owned),
+        }
     }
 }

@@ -21,7 +21,7 @@ use crate::types::{
 impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     fn close_created(&self, req: &mut OpenFileRequest) {
         if let Some(fd) = req.created.take() {
-            self.pool.defer_close(fd);
+            self.defer_close(fd);
         }
     }
 
@@ -401,7 +401,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
             _ => {
                 if let Ok(Ok((fd, _, _))) = done.result {
-                    self.pool.defer_close(fd);
+                    self.defer_close(fd);
                 }
                 done.reply.send(Err(CoherenceError::Stopping));
                 return self.advance_stop(ctx);
@@ -423,7 +423,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
         };
         if self.is_stopping() {
-            self.pool.defer_close(fd);
+            self.defer_close(fd);
             if matches!(prev, OpeningPrev::Waiting { .. }) {
                 self.drop_waiting_watch(k);
             }

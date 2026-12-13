@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -109,7 +111,12 @@ pub(super) enum ListenersMsg {
         task: JoinHandle<()>,
     },
     RegisterConversation {
+        id: u64,
         conversation: Conversation,
+        reply: Reply<Option<Conversation>>,
+    },
+    ConversationFinished {
+        id: u64,
     },
     ReapFinished,
     StopAcceptLoops {
@@ -138,7 +145,9 @@ pub(super) struct ListenersActor<H> {
     pub(super) serving: bool,
     pub(super) live: Vec<Live>,
     pub(super) stream_tasks: Vec<JoinHandle<()>>,
-    pub(super) conversations: Vec<Conversation>,
+    pub(super) next_conversation_id: Arc<AtomicU64>,
+    pub(super) conversations: HashMap<u64, Conversation>,
+    pub(super) finished_before_register: HashSet<u64>,
 }
 
 impl<H: RequestHandler> ListenersActor<H> {
@@ -151,34 +160,69 @@ impl<H: RequestHandler> ListenersActor<H> {
             window_files: Arc::clone(&self.window_files),
             dax_window_len: self.dax_window_len,
             draining: self.draining.clone(),
+            next_conversation_id: Arc::clone(&self.next_conversation_id),
             actor,
         }
     }
 
     fn reap_finished(&mut self) {
         self.stream_tasks.retain(|task| !task.is_finished());
-        let mut finished = Vec::new();
-        let mut kept = Vec::with_capacity(self.conversations.len());
-        for conv in self.conversations.drain(..) {
-            if conv.is_finished() {
-                finished.push(conv);
-            } else {
-                kept.push(conv);
-            }
-        }
-        self.conversations = kept;
-        if !finished.is_empty()
-            && self
-                .host_io
-                .pool()
-                .submit_detached(move || {
-                    for conv in finished {
-                        conv.end();
-                    }
-                })
-                .is_err()
+        if self.stream_tasks.capacity() > 0
+            && self.stream_tasks.len().saturating_mul(4) <= self.stream_tasks.capacity()
         {
-            tracing::debug!("io pool closed while reaping finished vhost-user conversations");
+            self.stream_tasks.shrink_to_fit();
+        }
+    }
+
+    fn spawn_end_conversation(&self, conv: Conversation, ctx: &mut ActorContext<ListenersMsg>) {
+        let pool = self.host_io.pool().clone();
+        let gate = self.accept_gate.clone();
+        ctx.spawn(async move {
+            if let Err(err) = pool.spawn(move || conv.end()).await {
+                tracing::debug!(%err, "io pool closed while ending vhost-user conversation");
+            }
+            gate.notify_released();
+        });
+    }
+
+    fn handle_register_conversation(
+        &mut self,
+        id: u64,
+        conversation: Conversation,
+        reply: Reply<Option<Conversation>>,
+    ) {
+        if self.finished_before_register.remove(&id) || self.drain_tx.is_none() {
+            reply.send(Some(conversation));
+        } else {
+            if self.conversations.insert(id, conversation).is_some() {
+                tracing::trace!(id, "replaced existing vhost-user conversation entry");
+            }
+            reply.send(None);
+        }
+    }
+
+    fn handle_conversation_finished(&mut self, id: u64, ctx: &mut ActorContext<ListenersMsg>) {
+        if let Some(conv) = self.conversations.remove(&id) {
+            if self.conversations.capacity() > 0
+                && self.conversations.len().saturating_mul(4) <= self.conversations.capacity()
+            {
+                self.conversations.shrink_to_fit();
+            }
+            self.spawn_end_conversation(conv, ctx);
+        } else if self.drain_tx.is_some() && !self.finished_before_register.insert(id) {
+            tracing::trace!(id, "duplicate early vhost-user conversation finish");
+        }
+    }
+
+    fn take_connections_for_shutdown(&mut self) -> ShutdownConnections {
+        self.finished_before_register.clear();
+        self.finished_before_register.shrink_to_fit();
+        let conversations = self.conversations.drain().map(|(_, conv)| conv).collect();
+        self.conversations.shrink_to_fit();
+        ShutdownConnections {
+            stream_tasks: std::mem::take(&mut self.stream_tasks),
+            conversations,
+            drain_tx: self.drain_tx.take(),
         }
     }
 }
@@ -257,8 +301,13 @@ impl<H: RequestHandler> Actor for ListenersActor<H> {
                 reply.send(result);
             }
             ListenersMsg::RegisterStreamTask { task } => self.stream_tasks.push(task),
-            ListenersMsg::RegisterConversation { conversation } => {
-                self.conversations.push(conversation);
+            ListenersMsg::RegisterConversation {
+                id,
+                conversation,
+                reply,
+            } => self.handle_register_conversation(id, conversation, reply),
+            ListenersMsg::ConversationFinished { id } => {
+                self.handle_conversation_finished(id, ctx);
             }
             ListenersMsg::ReapFinished => {}
             ListenersMsg::StopAcceptLoops { reply } => {
@@ -273,13 +322,16 @@ impl<H: RequestHandler> Actor for ListenersActor<H> {
                 reply.send(accept_loops);
             }
             ListenersMsg::TakeConnectionsForShutdown { reply } => {
-                reply.send(ShutdownConnections {
-                    stream_tasks: std::mem::take(&mut self.stream_tasks),
-                    conversations: std::mem::take(&mut self.conversations),
-                    drain_tx: self.drain_tx.take(),
-                });
+                reply.send(self.take_connections_for_shutdown());
             }
         }
         std::future::ready(Control::Continue)
+    }
+
+    fn on_stop(
+        &mut self,
+        ctx: &mut ActorContext<Self::Message>,
+    ) -> impl Future<Output = ()> + Send {
+        ctx.join_children()
     }
 }

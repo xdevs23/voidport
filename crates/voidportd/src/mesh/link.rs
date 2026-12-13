@@ -122,6 +122,7 @@ pub(super) async fn run_worker_link(
         Ok(pair) => pair,
         Err(error) => {
             tracing::error!(worker = worker_id.0, %error, "failed to prepare worker IPC socket");
+            drop(raw.pidfd);
             child.kill();
             child.reap(worker_id).await;
             notify_exited(&coord_weak, worker_id);
@@ -132,6 +133,7 @@ pub(super) async fn run_worker_link(
         Ok(fd) => fd,
         Err(error) => {
             tracing::error!(worker = worker_id.0, %error, "failed to watch worker pidfd");
+            drop(pair);
             child.kill();
             child.reap(worker_id).await;
             notify_exited(&coord_weak, worker_id);
@@ -169,6 +171,7 @@ pub(super) async fn run_worker_link(
         tracing::warn!(worker = worker_id.0, %error, "worker pidfd watch failed after Stop");
         child.kill();
     }
+    drop(exited);
     child.reap(worker_id).await;
     notify_exited(&coord_weak, worker_id);
 }
