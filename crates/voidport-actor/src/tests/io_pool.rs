@@ -185,3 +185,20 @@ async fn io_pool_defer_close_arrival_order_and_flush_under_constant_traffic() ->
     pool.close().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn io_pool_steals_across_all_shards_with_single_worker() -> io::Result<()> {
+    let pool = IoPool::new()?;
+    let shard_count = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let iterations = shard_count * 4;
+
+    for i in 0..iterations {
+        let out = pool.spawn(move || i * 3 + 1).await;
+        assert_eq!(out, Ok(i * 3 + 1));
+        pool.wait_epoch_drained().await;
+    }
+    assert_eq!(pool.worker_count(), 1);
+
+    pool.close().await;
+    Ok(())
+}

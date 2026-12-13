@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::ffi::CString;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::os::fd::BorrowedFd;
@@ -12,6 +13,7 @@ use voidport_proto::attr::{Attr, Timespec, file_type};
 use voidport_rules::{GuestIds, HostIds, Name, OwnerPresentation, Ownership};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
+use crate::io_uring::{HostIo, IntoSharedFd};
 use crate::metadata::{MODE_PERM_MASK, Privileged, host_mode, host_mode_with_owner_floor};
 use crate::retry_eintr;
 
@@ -229,6 +231,30 @@ impl HostAttr {
     pub fn of_child(parent: BorrowedFd<'_>, name: &Name) -> Result<Self, Errno> {
         let stat =
             retry_eintr(|| statx(parent, name.as_bytes(), AtFlags::SYMLINK_NOFOLLOW, WANTED))?;
+        Self::from_statx(stat)
+    }
+
+    pub async fn of_io(io: &HostIo, fd: impl IntoSharedFd) -> Result<Self, Errno> {
+        let stat = io
+            .statx(
+                fd,
+                CString::default(),
+                AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+                WANTED,
+            )
+            .await?;
+        Self::from_statx(stat)
+    }
+
+    pub async fn of_child_io(
+        io: &HostIo,
+        parent: impl IntoSharedFd,
+        name: &Name,
+    ) -> Result<Self, Errno> {
+        let child = CString::new(name.as_bytes()).map_err(|_| Errno::INVAL)?;
+        let stat = io
+            .statx(parent, child, AtFlags::SYMLINK_NOFOLLOW, WANTED)
+            .await?;
         Self::from_statx(stat)
     }
 
