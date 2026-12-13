@@ -5,15 +5,18 @@ use std::sync::Arc;
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
+use tokio::sync::oneshot;
 use voidport_actor::{IoPoolError, try_reserve_map};
-use voidport_host::{Closed, HostIdentity, LeaseKind};
+use voidport_host::{Closed, HostIdentity, LeaseKind, WatchId};
 
 use crate::actor::{CoherenceActor, ReleaseOp};
 use crate::actor_lease_io::drain_entry_parked_io;
 use crate::lease::{FdDirect, FileEntry, LeaseState as Ls, open_blocking, open_nonblocking};
-use crate::msg::{CoherenceMsg, Ctx, Key, pool_result};
+use crate::msg::{CoherenceMsg, Ctx, Key, pool_result, send_to};
+use crate::shard::WatchCmd;
 use crate::store::{
-    SessionSet, SharedFd, del_map, insert_session_map, put_map, remove_session_map,
+    SessionSet, SharedFd, del_map, del_set, insert_session_map, put_map, put_set,
+    remove_session_map, try_reserve_set,
 };
 use crate::types::{Access, CoherenceError, Coverage, DaxWindowBackend, Need, NoticeSink};
 
@@ -278,24 +281,17 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 host_blocked,
             };
         }
-        let installed_fresh = match self.install_watch(k) {
-            Ok(fresh) => fresh,
-            Err(errno) => {
-                if let Some(e) = self.lease_mut(k)
-                    && let Ls::Waiting { failed, .. } = &mut e.state
-                {
-                    *failed = Some(errno);
-                }
-                self.drain_parked_io(k, ctx);
-                return;
+        if let Err(errno) = self.install_watch(k, retry, ctx) {
+            if let Some(e) = self.lease_mut(k)
+                && let Ls::Waiting { failed, .. } = &mut e.state
+            {
+                *failed = Some(errno);
             }
-        };
-        let should_retry = match retry {
-            WaitingRetry::Now => true,
-            WaitingRetry::OnFreshWatch => installed_fresh,
-            WaitingRetry::None => false,
-        };
-        if should_retry && !self.has_sibling_waiters(k.1, k.0) && !self.is_stopping() {
+            self.drain_parked_io(k, ctx);
+            return;
+        }
+        if retry == WaitingRetry::Now && !self.has_sibling_waiters(k.1, k.0) && !self.is_stopping()
+        {
             if let Some(e) = self.lease_mut(k)
                 && let Ls::Waiting { host_blocked, .. } = &mut e.state
             {
@@ -305,10 +301,15 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
     }
 
-    pub(crate) fn install_watch(&mut self, k: Key) -> Result<bool, Errno> {
+    pub(crate) fn install_watch(
+        &mut self,
+        k: Key,
+        retry: WaitingRetry,
+        ctx: &mut Ctx,
+    ) -> Result<(), Errno> {
         insert_session_map(&mut self.leases.watch_waiters, k.1, k.0).map_err(|_| Errno::NOMEM)?;
-        if self.leases.watch_of.contains_key(&k.1) {
-            return Ok(false);
+        if self.leases.watch_of.contains_key(&k.1) || self.leases.watch_installing.contains(&k.1) {
+            return Ok(());
         }
         let Some((pin, kind)) = self.lease(k).and_then(|e| {
             let kind = e
@@ -319,29 +320,111 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             remove_session_map(&mut self.leases.watch_waiters, &k.1, k.0);
             return Err(Errno::BADF);
         };
-        let Some(closes) = self.closes_mut() else {
+        let Some(watch_tx) = self.watch_tx().cloned() else {
             remove_session_map(&mut self.leases.watch_waiters, &k.1, k.0);
             return Err(Errno::IO);
         };
-        let watch = match closes.watch(pin.as_fd(), kind) {
-            Ok(w) => w,
-            Err(err) => {
-                remove_session_map(&mut self.leases.watch_waiters, &k.1, k.0);
-                return Err(Errno::from_io_error(&err).unwrap_or(Errno::IO));
-            }
-        };
-        if try_reserve_map(&mut self.leases.watch_of, 1).is_err()
-            || try_reserve_map(&mut self.leases.by_watch, 1).is_err()
-        {
-            if let Some(closes) = self.closes_mut() {
-                closes.unwatch(watch, kind, None);
-            }
+        if try_reserve_set(&mut self.leases.watch_installing, 1).is_err() {
             remove_session_map(&mut self.leases.watch_waiters, &k.1, k.0);
             return Err(Errno::NOMEM);
         }
+        put_set(&mut self.leases.watch_installing, k.1);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if watch_tx
+            .send(WatchCmd::Add {
+                shard_id: self.shard_id,
+                pin,
+                kind,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            del_set(&mut self.leases.watch_installing, &k.1);
+            remove_session_map(&mut self.leases.watch_waiters, &k.1, k.0);
+            return Err(Errno::IO);
+        }
+        let weak = ctx.weak_self();
+        ctx.spawn(async move {
+            let result = reply_rx.await.unwrap_or(Err(Errno::IO));
+            send_to(
+                &weak,
+                CoherenceMsg::WatchInstalled {
+                    key: k,
+                    kind,
+                    retry,
+                    result,
+                },
+            );
+        });
+        Ok(())
+    }
+
+    pub(crate) fn handle_watch_installed(
+        &mut self,
+        k: Key,
+        kind: LeaseKind,
+        retry: WaitingRetry,
+        result: Result<WatchId, Errno>,
+        ctx: &mut Ctx,
+    ) {
+        del_set(&mut self.leases.watch_installing, &k.1);
+        let watch = match result {
+            Ok(watch) => watch,
+            Err(errno) => {
+                self.fail_waiting_watch_on(k.1, errno, ctx);
+                return;
+            }
+        };
+        if !self.leases.watch_waiters.contains_key(&k.1) {
+            self.send_unwatch(watch, kind);
+            return;
+        }
+        if try_reserve_map(&mut self.leases.watch_of, 1).is_err()
+            || try_reserve_map(&mut self.leases.by_watch, 1).is_err()
+        {
+            self.send_unwatch(watch, kind);
+            self.fail_waiting_watch_on(k.1, Errno::NOMEM, ctx);
+            return;
+        }
         put_map(&mut self.leases.watch_of, k.1, (watch, kind));
         put_map(&mut self.leases.by_watch, watch, k.1);
-        Ok(true)
+        if retry == WaitingRetry::OnFreshWatch
+            && !self.has_sibling_waiters(k.1, k.0)
+            && !self.is_stopping()
+        {
+            if let Some(e) = self.lease_mut(k)
+                && let Ls::Waiting { host_blocked, .. } = &mut e.state
+            {
+                *host_blocked = false;
+            }
+            self.try_recover_waiting(k, ctx);
+        }
+    }
+
+    fn fail_waiting_watch_on(&mut self, id: HostIdentity, errno: Errno, ctx: &mut Ctx) {
+        let waiters = self
+            .leases
+            .watch_waiters
+            .remove(&id)
+            .map_or_else(Vec::new, |set| set.as_slice().to_vec());
+        for s in waiters {
+            let k = (s, id);
+            if let Some(e) = self.lease_mut(k)
+                && let Ls::Waiting { failed, .. } = &mut e.state
+            {
+                *failed = Some(errno);
+            }
+            self.drain_parked_io(k, ctx);
+        }
+        self.drain_parked_dax_maps(id, ctx);
+    }
+
+    fn send_unwatch(&self, watch: WatchId, kind: LeaseKind) {
+        if let Some(tx) = self.watch_tx()
+            && tx.send(WatchCmd::Remove { watch, kind }).is_err()
+        {
+            tracing::trace!("coherence break bridge watch channel closed before unwatch");
+        }
     }
 
     pub(crate) fn drop_waiting_watch(&mut self, k: Key) {
@@ -350,9 +433,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             && let Some((watch, kind)) = self.leases.watch_of.remove(&k.1)
         {
             del_map(&mut self.leases.by_watch, &watch);
-            if let Some(closes) = self.closes_mut() {
-                closes.unwatch(watch, kind, None);
-            }
+            self.send_unwatch(watch, kind);
         }
     }
 
@@ -410,9 +491,6 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     pub(crate) fn handle_inotify_events(&mut self, closed: &Closed, ctx: &mut Ctx) {
         let mut lost_ids = Vec::new();
         if !closed.lost.is_empty() {
-            if let Some(closes) = self.closes_mut() {
-                closes.drop_lost(&closed.lost);
-            }
             for watch in &closed.lost {
                 if let Some(id) = self.leases.by_watch.remove(watch) {
                     del_map(&mut self.leases.watch_of, &id);
@@ -434,7 +512,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 if self
                     .lease(k)
                     .is_some_and(|e| matches!(e.state, Ls::Waiting { failed: None, .. }))
-                    && let Err(errno) = self.install_watch(k)
+                    && let Err(errno) = self.install_watch(k, WaitingRetry::OnFreshWatch, ctx)
                 {
                     if let Some(e) = self.lease_mut(k)
                         && let Ls::Waiting { failed, .. } = &mut e.state

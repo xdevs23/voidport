@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -284,5 +284,92 @@ pub(crate) fn remove_entry<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: &K) {
     let removed = map.remove(key);
     if removed.is_some() {
         tracing::trace!("removed lock table entry");
+    }
+}
+
+pub(crate) trait CountedOp {
+    fn is_place(&self) -> bool;
+}
+
+pub(crate) struct PendingOpQueue<T> {
+    ops: VecDeque<T>,
+    places: usize,
+}
+
+impl<T> Default for PendingOpQueue<T> {
+    fn default() -> Self {
+        Self {
+            ops: VecDeque::new(),
+            places: 0,
+        }
+    }
+}
+
+impl<T: CountedOp> PendingOpQueue<T> {
+    pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), OomError> {
+        self.ops.try_reserve(additional).map_err(OomError::from)
+    }
+
+    pub(crate) fn push_back(&mut self, op: T) {
+        if op.is_place() {
+            self.places += 1;
+        }
+        self.ops.push_back(op);
+    }
+
+    pub(crate) fn push_front(&mut self, op: T) {
+        if op.is_place() {
+            self.places += 1;
+        }
+        self.ops.push_front(op);
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<T> {
+        let op = self.ops.pop_front()?;
+        if op.is_place() {
+            self.places -= 1;
+        }
+        Some(op)
+    }
+
+    pub(crate) fn remove(&mut self, index: usize) -> Option<T> {
+        let op = self.ops.remove(index)?;
+        if op.is_place() {
+            self.places -= 1;
+        }
+        Some(op)
+    }
+
+    pub(crate) fn drain_all(&mut self) -> std::collections::vec_deque::Drain<'_, T> {
+        self.places = 0;
+        self.ops.drain(..)
+    }
+
+    pub(crate) fn front(&self) -> Option<&T> {
+        self.ops.front()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<&T> {
+        self.ops.get(index)
+    }
+
+    pub(crate) fn iter(&self) -> std::collections::vec_deque::Iter<'_, T> {
+        self.ops.iter()
+    }
+
+    pub(crate) fn place_count(&self) -> usize {
+        debug_assert_eq!(
+            self.places,
+            self.ops.iter().filter(|op| op.is_place()).count()
+        );
+        self.places
     }
 }

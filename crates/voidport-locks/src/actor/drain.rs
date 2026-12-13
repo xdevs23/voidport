@@ -182,6 +182,7 @@ impl<B: HostLockBackend> LockActor<B> {
             entry.records.collect_stop(&mut record_fds, &mut pending);
             entry.flocks.collect_stop(&mut flock_fds, &mut pending);
         }
+        self.file_waiters = 0;
         for (_, mut df) in self.draining.drain() {
             record_fds.append(&mut df.record_fds);
             flock_fds.append(&mut df.flock_fds);

@@ -21,6 +21,7 @@ mod idle;
 mod lease;
 mod msg;
 mod recalls;
+mod shard;
 mod store;
 pub mod types;
 

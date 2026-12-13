@@ -32,13 +32,15 @@ impl<B: HostLockBackend> LockActor<B> {
                     reply.send(Err(LockError::Oom(oom)));
                     return;
                 }
-                entry.records.push_op(RecordOp::Test {
-                    owner: req.owner,
-                    kind: req.kind,
-                    range: req.range,
-                    held_range,
-                    probe_fd: req.probe_fd,
-                    reply,
+                self.update_file((req.session, req.file), |entry, _| {
+                    entry.records.push_op(RecordOp::Test {
+                        owner: req.owner,
+                        kind: req.kind,
+                        range: req.range,
+                        held_range,
+                        probe_fd: req.probe_fd,
+                        reply,
+                    });
                 });
                 self.drive_file(req.session, req.file, ctx);
             }
@@ -99,9 +101,11 @@ impl<B: HostLockBackend> LockActor<B> {
                     reply.send(Err(LockError::Oom(oom)));
                     return;
                 }
-                entry.records.push_op(RecordOp::ReleaseOwner {
-                    owner,
-                    reply: ReleaseReply::Direct(reply),
+                self.update_file((session, file), |entry, _| {
+                    entry.records.push_op(RecordOp::ReleaseOwner {
+                        owner,
+                        reply: ReleaseReply::Direct(reply),
+                    });
                 });
                 self.drive_file(session, file, ctx);
             }
@@ -137,7 +141,9 @@ impl<B: HostLockBackend> LockActor<B> {
             reply.send(Err(LockError::Oom(oom)));
             return;
         }
-        entry.records.push_op(build(held_range, released, reply));
+        self.update_file((session, file), |entry, _| {
+            entry.records.push_op(build(held_range, released, reply));
+        });
         self.drive_file(session, file, ctx);
     }
 
@@ -220,7 +226,9 @@ impl<B: HostLockBackend> LockActor<B> {
             reply.send(Err(LockError::Oom(oom)));
             return;
         }
-        entry.flocks.push_op(build(released, reply));
+        self.update_file((session, file), |entry, _| {
+            entry.flocks.push_op(build(released, reply));
+        });
         self.drive_file(session, file, ctx);
     }
 
@@ -235,26 +243,40 @@ impl<B: HostLockBackend> LockActor<B> {
         match msg {
             LockMsg::WaiterReleased(wait_id) => self.handle_waiter_released(wait_id, ctx),
             LockMsg::RecordOpFinished(fctx, result) => {
-                if let Some(entry) = self.files.get_mut(&(fctx.session, fctx.file))
-                    && entry.id == fctx.entry_id
-                {
-                    let mut svc = self.runtime.services(ctx);
-                    entry
-                        .records
-                        .on_op_finished(fctx.session, fctx.file, result, &mut svc);
+                let matched = self
+                    .mutate_file((fctx.session, fctx.file), |entry, runtime| {
+                        if entry.id == fctx.entry_id {
+                            let mut svc = runtime.services(ctx);
+                            entry
+                                .records
+                                .on_op_finished(fctx.session, fctx.file, result, &mut svc);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if matched {
                     self.drive_file(fctx.session, fctx.file, ctx);
                 } else {
                     self.finish_draining_op(fctx.entry_id, ctx);
                 }
             }
             LockMsg::FlockOpFinished(fctx, result) => {
-                if let Some(entry) = self.files.get_mut(&(fctx.session, fctx.file))
-                    && entry.id == fctx.entry_id
-                {
-                    let mut svc = self.runtime.services(ctx);
-                    entry
-                        .flocks
-                        .on_op_finished(fctx.session, fctx.file, result, &mut svc);
+                let matched = self
+                    .mutate_file((fctx.session, fctx.file), |entry, runtime| {
+                        if entry.id == fctx.entry_id {
+                            let mut svc = runtime.services(ctx);
+                            entry
+                                .flocks
+                                .on_op_finished(fctx.session, fctx.file, result, &mut svc);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if matched {
                     self.drive_file(fctx.session, fctx.file, ctx);
                 } else {
                     self.finish_draining_op(fctx.entry_id, ctx);
@@ -278,19 +300,19 @@ impl<B: HostLockBackend> LockActor<B> {
         };
         match target {
             WaitTarget::Record(s, f) => {
-                if let Some(entry) = self.files.get_mut(&(s, f)) {
-                    let mut svc = self.runtime.services(ctx);
+                self.update_file((s, f), |entry, runtime| {
+                    let mut svc = runtime.services(ctx);
                     if entry.records.on_waiter_released(wait_id, &mut svc) {
                         entry.records.requeue_parked();
                     }
-                }
+                });
                 self.drive_file(s, f, ctx);
             }
             WaitTarget::Flock(s, f) => {
-                if let Some(entry) = self.files.get_mut(&(s, f)) {
-                    let mut svc = self.runtime.services(ctx);
+                self.update_file((s, f), |entry, runtime| {
+                    let mut svc = runtime.services(ctx);
                     entry.flocks.on_waiter_released(wait_id, &mut svc);
-                }
+                });
                 self.drive_file(s, f, ctx);
             }
             WaitTarget::Synthesized(ino) => {
@@ -314,21 +336,21 @@ impl<B: HostLockBackend> LockActor<B> {
         };
         match (is_record, target) {
             (true, WaitTarget::Record(s, f)) => {
-                if let Some(entry) = self.files.get_mut(&(s, f)) {
-                    let mut svc = self.runtime.services(ctx);
+                self.update_file((s, f), |entry, runtime| {
+                    let mut svc = runtime.services(ctx);
                     entry
                         .records
                         .on_host_wait_finished(s, f, wait_id, fd, result, &mut svc);
-                }
+                });
                 self.drive_file(s, f, ctx);
             }
             (false, WaitTarget::Flock(s, f)) => {
-                if let Some(entry) = self.files.get_mut(&(s, f)) {
-                    let mut svc = self.runtime.services(ctx);
+                self.update_file((s, f), |entry, runtime| {
+                    let mut svc = runtime.services(ctx);
                     entry
                         .flocks
                         .on_host_wait_finished(s, f, wait_id, fd, result, &mut svc);
-                }
+                });
                 self.drive_file(s, f, ctx);
             }
             (_, WaitTarget::Draining(drain_id)) => {

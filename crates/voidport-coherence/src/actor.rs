@@ -1,28 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::{Future, ready};
+use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::process::Pid;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use voidport_actor::{
-    Actor, Control, IoPool, IoPoolError, PressureLevel, Reply, try_push_vec, try_reserve_deque,
+    Actor, ActorHandle, Control, IoPool, IoPoolError, PressureLevel, Reply, try_push_vec,
+    try_reserve_deque,
 };
-use voidport_host::{Closes, HostIdentity, LeaseKind};
-use voidport_session::Window;
+use voidport_host::LeaseKind;
 
 use crate::dax::DaxState;
 use crate::delegation::{DelegationEntry, DelegationStore};
 use crate::idle::{IdleIndex, IdleKey};
 use crate::lease::{FileEntry, LeaseState, LeaseStore};
-use crate::msg::{BridgeReadyInfo, CoherenceMsg as M, Ctx, Key, send_to};
+use crate::msg::{BridgeReadyInfo, CoherenceMsg as M, Ctx, EvictCounts, Key, send_to};
 use crate::recalls::RecallsState;
+use crate::shard::{CoordMsg, FdReg, WatchCmd};
 use crate::store::{DeferredFd, SharedFd, shrink_map_if_sparse};
 use crate::types::{
-    CoherenceConfig, CoherenceError, CoherenceStats, DaxWindowBackend, IdleLeaseKind,
-    LeaseSnapshot, NoopPeerCoherence, NoticeSink, PeerCoherence, SessionId, Unleased,
+    CoherenceError, CoherenceStats, DaxWindowBackend, IdleLeaseKind, LeaseSnapshot,
+    NoopPeerCoherence, NoticeSink, PeerCoherence, Unleased,
 };
 
 #[derive(Default)]
@@ -51,13 +53,9 @@ pub(crate) enum ReleaseOp {
 }
 
 pub(crate) enum EvictKind {
-    Explicit(Reply<usize>),
+    Explicit(Reply<EvictCounts>),
     Ack(Reply<()>),
     Relinquish(Reply<Result<(), CoherenceError>>),
-    EmfileRetry {
-        session: SessionId,
-        reply: Reply<Result<Option<Window>, CoherenceError>>,
-    },
 }
 
 pub(crate) struct PendingEvict {
@@ -73,11 +71,12 @@ pub(crate) struct LingeringBatch {
 }
 
 pub(crate) struct CoherenceActor<N: NoticeSink, D: DaxWindowBackend> {
+    pub(crate) shard_id: usize,
+    pub(crate) coord: ActorHandle<CoordMsg>,
     pub(crate) sink: N,
     pub(crate) dax_backend: Arc<D>,
     pub(crate) peer_coherence: Arc<dyn PeerCoherence>,
     pub(crate) pool: IoPool,
-    pub(crate) config: CoherenceConfig,
     pub(crate) bridge: BridgePhase,
     pub(crate) pending_startup: VecDeque<M>,
     pub(crate) recalls: RecallsState,
@@ -95,26 +94,29 @@ pub(crate) struct CoherenceActor<N: NoticeSink, D: DaxWindowBackend> {
     pub(crate) lingering: HashMap<u64, LingeringBatch>,
 }
 
+pub(crate) struct ShardWiring {
+    pub(crate) shard_id: usize,
+    pub(crate) shard_count: NonZeroUsize,
+    pub(crate) coord: ActorHandle<CoordMsg>,
+    pub(crate) fd_reg_tx: mpsc::UnboundedSender<FdReg>,
+    pub(crate) page_size: u64,
+}
+
 impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
-    pub(crate) fn new(
-        sink: N,
-        dax_backend: Arc<D>,
-        pool: IoPool,
-        config: CoherenceConfig,
-        mapped_files_tx: watch::Sender<Arc<HashSet<HostIdentity>>>,
-    ) -> Self {
+    pub(crate) fn new(wiring: ShardWiring, sink: N, dax_backend: Arc<D>, pool: IoPool) -> Self {
         Self {
+            shard_id: wiring.shard_id,
             sink,
             dax_backend,
             peer_coherence: Arc::new(NoopPeerCoherence),
             pool,
-            config,
             bridge: BridgePhase::default(),
             pending_startup: VecDeque::new(),
-            recalls: RecallsState::default(),
-            leases: LeaseStore::default(),
+            recalls: RecallsState::for_shard(wiring.shard_id, wiring.shard_count),
+            leases: LeaseStore::new(wiring.shard_id, wiring.fd_reg_tx),
             delegations: DelegationStore::default(),
-            dax: DaxState::new(mapped_files_tx),
+            dax: DaxState::new(wiring.coord.clone(), wiring.page_size),
+            coord: wiring.coord,
             idle: IdleIndex::default(),
             stop: StopPhase::default(),
             stop_waiters: Vec::new(),
@@ -168,11 +170,8 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         self.ready_bridge().map(|b| b.signal_tid)
     }
 
-    pub(crate) fn closes_mut(&mut self) -> Option<&mut Closes> {
-        match &mut self.bridge {
-            BridgePhase::Ready(b) => Some(&mut b.closes),
-            BridgePhase::Starting | BridgePhase::Lost => None,
-        }
+    pub(crate) fn watch_tx(&self) -> Option<&mpsc::UnboundedSender<WatchCmd>> {
+        self.ready_bridge().map(|b| &b.watch_tx)
     }
 
     pub(crate) fn mounts_watched(&self) -> bool {
@@ -250,64 +249,13 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         match msg {
             M::BridgeReady(info) => self.handle_bridge_ready(info, ctx),
             M::BreaksLost => self.handle_breaks_lost(ctx),
-            M::Subscribe(s, r) => {
-                let res = if self.is_stopping() {
-                    Err(CoherenceError::Stopping)
-                } else {
-                    self.recalls
-                        .subscribe(s, &self.sink)
-                        .map_err(CoherenceError::Oom)
-                };
-                if res.is_ok() && self.recalls.delivery(s) == crate::types::Delivery::Possible {
-                    self.wake_session_page_fills(s, ctx);
-                }
-                r.send(res);
+            M::IdleCountInTier(tier, r) => r.send(self.idle.count_up_to(tier)),
+            M::EvictIdleLeases(n, _, r) if n == 0 || self.idle.len() == 0 => {
+                r.send(EvictCounts::default());
             }
-            M::Unsubscribe(s, r) => {
-                self.recalls.unsubscribe(s);
-                if self.recalls.delivery(s) == crate::types::Delivery::Impossible {
-                    self.fail_session_parked_dax_maps(
-                        s,
-                        CoherenceError::Errno(rustix::io::Errno::NODEV),
-                    );
-                }
-                r.send(());
+            M::EvictIdleLeases(n, max_kind, r) => {
+                self.start_eviction(n, max_kind, EvictKind::Explicit(r), ctx);
             }
-            M::SessionDisconnected(s, r) => self.handle_session_disconnected(s, r, ctx),
-            M::ChannelDisconnected(ch, r) => {
-                self.unmap_matching(|s| s.slot.0 == ch, ctx);
-                if self.dax.has_channel(ch) {
-                    if let Err(oom) = try_push_vec(
-                        &mut self.dax.disconnect_waiters,
-                        crate::dax::DisconnectWaiter::Channel(ch, r),
-                    ) {
-                        tracing::error!(error = %oom, "OOM parking channel disconnect waiter");
-                    }
-                } else {
-                    r.send(());
-                }
-                self.advance_stop(ctx);
-            }
-            M::RenewWindow(_, r) | M::GrantWindow(_, _, r) if self.is_stopping() => {
-                r.send(Err(CoherenceError::Stopping));
-            }
-            M::RenewWindow(s, r) => self.spawn_break_time_read(s, r, ctx),
-            M::GrantWindow(s, w, r) => match self.recalls.renew(s, w, r) {
-                Ok(true) => self.wake_session_page_fills(s, ctx),
-                Ok(false) => {
-                    if self.recalls.delivery(s) == crate::types::Delivery::Impossible {
-                        self.fail_session_parked_dax_maps(
-                            s,
-                            CoherenceError::Errno(rustix::io::Errno::NODEV),
-                        );
-                    }
-                }
-                Err(oom) => tracing::error!(error = %oom, "OOM granting window"),
-            },
-            M::RelinquishSession(s, r) => self.handle_relinquish_session(s, r, ctx),
-            M::AcknowledgeRecall(s, id, r) => self.handle_acknowledge_recall(s, id, r, ctx),
-            M::EvictIdleLeases(n, r) if n == 0 || self.idle.len() == 0 => r.send(0),
-            M::EvictIdleLeases(n, r) => self.start_eviction(n, EvictKind::Explicit(r), ctx),
             M::RecallAllForStop(r) => self.handle_recall_all_for_stop(r, ctx),
             M::DeliveryOf(s, r) => r.send(self.recalls.delivery(s)),
             M::LeaseSnapshot(k, r) => {
@@ -326,6 +274,101 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }),
             M::SetPeerCoherence(peer) => self.peer_coherence = peer,
             M::GiveWayExternal(file, kind) => self.handle_give_way_external(file, kind, ctx),
+            other => self.dispatch_session(other, ctx),
+        }
+    }
+
+    fn dispatch_session(&mut self, msg: M, ctx: &mut Ctx) {
+        match msg {
+            M::PrepareSession {
+                session,
+                reject_stopping,
+                reply,
+            } => {
+                let res = if reject_stopping && self.is_stopping() {
+                    Err(CoherenceError::Stopping)
+                } else {
+                    self.recalls
+                        .prepare_session(session)
+                        .map_err(CoherenceError::Oom)
+                };
+                reply.send(res);
+            }
+            M::Subscribe {
+                session,
+                lapse_epoch,
+                reply,
+            } => {
+                let res = if self.is_stopping() {
+                    Err(CoherenceError::Stopping)
+                } else {
+                    self.recalls
+                        .subscribe(session, lapse_epoch, &self.sink)
+                        .map_err(CoherenceError::Oom)
+                };
+                if res.is_ok() && self.recalls.delivery(session) == crate::types::Delivery::Possible
+                {
+                    self.wake_session_page_fills(session, ctx);
+                }
+                reply.send(res);
+            }
+            M::Unsubscribe(s, r) => {
+                self.recalls.unsubscribe(s);
+                if self.recalls.delivery(s) == crate::types::Delivery::Impossible {
+                    self.fail_session_parked_dax_maps(
+                        s,
+                        CoherenceError::Errno(rustix::io::Errno::NODEV),
+                    );
+                }
+                r.send(());
+            }
+            M::SessionDisconnected(s, r) => self.handle_session_disconnected(s, r, ctx),
+            M::SessionDisconnectedFire(s) => {
+                self.disconnect_session_state(s, ctx);
+                self.shrink_sparse_stores();
+                self.advance_stop(ctx);
+            }
+            M::ChannelDisconnected(ch, r) => {
+                self.unmap_matching(|s| s.slot.0 == ch, ctx);
+                if self.dax.has_channel(ch) {
+                    if let Err(oom) = try_push_vec(
+                        &mut self.dax.disconnect_waiters,
+                        crate::dax::DisconnectWaiter::Channel(ch, r),
+                    ) {
+                        tracing::error!(error = %oom, "OOM parking channel disconnect waiter");
+                    }
+                } else {
+                    r.send(());
+                }
+                self.advance_stop(ctx);
+            }
+            M::GrantWindow(_, _, r) if self.is_stopping() => {
+                r.send(Err(CoherenceError::Stopping));
+            }
+            M::GrantWindow(s, w, r) => match self.recalls.renew(s, w, r) {
+                Ok(true) => self.wake_session_page_fills(s, ctx),
+                Ok(false) => {
+                    if self.recalls.delivery(s) == crate::types::Delivery::Impossible {
+                        self.fail_session_parked_dax_maps(
+                            s,
+                            CoherenceError::Errno(rustix::io::Errno::NODEV),
+                        );
+                    }
+                }
+                Err(oom) => tracing::error!(error = %oom, "OOM granting window"),
+            },
+            M::RestoreWindowGrant(s, prev, r) => {
+                self.recalls.restore_grant(s, prev);
+                r.send(());
+            }
+            M::RelinquishSession(s, r) => self.handle_relinquish_session(s, r, ctx),
+            M::AcknowledgeRecall(s, id, r) => self.handle_acknowledge_recall(s, id, r, ctx),
+            M::SyncSessionLapsed {
+                session,
+                epoch,
+                lapsed,
+                reply,
+            } => self.handle_sync_session_lapsed(session, epoch, lapsed, reply, ctx),
             other => self.dispatch_data(other, ctx),
         }
     }
@@ -370,13 +413,23 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
             M::BeginServerWrite(id, r) => r.send(self.start_server_write(id, ctx)),
             M::AcquireDelegation(req) => self.handle_acquire_delegation(req, ctx),
+            M::BeginParentAcquire {
+                parent,
+                lookup_check,
+                reply,
+            } => self.handle_begin_parent_acquire(parent, lookup_check, reply),
+            M::EndParentAcquire {
+                parent,
+                expected_gen,
+                lookup_record,
+                reply,
+            } => self.handle_end_parent_acquire(parent, expected_gen, lookup_record, reply),
+            M::AbortParentAcquire(parent) => self.delegations.dec_parent_watcher(parent),
+            M::RollbackUngrantedDelegation(k, holding) => {
+                self.handle_rollback_ungranted_delegation(k, holding, ctx);
+            }
             M::RecordDelegationGrant(k, h, g, r) => self.handle_record_delegation_grant(k, h, g, r),
-            M::GiveWayToOwnChange(k, r) => {
-                r.send(self.start_own_change(k, crate::delegation::OwnChangeWait::SelfBusy, ctx));
-            }
-            M::GiveWayToOwnChangeSelfInvalidated(k, r) => {
-                r.send(self.start_own_change(k, crate::delegation::OwnChangeWait::AllBusy, ctx));
-            }
+            M::StartOwnChange(k, wait, r) => r.send(self.start_own_change(k, wait, ctx)),
             M::BeginOwnDirWrite(s, p, v, r) => r.send(self.start_own_dir_write(s, p, v, ctx)),
             M::MapWindow(req, r) => self.handle_map_window(req, r, ctx),
             M::UnmapWindow(s, slot, len, r) => self.handle_unmap_window(s, slot, len, r, ctx),
@@ -423,6 +476,12 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             M::HostBreakUnknown => self.handle_host_break_unknown(ctx),
             M::InotifyEvents(closed) => self.handle_inotify_events(&closed, ctx),
             M::InotifyLost => self.handle_inotify_lost(ctx),
+            M::WatchInstalled {
+                key,
+                kind,
+                retry,
+                result,
+            } => self.handle_watch_installed(key, kind, retry, result, ctx),
             M::MountsChanged => self.handle_mounts_changed(ctx),
             M::MountsWatchLost => {
                 if let BridgePhase::Ready(b) = &mut self.bridge {
@@ -432,7 +491,6 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
             M::RecallExpired(s, rid) => self.handle_recall_expired(s, rid, ctx),
             M::LingerExpired(id) => self.handle_linger_expired(id, ctx),
-            M::BreakTimeLoaded(s, res, r) => self.handle_break_time_loaded(s, res, r, ctx),
             M::OpenFdFinished(done) => self.handle_open_fd_finished(done, ctx),
             M::AcceptDirectFinished(done) => self.handle_accept_direct_finished(done, ctx),
             M::DirectFlipFinished(k, op, fd_gen, target, res) => {
@@ -452,7 +510,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             M::HostReleaseDone(dn, cl, ev) => self.handle_host_release_done(dn, cl, ev, ctx),
             M::EvictFlushed(id) => {
                 if let Some(ev) = self.pending_evicts.remove(&id) {
-                    self.finish_eviction(ev.closed_count, ev.recalled_count, ev.kind, ctx);
+                    Self::finish_eviction(ev.closed_count, ev.recalled_count, ev.kind);
                 }
             }
             M::DaxMapFinished(done) => self.handle_dax_map_finished(done, ctx),
@@ -510,6 +568,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> Actor for CoherenceActor<N, D> {
                 if let Err(e) = self.dax_backend.unmap_region(slot.0, slot.1, len).await {
                     tracing::debug!(error = %e, "orphan DAX unmap on stop failed");
                 }
+                self.dax.notify_coord_remove(slot);
             }
         }
     }

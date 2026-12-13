@@ -6,6 +6,7 @@ mod lease_tests;
 mod race_and_teardown_tests;
 mod regression_tests;
 mod scale_and_store_tests;
+mod sharding_tests;
 
 use std::fmt::Debug;
 use std::fs::{File, OpenOptions};

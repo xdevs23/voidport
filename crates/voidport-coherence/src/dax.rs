@@ -1,21 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io;
 use std::ops::Range;
-use std::sync::Arc;
 
 use rustix::io::Errno;
-use tokio::sync::{mpsc, watch};
-use voidport_actor::{OomError, Reply, try_push_vec, try_reserve_map};
+use tokio::sync::mpsc;
+use voidport_actor::{ActorHandle, OomError, Reply, try_push_vec, try_reserve_map};
 use voidport_host::HostIdentity;
 use voidport_proto::ops::dax::WindowAccess;
 
 use crate::msg::{Key, SlotKey};
-use crate::store::{
-    del_map, del_set, put_btree, put_map, put_set, shrink_map_if_sparse, shrink_set_if_sparse,
-    shrink_vec_if_sparse,
-};
+use crate::shard::CoordMsg;
+use crate::store::{del_map, put_btree, put_map, shrink_map_if_sparse, shrink_vec_if_sparse};
 use crate::types::{ChannelId, CoherenceError, CutGuard, DaxMapRequest, SessionId, WindowRange};
+
+pub(crate) fn host_page_size() -> io::Result<u64> {
+    u64::try_from(rustix::param::page_size()).map_err(|_| io::Error::from(Errno::INVAL))
+}
+
+pub(crate) fn validate_dax_range(
+    page_size: u64,
+    offset: u64,
+    len: u64,
+    file_off: Option<u64>,
+) -> Result<u64, Errno> {
+    let end = WindowRange { offset, len }.checked_end()?;
+    let aligned = offset.is_multiple_of(page_size)
+        && len.is_multiple_of(page_size)
+        && file_off.is_none_or(|off| off.is_multiple_of(page_size));
+    if !aligned || file_off.is_some_and(|off| off.checked_add(len).is_none()) {
+        return Err(Errno::INVAL);
+    }
+    Ok(end)
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum SlotStage {
@@ -91,15 +109,14 @@ pub(crate) struct DaxState {
     pub(crate) disconnect_waiters: Vec<DisconnectWaiter>,
     pub(crate) orphan_unmap_tx: mpsc::UnboundedSender<(SlotKey, u64)>,
     pub(crate) orphan_unmap_rx: mpsc::UnboundedReceiver<(SlotKey, u64)>,
-    mapped_files: HashSet<HostIdentity>,
-    mapped_files_tx: watch::Sender<Arc<HashSet<HostIdentity>>>,
+    pub(crate) coord: ActorHandle<CoordMsg>,
 }
 
 impl DaxState {
-    pub(crate) fn new(mapped_files_tx: watch::Sender<Arc<HashSet<HostIdentity>>>) -> Self {
+    pub(crate) fn new(coord: ActorHandle<CoordMsg>, page_size: u64) -> Self {
         let (orphan_unmap_tx, orphan_unmap_rx) = mpsc::unbounded_channel();
         Self {
-            page_size: u64::try_from(rustix::param::page_size()).unwrap_or(1),
+            page_size,
             next_id: 0,
             total_maps_in_flight: 0,
             unmaps_in_flight: 0,
@@ -109,8 +126,7 @@ impl DaxState {
             disconnect_waiters: Vec::new(),
             orphan_unmap_tx,
             orphan_unmap_rx,
-            mapped_files: HashSet::new(),
-            mapped_files_tx,
+            coord,
         }
     }
 
@@ -125,14 +141,7 @@ impl DaxState {
         len: u64,
         file_off: Option<u64>,
     ) -> Result<u64, Errno> {
-        let end = WindowRange { offset, len }.checked_end()?;
-        let aligned = offset.is_multiple_of(self.page_size)
-            && len.is_multiple_of(self.page_size)
-            && file_off.is_none_or(|off| off.is_multiple_of(self.page_size));
-        if !aligned || file_off.is_some_and(|off| off.checked_add(len).is_none()) {
-            return Err(Errno::INVAL);
-        }
-        Ok(end)
+        validate_dax_range(self.page_size, offset, len, file_off)
     }
 
     pub(crate) fn has_overlap_matching(
@@ -199,31 +208,8 @@ impl DaxState {
         }
     }
 
-    fn snapshot_with(
-        &self,
-        add: Option<HostIdentity>,
-    ) -> Result<Arc<HashSet<HostIdentity>>, OomError> {
-        let mut next = HashSet::new();
-        next.try_reserve(self.mapped_files.len() + usize::from(add.is_some()))?;
-        next.extend(self.mapped_files.iter().copied());
-        if let Some(id) = add {
-            put_set(&mut next, id);
-        }
-        Ok(Arc::new(next))
-    }
-
     pub(crate) fn reserve_slot(&mut self, ws: WindowSlot) -> Result<(), OomError> {
         let (slot, file) = (ws.slot, ws.key.1);
-        let next_snapshot = if self
-            .files
-            .get(&file)
-            .is_none_or(|f| f.range_keys.is_empty())
-        {
-            self.mapped_files.try_reserve(1)?;
-            Some(self.snapshot_with(Some(file))?)
-        } else {
-            None
-        };
         let fstate = self.file_mut(file)?;
         if let Err(oom) = try_push_vec(&mut fstate.range_keys, (slot, ws.range_id)) {
             self.prune_file(file);
@@ -232,10 +218,6 @@ impl DaxState {
         fstate.maps_in_flight += 1;
         self.total_maps_in_flight += 1;
         put_btree(&mut self.ranges, slot, ws);
-        if let Some(snapshot) = next_snapshot {
-            put_set(&mut self.mapped_files, file);
-            drop(self.mapped_files_tx.send_replace(snapshot));
-        }
         Ok(())
     }
 
@@ -278,20 +260,17 @@ impl DaxState {
             return;
         };
         let file = ws.key.1;
-        let became_empty = self.files.get_mut(&file).is_some_and(|f| {
-            let had_any = !f.range_keys.is_empty();
+        if let Some(f) = self.files.get_mut(&file) {
             f.range_keys
                 .retain(|&(k, rid)| !(k == slot && rid == range_id));
-            had_any && f.range_keys.is_empty()
-        });
-        if became_empty {
-            del_set(&mut self.mapped_files, &file);
-            match self.snapshot_with(None) {
-                Ok(snapshot) => drop(self.mapped_files_tx.send_replace(snapshot)),
-                Err(oom) => tracing::error!(error = %oom, "OOM publishing DAX mapped files update"),
-            }
         }
         self.prune_file(file);
+    }
+
+    pub(crate) fn notify_coord_remove(&self, slot: SlotKey) {
+        if self.coord.send(CoordMsg::RemoveDaxSlotFire(slot)).is_err() {
+            tracing::trace!("coherence coordinator stopped before DAX slot removal");
+        }
     }
 
     pub(crate) fn mark_unmapping_matching(
@@ -411,6 +390,8 @@ impl DaxState {
         shrink_map_if_sparse(&mut self.files);
         shrink_map_if_sparse(&mut self.pending_unmaps);
         shrink_vec_if_sparse(&mut self.disconnect_waiters);
-        shrink_set_if_sparse(&mut self.mapped_files);
+        if self.coord.send(CoordMsg::ShrinkIfSparse).is_err() {
+            tracing::trace!("coherence coordinator stopped before shrink");
+        }
     }
 }

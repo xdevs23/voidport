@@ -1,39 +1,49 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io;
 use std::os::fd::{OwnedFd, RawFd};
 use std::sync::Arc;
-use std::time::Duration;
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use rustix::process::Pid;
 use tokio::sync::{mpsc, oneshot};
 use voidport_actor::{ActorContext, ActorError, IoPoolError, Reply, WeakActorHandle};
-use voidport_host::{Closed, Closes, HostIdentity, LeaseError, LeaseKind, Transfer};
+use voidport_host::{Closed, HostIdentity, LeaseError, LeaseKind, Transfer, WatchId};
 use voidport_proto::ops::recall::Grants;
 use voidport_session::Window;
 
+use crate::actor_lease_watch::WaitingRetry;
+use crate::delegation::OwnChangeWait;
 use crate::lease::BreakTarget;
+use crate::recalls::WindowGrant;
+use crate::shard::WatchCmd;
 use crate::types::{
     AttrGrantPolicy, ChannelId, CoherenceError, CoherenceStats, Coverage, CutGuard, DaxMapRequest,
-    DelegationGrant, Delivery, DirectMode, Holding, IoGuard, LeaseSnapshot, OpenFileRequest,
-    OpenedFile, OwnChangeGuard, PeerCoherence, ServerWriteGuard, SessionId,
+    DelegationGrant, Delivery, DirectMode, Holding, IdleLeaseKind, IoGuard, LeaseSnapshot,
+    OpenFileRequest, OpenedFile, OwnChangeGuard, PeerCoherence, ServerWriteGuard, SessionId,
 };
 
 pub(crate) type Key = (SessionId, HostIdentity);
 pub(crate) type SlotKey = (ChannelId, u64);
 pub(crate) type Ctx = ActorContext<CoherenceMsg>;
 
+#[derive(Clone)]
 pub(crate) struct BridgeReadyInfo {
     pub(crate) signal_tid: Pid,
-    pub(crate) closes: Closes,
+    pub(crate) watch_tx: mpsc::UnboundedSender<WatchCmd>,
     pub(crate) mounts_watched: bool,
     pub(crate) host_supports_deleg: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EvictCounts {
+    pub(crate) closed: usize,
+    pub(crate) recalled: usize,
+}
+
 pub(crate) enum DelegationReply {
     Holding(Reply<Option<Holding>>),
+    HoldingWithNoAtime(Reply<Option<(Holding, bool)>>),
     Record {
         grant: DelegationGrant,
         require_no_atime: bool,
@@ -45,15 +55,21 @@ pub(crate) enum DelegationReply {
         child_attributes: AttrGrantPolicy,
         reply: Reply<Grants>,
     },
+    LookupChild(Reply<Option<(Holding, bool)>>),
 }
 
 impl DelegationReply {
     pub(crate) fn send_none(self) {
         match self {
             Self::Holding(reply) => reply.send(None),
+            Self::HoldingWithNoAtime(reply) | Self::LookupChild(reply) => reply.send(None),
             Self::Record { reply, .. } => reply.send(false),
             Self::Lookup { reply, .. } => reply.send(Grants::NONE),
         }
+    }
+
+    pub(crate) const fn is_lookup(&self) -> bool {
+        matches!(self, Self::Lookup { .. } | Self::LookupChild(_))
     }
 }
 
@@ -163,23 +179,40 @@ pub(crate) struct DaxMapDone {
     pub(crate) handle_cached: bool,
     pub(crate) writable: bool,
     pub(crate) result: Result<(), CoherenceError>,
+    pub(crate) coord_reserved: bool,
     pub(crate) reply: Reply<Result<(), CoherenceError>>,
     pub(crate) orphan_guard: Option<OrphanUnmapGuard>,
 }
 
 pub(crate) enum CoherenceMsg {
-    Subscribe(SessionId, Reply<Result<(), CoherenceError>>),
+    PrepareSession {
+        session: SessionId,
+        reject_stopping: bool,
+        reply: Reply<Result<(), CoherenceError>>,
+    },
+    Subscribe {
+        session: SessionId,
+        lapse_epoch: Option<u64>,
+        reply: Reply<Result<(), CoherenceError>>,
+    },
     Unsubscribe(SessionId, Reply<()>),
     SessionDisconnected(SessionId, Reply<()>),
+    SessionDisconnectedFire(SessionId),
     ChannelDisconnected(ChannelId, Reply<()>),
-    RenewWindow(SessionId, Reply<Result<Option<Window>, CoherenceError>>),
     GrantWindow(
         SessionId,
         Option<Window>,
-        Reply<Result<Option<Window>, CoherenceError>>,
+        Reply<Result<(Option<Window>, WindowGrant), CoherenceError>>,
     ),
+    RestoreWindowGrant(SessionId, WindowGrant, Reply<()>),
     RelinquishSession(SessionId, Reply<Result<(), CoherenceError>>),
     AcknowledgeRecall(SessionId, u64, Reply<()>),
+    SyncSessionLapsed {
+        session: SessionId,
+        epoch: u64,
+        lapsed: bool,
+        reply: Option<Reply<()>>,
+    },
     OpenFile(OpenFileRequest, Reply<Result<OpenedFile, CoherenceError>>),
     MarkOpenUsed(Key, u64),
     AcquireIo(
@@ -207,13 +240,23 @@ pub(crate) enum CoherenceMsg {
         Reply<Result<GuardSlot<ServerWriteGuard>, CoherenceError>>,
     ),
     AcquireDelegation(AcquireDelegationReq),
+    BeginParentAcquire {
+        parent: HostIdentity,
+        lookup_check: Option<(SessionId, Holding)>,
+        reply: Reply<Option<(u64, bool)>>,
+    },
+    EndParentAcquire {
+        parent: HostIdentity,
+        expected_gen: u64,
+        lookup_record: Option<(SessionId, Holding, DelegationGrant)>,
+        reply: Reply<(bool, bool)>,
+    },
+    AbortParentAcquire(HostIdentity),
+    RollbackUngrantedDelegation(Key, Holding),
     RecordDelegationGrant(Key, Holding, DelegationGrant, Reply<bool>),
-    GiveWayToOwnChange(
+    StartOwnChange(
         Key,
-        Reply<Result<GuardSlot<OwnChangeGuard>, CoherenceError>>,
-    ),
-    GiveWayToOwnChangeSelfInvalidated(
-        Key,
+        OwnChangeWait,
         Reply<Result<GuardSlot<OwnChangeGuard>, CoherenceError>>,
     ),
     BeginOwnDirWrite(
@@ -225,7 +268,8 @@ pub(crate) enum CoherenceMsg {
     MapWindow(DaxMapRequest, Reply<Result<(), CoherenceError>>),
     UnmapWindow(SessionId, SlotKey, u64, Reply<Result<(), CoherenceError>>),
     BeginCut(HostIdentity, u64, Reply<Result<CutGuard, CoherenceError>>),
-    EvictIdleLeases(usize, Reply<usize>),
+    IdleCountInTier(IdleLeaseKind, Reply<usize>),
+    EvictIdleLeases(usize, IdleLeaseKind, Reply<EvictCounts>),
     RecallAllForStop(Reply<()>),
     DeliveryOf(SessionId, Reply<Delivery>),
     LeaseSnapshot(Key, Reply<LeaseSnapshot>),
@@ -248,15 +292,16 @@ pub(crate) enum CoherenceMsg {
     HostBreakUnknown,
     InotifyEvents(Closed),
     InotifyLost,
+    WatchInstalled {
+        key: Key,
+        kind: LeaseKind,
+        retry: WaitingRetry,
+        result: Result<WatchId, Errno>,
+    },
     MountsChanged,
     MountsWatchLost,
     RecallExpired(SessionId, u64),
     LingerExpired(u64),
-    BreakTimeLoaded(
-        SessionId,
-        Result<io::Result<Duration>, IoPoolError>,
-        Reply<Result<Option<Window>, CoherenceError>>,
-    ),
     OpenFdFinished(OpenFdDone),
     AcceptDirectFinished(AcceptDirectDone),
     DirectFlipFinished(Key, u64, u64, bool, Result<Result<(), Errno>, IoPoolError>),

@@ -3,7 +3,7 @@
 mod drive;
 mod finish;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rustix::io::Errno;
@@ -11,7 +11,9 @@ use tokio::sync::oneshot;
 use voidport_actor::{OomError, Reply};
 
 use crate::release::Released;
-use crate::runtime::{LockServices, ReleaseReply, WaitTarget, unlock_flock_on_host};
+use crate::runtime::{
+    CountedOp, LockServices, PendingOpQueue, ReleaseReply, WaitTarget, unlock_flock_on_host,
+};
 use crate::types::{
     FileKey, FlockMode, HandleId, HostLockBackend, HostLockFd, LockError, LockInterrupt, SessionId,
     WaitMode,
@@ -92,6 +94,12 @@ pub(crate) enum FlockOp {
     },
 }
 
+impl CountedOp for FlockOp {
+    fn is_place(&self) -> bool {
+        matches!(self, Self::Place(_))
+    }
+}
+
 pub(super) enum InFlightFlockOp {
     Place {
         waiter: FlockWaiter,
@@ -112,7 +120,7 @@ pub(crate) struct FlockState<I> {
     pub(super) holders: HashMap<HandleId, FlockMode>,
     pub(super) parked_server: Vec<FlockWaiter>,
     pub(crate) active_sleepers: Vec<FlockSleeper<I>>,
-    pub(super) pending_ops: VecDeque<FlockOp>,
+    pub(super) pending_ops: PendingOpQueue<FlockOp>,
     pub(super) in_flight: Option<InFlightFlockOp>,
 }
 
@@ -123,7 +131,7 @@ impl<I> Default for FlockState<I> {
             holders: HashMap::new(),
             parked_server: Vec::new(),
             active_sleepers: Vec::new(),
-            pending_ops: VecDeque::new(),
+            pending_ops: PendingOpQueue::default(),
             in_flight: None,
         }
     }
@@ -160,7 +168,7 @@ impl<I: LockInterrupt> FlockState<I> {
     }
 
     pub(crate) fn reserve_op(&mut self) -> Result<(), OomError> {
-        self.pending_ops.try_reserve(1).map_err(OomError::from)
+        self.pending_ops.try_reserve(1)
     }
 
     pub(crate) fn push_op(&mut self, op: FlockOp) {
@@ -184,12 +192,7 @@ impl<I: LockInterrupt> FlockState<I> {
     }
 
     pub(crate) fn waiting_count(&self) -> usize {
-        let queued = self
-            .pending_ops
-            .iter()
-            .filter(|op| matches!(op, FlockOp::Place(_)))
-            .count();
-        self.parked_server.len() + self.active_sleepers.len() + queued
+        self.parked_server.len() + self.active_sleepers.len() + self.pending_ops.place_count()
     }
 
     pub(crate) fn on_waiter_released<B: HostLockBackend<Interrupt = I>>(
@@ -246,8 +249,10 @@ impl<I: LockInterrupt> FlockState<I> {
         let mut removed_excl = false;
         let mut i = 0;
         while i < self.pending_ops.len() {
-            let matches_handle =
-                matches!(&self.pending_ops[i], FlockOp::Place(w) if w.handle == handle);
+            let matches_handle = self
+                .pending_ops
+                .get(i)
+                .is_some_and(|op| matches!(op, FlockOp::Place(w) if w.handle == handle));
             if matches_handle && let Some(FlockOp::Place(w)) = self.pending_ops.remove(i) {
                 if w.mode == FlockMode::Exclusive {
                     removed_excl = true;

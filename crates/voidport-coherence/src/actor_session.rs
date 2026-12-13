@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io;
 use std::os::fd::RawFd;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rustix::io::Errno;
 use tokio::sync::oneshot;
 use voidport_actor::{IoPoolError, Reply, try_push_vec, try_reserve_map, try_reserve_vec};
 use voidport_host::LeaseKind;
 use voidport_proto::ops::recall::Grants;
-use voidport_session::Window;
 
 use crate::actor::{
     BridgePhase, CoherenceActor, EvictKind, LingeringBatch, PendingEvict, StopPhase,
@@ -19,10 +17,13 @@ use crate::actor_lease_ops::LeaseReleaseParams;
 use crate::delegation::DelegationState;
 use crate::idle::IdleKey;
 use crate::lease::{BreakTarget, LeaseState};
-use crate::msg::{BridgeReadyInfo, CoherenceMsg, Ctx, Key, send_to};
+use crate::msg::{BridgeReadyInfo, CoherenceMsg, Ctx, EvictCounts, Key, send_to};
 use crate::recalls::{OpenRecallError, RecallCovers, RecallSpec, RecallTarget, TrackedItem};
+use crate::shard::CoordMsg;
 use crate::store::{SharedFd, ignore_bool, put_map};
-use crate::types::{CoherenceError, Coverage, DaxWindowBackend, NoticeSink, SessionId};
+use crate::types::{
+    CoherenceError, Coverage, DaxWindowBackend, IdleLeaseKind, NoticeSink, SessionId,
+};
 
 impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     fn next_evict_id(&mut self) -> u64 {
@@ -36,16 +37,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
     }
 
-    fn park_evict(
-        &mut self,
-        evict_id: u64,
-        remaining: usize,
-        recalled: usize,
-        kind: EvictKind,
-        ctx: &mut Ctx,
-    ) {
+    fn park_evict(&mut self, evict_id: u64, remaining: usize, recalled: usize, kind: EvictKind) {
         if remaining == 0 || try_reserve_map(&mut self.pending_evicts, 1).is_err() {
-            return self.finish_eviction(0, recalled, kind, ctx);
+            return Self::finish_eviction(0, recalled, kind);
         }
         put_map(
             &mut self.pending_evicts,
@@ -80,49 +74,6 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }) {
                 self.start_delegation_recall(k, None, ctx);
             }
-        }
-    }
-
-    pub(crate) fn spawn_break_time_read(
-        &self,
-        s: SessionId,
-        reply: Reply<Result<Option<Window>, CoherenceError>>,
-        ctx: &mut Ctx,
-    ) {
-        let reader = Arc::clone(&self.config.break_time_reader);
-        self.run_in_pool(
-            ctx,
-            move || reader(),
-            move |res| CoherenceMsg::BreakTimeLoaded(s, res, reply),
-        );
-    }
-
-    pub(crate) fn handle_break_time_loaded(
-        &mut self,
-        session: SessionId,
-        result: Result<io::Result<Duration>, IoPoolError>,
-        reply: Reply<Result<Option<Window>, CoherenceError>>,
-        ctx: &mut Ctx,
-    ) {
-        if self.is_stopping() {
-            return reply.send(Err(CoherenceError::Stopping));
-        }
-        let window = match result {
-            Ok(Ok(dur)) => Window::of(dur),
-            Ok(Err(err)) if err.raw_os_error() == Some(Errno::MFILE.raw_os_error()) => {
-                let batch = (self.idle.len() / 8).max(1);
-                return self.start_eviction(batch, EvictKind::EmfileRetry { session, reply }, ctx);
-            }
-            _ => None,
-        };
-        match self.recalls.renew(session, window, reply) {
-            Ok(true) => self.wake_session_page_fills(session, ctx),
-            Ok(false) => {
-                if self.recalls.delivery(session) == crate::types::Delivery::Impossible {
-                    self.fail_session_parked_dax_maps(session, CoherenceError::Errno(Errno::NODEV));
-                }
-            }
-            Err(oom) => tracing::error!(error = %oom, "OOM queuing renew waiter"),
         }
     }
 
@@ -168,7 +119,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             self.drain_parked_io((s, id), ctx);
         }
         self.fail_session_parked_dax_maps(s, CoherenceError::Errno(Errno::NODEV));
-        self.park_evict(evict_id, remaining, 0, EvictKind::Relinquish(reply), ctx);
+        self.park_evict(evict_id, remaining, 0, EvictKind::Relinquish(reply));
         self.advance_stop(ctx);
     }
 
@@ -255,6 +206,18 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     node_id,
                     "OOM opening recall; disconnecting session"
                 );
+                if self
+                    .coord
+                    .send(CoordMsg::BroadcastSessionDisconnect {
+                        origin_shard: self.shard_id,
+                        session,
+                    })
+                    .is_err()
+                {
+                    tracing::trace!(
+                        "coherence coordinator stopped before OOM disconnect broadcast"
+                    );
+                }
                 self.disconnect_session_state(session, ctx);
                 self.shrink_sparse_stores();
                 self.advance_stop(ctx);
@@ -262,7 +225,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
     }
 
-    fn disconnect_session_state(&mut self, s: SessionId, ctx: &mut Ctx) {
+    pub(crate) fn disconnect_session_state(&mut self, s: SessionId, ctx: &mut Ctx) {
         let (open_recalls, linger_until) = self.recalls.disconnect(s);
         for (rid, open) in open_recalls {
             if let RecallTarget::Window(file) = open.target {
@@ -347,7 +310,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             self.wake_session_page_fills(s, ctx);
         }
         if let Some(evict_id) = evict {
-            self.park_evict(evict_id, 1, 0, EvictKind::Ack(reply), ctx);
+            self.park_evict(evict_id, 1, 0, EvictKind::Ack(reply));
         } else {
             reply.send(());
         }
@@ -358,6 +321,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         let Some((settled_target, tracked)) = self.recalls.expired(s, rid) else {
             return;
         };
+        if self.coord.send(CoordMsg::MarkSessionLapsed(s)).is_err() {
+            tracing::trace!("coherence coordinator stopped before lapse broadcast");
+        }
         match settled_target {
             RecallTarget::Lease(k) | RecallTarget::StalePages(k) => {
                 ignore_bool(self.teardown_lease(k, true, None, ctx));
@@ -370,6 +336,27 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             ignore_bool(self.teardown_tracked_item(s, item, None, ctx));
         }
         self.fail_session_parked_dax_maps(s, CoherenceError::Errno(Errno::NODEV));
+        self.advance_stop(ctx);
+    }
+
+    pub(crate) fn handle_sync_session_lapsed(
+        &mut self,
+        s: SessionId,
+        epoch: u64,
+        lapsed: bool,
+        reply: Option<Reply<()>>,
+        ctx: &mut Ctx,
+    ) {
+        let tracked = self.recalls.apply_lapse(s, epoch, lapsed);
+        if lapsed {
+            for item in tracked {
+                ignore_bool(self.teardown_tracked_item(s, item, None, ctx));
+            }
+            self.fail_session_parked_dax_maps(s, CoherenceError::Errno(Errno::NODEV));
+        }
+        if let Some(reply) = reply {
+            reply.send(());
+        }
         self.advance_stop(ctx);
     }
 
@@ -454,14 +441,20 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         );
     }
 
-    pub(crate) fn start_eviction(&mut self, count: usize, kind: EvictKind, ctx: &mut Ctx) {
+    pub(crate) fn start_eviction(
+        &mut self,
+        count: usize,
+        max_kind: IdleLeaseKind,
+        kind: EvictKind,
+        ctx: &mut Ctx,
+    ) {
         if self.idle.len() == 0 {
-            return self.finish_eviction(0, 0, kind, ctx);
+            return Self::finish_eviction(0, 0, kind);
         }
         let evict_id = self.next_evict_id();
         let (mut remaining, mut recalled) = (0usize, 0usize);
         for _ in 0..count {
-            let Some((key, _)) = self.idle.pop_oldest() else {
+            let Some((key, _)) = self.idle.pop_oldest_up_to(max_kind) else {
                 break;
             };
             let (rel, rec) = match key {
@@ -471,7 +464,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             remaining += usize::from(rel);
             recalled += usize::from(rec);
         }
-        self.park_evict(evict_id, remaining, recalled, kind, ctx);
+        self.park_evict(evict_id, remaining, recalled, kind);
     }
 
     fn spawn_flush(&self, done: CoherenceMsg, ctx: &mut Ctx) {
@@ -509,28 +502,14 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         self.advance_stop(ctx);
     }
 
-    pub(crate) fn finish_eviction(
-        &mut self,
-        closed_count: usize,
-        recalled_count: usize,
-        kind: EvictKind,
-        ctx: &mut Ctx,
-    ) {
+    pub(crate) fn finish_eviction(closed_count: usize, recalled_count: usize, kind: EvictKind) {
         match kind {
-            EvictKind::Explicit(reply) => reply.send(closed_count + recalled_count),
+            EvictKind::Explicit(reply) => reply.send(EvictCounts {
+                closed: closed_count,
+                recalled: recalled_count,
+            }),
             EvictKind::Ack(reply) => reply.send(()),
             EvictKind::Relinquish(reply) => reply.send(Ok(())),
-            EvictKind::EmfileRetry { reply, .. } if self.is_stopping() => {
-                reply.send(Err(CoherenceError::Stopping));
-            }
-            EvictKind::EmfileRetry { session, reply } if closed_count > 0 => {
-                self.spawn_break_time_read(session, reply, ctx);
-            }
-            EvictKind::EmfileRetry { session, reply } => {
-                if let Err(oom) = self.recalls.renew(session, None, reply) {
-                    tracing::error!(error = %oom, "OOM renewing withheld window after EMFILE");
-                }
-            }
         }
     }
 

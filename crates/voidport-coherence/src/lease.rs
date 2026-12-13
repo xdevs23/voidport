@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
 use std::sync::{Arc, Weak};
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
+use tokio::sync::mpsc;
 use voidport_actor::{OomError, Reply, try_reserve_map};
 use voidport_host::{HostIdentity, LeaseKind, Transfer, WatchId, open_without_waiting, reopen};
 
 use crate::msg::Key;
+use crate::shard::FdReg;
 use crate::store::{
     DeferredFd, IdentityStore, SessionSet, SharedFd, del_map, put_map, shrink_map_if_sparse,
+    shrink_set_if_sparse,
 };
 use crate::types::{
     Access, CoherenceError, Coverage, DirectMode, IdleLeaseKind, IoGuard, LeaseSnapshot, Need,
@@ -363,17 +366,32 @@ pub(crate) fn open_blocking(
     open_with(pinned, access, reopen)
 }
 
-#[derive(Default)]
 pub(crate) struct LeaseStore {
+    shard_id: usize,
+    fd_reg_tx: mpsc::UnboundedSender<FdReg>,
     pub(crate) inner: IdentityStore<FileEntry>,
     pub(crate) by_fd: HashMap<RawFd, BreakTarget>,
     pub(crate) by_watch: HashMap<WatchId, HostIdentity>,
     pub(crate) watch_of: HashMap<HostIdentity, (WatchId, LeaseKind)>,
+    pub(crate) watch_installing: HashSet<HostIdentity>,
     pub(crate) watch_waiters: HashMap<HostIdentity, SessionSet>,
     pub(crate) pending_write_give_ups: HashMap<Key, Vec<SharedFd>>,
 }
 
 impl LeaseStore {
+    pub(crate) fn new(shard_id: usize, fd_reg_tx: mpsc::UnboundedSender<FdReg>) -> Self {
+        Self {
+            shard_id,
+            fd_reg_tx,
+            inner: IdentityStore::default(),
+            by_fd: HashMap::new(),
+            by_watch: HashMap::new(),
+            watch_of: HashMap::new(),
+            watch_installing: HashSet::new(),
+            watch_waiters: HashMap::new(),
+            pending_write_give_ups: HashMap::new(),
+        }
+    }
     pub(crate) fn get_or_insert(
         &mut self,
         k: Key,
@@ -397,12 +415,26 @@ impl LeaseStore {
     pub(crate) fn register_fd(&mut self, fd: RawFd, target: BreakTarget) -> Result<(), OomError> {
         try_reserve_map(&mut self.by_fd, 1)?;
         put_map(&mut self.by_fd, fd, target);
+        if self
+            .fd_reg_tx
+            .send(FdReg::Register(fd, self.shard_id))
+            .is_err()
+        {
+            tracing::trace!("coherence break bridge fd channel closed before register");
+        }
         Ok(())
     }
 
     pub(crate) fn unregister_fd(&mut self, fd: Option<RawFd>) {
         if let Some(raw) = fd {
             del_map(&mut self.by_fd, &raw);
+            if self
+                .fd_reg_tx
+                .send(FdReg::Unregister(raw, self.shard_id))
+                .is_err()
+            {
+                tracing::trace!("coherence break bridge fd channel closed before unregister");
+            }
         }
     }
 
@@ -436,6 +468,7 @@ impl LeaseStore {
         shrink_map_if_sparse(&mut self.by_fd);
         shrink_map_if_sparse(&mut self.by_watch);
         shrink_map_if_sparse(&mut self.watch_of);
+        shrink_set_if_sparse(&mut self.watch_installing);
         shrink_map_if_sparse(&mut self.watch_waiters);
         shrink_map_if_sparse(&mut self.pending_write_give_ups);
     }

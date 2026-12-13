@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use rustix::fs::{OFlags, fcntl_getfl};
 use rustix::io::Errno;
-use voidport_actor::{IoPool, Reply, try_reserve_deque, try_reserve_map};
+use tokio::sync::oneshot;
+use voidport_actor::{ActorError, IoPool, Reply, try_reserve_deque, try_reserve_map};
 use voidport_host::{HostAttr, HostIdentity, LeaseKind};
 use voidport_proto::ops::dax::WindowAccess;
 
@@ -14,6 +15,7 @@ use crate::dax::{SlotStage, WindowSlot};
 use crate::lease::LeaseState;
 use crate::msg::{CoherenceMsg, Ctx, DaxMapDone, Key, OrphanUnmapGuard, SlotKey, send_to};
 use crate::recalls::TrackedItem;
+use crate::shard::CoordMsg;
 use crate::store::{SharedFd, ignore_bool, put_map};
 use crate::types::{
     Access, CoherenceError, DaxMapRequest, DaxWindowBackend, Delivery, NoticeSink, SessionId,
@@ -183,19 +185,56 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             access: req.access,
             stage: SlotStage::Mapping { op_id },
         };
+        let (reserve_tx, reserve_rx) = oneshot::channel();
+        if self
+            .dax
+            .coord
+            .send(CoordMsg::ReserveDaxSlot {
+                slot,
+                len: req.len,
+                session: key.0,
+                file: key.1,
+                reply: reserve_tx,
+            })
+            .is_err()
+        {
+            return reply.send(Err(CoherenceError::Actor(ActorError::Stopped)));
+        }
         if let Err(oom) = self
             .recalls
             .track(key.0, TrackedItem::Dax(key.1))
             .and_then(|()| self.dax.reserve_slot(ws))
         {
+            drop(reserve_rx);
+            self.dax.notify_coord_remove(slot);
             self.untrack_if_no_dax(key);
             return reply.send(Err(CoherenceError::Oom(oom)));
         }
-        let (pool, backend, weak, orphan_tx) = (
+        self.spawn_dax_map_task(
+            fd,
+            reserve_rx,
+            (key, slot, range_id, op_id),
+            &req,
+            reply,
+            ctx,
+        );
+    }
+
+    fn spawn_dax_map_task(
+        &self,
+        fd: DaxFd,
+        reserve_rx: oneshot::Receiver<Result<(), CoherenceError>>,
+        (key, slot, range_id, op_id): (Key, SlotKey, u64, u64),
+        req: &DaxMapRequest,
+        reply: Reply<Result<(), CoherenceError>>,
+        ctx: &mut Ctx,
+    ) {
+        let (pool, backend, weak, orphan_tx, coord) = (
             self.pool.clone(),
             Arc::clone(&self.dax_backend),
             ctx.weak_self(),
             self.dax.orphan_unmap_tx.clone(),
+            self.dax.coord.clone(),
         );
         let (len, file_offset, writable, handle_cached) = (
             req.len,
@@ -204,8 +243,27 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             req.handle_cached,
         );
         ctx.spawn(async move {
-            let result =
-                run_dax_map(pool, backend, fd, slot, (key.1, file_offset, len, writable)).await;
+            let reserved = reserve_rx
+                .await
+                .map_err(|_| CoherenceError::Actor(ActorError::Stopped))
+                .and_then(|res| res);
+            let (result, coord_reserved) = if let Err(err) = reserved {
+                (Err(err), false)
+            } else {
+                let res =
+                    run_dax_map(pool, backend, fd, slot, (key.1, file_offset, len, writable)).await;
+                if res.is_err() {
+                    if let Err(err) = coord
+                        .ask(|r| CoordMsg::RemoveDaxSlot { slot, reply: r })
+                        .await
+                    {
+                        tracing::trace!(%err, "coherence coordinator stopped before map rollback");
+                    }
+                    (res, false)
+                } else {
+                    (res, true)
+                }
+            };
             let orphan_guard = result
                 .is_ok()
                 .then(|| OrphanUnmapGuard::new(slot, len, orphan_tx));
@@ -220,6 +278,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     handle_cached,
                     writable,
                     result,
+                    coord_reserved,
                     reply,
                     orphan_guard,
                 }),
@@ -362,16 +421,25 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             self.dax.remove_slot(done.slot, done.range_id);
         }
         self.dax.unmaps_in_flight += 1;
-        let (backend, weak, slot, len, key) = (
+        let (backend, weak, coord, slot, len, key, coord_reserved) = (
             Arc::clone(&self.dax_backend),
             ctx.weak_self(),
+            self.dax.coord.clone(),
             done.slot,
             done.len,
             done.key,
+            done.coord_reserved,
         );
         ctx.spawn(async move {
             if let Err(e) = backend.unmap_region(slot.0, slot.1, len).await {
                 tracing::debug!(error = %e, "orphan DAX unmap failed");
+            }
+            if coord_reserved
+                && let Err(err) = coord
+                    .ask(|r| CoordMsg::RemoveDaxSlot { slot, reply: r })
+                    .await
+            {
+                tracing::trace!(%err, "coherence coordinator stopped before orphan unmap removal");
             }
             send_to(&weak, CoherenceMsg::OrphanUnmapDone(key));
         });
@@ -422,11 +490,25 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     pub(crate) fn unmap_matching(&mut self, pred: impl Fn(&WindowSlot) -> bool, ctx: &mut Ctx) {
         for item in self.dax.mark_unmapping_matching(pred) {
             self.dax.unmaps_in_flight += 1;
-            let (backend, weak) = (Arc::clone(&self.dax_backend), ctx.weak_self());
+            let (backend, weak, coord) = (
+                Arc::clone(&self.dax_backend),
+                ctx.weak_self(),
+                self.dax.coord.clone(),
+            );
             ctx.spawn(async move {
                 let res = backend
                     .unmap_region(item.slot.0, item.slot.1, item.len)
                     .await;
+                if res.is_ok()
+                    && let Err(err) = coord
+                        .ask(|r| CoordMsg::RemoveDaxSlot {
+                            slot: item.slot,
+                            reply: r,
+                        })
+                        .await
+                {
+                    tracing::trace!(%err, "coherence coordinator stopped before unmap removal");
+                }
                 send_to(
                     &weak,
                     CoherenceMsg::DaxUnmapFinished(
@@ -480,6 +562,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
         } else {
             self.dax.remove_slot(slot, range_id);
+            if outcome.is_err() {
+                self.dax.notify_coord_remove(slot);
+            }
             self.untrack_if_no_dax(key);
             self.drain_pending_write_give_ups(key, ctx);
             self.advance_cuts(key.1, ctx);

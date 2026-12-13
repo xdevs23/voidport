@@ -115,9 +115,19 @@ impl SynthesizedDir {
 #[derive(Default)]
 pub(crate) struct SynthesizedFlocks {
     dirs: HashMap<u64, SynthesizedDir>,
+    total_waiters: usize,
 }
 
 impl SynthesizedFlocks {
+    fn update_dir(&mut self, ino: u64, f: impl FnOnce(&mut SynthesizedDir)) {
+        if let Some(dir) = self.dirs.get_mut(&ino) {
+            let before = dir.waiters.len();
+            f(dir);
+            let after = dir.waiters.len();
+            self.total_waiters = self.total_waiters - before + after;
+        }
+    }
+
     pub(crate) fn place<B: HostLockBackend>(
         &mut self,
         req: SynthesizedFlockRequest,
@@ -128,62 +138,63 @@ impl SynthesizedFlocks {
             reply.send(Err(LockError::Os(Errno::BADF)));
             return;
         }
-        if !self.dirs.contains_key(&req.ino)
-            && let Err(oom) = try_reserve_map(&mut self.dirs, 1)
-        {
-            reply.send(Err(LockError::Oom(oom)));
-            return;
-        }
-        let dir = self.dirs.entry(req.ino).or_default();
-        if req.wait.is_blocking() {
-            if let Err(oom) = svc.reserve_waiter_slot() {
+        if !self.dirs.contains_key(&req.ino) {
+            if let Err(oom) = try_reserve_map(&mut self.dirs, 1) {
                 reply.send(Err(LockError::Oom(oom)));
-                self.prune_if_empty(req.ino);
                 return;
             }
-            if let Err(oom) = dir.waiters.try_reserve(1) {
-                reply.send(Err(LockError::Oom(OomError::from(oom))));
-                self.prune_if_empty(req.ino);
-                return;
-            }
+            put_entry(&mut self.dirs, req.ino, SynthesizedDir::default());
         }
+        let ino = req.ino;
+        self.update_dir(ino, |dir| {
+            if req.wait.is_blocking() {
+                if let Err(oom) = svc.reserve_waiter_slot() {
+                    reply.send(Err(LockError::Oom(oom)));
+                    return;
+                }
+                if let Err(oom) = dir.waiters.try_reserve(1) {
+                    reply.send(Err(LockError::Oom(OomError::from(oom))));
+                    return;
+                }
+            }
 
-        let key = (req.session, req.handle);
-        match dir.try_lock(key, req.mode) {
-            Ok(SynthesizedOutcome::Acquired { changed }) => {
-                reply.send(Ok(()));
-                if changed {
-                    dir.pump(svc);
-                }
-            }
-            Ok(SynthesizedOutcome::Blocked { dropped_prior }) if req.wait == WaitMode::Try => {
-                reply.send(Err(LockError::Os(Errno::AGAIN)));
-                if dropped_prior {
-                    dir.pump(svc);
-                }
-            }
-            Ok(SynthesizedOutcome::Blocked { dropped_prior }) => {
-                match svc.register_waiter(WaitTarget::Synthesized(req.ino), &req.released) {
-                    Ok((wait_id, done_tx)) => {
-                        dir.waiters.push(SynthesizedWaiter {
-                            wait_id,
-                            session: req.session,
-                            handle: req.handle,
-                            mode: req.mode,
-                            released: req.released,
-                            reply,
-                            done_tx,
-                        });
+            let key = (req.session, req.handle);
+            match dir.try_lock(key, req.mode) {
+                Ok(SynthesizedOutcome::Acquired { changed }) => {
+                    reply.send(Ok(()));
+                    if changed {
+                        dir.pump(svc);
                     }
-                    Err(oom) => reply.send(Err(LockError::Oom(oom))),
                 }
-                if dropped_prior {
-                    dir.pump(svc);
+                Ok(SynthesizedOutcome::Blocked { dropped_prior }) if req.wait == WaitMode::Try => {
+                    reply.send(Err(LockError::Os(Errno::AGAIN)));
+                    if dropped_prior {
+                        dir.pump(svc);
+                    }
                 }
+                Ok(SynthesizedOutcome::Blocked { dropped_prior }) => {
+                    match svc.register_waiter(WaitTarget::Synthesized(ino), &req.released) {
+                        Ok((wait_id, done_tx)) => {
+                            dir.waiters.push(SynthesizedWaiter {
+                                wait_id,
+                                session: req.session,
+                                handle: req.handle,
+                                mode: req.mode,
+                                released: req.released,
+                                reply,
+                                done_tx,
+                            });
+                        }
+                        Err(oom) => reply.send(Err(LockError::Oom(oom))),
+                    }
+                    if dropped_prior {
+                        dir.pump(svc);
+                    }
+                }
+                Err(oom) => reply.send(Err(LockError::Oom(oom))),
             }
-            Err(oom) => reply.send(Err(LockError::Oom(oom))),
-        }
-        self.prune_if_empty(req.ino);
+        });
+        self.prune_if_empty(ino);
     }
 
     pub(crate) fn unlock<B: HostLockBackend>(
@@ -197,11 +208,11 @@ impl SynthesizedFlocks {
         if released.is_released() {
             return Err(LockError::Os(Errno::BADF));
         }
-        if let Some(dir) = self.dirs.get_mut(&ino)
-            && dir.holders.remove(&(session, handle)).is_some()
-        {
-            dir.pump(svc);
-        }
+        self.update_dir(ino, |dir| {
+            if dir.holders.remove(&(session, handle)).is_some() {
+                dir.pump(svc);
+            }
+        });
         self.prune_if_empty(ino);
         Ok(())
     }
@@ -213,7 +224,7 @@ impl SynthesizedFlocks {
         handle: HandleId,
         svc: &mut LockServices<'_, B>,
     ) {
-        if let Some(dir) = self.dirs.get_mut(&ino) {
+        self.update_dir(ino, |dir| {
             let mut i = 0;
             while i < dir.waiters.len() {
                 if dir.waiters[i].session == session && dir.waiters[i].handle == handle {
@@ -228,7 +239,7 @@ impl SynthesizedFlocks {
             if dir.holders.remove(&(session, handle)).is_some() {
                 dir.pump(svc);
             }
-        }
+        });
         self.prune_if_empty(ino);
     }
 
@@ -238,14 +249,14 @@ impl SynthesizedFlocks {
         wait_id: u64,
         svc: &mut LockServices<'_, B>,
     ) {
-        if let Some(dir) = self.dirs.get_mut(&ino)
-            && let Some(pos) = dir.waiters.iter().position(|w| w.wait_id == wait_id)
-        {
-            let waiter = dir.waiters.remove(pos);
-            svc.unregister_waiter(wait_id);
-            drop(waiter.done_tx);
-            waiter.reply.send(Err(LockError::Os(Errno::BADF)));
-        }
+        self.update_dir(ino, |dir| {
+            if let Some(pos) = dir.waiters.iter().position(|w| w.wait_id == wait_id) {
+                let waiter = dir.waiters.remove(pos);
+                svc.unregister_waiter(wait_id);
+                drop(waiter.done_tx);
+                waiter.reply.send(Err(LockError::Os(Errno::BADF)));
+            }
+        });
         self.prune_if_empty(ino);
     }
 
@@ -254,8 +265,10 @@ impl SynthesizedFlocks {
         session: SessionId,
         svc: &mut LockServices<'_, B>,
     ) {
+        let mut total = self.total_waiters;
         self.dirs.retain(|_, dir| {
-            let before = dir.holders.len();
+            let before_waiters = dir.waiters.len();
+            let before_holders = dir.holders.len();
             dir.holders.retain(|&(s, _), _| s != session);
             let mut i = 0;
             while i < dir.waiters.len() {
@@ -268,11 +281,13 @@ impl SynthesizedFlocks {
                     i += 1;
                 }
             }
-            if dir.holders.len() != before {
+            if dir.holders.len() != before_holders {
                 dir.pump(svc);
             }
+            total = total - before_waiters + dir.waiters.len();
             !dir.is_empty()
         });
+        self.total_waiters = total;
     }
 
     pub(crate) fn cancel_for_stop(&mut self, pending: &mut Vec<Reply<Result<(), LockError>>>) {
@@ -282,10 +297,18 @@ impl SynthesizedFlocks {
                 pending.push(waiter.reply);
             }
         }
+        self.total_waiters = 0;
     }
 
     pub(crate) fn waiting_count(&self) -> usize {
-        self.dirs.values().map(|dir| dir.waiters.len()).sum()
+        debug_assert_eq!(
+            self.total_waiters,
+            self.dirs
+                .values()
+                .map(|dir| dir.waiters.len())
+                .sum::<usize>()
+        );
+        self.total_waiters
     }
 
     fn prune_if_empty(&mut self, ino: u64) {

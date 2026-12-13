@@ -188,6 +188,7 @@ pub(crate) struct DelegationStore {
     pub(crate) change_gen: HashMap<HostIdentity, u64>,
     pub(crate) server_writers: HashMap<HostIdentity, usize>,
     pub(crate) all_own_changes: HashMap<HostIdentity, usize>,
+    pub(crate) parent_watchers: HashMap<HostIdentity, usize>,
     pub(crate) pending_server_writes:
         HashMap<HostIdentity, Vec<oneshot::Sender<Result<ServerWriteGuard, CoherenceError>>>>,
     pub(crate) mount_generation: u64,
@@ -218,7 +219,7 @@ impl DelegationStore {
     }
 
     pub(crate) fn bump_change_gen(&mut self, id: HostIdentity) -> Result<(), OomError> {
-        if self.inner.sessions_slice(id).is_empty() {
+        if self.inner.sessions_slice(id).is_empty() && !self.parent_watchers.contains_key(&id) {
             return Ok(());
         }
         let next = self.change_gen(id).wrapping_add(1);
@@ -227,6 +228,17 @@ impl DelegationStore {
         }
         put_map(&mut self.change_gen, id, next);
         Ok(())
+    }
+
+    pub(crate) fn inc_parent_watcher(&mut self, id: HostIdentity) -> Result<(), OomError> {
+        inc_count(&mut self.parent_watchers, id)
+    }
+
+    pub(crate) fn dec_parent_watcher(&mut self, id: HostIdentity) {
+        dec_count(&mut self.parent_watchers, id);
+        if self.inner.sessions_slice(id).is_empty() && !self.parent_watchers.contains_key(&id) {
+            del_map(&mut self.change_gen, &id);
+        }
     }
 
     pub(crate) fn get_or_insert(
@@ -273,6 +285,18 @@ impl DelegationStore {
         dec_count(&mut self.all_own_changes, id);
     }
 
+    pub(crate) fn inc_mounts_recalling(&mut self) {
+        self.mounts_recalling += 1;
+    }
+
+    pub(crate) fn dec_mounts_recalling(&mut self) {
+        self.mounts_recalling = self.mounts_recalling.saturating_sub(1);
+    }
+
+    pub(crate) const fn has_mounts_recalling(&self) -> bool {
+        self.mounts_recalling > 0
+    }
+
     pub(crate) fn active_count(&self) -> usize {
         self.inner
             .entries
@@ -291,7 +315,7 @@ impl DelegationStore {
 
     pub(crate) fn prune(&mut self, k: Key) {
         self.inner.prune_if(k, DelegationEntry::can_prune);
-        if self.inner.sessions_slice(k.1).is_empty() {
+        if self.inner.sessions_slice(k.1).is_empty() && !self.parent_watchers.contains_key(&k.1) {
             del_map(&mut self.change_gen, &k.1);
         }
     }
@@ -301,6 +325,7 @@ impl DelegationStore {
         shrink_map_if_sparse(&mut self.change_gen);
         shrink_map_if_sparse(&mut self.server_writers);
         shrink_map_if_sparse(&mut self.all_own_changes);
+        shrink_map_if_sparse(&mut self.parent_watchers);
         shrink_map_if_sparse(&mut self.pending_server_writes);
     }
 }

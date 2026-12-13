@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -59,6 +60,10 @@ pub enum IdleLeaseKind {
     Ungranted,
     Granted,
     Pages,
+}
+
+impl IdleLeaseKind {
+    pub(crate) const EVICTION_ORDER: [Self; 3] = [Self::Ungranted, Self::Granted, Self::Pages];
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -352,11 +357,14 @@ pub type BreakTimeReader = Arc<dyn Fn() -> std::io::Result<Duration> + Send + Sy
 
 pub struct CoherenceConfig {
     pub break_time_reader: BreakTimeReader,
+    pub shard_count: Option<NonZeroUsize>,
 }
 
 impl fmt::Debug for CoherenceConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CoherenceConfig").finish_non_exhaustive()
+        f.debug_struct("CoherenceConfig")
+            .field("shard_count", &self.shard_count)
+            .finish_non_exhaustive()
     }
 }
 
@@ -364,6 +372,7 @@ impl Default for CoherenceConfig {
     fn default() -> Self {
         Self {
             break_time_reader: Arc::new(voidport_host::lease::break_time),
+            shard_count: None,
         }
     }
 }

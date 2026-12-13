@@ -49,6 +49,22 @@ impl IdleIndex {
         Some((key, kind))
     }
 
+    pub(crate) fn pop_oldest_up_to(
+        &mut self,
+        max_kind: IdleLeaseKind,
+    ) -> Option<(IdleKey, IdleLeaseKind)> {
+        let (&(kind, _), _) = self.ordered.first_key_value()?;
+        if kind > max_kind {
+            return None;
+        }
+        self.pop_oldest()
+    }
+
+    #[must_use]
+    pub(crate) fn count_up_to(&self, max_kind: IdleLeaseKind) -> usize {
+        self.ordered.range(..=(max_kind, u64::MAX)).count()
+    }
+
     #[must_use]
     pub(crate) fn len(&self) -> usize {
         self.reverse.len()

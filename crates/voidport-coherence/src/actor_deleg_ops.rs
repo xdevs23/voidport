@@ -59,7 +59,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             return self.drop_delegation(k, ctx);
         };
         if mount_gen.is_some() {
-            self.delegations.mounts_recalling += 1;
+            self.delegations.inc_mounts_recalling();
         }
         if let Some(e) = self.deleg_mut(k)
             && let DelegationState::Held {
@@ -106,7 +106,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 } => (fd, registered_fd, Some(recall_id), mount_gen),
             };
         if mount_gen.is_some() {
-            self.delegations.mounts_recalling = self.delegations.mounts_recalling.saturating_sub(1);
+            self.delegations.dec_mounts_recalling();
         }
         self.leases.unregister_fd(registered_fd);
         self.recalls.untrack(k.0, TrackedItem::Delegation(k.1));

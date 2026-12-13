@@ -17,8 +17,8 @@ use crate::runtime::{ActorRuntime, FileCtx, ReleaseReply, put_entry};
 use crate::synthesized::SynthesizedFlocks;
 use crate::types::{
     FileKey, FlockRequest, FlockUnlockRequest, HandleId, HostLockBackend, HostLockFd, LockConflict,
-    LockError, OwnerId, RecordLockRequest, RecordTestRequest, RecordUnlockRequest, SessionId,
-    SynthesizedFlockRequest, SynthesizedFlockUnlockRequest,
+    LockError, LockInterrupt, OwnerId, RecordLockRequest, RecordTestRequest, RecordUnlockRequest,
+    SessionId, SynthesizedFlockRequest, SynthesizedFlockUnlockRequest,
 };
 
 use self::drain::{DrainBarrier, DrainingFile};
@@ -58,6 +58,12 @@ impl<I> FileEntry<I> {
     }
 }
 
+impl<I: LockInterrupt> FileEntry<I> {
+    pub(super) fn waiting_count(&self) -> usize {
+        self.records.waiting_count() + self.flocks.waiting_count()
+    }
+}
+
 pub(crate) enum LockMsg {
     JoinFile(SessionId, FileKey, Reply<Result<(), LockError>>),
     LeaveFile(SessionId, FileKey, Reply<Result<(), LockError>>),
@@ -93,6 +99,7 @@ pub(crate) enum LockMsg {
 pub(crate) struct LockActor<B: HostLockBackend> {
     runtime: ActorRuntime<B>,
     files: HashMap<(SessionId, FileKey), FileEntry<B::Interrupt>>,
+    file_waiters: usize,
     synthesized: SynthesizedFlocks,
     draining: HashMap<u64, DrainingFile<B::Interrupt>>,
     barriers: HashMap<u64, DrainBarrier>,
@@ -112,6 +119,7 @@ impl<B: HostLockBackend> LockActor<B> {
         Self {
             runtime: ActorRuntime::new(backend, op_pool, owns_op_pool, waiter_pool),
             files: HashMap::new(),
+            file_waiters: 0,
             synthesized: SynthesizedFlocks::default(),
             draining: HashMap::new(),
             barriers: HashMap::new(),
@@ -140,13 +148,50 @@ impl<B: HostLockBackend> LockActor<B> {
         id
     }
 
+    pub(super) fn update_file(
+        &mut self,
+        key: (SessionId, FileKey),
+        f: impl FnOnce(&mut FileEntry<B::Interrupt>, &mut ActorRuntime<B>),
+    ) {
+        if let Some(entry) = self.files.get_mut(&key) {
+            let before = entry.waiting_count();
+            f(entry, &mut self.runtime);
+            let after = entry.waiting_count();
+            self.file_waiters = self.file_waiters - before + after;
+        }
+    }
+
+    pub(super) fn mutate_file<R>(
+        &mut self,
+        key: (SessionId, FileKey),
+        f: impl FnOnce(&mut FileEntry<B::Interrupt>, &mut ActorRuntime<B>) -> R,
+    ) -> Option<R> {
+        let entry = self.files.get_mut(&key)?;
+        let before = entry.waiting_count();
+        let out = f(entry, &mut self.runtime);
+        let after = entry.waiting_count();
+        self.file_waiters = self.file_waiters - before + after;
+        Some(out)
+    }
+
+    pub(super) fn remove_file(
+        &mut self,
+        key: &(SessionId, FileKey),
+    ) -> Option<FileEntry<B::Interrupt>> {
+        let entry = self.files.remove(key)?;
+        self.file_waiters -= entry.waiting_count();
+        Some(entry)
+    }
+
     fn publish_waiting_count(&self) {
-        let file_waiters: usize = self
-            .files
-            .values()
-            .map(|e| e.records.waiting_count() + e.flocks.waiting_count())
-            .sum();
-        let total = file_waiters + self.synthesized.waiting_count();
+        debug_assert_eq!(
+            self.file_waiters,
+            self.files
+                .values()
+                .map(FileEntry::waiting_count)
+                .sum::<usize>()
+        );
+        let total = self.file_waiters + self.synthesized.waiting_count();
         let changed = self.waiting_tx.send_if_modified(|cur| {
             if *cur == total {
                 false
@@ -172,17 +217,19 @@ impl<B: HostLockBackend> LockActor<B> {
                 .get(&(session, file))
                 .and_then(|e| e.records.peek_blocking_conflict())
                 .map(|(owner, kind, range)| self.would_deadlock(session, file, owner, kind, range));
-            let Some(entry) = self.files.get_mut(&(session, file)) else {
+            let Some(checked) = self.mutate_file((session, file), |entry, runtime| {
+                let fctx = FileCtx {
+                    session,
+                    file,
+                    entry_id: entry.id,
+                };
+                let mut svc = runtime.services(ctx);
+                let checked = entry.records.drive(fctx, deadlock, &mut svc);
+                entry.flocks.drive(fctx, &mut svc);
+                checked
+            }) else {
                 return;
             };
-            let fctx = FileCtx {
-                session,
-                file,
-                entry_id: entry.id,
-            };
-            let mut svc = self.runtime.services(ctx);
-            let checked = entry.records.drive(fctx, deadlock, &mut svc);
-            entry.flocks.drive(fctx, &mut svc);
             if !checked {
                 break;
             }
@@ -228,7 +275,7 @@ impl<B: HostLockBackend> LockActor<B> {
                 }
                 let barrier_id = self.open_barrier(keys.len(), reply);
                 for key in keys {
-                    if let Some(entry) = self.files.remove(&key) {
+                    if let Some(entry) = self.remove_file(&key) {
                         self.begin_drain_entry(entry, barrier_id, ctx);
                     }
                 }
@@ -255,7 +302,7 @@ impl<B: HostLockBackend> LockActor<B> {
         if entry.handles > 0 {
             return reply.send(Ok(()));
         }
-        if let Some(removed) = self.files.remove(&(session, file))
+        if let Some(removed) = self.remove_file(&(session, file))
             && (!removed.records.is_idle() || !removed.flocks.is_idle())
         {
             let barrier_id = self.open_barrier(1, reply);
@@ -274,27 +321,37 @@ impl<B: HostLockBackend> LockActor<B> {
         reply: Reply<Result<(), LockError>>,
         ctx: &mut ActorContext<LockMsg>,
     ) {
-        let Some(entry) = self.files.get_mut(&(session, file)) else {
+        let Some(handles) = self.files.get(&(session, file)).map(|e| e.handles) else {
             return reply.send(Err(LockError::Os(Errno::BADF)));
         };
-        if entry.handles <= 1 {
+        if handles <= 1 {
             return self.leave_entry(session, file, reply, ctx);
         }
-        entry.handles -= 1;
-        entry
-            .flocks
-            .cancel_handle_waiters(handle, &mut self.runtime.services(ctx));
-        let need_flock = entry.flocks.needs_release(handle);
-        let need_record = owner.filter(|&o| entry.records.needs_release(o));
+        let Some((need_flock, need_record)) =
+            self.mutate_file((session, file), |entry, runtime| {
+                entry.handles -= 1;
+                entry
+                    .flocks
+                    .cancel_handle_waiters(handle, &mut runtime.services(ctx));
+                (
+                    entry.flocks.needs_release(handle),
+                    owner.filter(|&o| entry.records.needs_release(o)),
+                )
+            })
+        else {
+            return reply.send(Err(LockError::Os(Errno::BADF)));
+        };
         if !need_flock && need_record.is_none() {
             return reply.send(Ok(()));
         }
         let reserve = (|| {
-            if need_flock {
-                entry.flocks.reserve_op()?;
-            }
-            if need_record.is_some() {
-                entry.records.reserve_op()?;
+            if let Some(entry) = self.files.get_mut(&(session, file)) {
+                if need_flock {
+                    entry.flocks.reserve_op()?;
+                }
+                if need_record.is_some() {
+                    entry.records.reserve_op()?;
+                }
             }
             if need_flock && need_record.is_some() {
                 try_reserve_map(&mut self.barriers, 1)?;
@@ -302,13 +359,13 @@ impl<B: HostLockBackend> LockActor<B> {
             Ok(())
         })();
         if let Err(oom) = reserve {
-            if let Some(entry) = self.files.get_mut(&(session, file)) {
-                let mut svc = self.runtime.services(ctx);
+            self.update_file((session, file), |entry, runtime| {
+                let mut svc = runtime.services(ctx);
                 entry.flocks.drop_handle_on_oom(handle, &mut svc);
                 if let Some(owner) = need_record {
                     entry.records.drop_owner_on_oom(owner, &mut svc);
                 }
-            }
+            });
             return reply.send(Err(LockError::Oom(oom)));
         }
         let (flock_reply, record_reply) = match (need_flock, need_record.is_some()) {
@@ -322,7 +379,7 @@ impl<B: HostLockBackend> LockActor<B> {
             (true, false) => (Some(ReleaseReply::Direct(reply)), None),
             _ => (None, Some(ReleaseReply::Direct(reply))),
         };
-        if let Some(entry) = self.files.get_mut(&(session, file)) {
+        self.update_file((session, file), |entry, _| {
             if let Some(reply) = flock_reply {
                 entry
                     .flocks
@@ -333,7 +390,7 @@ impl<B: HostLockBackend> LockActor<B> {
                     .records
                     .push_op(RecordOp::ReleaseOwner { owner, reply });
             }
-        }
+        });
         self.drive_file(session, file, ctx);
     }
 }

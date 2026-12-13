@@ -498,3 +498,177 @@ async fn cancelled_parked_waiter_does_not_cause_spurious_deadlk() {
     must(must(o1_wait.await));
     must(runner.stop().await);
 }
+
+fn spawn_rec_waiter(
+    locks: &crate::LockHandle,
+    target: (SessionId, FileKey),
+    owner: OwnerId,
+    fd: &crate::HostLockFd,
+    rel: &HandleRelease,
+) -> tokio::task::JoinHandle<Result<(), LockError>> {
+    let (l, fd, obs) = (locks.clone(), fd.clone(), rel.observer());
+    tokio::spawn(async move {
+        l.lock_record(rec_req(
+            target,
+            owner,
+            LockKind::Write,
+            LockRange::new(0, 9),
+            WaitMode::Wait,
+            fd,
+            obs,
+        ))
+        .await
+    })
+}
+
+fn spawn_flock_waiter(
+    locks: &crate::LockHandle,
+    session: SessionId,
+    file: FileKey,
+    handle: HandleId,
+    fd: &crate::HostLockFd,
+    rel: &HandleRelease,
+) -> tokio::task::JoinHandle<Result<(), LockError>> {
+    let (l, fd, obs) = (locks.clone(), fd.clone(), rel.observer());
+    tokio::spawn(async move {
+        l.lock_flock(flock_req(
+            session,
+            file,
+            handle,
+            FlockMode::Exclusive,
+            WaitMode::Wait,
+            fd,
+            obs,
+        ))
+        .await
+    })
+}
+
+async fn acquire_rec_holder(
+    locks: &crate::LockHandle,
+    target: (SessionId, FileKey),
+    fd: &crate::HostLockFd,
+    rel: &HandleRelease,
+) {
+    must(
+        locks
+            .lock_record(rec_req(
+                target,
+                OwnerId(1),
+                LockKind::Write,
+                LockRange::new(0, 9),
+                WaitMode::Try,
+                fd.clone(),
+                rel.observer(),
+            ))
+            .await,
+    );
+}
+
+async fn unlock_owner1(
+    locks: &crate::LockHandle,
+    (session, file): (SessionId, FileKey),
+    rel: &HandleRelease,
+) {
+    must(
+        locks
+            .unlock_record(RecordUnlockRequest {
+                session,
+                file,
+                owner: OwnerId(1),
+                range: LockRange::new(0, 9),
+                released: rel.observer(),
+            })
+            .await,
+    );
+}
+
+async fn expect_waiters(rx: &mut tokio::sync::watch::Receiver<usize>, target: usize) {
+    assert_eq!(*must(rx.wait_for(|&c| c == target).await), target);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incremental_waiting_count_tracks_grants_cancellations_unlocks_and_disconnect() {
+    let (backend, _events) = MockHostBackend::new();
+    let (locks, runner) = must(spawn_lock_actor(backend.clone()));
+    let mut rx = locks.watch_waiting_count();
+    assert_eq!(locks.waiting_count(), 0);
+
+    let (sa, sb) = (SessionId(10), SessionId(20));
+    let (rf, ff, of) = (
+        FileKey::new(7, 101),
+        FileKey::new(7, 102),
+        FileKey::new(7, 103),
+    );
+    let rfd = backend.open_fd(MockFileId(101), true);
+    let ffd = backend.open_fd(MockFileId(102), true);
+    let ofd = backend.open_fd(MockFileId(103), true);
+
+    must(locks.join_file(sa, rf).await);
+    for _ in 0..3 {
+        must(locks.join_file(sa, ff).await);
+    }
+    must(locks.join_file(sb, of).await);
+
+    let (r_hold, r_can, r_gr) = (
+        HandleRelease::new(),
+        HandleRelease::new(),
+        HandleRelease::new(),
+    );
+    let (f_hold, f_rel, f_disc) = (
+        HandleRelease::new(),
+        HandleRelease::new(),
+        HandleRelease::new(),
+    );
+    let (o_hold, o_wait) = (HandleRelease::new(), HandleRelease::new());
+
+    acquire_rec_holder(&locks, (sa, rf), &rfd, &r_hold).await;
+    must(
+        locks
+            .lock_flock(flock_req(
+                sa,
+                ff,
+                HandleId(1),
+                FlockMode::Exclusive,
+                WaitMode::Try,
+                ffd.clone(),
+                f_hold.observer(),
+            ))
+            .await,
+    );
+    acquire_rec_holder(&locks, (sb, of), &ofd, &o_hold).await;
+    assert_eq!(locks.waiting_count(), 0);
+
+    let w1 = spawn_rec_waiter(&locks, (sa, rf), OwnerId(2), &rfd, &r_can);
+    expect_waiters(&mut rx, 1).await;
+    let w2 = spawn_rec_waiter(&locks, (sa, rf), OwnerId(3), &rfd, &r_gr);
+    expect_waiters(&mut rx, 2).await;
+    let w3 = spawn_flock_waiter(&locks, sa, ff, HandleId(2), &ffd, &f_rel);
+    expect_waiters(&mut rx, 3).await;
+    let w4 = spawn_flock_waiter(&locks, sa, ff, HandleId(3), &ffd, &f_disc);
+    expect_waiters(&mut rx, 4).await;
+    let w5 = spawn_rec_waiter(&locks, (sb, of), OwnerId(2), &ofd, &o_wait);
+    expect_waiters(&mut rx, 5).await;
+
+    r_can.release();
+    assert_eq!(must(w1.await), Err(LockError::Os(Errno::BADF)));
+    expect_waiters(&mut rx, 4).await;
+
+    unlock_owner1(&locks, (sa, rf), &r_hold).await;
+    must(must(w2.await));
+    expect_waiters(&mut rx, 3).await;
+
+    must(locks.release_handle(sa, ff, HandleId(2), None).await);
+    assert_eq!(must(w3.await), Err(LockError::Os(Errno::BADF)));
+    expect_waiters(&mut rx, 2).await;
+
+    must(locks.disconnect_session(sa).await);
+    assert_eq!(must(w4.await), Err(LockError::Os(Errno::BADF)));
+    expect_waiters(&mut rx, 1).await;
+
+    unlock_owner1(&locks, (sb, of), &o_hold).await;
+    must(must(w5.await));
+    expect_waiters(&mut rx, 0).await;
+
+    must(runner.stop().await);
+}

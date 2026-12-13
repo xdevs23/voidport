@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,16 +12,18 @@ use std::time::Duration;
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use tempfile::TempDir;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use voidport_actor::{IoPool, spawn_actor};
 use voidport_host::lock::{LockKind, LockRange, set as set_ofd_lock, test as test_ofd_lock};
 use voidport_host::{Closed, Closes, FileOffset, HostIdentity, LeaseKind, pread, pwrite, reopen};
 use voidport_proto::ops::dax::WindowAccess;
 
-use crate::actor::{BridgePhase, CoherenceActor};
+use crate::actor::{BridgePhase, CoherenceActor, ShardWiring};
+use crate::dax::host_page_size;
 use crate::lease::LeaseState;
 use crate::msg::{BridgeReadyInfo, CoherenceMsg};
 use crate::recalls::{OpenRecallError, RecallCovers, RecallSpec, RecallTarget, RecallsState};
+use crate::shard::{CoherenceCoordActor, WatchCmd};
 use crate::store::{DeferredFd, insert_session_map, put_map};
 use crate::tests::{
     DaxReqSpec, NoticeEvent, TestSink, create_ext4_file, default_window, must, must_some, open_req,
@@ -70,9 +73,16 @@ impl DaxWindowBackend for GatedDaxBackend {
         _writable: bool,
     ) -> Pin<Box<dyn Future<Output = Result<(), Errno>> + Send + 'a>> {
         Box::pin(async move {
-            self.map_entered.notify_waiters();
             if self.gate_map.load(Ordering::Acquire) {
-                self.map_release.notified().await;
+                let release = self.map_release.notified();
+                tokio::pin!(release);
+                let ready = release.as_mut().enable();
+                self.map_entered.notify_waiters();
+                if !ready {
+                    release.await;
+                }
+            } else {
+                self.map_entered.notify_waiters();
             }
             if self.fail_map.load(Ordering::Acquire) {
                 Err(Errno::IO)
@@ -89,9 +99,16 @@ impl DaxWindowBackend for GatedDaxBackend {
         _len: u64,
     ) -> Pin<Box<dyn Future<Output = Result<(), Errno>> + Send + '_>> {
         Box::pin(async move {
-            self.unmap_entered.notify_waiters();
             if self.gate_unmap.load(Ordering::Acquire) {
-                self.unmap_release.notified().await;
+                let release = self.unmap_release.notified();
+                tokio::pin!(release);
+                let ready = release.as_mut().enable();
+                self.unmap_entered.notify_waiters();
+                if !ready {
+                    release.await;
+                }
+            } else {
+                self.unmap_entered.notify_waiters();
             }
             assert_ne!(self.unmap_count.fetch_add(1, Ordering::AcqRel), usize::MAX);
             if self.fail_unmap.load(Ordering::Acquire) {
@@ -465,8 +482,8 @@ async fn open_recall_rejects_disconnected_session_without_recreating_state() {
     let (_pinned, identity) = create_ext4_file(dir.path(), "recalls_disc.bin", 64);
     let (sink, mut notices) = TestSink::new();
     let sess = SessionId(325);
-    let mut recalls = RecallsState::default();
-    must(recalls.subscribe(sess, &sink), "subscribe");
+    let mut recalls = RecallsState::for_shard(0, NonZeroUsize::MIN);
+    must(recalls.subscribe(sess, None, &sink), "subscribe");
     let (open, linger) = recalls.disconnect(sess);
     assert!(open.is_empty());
     assert!(linger.is_none());
@@ -785,28 +802,83 @@ async fn runner_stop_waits_for_in_flight_orphan_dax_unmap_after_recall_all_for_s
     assert_eq!(dax.unmap_count.load(Ordering::Acquire), 1);
 }
 
+fn new_single_shard_actor(
+    io_pool: IoPool,
+) -> (
+    CoherenceActor<Arc<TestSink>, GatedDaxBackend>,
+    voidport_actor::ActorRunner,
+) {
+    let (sink, _notices) = TestSink::new();
+    let dax = GatedDaxBackend::new(false, false);
+    let (mapped_tx, _mapped_rx) = watch::channel(Arc::new(HashSet::new()));
+    let (coord, coord_runner) = spawn_actor(CoherenceCoordActor::new(mapped_tx));
+    let (fd_reg_tx, _fd_reg_rx) = mpsc::unbounded_channel();
+    let actor = CoherenceActor::new(
+        ShardWiring {
+            shard_id: 0,
+            shard_count: NonZeroUsize::MIN,
+            coord,
+            fd_reg_tx,
+            page_size: must(host_page_size(), "page size"),
+        },
+        sink,
+        dax,
+        io_pool,
+    );
+    (actor, coord_runner)
+}
+
+fn spawn_test_watch_router(
+    mut closes: Closes,
+) -> (mpsc::UnboundedSender<WatchCmd>, tokio::task::JoinHandle<()>) {
+    let (watch_tx, mut watch_rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        while let Some(cmd) = watch_rx.recv().await {
+            match cmd {
+                WatchCmd::Add {
+                    shard_id: _,
+                    pin,
+                    kind,
+                    reply,
+                } => {
+                    let res = closes
+                        .watch(pin.as_fd(), kind)
+                        .map_err(|err| Errno::from_io_error(&err).unwrap_or(Errno::IO));
+                    if reply.send(res).is_err()
+                        && let Ok(wd) = res
+                    {
+                        closes.unwatch(wd, kind, None);
+                    }
+                }
+                WatchCmd::Remove { watch, kind } => closes.unwatch(watch, kind, None),
+            }
+        }
+    });
+    (watch_tx, task)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uncached_io_waits_for_acquiring_and_serves_waiting_only_when_host_blocked() {
     let dir = must(TempDir::new(), "tempdir on ext4");
     let (pinned, identity) = create_ext4_file(dir.path(), "acquiring_uncached.bin", 4096);
     let raw_fd = must(reopen(pinned.as_fd(), OFlags::RDWR), "open rw");
-    let (sink, _notices) = TestSink::new();
-    let dax = GatedDaxBackend::new(false, false);
     let io_pool = must(IoPool::new(), "io pool");
     let shared_fd = DeferredFd::new(raw_fd, false, io_pool.clone(), None);
-    let (mapped_tx, _mapped_rx) = watch::channel(Arc::new(HashSet::new()));
-    let mut actor = CoherenceActor::new(sink, dax, io_pool, CoherenceConfig::default(), mapped_tx);
-    let closes = must(Closes::new(), "closes");
+    let (watch_tx, _watch_rx) = mpsc::unbounded_channel();
+    let (mut actor, coord_runner) = new_single_shard_actor(io_pool);
     actor.bridge = BridgePhase::Ready(BridgeReadyInfo {
         signal_tid: rustix::thread::gettid(),
-        closes,
+        watch_tx,
         mounts_watched: false,
         host_supports_deleg: false,
     });
 
     let sess = SessionId(345);
     let key = (sess, identity);
-    must(actor.recalls.subscribe(sess, &actor.sink), "subscribe");
+    must(
+        actor.recalls.subscribe(sess, None, &actor.sink),
+        "subscribe",
+    );
     let entry = must(
         actor.leases.get_or_insert(key, 3451, Coverage::HostLease),
         "insert entry",
@@ -835,6 +907,7 @@ async fn uncached_io_waits_for_acquiring_and_serves_waiting_only_when_host_block
             ),
             "grant ok",
         )
+        .0
         .is_some()
     );
     let guard = must(
@@ -853,48 +926,59 @@ async fn uncached_io_waits_for_acquiring_and_serves_waiting_only_when_host_block
         "uncached IO must wait for in-flight Acquiring lease attempt to resolve"
     );
     must(runner.stop().await, "stop actor");
+    must(coord_runner.stop().await, "stop coord");
     drop(shared_fd);
+}
+
+fn seed_waiting_watch_entry(
+    actor: &mut CoherenceActor<Arc<TestSink>, GatedDaxBackend>,
+    sess: SessionId,
+    identity: HostIdentity,
+    node_id: u64,
+    pinned: &Arc<OwnedFd>,
+    fd: Option<Arc<DeferredFd>>,
+    watch: voidport_host::WatchId,
+) {
+    let entry = must(
+        actor
+            .leases
+            .get_or_insert((sess, identity), node_id, Coverage::HostLease),
+        "insert entry",
+    );
+    entry.handles = 1;
+    entry.cached = 1;
+    entry.pin = Some(Arc::clone(pinned));
+    entry.state = LeaseState::Waiting {
+        fd,
+        access: OFlags::RDWR,
+        failed: None,
+        host_blocked: false,
+    };
+    put_map(&mut actor.leases.by_watch, watch, identity);
+    put_map(
+        &mut actor.leases.watch_of,
+        identity,
+        (watch, LeaseKind::Write),
+    );
+    must(
+        insert_session_map(&mut actor.leases.watch_waiters, identity, sess),
+        "insert watch waiter",
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_inotify_watch_fails_waiting_entries_when_reinstall_impossible() {
     let dir = must(TempDir::new(), "tempdir on ext4");
     let (pinned, identity) = create_ext4_file(dir.path(), "lost_watch_fail.bin", 4096);
-    let (sink, _notices) = TestSink::new();
-    let dax = GatedDaxBackend::new(false, false);
     let io_pool = must(IoPool::new(), "io pool");
-    let (mapped_tx, _mapped_rx) = watch::channel(Arc::new(HashSet::new()));
-    let mut actor = CoherenceActor::new(sink, dax, io_pool, CoherenceConfig::default(), mapped_tx);
+    let (mut actor, coord_runner) = new_single_shard_actor(io_pool);
     actor.bridge = BridgePhase::Lost;
 
     let sess = SessionId(350);
     let key = (sess, identity);
-    let entry = must(
-        actor.leases.get_or_insert(key, 3501, Coverage::HostLease),
-        "insert entry",
-    );
-    entry.handles = 1;
-    entry.cached = 1;
-    entry.pin = Some(Arc::clone(&pinned));
-    entry.state = LeaseState::Waiting {
-        fd: None,
-        access: OFlags::RDWR,
-        failed: None,
-        host_blocked: false,
-    };
-
     let mut tmp_closes = must(Closes::new(), "temp closes for real watch id");
     let watch_fail = must(tmp_closes.watch(pinned.as_fd(), LeaseKind::Write), "watch");
-    put_map(&mut actor.leases.by_watch, watch_fail, identity);
-    put_map(
-        &mut actor.leases.watch_of,
-        identity,
-        (watch_fail, LeaseKind::Write),
-    );
-    must(
-        insert_session_map(&mut actor.leases.watch_waiters, identity, sess),
-        "insert watch waiter",
-    );
+    seed_waiting_watch_entry(&mut actor, sess, identity, 3501, &pinned, None, watch_fail);
 
     let (handle, runner) = spawn_actor(actor);
     let h_io = handle.clone();
@@ -922,6 +1006,7 @@ async fn lost_inotify_watch_fails_waiting_entries_when_reinstall_impossible() {
     );
     drop(tmp_closes);
     must(runner.stop().await, "stop actor");
+    must(coord_runner.stop().await, "stop coord");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -929,46 +1014,33 @@ async fn lost_inotify_watch_reinstalls_and_recovers_waiting_entry() {
     let dir = must(TempDir::new(), "tempdir on ext4");
     let (pinned, identity) = create_ext4_file(dir.path(), "lost_watch_reinstall.bin", 4096);
     let host_blocker = must(reopen(pinned.as_fd(), OFlags::RDWR), "host blocker");
-    let (sink, _notices) = TestSink::new();
-    let dax = GatedDaxBackend::new(false, false);
     let io_pool = must(IoPool::new(), "io pool");
     let raw_fd = must(reopen(pinned.as_fd(), OFlags::RDWR), "open rw");
     let shared_fd = DeferredFd::new(raw_fd, false, io_pool.clone(), None);
-    let (mapped_tx, _mapped_rx) = watch::channel(Arc::new(HashSet::new()));
-    let mut actor = CoherenceActor::new(sink, dax, io_pool, CoherenceConfig::default(), mapped_tx);
+    let (mut actor, coord_runner) = new_single_shard_actor(io_pool);
     let mut closes = must(Closes::new(), "closes");
     let stale_watch = must(closes.watch(pinned.as_fd(), LeaseKind::Write), "watch");
+    let (watch_tx, watch_task) = spawn_test_watch_router(closes);
     actor.bridge = BridgePhase::Ready(BridgeReadyInfo {
         signal_tid: rustix::thread::gettid(),
-        closes,
+        watch_tx,
         mounts_watched: false,
         host_supports_deleg: false,
     });
     let sess = SessionId(352);
     let key = (sess, identity);
-    must(actor.recalls.subscribe(sess, &actor.sink), "subscribe");
-    let entry = must(
-        actor.leases.get_or_insert(key, 3521, Coverage::HostLease),
-        "insert entry",
-    );
-    entry.handles = 1;
-    entry.cached = 1;
-    entry.pin = Some(Arc::clone(&pinned));
-    entry.state = LeaseState::Waiting {
-        fd: Some(shared_fd),
-        access: OFlags::RDWR,
-        failed: None,
-        host_blocked: false,
-    };
-    put_map(&mut actor.leases.by_watch, stale_watch, identity);
-    put_map(
-        &mut actor.leases.watch_of,
-        identity,
-        (stale_watch, LeaseKind::Write),
-    );
     must(
-        insert_session_map(&mut actor.leases.watch_waiters, identity, sess),
-        "insert watch waiter",
+        actor.recalls.subscribe(sess, None, &actor.sink),
+        "subscribe",
+    );
+    seed_waiting_watch_entry(
+        &mut actor,
+        sess,
+        identity,
+        3521,
+        &pinned,
+        Some(shared_fd),
+        stale_watch,
     );
 
     let (handle, runner) = spawn_actor(actor);
@@ -982,25 +1054,38 @@ async fn lost_inotify_watch_reinstalls_and_recovers_waiting_entry() {
             ),
             "grant ok",
         )
+        .0
         .is_some()
     );
 
-    let h_io = handle.clone();
-    let io_task = tokio::spawn(async move {
-        h_io.ask(|reply| CoherenceMsg::AcquireIo(key, true, false, DirectMode::Buffered, reply))
-            .await
-    });
-    assert_eq!(
-        must(
-            handle
-                .ask(|reply| CoherenceMsg::LeaseSnapshot(key, reply))
-                .await,
-            "sync after acquire_io parks",
-        ),
-        LeaseSnapshot::Waiting
+    let mut io_task = Box::pin(
+        handle.ask(|reply| CoherenceMsg::AcquireIo(key, true, false, DirectMode::Buffered, reply)),
+    );
+    tokio::select! {
+        biased;
+        res = &mut io_task => panic!("acquire_io completed while host blocker held: {res:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    must(
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = must(
+                    handle
+                        .ask(|reply| CoherenceMsg::LeaseSnapshot(key, reply))
+                        .await,
+                    "sync after acquire_io parks",
+                );
+                if snap == LeaseSnapshot::Waiting {
+                    break;
+                }
+                assert_eq!(snap, LeaseSnapshot::Acquiring);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await,
+        "entry must settle in Waiting while host blocker is open",
     );
     drop(host_blocker);
-    assert!(!io_task.is_finished());
 
     must(
         handle.send(CoherenceMsg::InotifyEvents(Closed {
@@ -1014,8 +1099,10 @@ async fn lost_inotify_watch_reinstalls_and_recovers_waiting_entry() {
         tokio::time::timeout(Duration::from_secs(2), io_task).await,
         "lost watch event must reinstall watch and recover waiting lease",
     );
-    let guard = must(must(recovered, "join io"), "ask io");
+    let guard = must(recovered, "ask io");
     assert!(guard.is_ok());
     drop(guard);
     must(runner.stop().await, "stop actor");
+    must(watch_task.await, "stop watch task");
+    must(coord_runner.stop().await, "stop coord");
 }

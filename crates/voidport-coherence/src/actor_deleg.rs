@@ -100,7 +100,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     fn delegation_base_blocked(&self, k: Key, parent_id: Option<HostIdentity>) -> bool {
         self.is_stopping()
             || !self.mounts_watched()
-            || self.delegations.mounts_recalling > 0
+            || self.delegations.has_mounts_recalling()
             || self.recalls.delivery(k.0) != Delivery::Possible
             || self.delegations.has_server_writers(k.1)
             || self.delegations.has_all_own_changes(k.1)
@@ -147,6 +147,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     grants |= Grants::ATTRIBUTES;
                 }
                 reply.send(grants);
+            }
+            DelegationReply::HoldingWithNoAtime(reply) | DelegationReply::LookupChild(reply) => {
+                reply.send(Some((holding, no_atime)));
             }
         }
     }
@@ -196,7 +199,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         match self.file_writer_state(k) {
             FileWriter::None => {}
             FileWriter::OwnIdleWriteLease => {
-                if !matches!(req.reply, DelegationReply::Lookup { .. }) {
+                if !req.reply.is_lookup() {
                     self.on_idle_write_delegation(k, ctx);
                 }
                 return req.reply.send_none();
@@ -341,6 +344,77 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         self.drain_own_change_waiters_on(k.1, ctx);
         self.delegations.prune(k);
         self.advance_stop(ctx);
+    }
+
+    fn parent_blocked(&self, id: HostIdentity) -> bool {
+        self.is_stopping()
+            || !self.mounts_watched()
+            || self.delegations.has_mounts_recalling()
+            || self.delegations.has_server_writers(id)
+            || self.delegations.has_all_own_changes(id)
+    }
+
+    pub(crate) fn handle_begin_parent_acquire(
+        &mut self,
+        parent: HostIdentity,
+        lookup_check: Option<(SessionId, Holding)>,
+        reply: Reply<Option<(u64, bool)>>,
+    ) {
+        if self.parent_blocked(parent) {
+            return reply.send(None);
+        }
+        let held = lookup_check.is_none_or(|(session, holding)| {
+            self.deleg((session, parent)).is_some_and(|e| {
+                e.holds(
+                    holding,
+                    self.mounts_watched(),
+                    self.delegations.mount_generation,
+                )
+            })
+        });
+        if self.delegations.inc_parent_watcher(parent).is_err() {
+            return reply.send(None);
+        }
+        reply.send(Some((self.delegations.change_gen(parent), held)));
+    }
+
+    pub(crate) fn handle_end_parent_acquire(
+        &mut self,
+        parent: HostIdentity,
+        expected_gen: u64,
+        lookup_record: Option<(SessionId, Holding, DelegationGrant)>,
+        reply: Reply<(bool, bool)>,
+    ) {
+        let valid =
+            !self.parent_blocked(parent) && self.delegations.change_gen(parent) == expected_gen;
+        self.delegations.dec_parent_watcher(parent);
+        if !valid {
+            return reply.send((false, false));
+        }
+        let recorded = lookup_record.is_some_and(|(session, holding, grant)| {
+            self.record_grant_on((session, parent), holding, grant)
+        });
+        reply.send((true, recorded));
+    }
+
+    pub(crate) fn handle_rollback_ungranted_delegation(
+        &mut self,
+        k: Key,
+        holding: Holding,
+        ctx: &mut Ctx,
+    ) {
+        if self.deleg(k).is_some_and(|e| {
+            matches!(
+                e.state,
+                Ds::Held {
+                    holding: cur,
+                    granted,
+                    ..
+                } if cur == holding && granted.is_empty()
+            )
+        }) {
+            self.drop_delegation(k, ctx);
+        }
     }
 
     pub(crate) fn handle_record_delegation_grant(

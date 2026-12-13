@@ -199,7 +199,7 @@ impl<I: LockInterrupt> FlockState<I> {
         for waiter in self.parked_server.drain(..) {
             waiter.finish(Err(LockError::Os(Errno::BADF)), svc);
         }
-        for op in self.pending_ops.drain(..) {
+        for op in self.pending_ops.drain_all() {
             Self::fail_pending_op(op, LockError::Os(Errno::BADF), svc);
         }
         for sleeper in self.active_sleepers.drain(..) {
@@ -236,7 +236,7 @@ impl<I: LockInterrupt> FlockState<I> {
             drop(sleeper.waiter.done_tx);
             pending.push(sleeper.waiter.reply);
         }
-        for op in self.pending_ops.drain(..) {
+        for op in self.pending_ops.drain_all() {
             match op {
                 FlockOp::Place(w) => {
                     drop(w.done_tx);

@@ -3,7 +3,7 @@
 mod drive;
 mod finish;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use rustix::io::Errno;
@@ -11,7 +11,9 @@ use tokio::sync::oneshot;
 use voidport_actor::{OomError, Reply, try_vec_with_capacity};
 
 use crate::release::Released;
-use crate::runtime::{LockServices, ReleaseReply, WaitTarget, unlock_record_on_host};
+use crate::runtime::{
+    CountedOp, LockServices, PendingOpQueue, ReleaseReply, WaitTarget, unlock_record_on_host,
+};
 use crate::types::{
     FileKey, HostLockBackend, HostLockFd, LockConflict, LockError, LockInterrupt, LockKind,
     LockRange, OwnerId, SessionId, WaitMode, lock_kind_rank, ranges_overlap, uncovered,
@@ -159,6 +161,12 @@ pub(crate) enum RecordOp {
     },
 }
 
+impl CountedOp for RecordOp {
+    fn is_place(&self) -> bool {
+        matches!(self, Self::Place(_))
+    }
+}
+
 pub(super) enum InFlightRecordOp {
     Place {
         waiter: RecordWaiter,
@@ -187,7 +195,7 @@ pub(crate) struct RecordState<I> {
     pub(super) holders: HashMap<OwnerId, HeldRanges>,
     pub(crate) parked_server: Vec<RecordWaiter>,
     pub(crate) active_sleepers: Vec<RecordSleeper<I>>,
-    pub(super) pending_ops: VecDeque<RecordOp>,
+    pub(super) pending_ops: PendingOpQueue<RecordOp>,
     pub(super) in_flight: Option<InFlightRecordOp>,
 }
 
@@ -198,7 +206,7 @@ impl<I> Default for RecordState<I> {
             holders: HashMap::new(),
             parked_server: Vec::new(),
             active_sleepers: Vec::new(),
-            pending_ops: VecDeque::new(),
+            pending_ops: PendingOpQueue::default(),
             in_flight: None,
         }
     }
@@ -260,7 +268,7 @@ impl<I: LockInterrupt> RecordState<I> {
     }
 
     pub(crate) fn reserve_op(&mut self) -> Result<(), OomError> {
-        self.pending_ops.try_reserve(1).map_err(OomError::from)
+        self.pending_ops.try_reserve(1)
     }
 
     pub(crate) fn push_op(&mut self, op: RecordOp) {
@@ -302,12 +310,7 @@ impl<I: LockInterrupt> RecordState<I> {
     }
 
     pub(crate) fn waiting_count(&self) -> usize {
-        let queued = self
-            .pending_ops
-            .iter()
-            .filter(|op| matches!(op, RecordOp::Place(_)))
-            .count();
-        self.parked_server.len() + self.active_sleepers.len() + queued
+        self.parked_server.len() + self.active_sleepers.len() + self.pending_ops.place_count()
     }
 
     pub(crate) fn on_waiter_released<B: HostLockBackend<Interrupt = I>>(

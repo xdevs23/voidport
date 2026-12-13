@@ -143,6 +143,7 @@ async fn idle_lease_eviction_priority_and_emfile_renew_recovery() {
                 Ok(Duration::from_secs(40))
             }
         }),
+        ..CoherenceConfig::default()
     };
     let (handle, runner, mut notices, _dax, _dax_rx) = start_harness(config);
     let sess = SessionId(7);
