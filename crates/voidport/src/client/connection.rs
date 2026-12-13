@@ -3,7 +3,7 @@ use std::io::{self, IoSliceMut};
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Notify, mpsc, oneshot};
 use voidport_linux_limits::LIMITS;
 use voidport_memory::{Attempt, Buffer, Failure, Memory, Refused, Reserved};
@@ -26,10 +26,13 @@ use voidport_session::table::{
 use zerocopy::byteorder::little_endian::U64;
 
 use super::storage::{Grown, retry_with_room};
-use super::transport::{ReadHalf, ReadVectored, Stream as Transport, WriteHalf};
+use super::transport::{ReadHalf, ReadVectored, Stream as Transport};
 use super::{Caller, ConnectError, Death, DirEntry, Entry, Target};
 
 pub(crate) mod parked;
+mod writer;
+
+pub(crate) use writer::{OutboundFrame, Payload};
 
 use parked::{ParkedReply, Tap};
 
@@ -434,18 +437,65 @@ pub(crate) enum Notice {
 }
 
 #[derive(Debug)]
-pub struct Connection {
+struct Shared {
     generation: u64,
-    id: u64,
-    pings: Pings,
-    send: tokio::sync::Mutex<WriteHalf>,
     socket: OwnedFd,
     state: Mutex<State>,
+    buried: Notify,
+}
+
+impl Shared {
+    fn is_dead(&self) -> bool {
+        self.lock().death.is_some()
+    }
+
+    fn bury(&self, death: Death) {
+        if let Err(error) = rustix::net::shutdown(&self.socket, rustix::net::Shutdown::Both) {
+            tracing::trace!(%error, "shutting down a data connection socket");
+        }
+        let mut state = self.lock();
+        if state.death.is_none() {
+            tracing::debug!(generation = self.generation, %death, "the data connection ended");
+            state.death = Some(death);
+        }
+        drop(state.writer.take());
+        state.requests.bury(Waiter::bury);
+        drop(state);
+        self.buried.notify_waiters();
+    }
+
+    fn shutdown_write(&self) {
+        if let Err(error) = rustix::net::shutdown(&self.socket, rustix::net::Shutdown::Write) {
+            tracing::trace!(
+                %error,
+                "shutting down the write half of a dropped data connection"
+            );
+        }
+        drop(self.lock().writer.take());
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[derive(Debug)]
+pub struct Connection {
+    id: u64,
+    pings: Pings,
+    shared: Arc<Shared>,
+    writer: tokio::task::JoinHandle<()>,
     notifications: Mutex<Option<mpsc::Sender<Notice>>>,
     forgets: Mutex<Vec<Forgotten>>,
     carried: std::sync::atomic::AtomicBool,
-    buried: Notify,
     memory: Arc<Memory>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.shared.shutdown_write();
+        self.writer.abort();
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -465,6 +515,7 @@ pub struct Forgotten {
 struct State {
     requests: Table,
     death: Option<Death>,
+    writer: Option<mpsc::UnboundedSender<writer::Outbound>>,
 }
 
 type Table = Requests<Waiter, Storage>;
@@ -612,11 +663,11 @@ impl Connection {
         Ok((Established { connection, reader }, token))
     }
 
-    fn over(
+    fn over<W: AsyncWrite + Unpin + Send + 'static>(
         generation: u64,
         negotiated: handshake::Negotiated,
         socket: OwnedFd,
-        writer: WriteHalf,
+        writer: W,
         memory: Arc<Memory>,
         slots: Reserved<Slot<Waiter>>,
     ) -> io::Result<Self> {
@@ -626,20 +677,26 @@ impl Connection {
                 "invalid request storage length",
             )
         })?;
-        Ok(Self {
+        let shared = Arc::new(Shared {
             generation,
-            id: negotiated.connection_id,
-            pings: negotiated.pings,
-            send: tokio::sync::Mutex::new(writer),
             socket,
             state: Mutex::new(State {
                 requests,
                 death: None,
+                writer: None,
             }),
+            buried: Notify::new(),
+        });
+        let (sender, writer_task) = writer::spawn(writer, Arc::downgrade(&shared));
+        shared.lock().writer = Some(sender);
+        Ok(Self {
+            id: negotiated.connection_id,
+            pings: negotiated.pings,
+            shared,
+            writer: writer_task,
             notifications: Mutex::new(None),
             forgets: Mutex::new(Vec::new()),
             carried: std::sync::atomic::AtomicBool::new(false),
-            buried: Notify::new(),
             memory,
         })
     }
@@ -680,7 +737,7 @@ impl Connection {
 
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.shared.generation
     }
 
     #[must_use]
@@ -736,11 +793,11 @@ impl Connection {
     }
 
     fn release(&self, mut ticket: Ticket) {
-        let result = self.lock().requests.abandon(&mut ticket);
-        if matches!(
-            result,
-            Err(voidport_session::table::LifecycleError::Invariant(_))
-        ) {
+        let invariant_failed = {
+            let mut state = self.lock();
+            abandon_ticket(&mut state.requests, &mut ticket)
+        };
+        if invariant_failed {
             self.bury(Death::Local("inconsistent request table".to_owned()));
         }
     }
@@ -753,11 +810,11 @@ impl Connection {
         result
     }
 
-    pub async fn call<D: Destination>(
+    pub(crate) async fn call<D: Destination>(
         &self,
         ticket: Ticket,
-        frame: &[u8],
-        data: &[u8],
+        frame: Buffer,
+        data: Payload,
         destination: D,
     ) -> (D, Result<Answer, Decision>) {
         self.send_request(ticket, frame, data, destination, Overflow::Fault)
@@ -769,15 +826,19 @@ impl Connection {
     pub(crate) async fn send_request<D: Destination>(
         &self,
         mut ticket: Ticket,
-        frame: &[u8],
-        data: &[u8],
+        frame: Buffer,
+        data: Payload,
         destination: D,
         overflow: Overflow,
     ) -> Pending<D> {
         let (wake, woken) = oneshot::channel();
         let waiter = Waiter::new(wake, destination, overflow);
         let sent = self
-            .transmit(frame, data, Some((&mut ticket, waiter)))
+            .transmit(
+                OutboundFrame::Buffer(frame),
+                data,
+                Some((&mut ticket, waiter)),
+            )
             .await;
         Pending {
             ticket,
@@ -786,8 +847,8 @@ impl Connection {
         }
     }
 
-    pub async fn send(&self, frame: &[u8]) -> Sent {
-        self.transmit(frame, &[], None).await
+    pub(crate) async fn send(&self, frame: impl Into<OutboundFrame>) -> Sent {
+        self.transmit(frame.into(), Payload::Empty, None).await
     }
 
     pub async fn cancel(&self, request_id: u64) {
@@ -798,7 +859,7 @@ impl Connection {
             request_id: U64::new(request_id),
         };
         match FixedFrame::request(id, &Caller::default().request_head(0), &body) {
-            Ok(frame) => match self.send(&frame).await {
+            Ok(frame) => match self.send(frame).await {
                 Sent::Written => {}
                 Sent::Queued => tracing::debug!(request_id, "a cancel was not sent"),
             },
@@ -808,16 +869,18 @@ impl Connection {
 
     async fn transmit(
         &self,
-        frame: &[u8],
-        data: &[u8],
+        frame: OutboundFrame,
+        data: Payload,
         waiter: Option<(&mut Ticket, Waiter)>,
     ) -> Sent {
-        let mut stream = self.send.lock().await;
-        {
+        let done_rx = {
             let mut state = self.lock();
-            if state.death.is_some() {
-                if let Some((ticket, _)) = waiter {
-                    let _moot_on_a_dead_connection = state.requests.abandon(ticket);
+            if state.death.is_some() || state.writer.is_none() {
+                let invariant_failed =
+                    waiter.is_some_and(|(ticket, _)| abandon_ticket(&mut state.requests, ticket));
+                drop(state);
+                if invariant_failed {
+                    self.bury(Death::Local("inconsistent request table".to_owned()));
                 }
                 return Sent::Queued;
             }
@@ -830,18 +893,27 @@ impl Connection {
                 ));
                 return Sent::Queued;
             }
-        }
-        self.carried
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let written = match stream.write_all(frame).await {
-            Ok(()) => stream.write_all(data).await,
-            Err(error) => Err(error),
+            let (done_tx, done_rx) = oneshot::channel();
+            let queued = state.writer.as_ref().is_some_and(|writer| {
+                writer
+                    .send(writer::Outbound {
+                        frame,
+                        data,
+                        done: done_tx,
+                    })
+                    .is_ok()
+            });
+            if !queued {
+                drop(state.writer.take());
+                drop(state);
+                self.bury(Death::Transport("the connection writer stopped".to_owned()));
+                return Sent::Queued;
+            }
+            self.carried
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            done_rx
         };
-        if let Err(error) = written {
-            self.bury(Death::Transport(format!("the connection failed: {error}")));
-            return Sent::Queued;
-        }
-        Sent::Written
+        done_rx.await.unwrap_or(Sent::Queued)
     }
 
     pub fn poison(&self, fault: FramingError) {
@@ -849,15 +921,7 @@ impl Connection {
     }
 
     pub fn bury(&self, death: Death) {
-        let _peer_already_gone = rustix::net::shutdown(&self.socket, rustix::net::Shutdown::Both);
-        let mut state = self.lock();
-        if state.death.is_none() {
-            tracing::debug!(generation = self.generation, %death, "the data connection ended");
-            state.death = Some(death);
-        }
-        state.requests.bury(Waiter::bury);
-        drop(state);
-        self.buried.notify_waiters();
+        self.shared.bury(death);
     }
 
     fn waiter_for(&self, frame: &Frame<'_>) -> Result<Waiter, Fault> {
@@ -888,7 +952,18 @@ impl Connection {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.shared.lock()
+    }
+}
+
+fn abandon_ticket(requests: &mut Table, ticket: &mut Ticket) -> bool {
+    match requests.abandon(ticket) {
+        Ok(()) => false,
+        Err(voidport_session::table::LifecycleError::Invariant(_)) => true,
+        Err(error) => {
+            tracing::trace!(?error, "abandoning ticket that was no longer claimed");
+            false
+        }
     }
 }
 
@@ -1624,7 +1699,12 @@ pub(crate) mod tests {
             .expect("a slot");
         let request_id = ticket.request_id();
         let calling = Arc::clone(connection);
-        let call = tokio::spawn(async move { calling.call(ticket, b"q", &[], destination).await });
+        let call = tokio::spawn(async move {
+            let frame = calling.memory.copied(b"q").await;
+            calling
+                .call(ticket, frame, Payload::Empty, destination)
+                .await
+        });
         let _filled = server.read_exact(&mut [0u8; 1]).await.expect("the request");
         (request_id, call)
     }
@@ -1716,7 +1796,10 @@ pub(crate) mod tests {
             .claim(Opcode::Read, OpenFlags::NONE)
             .await
             .expect("a slot");
-        let (data, outcome) = connection.call(ticket, b"q", &[], data(8).await).await;
+        let frame = connection.memory.copied(b"q").await;
+        let (data, outcome) = connection
+            .call(ticket, frame, Payload::Empty, data(8).await)
+            .await;
         let decision = outcome.expect_err("the write failed");
         assert!(
             connection.death().is_some(),
@@ -2306,5 +2389,467 @@ pub(crate) mod tests {
             panic!("the second notification is handed on");
         };
         assert_eq!(taken[..], second);
+    }
+
+    struct ControlledState {
+        paused: bool,
+        entered: Option<oneshot::Sender<()>>,
+        waker: Option<std::task::Waker>,
+        written: Vec<u8>,
+        slice_counts: Vec<usize>,
+        max_per_write: usize,
+        fail_after: Option<usize>,
+    }
+
+    struct ControlledWriter {
+        state: Arc<Mutex<ControlledState>>,
+    }
+
+    impl ControlledWriter {
+        fn new(
+            max_per_write: usize,
+            fail_after: Option<usize>,
+        ) -> (Self, Arc<Mutex<ControlledState>>, oneshot::Receiver<()>) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let state = Arc::new(Mutex::new(ControlledState {
+                paused: true,
+                entered: Some(entered_tx),
+                waker: None,
+                written: Vec::new(),
+                slice_counts: Vec::new(),
+                max_per_write,
+                fail_after,
+            }));
+            (
+                Self {
+                    state: Arc::clone(&state),
+                },
+                state,
+                entered_rx,
+            )
+        }
+    }
+
+    impl AsyncWrite for ControlledWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            self.poll_write_vectored(cx, &[io::IoSlice::new(buf)])
+        }
+
+        fn poll_write_vectored(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let mut state = self.state.lock().expect("not poisoned");
+            if let Some(entered) = state.entered.take()
+                && entered.send(()).is_err()
+            {
+                tracing::trace!("test receiver dropped before writer entered");
+            }
+            if state.paused {
+                state.waker = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            if let Some(limit) = state.fail_after
+                && state.written.len() >= limit
+            {
+                return std::task::Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+            }
+            state.slice_counts.push(bufs.len());
+            let mut budget = state.max_per_write;
+            if let Some(limit) = state.fail_after {
+                budget = budget.min(limit.saturating_sub(state.written.len()));
+            }
+            let mut wrote = 0usize;
+            for slice in bufs {
+                if budget == 0 {
+                    break;
+                }
+                let take = slice.len().min(budget);
+                state.written.extend_from_slice(&slice[..take]);
+                wrote += take;
+                budget -= take;
+            }
+            std::task::Poll::Ready(Ok(wrote))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn connection_over<W: AsyncWrite + Unpin + Send + 'static>(writer: W) -> Arc<Connection> {
+        let (client, _server) = tokio::net::UnixStream::pair().expect("a socket pair");
+        let socket = Transport::Unix(client).duplicate().expect("a duplicate");
+        let memory = Memory::host();
+        let slots = memory.optional(vacant_slots).expect("room for slots");
+        let negotiated = handshake::Negotiated {
+            root_node_id: handshake::ROOT_NODE_ID,
+            connection_id: 1,
+            pings: Pings::Unanswered,
+        };
+        Arc::new(
+            Connection::over(1, negotiated, socket, writer, memory, slots).expect("a connection"),
+        )
+    }
+
+    #[tokio::test]
+    async fn write_halves_report_vectored_writes() {
+        use tokio::io::AsyncWrite as _;
+
+        let transports = SocketTransport::ALL.into_iter().filter(|transport| {
+            *transport != SocketTransport::Vsock || voidport_test_host::vsock::preflight()
+        });
+        for transport in transports {
+            let (client, _server) = socket_pair(transport);
+            if transport != SocketTransport::Vsock {
+                assert!(client.is_write_vectored(), "{transport} stream is vectored");
+            }
+            let (_reader, writer) = client.split().expect("two halves");
+            assert!(
+                writer.is_write_vectored(),
+                "{transport} write half is vectored"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_calls_and_sends_preserve_boundaries_and_reply_routing() {
+        use voidport_proto::ops::file::WriteRequest;
+        use zerocopy::byteorder::little_endian::U32;
+
+        let (connection, reader, mut server) = pair();
+        let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader, || {}));
+
+        let mut call_handles = Vec::new();
+        for index in 0..8u8 {
+            let payload =
+                Payload::from(connection.memory.copied(&[index.wrapping_add(1); 16]).await);
+            let body = WriteRequest {
+                handle: U64::new(u64::from(index) + 1),
+                offset: U64::ZERO,
+                data_len: U32::new(16),
+                flags: U32::ZERO,
+                write_flags: U32::ZERO,
+                reserved: U32::ZERO,
+            };
+            let (ticket, frame) = connection
+                .compose(
+                    Opcode::Write,
+                    OpenFlags::NONE,
+                    Caller::default(),
+                    u64::from(index) + 1,
+                    &body,
+                    &[],
+                )
+                .await
+                .expect("composed");
+            let request_id = ticket.request_id();
+            let conn = Arc::clone(&connection);
+            call_handles.push(tokio::spawn(async move {
+                (
+                    request_id,
+                    conn.call(ticket, frame, payload, Nothing).await.1,
+                )
+            }));
+        }
+        let mut send_handles = Vec::new();
+        for index in 0..4u64 {
+            let conn = Arc::clone(&connection);
+            send_handles.push(tokio::spawn(async move {
+                let id = conn.take_request_id().expect("a request id");
+                let body = CancelRequest {
+                    request_id: U64::new(100 + index),
+                };
+                let frame = FixedFrame::request(id, &Caller::default().request_head(0), &body)
+                    .expect("encodable");
+                conn.send(frame).await
+            }));
+        }
+
+        let mut seen_call_ids = Vec::new();
+        let mut seen_cancels = 0usize;
+        for _ in 0..call_handles.len() + send_handles.len() {
+            let message = read_message(&connection.memory, &mut server)
+                .await
+                .expect("in frame")
+                .expect("a request");
+            let parsed = Frame::parse(&message, &LIMITS).expect("valid frame");
+            match parsed.opcode().expect("known opcode") {
+                Opcode::Write => {
+                    let request = parsed.request::<WriteRequest>().expect("a write request");
+                    let len = usize::try_from(request.body().data_len.get()).expect("fits usize");
+                    let byte = u8::try_from(request.body().handle.get()).expect("small handle");
+                    let mut received = vec![0u8; len];
+                    assert_eq!(server.read_exact(&mut received).await.expect("data"), len);
+                    assert_eq!(received, vec![byte; len]);
+                    seen_call_ids.push(parsed.request_id());
+                }
+                Opcode::Cancel => seen_cancels += 1,
+                other => panic!("unexpected opcode {other}"),
+            }
+        }
+        assert_eq!(
+            (seen_call_ids.len(), seen_cancels),
+            (call_handles.len(), send_handles.len())
+        );
+
+        for &request_id in seen_call_ids.iter().rev() {
+            let mut reply = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
+            let encoded = FrameWriter::error_response(
+                &mut reply,
+                request_id,
+                Opcode::Write,
+                -i32::try_from(request_id).expect("small id"),
+            )
+            .expect("encodable");
+            server.write_all(encoded).await.expect("replied");
+        }
+
+        for handle in send_handles {
+            assert_eq!(handle.await.expect("joined"), Sent::Written);
+        }
+        for handle in call_handles {
+            let (request_id, outcome) = handle.await.expect("joined");
+            let answer = outcome.expect("answered");
+            let parsed = Frame::parse(&answer.frame, &LIMITS).expect("valid reply");
+            assert_eq!(parsed.request_id(), request_id);
+        }
+
+        drop(server);
+        assert!(matches!(
+            reading.await.expect("joined"),
+            Death::Transport(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_writes_coalesce_into_vectored_batches_and_survive_partial_writes() {
+        let (writer, state, entered) = ControlledWriter::new(3, None);
+        let connection = connection_over(writer);
+
+        let probe = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move {
+                let frame = connection.memory.copied(b"PROBE").await;
+                connection.send(frame).await
+            }
+        });
+        entered.await.expect("writer entered poll_write_vectored");
+
+        let payloads: [(&[u8], &[u8]); 4] = [
+            (b"HEAD0:", b"data-zero!"),
+            (b"HEAD1:", b"data-one!!"),
+            (b"HEAD2:", b"data-two!!"),
+            (b"HEAD3:", b"data-three"),
+        ];
+        let mut futures = Vec::new();
+        let mut expected = b"PROBE".to_vec();
+        for (head, data) in payloads {
+            expected.extend_from_slice(head);
+            expected.extend_from_slice(data);
+            let frame = connection.memory.copied(head).await;
+            let data = Payload::from(connection.memory.copied(data).await);
+            let ticket = connection
+                .claim(Opcode::Write, OpenFlags::NONE)
+                .await
+                .expect("a slot");
+            let mut future =
+                Box::pin(connection.send_request(ticket, frame, data, Nothing, Overflow::Fault));
+            let first_poll =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await;
+            assert!(
+                first_poll.is_pending(),
+                "queued behind the paused probe write"
+            );
+            futures.push(future);
+        }
+
+        {
+            let mut guard = state.lock().expect("not poisoned");
+            guard.paused = false;
+            if let Some(waker) = guard.waker.take() {
+                waker.wake();
+            }
+        }
+
+        assert_eq!(probe.await.expect("joined"), Sent::Written);
+        for future in futures {
+            let pending = future.await;
+            assert_eq!(pending.sent, Sent::Written);
+        }
+
+        let guard = state.lock().expect("not poisoned");
+        assert_eq!(guard.written, expected);
+        assert!(
+            guard.slice_counts.contains(&8),
+            "4 two-slice requests coalesced into one 8-slice writev call: {:?}",
+            guard.slice_counts
+        );
+        assert!(
+            guard.slice_counts.len() > 2,
+            "3-byte cap forced partial writes across slice boundaries"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_mid_batch_buries_the_connection_and_classifies_each_request() {
+        let probe_bytes = b"PROBE";
+        let req1 = (b"REQ1:".as_slice(), b"12345".as_slice());
+        let req2 = (b"REQ2:".as_slice(), b"67890".as_slice());
+        let req3 = (b"REQ3:".as_slice(), b"abcde".as_slice());
+        let fail_after = probe_bytes.len() + req1.0.len() + req1.1.len() + 4;
+
+        let (writer, state, entered) = ControlledWriter::new(64, Some(fail_after));
+        let connection = connection_over(writer);
+
+        let probe = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move {
+                let frame = connection.memory.copied(probe_bytes).await;
+                connection.send(frame).await
+            }
+        });
+        entered.await.expect("writer entered poll_write_vectored");
+
+        let mut queued = Vec::new();
+        for (head, data) in [req1, req2, req3] {
+            let frame = connection.memory.copied(head).await;
+            let data = Payload::from(connection.memory.copied(data).await);
+            let ticket = connection
+                .claim(Opcode::Write, OpenFlags::NONE)
+                .await
+                .expect("a slot");
+            let mut future =
+                Box::pin(connection.send_request(ticket, frame, data, Nothing, Overflow::Fault));
+            let first_poll =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await;
+            assert!(first_poll.is_pending());
+            queued.push(future);
+        }
+
+        {
+            let mut guard = state.lock().expect("not poisoned");
+            guard.paused = false;
+            if let Some(waker) = guard.waker.take() {
+                waker.wake();
+            }
+        }
+
+        assert_eq!(probe.await.expect("joined"), Sent::Written);
+        let mut iter = queued.into_iter();
+        let first = iter.next().expect("first").await;
+        let second = iter.next().expect("second").await;
+        let third = iter.next().expect("third").await;
+
+        assert!(
+            matches!(connection.death(), Some(Death::Transport(_))),
+            "failed batched write buried the connection: {:?}",
+            connection.death()
+        );
+        assert_eq!(
+            first.sent,
+            Sent::Written,
+            "every byte of req1 reached the wire before the error"
+        );
+        assert_eq!(
+            second.sent,
+            Sent::Queued,
+            "req2 was only partially written before the error"
+        );
+        assert_eq!(
+            third.sent,
+            Sent::Queued,
+            "req3 had zero bytes written before the error"
+        );
+        assert_eq!(first.answer().await.1.expect_err("buried"), Decision::Fail);
+        assert_eq!(
+            second.answer().await.1.expect_err("buried"),
+            Decision::Resend
+        );
+        assert_eq!(
+            third.answer().await.1.expect_err("buried"),
+            Decision::Resend
+        );
+        let late = connection.memory.copied(b"LATE").await;
+        assert_eq!(connection.send(late).await, Sent::Queued);
+    }
+
+    #[test]
+    fn transmit_sends_owned_payload_and_cancel_without_copying_under_memory_pressure() {
+        const DATA_LEN: usize = 4111;
+        alone_on_a_runtime(async || {
+            let refusals = RefusingMemory::bytes(DATA_LEN);
+            let (connection, _reader, mut server) = pair_with(Arc::clone(&refusals.memory));
+            let body = voidport_proto::ops::file::WriteRequest {
+                handle: U64::new(1),
+                offset: U64::ZERO,
+                data_len: zerocopy::byteorder::little_endian::U32::new(
+                    u32::try_from(DATA_LEN).expect("fits u32"),
+                ),
+                flags: zerocopy::byteorder::little_endian::U32::ZERO,
+                write_flags: zerocopy::byteorder::little_endian::U32::ZERO,
+                reserved: zerocopy::byteorder::little_endian::U32::ZERO,
+            };
+            let (ticket, frame) = connection
+                .compose(
+                    Opcode::Write,
+                    OpenFlags::NONE,
+                    Caller::default(),
+                    1,
+                    &body,
+                    &[],
+                )
+                .await
+                .expect("composed");
+            let payload = Payload::from(connection.memory.copied(&[0x5au8; DATA_LEN]).await);
+            let request_id = ticket.request_id();
+
+            refusals.refuse();
+            let pending = connection
+                .send_request(ticket, frame, payload, Nothing, Overflow::Fault)
+                .await;
+            connection.cancel(request_id).await;
+            refusals.lift();
+
+            assert_eq!(pending.sent, Sent::Written);
+            assert_eq!(refusals.memory.parked(), 0);
+            let first = read_message(&connection.memory, &mut server)
+                .await
+                .expect("in frame")
+                .expect("write frame");
+            let parsed = Frame::parse(&first, &LIMITS).expect("valid frame");
+            assert_eq!(parsed.opcode().expect("known opcode"), Opcode::Write);
+            let mut received = vec![0u8; DATA_LEN];
+            assert_eq!(
+                server.read_exact(&mut received).await.expect("data"),
+                DATA_LEN
+            );
+            assert!(received.iter().all(|&byte| byte == 0x5a));
+            let second = read_message(&connection.memory, &mut server)
+                .await
+                .expect("in frame")
+                .expect("cancel frame");
+            let parsed = Frame::parse(&second, &LIMITS).expect("valid frame");
+            assert_eq!(parsed.opcode().expect("known opcode"), Opcode::Cancel);
+        });
     }
 }

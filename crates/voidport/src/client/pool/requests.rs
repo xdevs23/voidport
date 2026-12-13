@@ -22,7 +22,9 @@ use voidport_session::settling::{
 use zerocopy::byteorder::little_endian::U64;
 
 use super::{Checkout, Placed, Pool};
-use crate::client::connection::{Answer, Data, Destination, Forget, Forgotten, Nothing, Unsent};
+use crate::client::connection::{
+    Answer, Data, Destination, Forget, Forgotten, Nothing, Payload, Unsent,
+};
 use crate::client::ops::release_request;
 use crate::client::{Caller, interpret, reply_value};
 
@@ -141,7 +143,7 @@ impl Pool {
             Ok(composed) => composed,
             Err(unsent) => return Acknowledged::Unsent(unsent),
         };
-        let (Nothing, outcome) = on.call(ticket, &frame, &[], Nothing).await;
+        let (Nothing, outcome) = on.call(ticket, frame, Payload::Empty, Nothing).await;
         match outcome {
             Ok(answer) => {
                 Acknowledged::Replied(interpret::<R, ()>(on, &answer.frame, |_, _| Ok(())))
@@ -210,7 +212,9 @@ impl Pool {
                     return Err(Uncarried::Unsent(unsent));
                 }
             };
-            let (returned, attempt) = connection.call(ticket, &frame, &[], destination).await;
+            let (returned, attempt) = connection
+                .call(ticket, frame, Payload::Empty, destination)
+                .await;
             destination = returned;
             match attempted(attempt) {
                 Attempted::Answered(answer) => return Ok((connection, destination, answer)),
@@ -265,7 +269,7 @@ async fn write_forgets<'f>(connection: &Checkout, forgets: &'f [Forget]) -> &'f 
         connection
             .wrote_forget(Forgotten { request_id, forget })
             .await;
-        if let ForgetSent::Lost = forget_sent(connection.send(&frame).await) {
+        if let ForgetSent::Lost = forget_sent(connection.send(frame).await) {
             let send_again = connection.withdraw_forget(request_id);
             connection.lost();
             return if send_again {

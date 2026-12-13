@@ -37,8 +37,8 @@ use voidport_session::write::{self, Next};
 use voidport_tasks::Tasks;
 
 use crate::client::{
-    AttrChange, Caller, Client, Data, Interrupt, Lock, LockKind, NewFile, Origin, Pages, Placement,
-    Streamed,
+    AttrChange, Caller, Client, Data, Interrupt, Lock, LockKind, NewFile, Origin, Pages, Payload,
+    Placement, Streamed,
 };
 use crate::fuse::attr::{present_attributes, time_change, timespec};
 use crate::fuse::cache::MountCache;
@@ -541,7 +541,7 @@ impl VoidportFs {
         let (client, caller, pages) = (self.client(), caller_of(request), self.pages());
         let strip = write.kill_suid_gid;
         let access = write.access;
-        let data = client.copy_of(write.data);
+        let data = client.payload_of(write.data);
         let at = Placement {
             node_id: write.node,
             handle: write.handle,
@@ -556,7 +556,7 @@ impl VoidportFs {
             if let Err(error) = filled.await {
                 return reply.error(error);
             }
-            let placed = serial_write(&client, origin, at, &data, strip).await;
+            let placed = serial_write(&client, origin, at, data, strip).await;
             match placed {
                 Ok(written) => reply.written(written),
                 Err(error) => reply.error(error),
@@ -1035,7 +1035,7 @@ async fn serial_write(
     client: &Client,
     origin: Origin<'_>,
     at: Placement,
-    data: &[u8],
+    data: Payload,
     strip: bool,
 ) -> Result<u32, rustix::io::Errno> {
     let length = data.len() as u64;
@@ -1045,13 +1045,13 @@ async fn serial_write(
             Next::Send { from } => {
                 let rest = usize::try_from(from)
                     .ok()
-                    .and_then(|from| data.get(from..))
+                    .and_then(|from| data.slice_from(from))
                     .ok_or(rustix::io::Errno::IO)?;
                 let from_here = Placement {
                     offset: at.offset + from,
                     ..at
                 };
-                let reply = client.write(origin, from_here, rest, strip).await;
+                let reply = client.write_payload(origin, from_here, rest, strip).await;
                 next = write::next(length, from, reply);
             }
             Next::Return(written) => {

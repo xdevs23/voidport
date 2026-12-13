@@ -44,7 +44,9 @@ use voidport_session::replay::OpenFlags;
 use voidport_session::window::Granted;
 
 use super::connection::parked::ParkedReply;
-use super::connection::{Answer, Connection, Entries, Forget, Nothing, Overflow, Tail, Unread};
+use super::connection::{
+    Answer, Connection, Entries, Forget, Nothing, Overflow, Payload, Tail, Unread,
+};
 use super::counts;
 use super::exchange::Reply;
 use super::pool::{Acknowledged, Counted};
@@ -470,7 +472,7 @@ impl Client {
             open: OpenFlags::NONE,
             body: &body,
             payload: &[],
-            data: &[],
+            data: Payload::Empty,
             overflow: Overflow::Fault,
         };
         self.call_on::<_, SetattrResponse, _, counts::Nothing>(origin, &request, |body, _, _| {
@@ -675,7 +677,7 @@ impl Client {
             open: open_flags(flags),
             body: &body,
             payload: &[],
-            data: &[],
+            data: Payload::Empty,
             overflow: Overflow::Fault,
         };
         self.call_on::<_, OpenResponse, _, counts::Handle>(origin, &request, |body, _, _| {
@@ -701,7 +703,7 @@ impl Client {
             open: OpenFlags::NONE,
             body: &body,
             payload: file.name,
-            data: &[],
+            data: Payload::Empty,
             overflow: Overflow::Fault,
         };
         self.call_on::<_, CreateResponse, _, counts::LookupAndHandle>(
@@ -783,7 +785,7 @@ impl Client {
             open: OpenFlags::NONE,
             body: &body,
             payload: &[],
-            data: &[],
+            data: Payload::Empty,
             overflow: mode.overflow(),
         };
         self.exchange(origin, Opcode::Read, &request, data, 0)
@@ -798,10 +800,25 @@ impl Client {
         data: &[u8],
         strip_privileged: bool,
     ) -> Result<u32, Errno> {
+        let data = if data.is_empty() {
+            Payload::Empty
+        } else {
+            Payload::from(self.memory.copied(data).await)
+        };
+        self.write_payload(origin, at, data, strip_privileged).await
+    }
+
+    pub(crate) async fn write_payload(
+        &self,
+        origin: Origin<'_>,
+        at: Placement,
+        data: Payload,
+        strip_privileged: bool,
+    ) -> Result<u32, Errno> {
         let body = WriteRequest {
             handle: U64::new(at.handle),
             offset: U64::new(at.offset),
-            data_len: U32::new(length(data)?),
+            data_len: U32::new(length(&data)?),
             flags: U32::ZERO,
             write_flags: U32::new(if strip_privileged {
                 write_flags::PRIVILEGED_STRIP
@@ -882,7 +899,7 @@ impl Client {
             open: OpenFlags::NONE,
             body: &body,
             payload: &[],
-            data: &[],
+            data: Payload::Empty,
             overflow: Overflow::Fault,
         };
         let (window, generation) = self
@@ -964,7 +981,7 @@ impl Client {
             open: OpenFlags::NONE,
             body: &body,
             payload: &[],
-            data: &[],
+            data: Payload::Empty,
             overflow: Overflow::Fault,
         };
         let exchanged = self

@@ -17,7 +17,7 @@ use voidport_session::table::Ticket;
 use zerocopy::byteorder::little_endian::U64;
 
 use super::connection::{
-    Answer, Connection, Data, Destination, Overflow, Tail, Unread, Unsent, kept_answer,
+    Answer, Connection, Data, Destination, Overflow, Payload, Tail, Unread, Unsent, kept_answer,
 };
 use super::pool::{Checkout, Counted, Placed, Pool};
 use super::streams::StreamEvents;
@@ -168,7 +168,7 @@ impl Attempt {
         self,
         ticket: Ticket,
         frame: Buffer,
-        data: &[u8],
+        data: Payload,
         destination: D,
     ) -> (D, AttemptOutcome) {
         let Self {
@@ -180,7 +180,7 @@ impl Attempt {
         } = self;
         let request_id = ticket.request_id();
         let (mut destination, outcome) = connection
-            .send_request(ticket, &frame, data, destination, overflow)
+            .send_request(ticket, frame, data, destination, overflow)
             .await
             .answer()
             .await;
@@ -259,7 +259,7 @@ impl Client {
             open,
             body,
             payload,
-            data,
+            ref data,
             overflow,
         } = *request;
         let mut cutoff = Cutoff::of(origin.interrupt, opcode, open);
@@ -311,9 +311,9 @@ impl Client {
                 kept,
             };
             let (returned, outcome) = if cutoff.ending() == Some(Ending::AnswerNow) {
-                let data = self.copy(data).await;
+                let data = data.clone();
                 let attempt =
-                    Box::pin(async move { attempt.run(ticket, frame, &data, destination).await });
+                    Box::pin(async move { attempt.run(ticket, frame, data, destination).await });
                 match cutoff.race(attempt).await {
                     Ok(done) => done,
                     Err(attempt) => {
@@ -327,7 +327,7 @@ impl Client {
                     }
                 }
             } else {
-                let attempt = attempt.run(ticket, frame, data, destination);
+                let attempt = attempt.run(ticket, frame, data.clone(), destination);
                 tokio::pin!(attempt);
                 match cutoff.race(attempt.as_mut()).await {
                     Ok(done) => done,

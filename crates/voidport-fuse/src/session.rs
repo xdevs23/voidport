@@ -1,20 +1,21 @@
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 
 use rustix::io::Errno;
-use voidport_memory::{Attempt, Memory, Refused, Reserved};
+use voidport_memory::{Attempt, Buffer, Memory, Refused, Reserved};
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::native_endian::{I64, U32, U64};
 
 use crate::abi::{self, NotifyCode, opcode};
-use crate::device::Device;
+use crate::device::{Device, ReadWaiter};
 use crate::init::{self, Init, InitError, Limits, MissingCapabilities, Negotiated};
 use crate::mount::{self, AutoUnmountCopy, MountError, MountOptions, UnmountError};
 use crate::reply::{Reply, ReplyEmpty, ReplyInterrupt};
 use crate::request::{self, Message, Operation, Refusal, Request};
-use crate::stop::Stop;
+use crate::stop::{Stop, Stopper};
 
 pub trait Filesystem {
     fn handle(&self, request: Request, operation: Operation<'_>);
@@ -100,33 +101,208 @@ pub struct ClonedConnection {
     pub auto_unmount: Option<AutoUnmountCopy>,
 }
 
-impl<F: Filesystem> Session<F> {
+impl<F: Filesystem + Sync> Session<F> {
     pub fn serve(self, stop: &Stop) -> Result<(), ReadError> {
+        if stop.is_requested() {
+            return Ok(());
+        }
+        let readers = match thread::available_parallelism() {
+            Ok(count) => count.get(),
+            Err(error) => {
+                tracing::warn!(%error, "could not read available parallelism; using one FUSE reader");
+                1
+            }
+        };
+        let mut siblings = Vec::new();
+        for reader in 1..readers {
+            match self.device.clone_connection() {
+                Ok(device) => siblings.push(Arc::new(device)),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        active_readers = reader,
+                        target_readers = readers,
+                        "could not clone /dev/fuse for additional reader"
+                    );
+                    break;
+                }
+            }
+        }
+        self.serve_with_siblings(siblings, stop)
+    }
+
+    fn serve_with_siblings(self, siblings: Vec<Arc<Device>>, stop: &Stop) -> Result<(), ReadError> {
+        let read_size = init::read_size(self.negotiated.max_write);
+        let primary_buffer = self
+            .memory
+            .obtain_blocking(|attempt| attempt.buffer(read_size, 1));
+        if siblings.is_empty() {
+            return self.serve_single(stop, primary_buffer);
+        }
+        let prepared = self.prepare_siblings(siblings, read_size);
+        if prepared.is_empty() {
+            return self.serve_single(stop, primary_buffer);
+        }
+        let (sibling_stop_rx, sibling_stopper) = match crate::stop() {
+            Ok(pair) => pair,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not create sibling stop pipe; running with a single FUSE reader"
+                );
+                drop(prepared);
+                return self.serve_single(stop, primary_buffer);
+            }
+        };
+        let devices: Arc<[Arc<Device>]> = std::iter::once(Arc::clone(&self.device))
+            .chain(prepared.iter().map(|(device, _)| Arc::clone(device)))
+            .collect();
+        let sibling_stop = SiblingStop::new(sibling_stopper);
+        thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (index, (device, buffer)) in prepared.into_iter().enumerate() {
+                let dispatcher =
+                    self.dispatcher(device, Arc::clone(&devices), stop, Some(&sibling_stop_rx));
+                let sibling_stop = &sibling_stop;
+                match thread::Builder::new()
+                    .name(format!("voidport-fuse-{}", index + 1))
+                    .spawn_scoped(scope, move || {
+                        sibling_stop.run(|| dispatcher.run_with(buffer))
+                    }) {
+                    Ok(handle) => handles.push(handle),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            reader = index + 1,
+                            "could not start a sibling FUSE reader thread"
+                        );
+                        break;
+                    }
+                }
+            }
+            let mut outcome = sibling_stop.run(|| {
+                self.dispatcher(
+                    Arc::clone(&self.device),
+                    Arc::clone(&devices),
+                    stop,
+                    Some(&sibling_stop_rx),
+                )
+                .run_with(primary_buffer)
+            });
+            for handle in handles {
+                match handle.join() {
+                    Ok(result) => {
+                        if outcome.is_ok() {
+                            outcome = result;
+                        }
+                    }
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            outcome
+        })
+    }
+
+    fn serve_single(&self, stop: &Stop, buffer: Buffer) -> Result<(), ReadError> {
+        self.dispatcher(
+            Arc::clone(&self.device),
+            single_device(&self.device),
+            stop,
+            None,
+        )
+        .run_with(buffer)
+    }
+
+    fn prepare_siblings(
+        &self,
+        siblings: Vec<Arc<Device>>,
+        read_size: usize,
+    ) -> Vec<(Arc<Device>, Buffer)> {
+        let target_readers = siblings.len() + 1;
+        let mut prepared = Vec::new();
+        for device in siblings {
+            let Some(buffer) = self.memory.spare(read_size, 1) else {
+                tracing::warn!(
+                    read_size,
+                    active_readers = prepared.len() + 1,
+                    target_readers,
+                    "could not allocate read buffer for additional FUSE reader"
+                );
+                break;
+            };
+            prepared.push((device, buffer));
+        }
+        prepared
+    }
+
+    fn dispatcher<'a>(
+        &'a self,
+        device: Arc<Device>,
+        devices: Arc<[Arc<Device>]>,
+        stop: &'a Stop,
+        sibling_stop: Option<&'a Stop>,
+    ) -> Dispatcher<'a, F> {
         Dispatcher {
             filesystem: &self.filesystem,
-            device: Arc::clone(&self.device),
+            device,
+            devices,
             stop,
-            read_size: init::read_size(self.negotiated.max_write),
+            sibling_stop,
             memory: &self.memory,
         }
-        .run()
+    }
+}
+
+fn single_device(device: &Arc<Device>) -> Arc<[Arc<Device>]> {
+    Arc::from([Arc::clone(device)])
+}
+
+struct SiblingStop(Mutex<Option<Stopper>>);
+
+impl SiblingStop {
+    fn new(stopper: Stopper) -> Self {
+        Self(Mutex::new(Some(stopper)))
+    }
+
+    fn request(&self) {
+        let stopper = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        drop(stopper);
+    }
+
+    fn run<T>(&self, work: impl FnOnce() -> T) -> T {
+        struct Guard<'a>(&'a SiblingStop);
+
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.request();
+            }
+        }
+
+        let guard = Guard(self);
+        let result = work();
+        drop(guard);
+        result
     }
 }
 
 struct Dispatcher<'a, F> {
     filesystem: &'a F,
     device: Arc<Device>,
+    devices: Arc<[Arc<Device>]>,
     stop: &'a Stop,
-    read_size: usize,
+    sibling_stop: Option<&'a Stop>,
     memory: &'a Arc<Memory>,
 }
 
 impl<F: Filesystem> Dispatcher<'_, F> {
-    fn run(&self) -> Result<(), ReadError> {
-        let mut buffer = self
-            .memory
-            .obtain_blocking(|attempt| attempt.buffer(self.read_size, 1));
-        while let Some(message) = read_request(&self.device, &mut buffer, self.stop)? {
+    fn run_with(&self, mut buffer: Buffer) -> Result<(), ReadError> {
+        let waiter = ReadWaiter::new(
+            &self.device,
+            self.stop,
+            self.sibling_stop,
+            self.devices.len() > 1,
+        );
+        while let Some(message) = read_request(&waiter, &mut buffer)? {
             if message.opcode() == opcode::DESTROY {
                 ReplyEmpty(self.reply(&message)).ok();
                 return Ok(());
@@ -150,7 +326,11 @@ impl<F: Filesystem> Dispatcher<'_, F> {
             opcode::BATCH_FORGET => request::batch_forget(message)
                 .map(|forgets| forgets.for_each(|forget| hand_over(Operation::Forget(forget)))),
             opcode::INTERRUPT => request::interrupt(message).map(|interrupt| {
-                let reply = ReplyInterrupt::new(Arc::clone(&self.device), message.unique());
+                let reply = ReplyInterrupt::new(
+                    Arc::clone(&self.device),
+                    Arc::clone(&self.devices),
+                    message.unique(),
+                );
                 hand_over(Operation::Interrupt(interrupt, reply));
             }),
             opcode::INIT => {
@@ -218,11 +398,10 @@ fn log_refusal(message: &Message<'_>, refusal: Refusal) {
 }
 
 fn read_request<'b>(
-    device: &Device,
+    waiter: &ReadWaiter<'_>,
     buffer: &'b mut [u8],
-    stop: &Stop,
 ) -> Result<Option<Message<'b>>, ReadError> {
-    let Some(read) = device.read_unless_stopped(buffer, stop).transpose() else {
+    let Some(read) = waiter.read(buffer).transpose() else {
         return Ok(None);
     };
     message_in(read, buffer)
@@ -348,7 +527,8 @@ impl Connection {
     ) -> Result<(), ReadError> {
         let len = room.capacity();
         room.resize(len, 0);
-        while let Some(message) = read_request(&self.device, &mut room, stop)? {
+        let waiter = ReadWaiter::new(&self.device, stop, None, false);
+        while let Some(message) = read_request(&waiter, &mut room)? {
             if message.expects_reply() {
                 Reply::new(Arc::clone(&self.device), message.unique()).error(error);
             }
@@ -428,14 +608,16 @@ mod tests {
         let device = Arc::new(device);
         let recorder = Recorder::default();
         let (stop, _running) = crate::stop().expect("a stop");
+        let buffer = memory.obtain_blocking(|attempt| attempt.buffer(read_size, 1));
         let dispatcher = Dispatcher {
             filesystem: &recorder,
+            devices: single_device(&device),
             device,
             stop: &stop,
-            read_size,
+            sibling_stop: None,
             memory,
         };
-        let ended = dispatcher.run();
+        let ended = dispatcher.run_with(buffer);
         (
             recorder.0.into_inner().expect("not poisoned"),
             ended,
@@ -796,5 +978,190 @@ mod tests {
             );
         });
         assert!(handled.lock().expect("not poisoned").is_empty());
+    }
+
+    fn live_device() -> (Arc<Device>, UnixDatagram) {
+        let (ours, theirs) = UnixDatagram::pair().expect("a socket pair");
+        let device = Arc::new(Device::new(OwnedFd::from(ours)).expect("a device"));
+        (device, theirs)
+    }
+
+    struct ConcurrentLookup {
+        barrier: Arc<std::sync::Barrier>,
+        threads: Arc<Mutex<Vec<thread::ThreadId>>>,
+    }
+
+    impl Filesystem for ConcurrentLookup {
+        fn handle(&self, _request: Request, operation: Operation<'_>) {
+            match operation {
+                Operation::Lookup(_, reply) => {
+                    let waited = self.barrier.wait();
+                    tracing::trace!(leader = waited.is_leader(), "reader met at barrier");
+                    self.threads
+                        .lock()
+                        .expect("not poisoned")
+                        .push(thread::current().id());
+                    reply.error(Errno::NOENT);
+                }
+                other => other.unsupported(),
+            }
+        }
+    }
+
+    #[test]
+    fn sibling_readers_dispatch_concurrently_on_distinct_threads() {
+        let (primary, primary_kernel) = live_device();
+        let (sibling, sibling_kernel) = live_device();
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        let session = Session {
+            device: primary,
+            negotiated: NEGOTIATED,
+            filesystem: ConcurrentLookup {
+                barrier: Arc::new(std::sync::Barrier::new(2)),
+                threads: Arc::clone(&threads),
+            },
+            memory: Memory::host(),
+        };
+        let (stop, running) = crate::stop().expect("a stop");
+        thread::scope(|scope| {
+            let serving = scope.spawn(|| session.serve_with_siblings(vec![sibling], &stop));
+            let first = request(opcode::LOOKUP, 1, 10, &[b"a\0"]);
+            let second = request(opcode::LOOKUP, 1, 20, &[b"b\0"]);
+            assert_eq!(primary_kernel.send(&first).expect("sent"), first.len());
+            assert_eq!(sibling_kernel.send(&second).expect("sent"), second.len());
+
+            let first_reply = header(&primary_kernel);
+            let second_reply = header(&sibling_kernel);
+            assert_eq!(
+                (first_reply.unique.get(), first_reply.error.get()),
+                (10, -Errno::NOENT.raw_os_error())
+            );
+            assert_eq!(
+                (second_reply.unique.get(), second_reply.error.get()),
+                (20, -Errno::NOENT.raw_os_error())
+            );
+
+            let destroy = request(opcode::DESTROY, 0, DESTROY_UNIQUE, &[]);
+            assert_eq!(primary_kernel.send(&destroy).expect("sent"), destroy.len());
+            let destroy_reply = header(&primary_kernel);
+            assert_eq!(
+                (destroy_reply.unique.get(), destroy_reply.error.get()),
+                (DESTROY_UNIQUE, 0)
+            );
+            assert!(serving.join().expect("the session does not panic").is_ok());
+        });
+        drop(running);
+        let recorded = threads.lock().expect("not poisoned");
+        assert_eq!(recorded.len(), 2);
+        assert_ne!(
+            recorded[0], recorded[1],
+            "each reader dispatched on its own thread"
+        );
+    }
+
+    #[test]
+    fn serve_falls_back_to_a_single_reader_on_a_non_fuse_socket() {
+        let (primary, kernel) = live_device();
+        let session = Session {
+            device: primary,
+            negotiated: NEGOTIATED,
+            filesystem: Recorder::default(),
+            memory: Memory::host(),
+        };
+        let (stop, running) = crate::stop().expect("a stop");
+        thread::scope(|scope| {
+            let serving = scope.spawn(|| session.serve(&stop));
+            for (unique, name) in [(2u64, b"a\0".as_slice()), (4, b"b\0")] {
+                let lookup = request(opcode::LOOKUP, 1, unique, &[name]);
+                assert_eq!(kernel.send(&lookup).expect("sent"), lookup.len());
+                let reply = header(&kernel);
+                assert_eq!(
+                    (reply.unique.get(), reply.error.get()),
+                    (unique, -Errno::NOENT.raw_os_error())
+                );
+            }
+            let destroy = request(opcode::DESTROY, 0, DESTROY_UNIQUE, &[]);
+            assert_eq!(kernel.send(&destroy).expect("sent"), destroy.len());
+            let destroy_reply = header(&kernel);
+            assert_eq!(
+                (destroy_reply.unique.get(), destroy_reply.error.get()),
+                (DESTROY_UNIQUE, 0)
+            );
+            assert!(serving.join().expect("the session does not panic").is_ok());
+        });
+        drop(running);
+    }
+
+    #[test]
+    fn destroy_on_one_reader_wakes_and_ends_all_siblings() {
+        let (primary, primary_kernel) = live_device();
+        let (first_sibling, first_kernel) = live_device();
+        let (second_sibling, second_kernel) = live_device();
+        let session = Session {
+            device: primary,
+            negotiated: NEGOTIATED,
+            filesystem: Recorder::default(),
+            memory: Memory::host(),
+        };
+        let (stop, running) = crate::stop().expect("a stop");
+        thread::scope(|scope| {
+            let serving = scope
+                .spawn(|| session.serve_with_siblings(vec![first_sibling, second_sibling], &stop));
+            let destroy = request(opcode::DESTROY, 0, DESTROY_UNIQUE, &[]);
+            assert_eq!(first_kernel.send(&destroy).expect("sent"), destroy.len());
+            let reply = header(&first_kernel);
+            assert_eq!((reply.unique.get(), reply.error.get()), (DESTROY_UNIQUE, 0));
+            assert!(
+                serving.join().expect("the session does not panic").is_ok(),
+                "FUSE_DESTROY on a sibling stops the primary and other siblings"
+            );
+        });
+        drop((running, primary_kernel, second_kernel));
+    }
+
+    #[test]
+    fn an_external_stop_wakes_and_ends_every_reader() {
+        let (primary, primary_kernel) = live_device();
+        let (first_sibling, first_kernel) = live_device();
+        let (second_sibling, second_kernel) = live_device();
+        let session = Session {
+            device: primary,
+            negotiated: NEGOTIATED,
+            filesystem: Recorder::default(),
+            memory: Memory::host(),
+        };
+        let (stop, stopper) = crate::stop().expect("a stop");
+        thread::scope(|scope| {
+            let serving = scope
+                .spawn(|| session.serve_with_siblings(vec![first_sibling, second_sibling], &stop));
+            drop(stopper);
+            assert!(
+                serving.join().expect("the session does not panic").is_ok(),
+                "external stop wakes all readers cleanly"
+            );
+        });
+        drop((primary_kernel, first_kernel, second_kernel));
+    }
+
+    #[test]
+    fn a_malformed_request_on_a_sibling_wakes_other_readers_and_propagates_the_error() {
+        let (primary, primary_kernel) = live_device();
+        let (sibling, sibling_kernel) = live_device();
+        let session = Session {
+            device: primary,
+            negotiated: NEGOTIATED,
+            filesystem: Recorder::default(),
+            memory: Memory::host(),
+        };
+        let (stop, running) = crate::stop().expect("a stop");
+        thread::scope(|scope| {
+            let serving = scope.spawn(|| session.serve_with_siblings(vec![sibling], &stop));
+            let mut short = request(opcode::LOOKUP, 1, 2, &[b"a\0"]);
+            short.truncate(short.len() - 1);
+            assert_eq!(sibling_kernel.send(&short).expect("sent"), short.len());
+            let ended = serving.join().expect("the session does not panic");
+            assert!(matches!(ended, Err(ReadError::Malformed)));
+        });
+        drop((running, primary_kernel));
     }
 }

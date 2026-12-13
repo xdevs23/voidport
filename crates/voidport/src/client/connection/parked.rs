@@ -134,7 +134,7 @@ impl Tap {
     async fn next(&self, connection: &Connection) -> Next {
         loop {
             let changed = self.changed.notified();
-            let buried = connection.buried.notified();
+            let buried = connection.shared.buried.notified();
             if connection.death().is_some() {
                 return Next::Buried;
             }
@@ -339,8 +339,15 @@ mod tests {
             .await
             .expect("a slot");
         let request_id = ticket.request_id();
+        let frame = checkout.memory.copied(b"q").await;
         let pending = checkout
-            .send_request(ticket, b"q", &[], data(room).await, Overflow::Park)
+            .send_request(
+                ticket,
+                frame,
+                super::super::Payload::Empty,
+                data(room).await,
+                Overflow::Park,
+            )
             .await;
         let _filled = server.read_exact(&mut [0u8; 1]).await.expect("the request");
         let mut reply = head(request_id, &ReadResponse);
@@ -440,8 +447,15 @@ mod tests {
             .await
             .expect("a slot");
         let getattr = ticket.request_id();
+        let frame = checkout.memory.copied(b"q").await;
         let pending = checkout
-            .send_request(ticket, b"q", &[], Nothing, Overflow::Fault)
+            .send_request(
+                ticket,
+                frame,
+                super::super::Payload::Empty,
+                Nothing,
+                Overflow::Fault,
+            )
             .await;
         let _filled = server.read_exact(&mut [0u8; 1]).await.expect("the request");
         let mut error = [0u8; FrameWriter::ERROR_RESPONSE_LEN];

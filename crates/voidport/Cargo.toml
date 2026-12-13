@@ -23,6 +23,7 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 # Provides `PIDFD_THREAD`, which rustix 1.1 does not name.
 libc = { workspace = true }
+linux-raw-sys = { workspace = true }
 percent-encoding = { workspace = true }
 procfs = { workspace = true }
 rustix = { workspace = true }

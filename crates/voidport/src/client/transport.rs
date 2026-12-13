@@ -1,4 +1,4 @@
-use std::io::{self, IoSliceMut};
+use std::io::{self, IoSlice, IoSliceMut};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -201,6 +201,26 @@ impl AsyncWrite for WriteHalf {
         }
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(writer) => Pin::new(writer).poll_write_vectored(context, bufs),
+            Self::Unix(writer) => Pin::new(writer).poll_write_vectored(context, bufs),
+            Self::Vsock(writer) => Pin::new(writer).poll_write_vectored(context, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(writer) => writer.is_write_vectored(),
+            Self::Unix(writer) => writer.is_write_vectored(),
+            Self::Vsock(writer) => writer.is_write_vectored(),
+        }
+    }
+
     fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::Tcp(writer) => Pin::new(writer).poll_flush(context),
@@ -252,6 +272,26 @@ impl AsyncWrite for Stream {
             Self::Tcp(stream) => Pin::new(stream).poll_write(context, buffer),
             Self::Unix(stream) => Pin::new(stream).poll_write(context, buffer),
             Self::Vsock(stream) => Pin::new(stream).poll_write(context, buffer),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => Pin::new(stream).poll_write_vectored(context, bufs),
+            Self::Unix(stream) => Pin::new(stream).poll_write_vectored(context, bufs),
+            Self::Vsock(stream) => Pin::new(stream).poll_write_vectored(context, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(stream) => stream.is_write_vectored(),
+            Self::Unix(stream) => stream.is_write_vectored(),
+            Self::Vsock(stream) => stream.is_write_vectored(),
         }
     }
 

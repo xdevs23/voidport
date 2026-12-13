@@ -13,8 +13,8 @@ mod streams;
 mod transport;
 mod wakeup;
 
-pub(crate) use connection::Notice;
 pub use connection::{Data, EntrySink};
+pub(crate) use connection::{Notice, Payload};
 pub(crate) use connection_log::ConnectionLog;
 pub use exchange::Interrupted;
 pub use interrupt::{Interrupt, Origin, Raise};
@@ -318,8 +318,13 @@ impl Client {
         self.memory.obtain_blocking(|attempt| attempt.copied(data))
     }
 
-    pub(crate) async fn copy(&self, data: &[u8]) -> Buffer {
-        self.memory.copied(data).await
+    #[must_use]
+    pub(crate) fn payload_of(&self, data: &[u8]) -> Payload {
+        if data.is_empty() {
+            Payload::Empty
+        } else {
+            Payload::from(self.copy_of(data))
+        }
     }
 
     pub async fn buffer(&self, len: usize) -> Buffer {
@@ -431,7 +436,7 @@ impl Client {
             open: OpenFlags::NONE,
             body,
             payload,
-            data: &[],
+            data: Payload::Empty,
             overflow: connection::Overflow::Fault,
         };
         self.call_on::<Q, R, T, C>(origin, &request, extract)
@@ -508,7 +513,7 @@ impl Client {
             open: OpenFlags::NONE,
             body,
             payload,
-            data: &[],
+            data: Payload::Empty,
             overflow: connection::Overflow::Fault,
         };
         let (Nothing, answered) = self
@@ -796,13 +801,12 @@ struct Opened {
     generation: u64,
 }
 
-#[derive(Clone, Copy)]
 struct Outgoing<'a, Q> {
     node_id: u64,
     open: OpenFlags,
     body: &'a Q,
     payload: &'a [u8],
-    data: &'a [u8],
+    data: Payload,
     overflow: connection::Overflow,
 }
 

@@ -68,14 +68,18 @@ impl Reply {
 
     fn sent(&mut self, sent: Result<(), Errno>) {
         self.answered = true;
-        match sent {
-            Ok(()) => {}
-            Err(Errno::NOENT) => {
-                tracing::debug!(unique = self.unique, "the request ended before its reply");
-            }
-            Err(error) => {
-                tracing::error!(unique = self.unique, %error, "a reply could not be written");
-            }
+        log_reply_result(self.unique, sent);
+    }
+}
+
+fn log_reply_result(unique: u64, sent: Result<(), Errno>) {
+    match sent {
+        Ok(()) => {}
+        Err(Errno::NOENT) => {
+            tracing::debug!(unique, "the request ended before its reply");
+        }
+        Err(error) => {
+            tracing::error!(unique, %error, "a reply could not be written");
         }
     }
 }
@@ -360,12 +364,17 @@ fn dirent(ino: u64, offset: u64, kind: FileType, name: &[u8]) -> Option<abi::Dir
 #[derive(Debug)]
 pub struct ReplyInterrupt {
     device: Arc<Device>,
+    devices: Arc<[Arc<Device>]>,
     unique: u64,
 }
 
 impl ReplyInterrupt {
-    pub(crate) fn new(device: Arc<Device>, unique: u64) -> Self {
-        Self { device, unique }
+    pub(crate) fn new(device: Arc<Device>, devices: Arc<[Arc<Device>]>, unique: u64) -> Self {
+        Self {
+            device,
+            devices,
+            unique,
+        }
     }
 
     pub fn retry(self) {
@@ -377,8 +386,28 @@ impl ReplyInterrupt {
     }
 
     fn answer(self, error: Errno) {
-        Reply::new(self.device, self.unique).error(error);
+        let outcome = retry_across(&self.device, &self.devices, |device| {
+            device.reply_error(self.unique, error)
+        });
+        log_reply_result(self.unique, outcome);
     }
+}
+
+fn retry_across<T>(
+    first: &Arc<T>,
+    devices: &[Arc<T>],
+    mut send: impl FnMut(&T) -> Result<(), Errno>,
+) -> Result<(), Errno> {
+    let mut outcome = send(first);
+    if outcome == Err(Errno::NOENT) {
+        for device in devices.iter().filter(|other| !Arc::ptr_eq(other, first)) {
+            outcome = send(device);
+            if outcome != Err(Errno::NOENT) {
+                break;
+            }
+        }
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -528,9 +557,54 @@ mod tests {
     #[test]
     fn an_interrupt_answer_names_the_interrupt_and_its_error() {
         let (device, kernel) = kernel(&[]);
-        ReplyInterrupt::new(Arc::new(device), 9).retry();
+        let device = Arc::new(device);
+        let devices = Arc::from([Arc::clone(&device)]);
+        ReplyInterrupt::new(device, devices, 9).retry();
         let (header, _) = answer(&kernel);
         assert_eq!(header.unique.get(), 9);
         assert_eq!(header.error.get(), -Errno::AGAIN.raw_os_error());
+    }
+
+    #[test]
+    fn an_interrupt_retry_forwards_eagain_to_a_sibling_when_the_reading_device_returns_enoent() {
+        let (primary, primary_kernel) = kernel(&[]);
+        let (first_sibling, first_kernel) = kernel(&[]);
+        let (second_sibling, second_kernel) = kernel(&[]);
+        let primary = Arc::new(primary);
+        let first_sibling = Arc::new(first_sibling);
+        let second_sibling = Arc::new(second_sibling);
+        let devices = Arc::from([
+            Arc::clone(&primary),
+            Arc::clone(&first_sibling),
+            Arc::clone(&second_sibling),
+        ]);
+
+        let outcome = retry_across(&primary, &devices, |device| {
+            if std::ptr::eq(device, Arc::as_ptr(&primary))
+                || std::ptr::eq(device, Arc::as_ptr(&first_sibling))
+            {
+                return Err(Errno::NOENT);
+            }
+            device.reply_error(9, Errno::AGAIN)
+        });
+        assert_eq!(outcome, Ok(()));
+        let (header, _) = answer(&second_kernel);
+        assert_eq!(header.unique.get(), 9);
+        assert_eq!(header.error.get(), -Errno::AGAIN.raw_os_error());
+        for untouched in [&primary_kernel, &first_kernel] {
+            untouched.set_nonblocking(true).expect("non-blocking");
+            assert!(untouched.recv(&mut [0; 64]).is_err());
+        }
+
+        let all_missing = retry_across(&primary, &devices, |_| Err(Errno::NOENT));
+        assert_eq!(all_missing, Err(Errno::NOENT));
+
+        let mut attempts = 0usize;
+        let hard_error = retry_across(&primary, &devices, |_| {
+            attempts += 1;
+            Err(Errno::IO)
+        });
+        assert_eq!(hard_error, Err(Errno::IO));
+        assert_eq!(attempts, 1, "a non-ENOENT error stops immediately");
     }
 }

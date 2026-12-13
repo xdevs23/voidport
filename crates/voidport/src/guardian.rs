@@ -322,7 +322,7 @@ impl HandOver {
 }
 
 impl Guardian {
-    pub(crate) fn start<FS: Filesystem + Send + 'static>(
+    pub(crate) fn start<FS: Filesystem + Send + Sync + 'static>(
         launch: &Launch,
         session: Session<FS>,
         unstarted: Unstarted,
@@ -472,7 +472,7 @@ fn join_session(
 }
 
 impl Held {
-    fn start<FS: Filesystem + Send + 'static>(
+    fn start<FS: Filesystem + Send + Sync + 'static>(
         session: Session<FS>,
     ) -> Result<(Self, OwnedFd), Unserved> {
         let lifeline = Lifeline::new().map_err(|error| Unserved::Guardian(error.into()))?;

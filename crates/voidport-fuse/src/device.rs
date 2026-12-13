@@ -1,10 +1,11 @@
 mod attach;
 
 use std::io::{self, IoSlice};
+use std::mem::MaybeUninit;
 use std::ops::Deref;
 use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, epoll, poll};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use zerocopy::IntoBytes as _;
@@ -70,24 +71,6 @@ impl Device {
                 read => return read,
             }
         }
-    }
-
-    pub(crate) fn read_unless_stopped(
-        &self,
-        buffer: &mut [u8],
-        stop: &Stop,
-    ) -> Result<Option<usize>, Errno> {
-        while !stop.is_requested() {
-            match rustix::io::read(&self.descriptor, &mut *buffer) {
-                Err(Errno::NOENT | Errno::INTR) => {}
-                Err(Errno::AGAIN) => wait(&mut [
-                    PollFd::new(&stop.pipe(), PollFlags::IN),
-                    PollFd::new(&self.descriptor, PollFlags::IN),
-                ])?,
-                read => return read.map(Some),
-            }
-        }
-        Ok(None)
     }
 
     pub(crate) fn connection_ended(&self) -> bool {
@@ -158,6 +141,114 @@ fn header(unique: u64, error: i32, payload: usize) -> Result<OutHeader, Errno> {
 fn wait(ready: &mut [PollFd<'_>]) -> Result<(), Errno> {
     match poll(ready, None) {
         Ok(_) | Err(Errno::INTR) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) struct ReadWaiter<'a> {
+    device: &'a Device,
+    stop: &'a Stop,
+    sibling_stop: Option<&'a Stop>,
+    epoll: Option<OwnedFd>,
+}
+
+impl<'a> ReadWaiter<'a> {
+    pub(crate) fn new(
+        device: &'a Device,
+        stop: &'a Stop,
+        sibling_stop: Option<&'a Stop>,
+        exclusive: bool,
+    ) -> Self {
+        let epoll = match create_epoll(device, stop, sibling_stop, exclusive) {
+            Ok(epoll) => Some(epoll),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "could not set up epoll for FUSE reader; falling back to poll"
+                );
+                None
+            }
+        };
+        Self {
+            device,
+            stop,
+            sibling_stop,
+            epoll,
+        }
+    }
+
+    pub(crate) fn read(&self, buffer: &mut [u8]) -> Result<Option<usize>, Errno> {
+        let stopped =
+            || self.stop.is_requested() || self.sibling_stop.is_some_and(Stop::is_requested);
+        while !stopped() {
+            match rustix::io::read(&self.device.descriptor, &mut *buffer) {
+                Err(Errno::NOENT | Errno::INTR) => {}
+                Err(Errno::AGAIN) => self.wait()?,
+                read => return read.map(Some),
+            }
+        }
+        Ok(None)
+    }
+
+    fn wait(&self) -> Result<(), Errno> {
+        if let Some(epoll) = &self.epoll {
+            let mut events = [MaybeUninit::<epoll::Event>::uninit(); 3];
+            return match epoll::wait(epoll, &mut events, None) {
+                Ok(_) | Err(Errno::INTR) => Ok(()),
+                Err(error) => Err(error),
+            };
+        }
+        match self.sibling_stop {
+            Some(sibling) => wait(&mut [
+                PollFd::new(&self.stop.pipe(), PollFlags::IN),
+                PollFd::new(&sibling.pipe(), PollFlags::IN),
+                PollFd::new(&self.device.descriptor, PollFlags::IN),
+            ]),
+            None => wait(&mut [
+                PollFd::new(&self.stop.pipe(), PollFlags::IN),
+                PollFd::new(&self.device.descriptor, PollFlags::IN),
+            ]),
+        }
+    }
+}
+
+fn create_epoll(
+    device: &Device,
+    stop: &Stop,
+    sibling_stop: Option<&Stop>,
+    exclusive: bool,
+) -> Result<OwnedFd, Errno> {
+    let epoll = epoll::create(epoll::CreateFlags::CLOEXEC)?;
+    epoll::add(
+        &epoll,
+        stop.pipe(),
+        epoll::EventData::new_u64(0),
+        epoll::EventFlags::IN,
+    )?;
+    if let Some(sibling) = sibling_stop {
+        epoll::add(
+            &epoll,
+            sibling.pipe(),
+            epoll::EventData::new_u64(1),
+            epoll::EventFlags::IN,
+        )?;
+    }
+    let flags = if exclusive {
+        epoll::EventFlags::IN | epoll::EventFlags::EXCLUSIVE
+    } else {
+        epoll::EventFlags::IN
+    };
+    match epoll::add(&epoll, device.as_fd(), epoll::EventData::new_u64(2), flags) {
+        Ok(()) => Ok(epoll),
+        Err(Errno::INVAL) if exclusive => {
+            epoll::add(
+                &epoll,
+                device.as_fd(),
+                epoll::EventData::new_u64(2),
+                epoll::EventFlags::IN,
+            )?;
+            Ok(epoll)
+        }
         Err(error) => Err(error),
     }
 }
@@ -338,5 +429,43 @@ pub(crate) mod tests {
             assert_eq!(device.read(&mut [0; 16]), Ok(7));
             assert_eq!(sender.join().expect("the sender ends"), 7);
         });
+    }
+
+    #[test]
+    fn read_waiter_uses_epoll_and_wakes_on_request_or_stop() {
+        let (ours, theirs) = UnixDatagram::pair().expect("a socket pair");
+        let device = Device::new(OwnedFd::from(ours)).expect("a device");
+        let (stop, running) = crate::stop().expect("a stop");
+        let (sibling_stop, sibling_stopper) = crate::stop().expect("a sibling stop");
+        let waiter = ReadWaiter::new(&device, &stop, Some(&sibling_stop), true);
+        assert!(waiter.epoll.is_some());
+        std::thread::scope(|scope| {
+            let sender = scope.spawn(|| theirs.send(b"request").expect("sent"));
+            assert_eq!(waiter.read(&mut [0; 16]), Ok(Some(7)));
+            assert_eq!(sender.join().expect("the sender ends"), 7);
+        });
+        std::thread::scope(|scope| {
+            let reading = scope.spawn(|| waiter.read(&mut [0; 16]));
+            drop(sibling_stopper);
+            assert_eq!(reading.join().expect("the reader ends"), Ok(None));
+        });
+        drop(running);
+    }
+
+    #[test]
+    fn read_waiter_falls_back_to_poll_when_epoll_rejects_the_descriptor() {
+        let null = std::fs::File::options()
+            .read(true)
+            .open("/dev/null")
+            .expect("/dev/null opens");
+        let device = Device {
+            descriptor: OwnedFd::from(null),
+            auto_unmount: None,
+        };
+        let (stop, stopper) = crate::stop().expect("a stop");
+        let waiter = ReadWaiter::new(&device, &stop, None, true);
+        assert!(waiter.epoll.is_none());
+        drop(stopper);
+        assert_eq!(waiter.read(&mut [0; 16]), Ok(None));
     }
 }
