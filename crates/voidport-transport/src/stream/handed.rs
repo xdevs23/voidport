@@ -129,6 +129,14 @@ impl Socket for HandedWriter {
             Self::Vsock(inner) => inner.poll_writable().await,
         }
     }
+
+    fn send_buffer_budget(&self) -> Option<usize> {
+        match self {
+            Self::Tcp(inner) => inner.send_buffer_budget(),
+            Self::Unix(inner) => inner.send_buffer_budget(),
+            Self::Vsock(inner) => inner.send_buffer_budget(),
+        }
+    }
 }
 
 impl AsyncRead for HandedStream {

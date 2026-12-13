@@ -55,7 +55,8 @@ impl DataPlane {
             return false;
         }
         let open_fds = self
-            .io_pool
+            .host_io
+            .pool()
             .spawn(count_open_fds)
             .await
             .unwrap_or(Err(Errno::IO));

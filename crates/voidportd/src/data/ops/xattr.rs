@@ -40,7 +40,8 @@ pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
     if size == 0 {
         let len = ctx
             .plane
-            .io_pool
+            .host_io
+            .pool()
             .spawn(move || size_xattr_checked(fd.as_fd(), namespace.xattr(), &name))
             .await
             .map_err(|_| Errno::IO)??;
@@ -55,7 +56,8 @@ pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
     let cap = want.min(max_xattr);
     let value = ctx
         .plane
-        .io_pool
+        .host_io
+        .pool()
         .spawn(move || {
             let actual = size_xattr_checked(fd.as_fd(), namespace.xattr(), &name)?;
             if actual > want {
@@ -107,7 +109,8 @@ async fn mutate_xattr(
         None => None,
     };
     ctx.plane
-        .io_pool
+        .host_io
+        .pool()
         .spawn(move || run(fd.as_fd(), namespace.xattr()))
         .await
         .map_err(|_| Errno::IO)??;
@@ -159,7 +162,8 @@ pub async fn listxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcom
         .await?;
     let names = ctx
         .plane
-        .io_pool
+        .host_io
+        .pool()
         .spawn(move || list_xattr_checked(fd.as_fd(), namespace.xattr()))
         .await
         .map_err(|_| Errno::IO)??;

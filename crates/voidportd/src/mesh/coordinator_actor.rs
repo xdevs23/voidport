@@ -658,6 +658,82 @@ impl MeshCoordinatorActor {
         );
     }
 
+    fn handle_counted_ino_batch_allocated(
+        &mut self,
+        worker_id: WorkerId,
+        req_id: u64,
+        entries: Result<Vec<super::coordinator::CountedInoBatchEntry>, Errno>,
+    ) {
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(err) => {
+                self.fire_to_worker(
+                    worker_id,
+                    &ToWorker::CountedInoBatch {
+                        req_id,
+                        results: Err(errno_to_i32(err)),
+                    },
+                    None,
+                );
+                return;
+            }
+        };
+        let Some(worker) = self.workers.get_mut(&worker_id) else {
+            let to_release: Vec<Numbered> = entries
+                .into_iter()
+                .filter_map(|(num, res)| res.ok().and(num))
+                .collect();
+            self.ino.release_counted_remote(to_release);
+            return;
+        };
+        let Ok(mut wire_results) = voidport_actor::try_vec_with_capacity(entries.len()) else {
+            let to_release: Vec<Numbered> = entries
+                .into_iter()
+                .filter_map(|(num, res)| res.ok().and(num))
+                .collect();
+            self.ino.release_counted_remote(to_release);
+            self.fire_to_worker(
+                worker_id,
+                &ToWorker::CountedInoBatch {
+                    req_id,
+                    results: Err(errno_to_i32(Errno::NOMEM)),
+                },
+                None,
+            );
+            return;
+        };
+        let mut to_release = Vec::new();
+        for (numbered, result) in entries {
+            match (result, numbered) {
+                (Ok(ino), Some(num)) => {
+                    if !worker.counted_inos.contains_key(&num)
+                        && voidport_actor::try_reserve_map(&mut worker.counted_inos, 1).is_err()
+                    {
+                        to_release.push(num);
+                        wire_results.push(Err(errno_to_i32(Errno::NOMEM)));
+                        continue;
+                    }
+                    let count = worker.counted_inos.entry(num).or_insert(0);
+                    *count = count.saturating_add(1);
+                    wire_results.push(Ok(ino));
+                }
+                (Ok(ino), None) => wire_results.push(Ok(ino)),
+                (Err(err), _) => wire_results.push(Err(errno_to_i32(err))),
+            }
+        }
+        if !to_release.is_empty() {
+            self.ino.release_counted_remote(to_release);
+        }
+        self.fire_to_worker(
+            worker_id,
+            &ToWorker::CountedInoBatch {
+                req_id,
+                results: Ok(wire_results),
+            },
+            None,
+        );
+    }
+
     fn handle_worker_exited(&mut self, wid: WorkerId) {
         let Some(entry) = self.workers.remove(&wid) else {
             return;
@@ -857,6 +933,11 @@ impl Actor for MeshCoordinatorActor {
                 numbered,
                 result,
             } => self.handle_counted_ino_allocated(worker_id, req_id, numbered, result),
+            CoordMsg::CountedInoBatchAllocated {
+                worker_id,
+                req_id,
+                entries,
+            } => self.handle_counted_ino_batch_allocated(worker_id, req_id, entries),
             CoordMsg::SendToWorker {
                 worker_id,
                 outgoing,

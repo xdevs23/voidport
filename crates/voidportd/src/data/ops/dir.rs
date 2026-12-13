@@ -441,7 +441,8 @@ async fn create_and_adopt(
     let first_spec = spec.clone();
     let first = ctx
         .plane
-        .io_pool
+        .host_io
+        .pool()
         .spawn(move || {
             first_spec.create_on_host()?;
             match first_spec.pin_and_finish() {
@@ -641,7 +642,8 @@ async fn remove_entry(
                 (Arc::clone(&site.dir_fd), site.name.clone(), Arc::clone(&fd));
             let no_name = ctx
                 .plane
-                .io_pool
+                .host_io
+                .pool()
                 .spawn(move || unlink_and_check(dfd.as_fd(), &nm, flags, Some(check_fd.as_fd())))
                 .await
                 .map_err(|_| Errno::IO)??;

@@ -4,7 +4,8 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use tokio::sync::watch;
-use voidport_actor::{ActorHandle, IoPool, MemoryHandle};
+use voidport_actor::{ActorHandle, MemoryHandle};
+use voidport_host::HostIo;
 use voidport_vhost::window_files::WindowFiles;
 
 use super::actor::ListenersMsg;
@@ -17,7 +18,7 @@ use crate::vsock;
 
 pub(super) struct AcceptContext<H> {
     pub(super) handler: Arc<H>,
-    pub(super) io_pool: IoPool,
+    pub(super) host_io: HostIo,
     pub(super) memory: Option<MemoryHandle>,
     pub(super) accept_gate: AcceptGate,
     pub(super) window_files: Arc<dyn WindowFiles + Send + Sync>,
@@ -30,7 +31,7 @@ impl<H> Clone for AcceptContext<H> {
     fn clone(&self) -> Self {
         Self {
             handler: Arc::clone(&self.handler),
-            io_pool: self.io_pool.clone(),
+            host_io: self.host_io.clone(),
             memory: self.memory.clone(),
             accept_gate: self.accept_gate.clone(),
             window_files: Arc::clone(&self.window_files),
@@ -149,7 +150,7 @@ fn start_local_vhost_user<H: RequestHandler>(
     let gate = ctx.accept_gate.clone();
     let actor = ctx.actor.clone();
     let config = VhostUserConfig {
-        io_pool: ctx.io_pool.clone(),
+        host_io: ctx.host_io.clone(),
         memory: ctx.memory.clone(),
         draining: ctx.draining.clone(),
         window_files: Arc::clone(&ctx.window_files),
@@ -218,7 +219,7 @@ fn spawn_stream<S: DataStream, H: RequestHandler>(stream: S, peer: Peer, ctx: &A
     let gate = ctx.accept_gate.clone();
     let actor = ctx.actor.clone();
     let config = StreamConfig {
-        io_pool: ctx.io_pool.clone(),
+        host_io: ctx.host_io.clone(),
         memory: ctx.memory.clone(),
         draining: ctx.draining.clone(),
     };

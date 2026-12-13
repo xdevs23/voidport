@@ -170,66 +170,104 @@ where
             return drain_and_refuse(ctx, reader, tasks, request_id, remaining, Errno::NOMEM).await;
         }
     };
-    let direct = transfer.is_direct();
-    match target {
-        CollectedTarget::Ready(fd) => {
-            let _guard = ctx.handlers.enter();
-            let io_pool = ctx.io_pool.clone();
-            let written = io_pool
+    spawn_collected_write(
+        ctx,
+        tasks,
+        SpawnedCollectedWrite {
+            request_id,
+            target,
+            pieces,
+            direct: transfer.is_direct(),
+            flags,
+            offset,
+        },
+    );
+    Ok(true)
+}
+
+struct SpawnedCollectedWrite {
+    request_id: u64,
+    target: CollectedTarget,
+    pieces: Vec<PieceBuffer>,
+    direct: bool,
+    flags: ReadWriteFlags,
+    offset: FileOffset,
+}
+
+fn spawn_collected_write<W: Socket, H: RequestHandler>(
+    ctx: &StreamCtx<W, H>,
+    tasks: &mut JoinSet<()>,
+    write: SpawnedCollectedWrite,
+) {
+    let SpawnedCollectedWrite {
+        request_id,
+        target,
+        pieces,
+        direct,
+        flags,
+        offset,
+    } = write;
+    let task_ctx = ctx.clone();
+    let guard = ctx.handlers.enter();
+    let payload_bytes: usize = pieces.iter().map(PieceBuffer::len).sum();
+    let payload_guard = ctx.waiting_gate.enter_payload(payload_bytes);
+    drop(tasks.spawn(async move {
+        let fd = match target {
+            CollectedTarget::Ready(fd) => {
+                if *task_ctx.stopped.borrow() {
+                    task_ctx.retire(request_id);
+                    drop(payload_guard);
+                    drop(guard);
+                    return;
+                }
+                Ok(fd)
+            }
+            CollectedTarget::Deferred(ready) => {
+                let mut stopped = task_ctx.stopped.clone();
+                tokio::select! {
+                    biased;
+                    _ = stopped.wait_for(|flag| *flag) => {
+                        task_ctx.retire(request_id);
+                        drop(payload_guard);
+                        drop(guard);
+                        return;
+                    }
+                    res = ready => res,
+                }
+            }
+        };
+        let outcome = match fd {
+            Ok(fd) if !direct && flags.is_empty() => {
+                wire::write_collected_io(&task_ctx.host_io, &fd, pieces, offset)
+                    .await
+                    .map(|count| count as u64)
+            }
+            Ok(fd) => task_ctx
+                .host_io
+                .pool()
                 .spawn(move || {
                     let raw = fd.borrow_fd().ok_or(Errno::BADF)?;
                     wire::write_collected(raw, direct, &pieces, offset, flags)
                 })
                 .await
-                .unwrap_or(Err(Errno::IO));
-            spawn_write_answer(
-                ctx,
-                tasks,
-                request_id,
-                written.map(|count| count as u64),
-                None,
-            );
-        }
-        CollectedTarget::Deferred(ready) => {
-            let task_ctx = ctx.clone();
-            let guard = ctx.handlers.enter();
-            drop(tasks.spawn(async move {
-                let mut stopped = task_ctx.stopped.clone();
-                let fd = tokio::select! {
-                    biased;
-                    _ = stopped.wait_for(|flag| *flag) => {
-                        task_ctx.retire(request_id);
-                        return;
-                    }
-                    res = ready => res,
-                };
-                let outcome = match fd {
-                    Ok(fd) => task_ctx
-                        .io_pool
-                        .spawn(move || {
-                            let raw = fd.borrow_fd().ok_or(Errno::BADF)?;
-                            wire::write_collected(raw, direct, &pieces, offset, flags)
-                        })
-                        .await
-                        .unwrap_or(Err(Errno::IO))
-                        .map(|count| count as u64),
-                    Err(errno) => Err(errno),
-                };
-                let Ok(frame) = encode_write_reply(request_id, outcome) else {
-                    task_ctx.retire(request_id);
-                    task_ctx.stop();
-                    return;
-                };
-                task_ctx
-                    .handler
-                    .on_store_write_reply(task_ctx.connection_id, request_id, frame.to_vec())
-                    .await;
-                task_ctx.answer_bytes(request_id, &frame).await;
-                drop(guard);
-            }));
-        }
-    }
-    Ok(true)
+                .unwrap_or(Err(Errno::IO))
+                .map(|count| count as u64),
+            Err(errno) => Err(errno),
+        };
+        drop(payload_guard);
+        let Ok(frame) = encode_write_reply(request_id, outcome) else {
+            task_ctx.retire(request_id);
+            task_ctx.stop();
+            drop(guard);
+            return;
+        };
+        task_ctx
+            .handler
+            .on_store_write_reply(task_ctx.connection_id, request_id, frame.to_vec())
+            .await;
+        task_ctx.answer_bytes(request_id, &frame).await;
+        drop(guard);
+    }));
 }
 
 async fn drain_and_refuse<R, W, H>(
@@ -294,7 +332,7 @@ where
 
     let handler_guard = ctx.handlers.enter();
     let mut source = SocketSource::new(&mut *reader, ctx.stopped.clone());
-    let mut sink = FileSink::new(ctx.io_pool.clone(), fd, transfer, flags, offset);
+    let mut sink = FileSink::new(ctx.host_io.clone(), fd, transfer, flags, offset);
     let mut counter = ByteCounter::default();
     let carried = wire::carry(
         &mut source,

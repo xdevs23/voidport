@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use rustix::io::Errno;
 use tokio::sync::watch;
@@ -20,7 +21,7 @@ use super::chain_io::{
     ChainAnswer, ChainReader, Framed, ListensHandle, answer_framed, read_file_into_chain,
     write_file_from_chain,
 };
-use super::channels::{ChannelsMsg, InFlightTasks, OpenChannel, OpenSlot};
+use super::channels::{ChannelsMsg, InFlightGuard, InFlightTasks, OpenChannel, OpenSlot};
 use super::guest::{Chain, Unreached};
 use crate::callback::{
     FrameOutcome, HelloAccepted, HelloLimits, ReadPlan, RequestHandler, WritePlan,
@@ -53,6 +54,7 @@ pub(super) async fn run_open_channel<H: RequestHandler>(
             gone: gone_rx,
         }),
         in_flight: in_flight.clone(),
+        slow_pending: Arc::new(AtomicUsize::new(0)),
     };
 
     let installed = match weak_actor.upgrade() {
@@ -167,7 +169,7 @@ async fn teardown_channel<H: RequestHandler>(
         tracing::error!(error = %err, "listens actor failed during channel teardown");
     }
     handler.on_connection_closing(connection_id).await;
-    in_flight.wait_zero().await;
+    in_flight.close_and_wait().await;
     handler.on_unmap_dax(connection_id).await;
     handler.on_disconnect(connection_id).await;
 }
@@ -208,17 +210,23 @@ struct FrameDispatch<'a, H> {
 }
 
 impl<H: RequestHandler> FrameDispatch<'_, H> {
-    fn spawn(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
-        let guard = self.slot.in_flight.track();
+    fn spawn(guard: InFlightGuard, fut: impl std::future::Future<Output = ()> + Send + 'static) {
         drop(tokio::spawn(async move {
             fut.await;
             drop(guard);
         }));
     }
 
-    fn spawn_other(&self, framed: Framed, id: u64, opcode: Opcode, bytes: Vec<u8>) {
+    fn spawn_other(
+        &self,
+        guard: InFlightGuard,
+        framed: Framed,
+        id: u64,
+        opcode: Opcode,
+        bytes: Vec<u8>,
+    ) {
         let (open, handler) = (Arc::clone(&self.slot.channel), Arc::clone(self.handler));
-        self.spawn(async move {
+        Self::spawn(guard, async move {
             let ok = match handler
                 .on_frame(open.connection_id, id, opcode, bytes)
                 .await
@@ -241,7 +249,7 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
         });
     }
 
-    fn run(&self, framed: Framed) -> Result<Option<()>, Unreached> {
+    fn run(&self, guard: InFlightGuard, framed: Framed) -> Result<Option<()>, Unreached> {
         let readable = framed.chain.readable();
         let Some(available) = readable.len().checked_sub(CHAIN_HEAD_LEN) else {
             return Ok(None);
@@ -259,7 +267,7 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
         match Frame::parse_prefix(&fixed[..initial], &LIMITS) {
             Ok(Parsed::Frame(frame)) => {
                 let len = frame.len();
-                Ok(self.inline(framed, frame, &fixed[..len], available - len))
+                Ok(self.inline(guard, framed, frame, &fixed[..len], available - len))
             }
             Ok(Parsed::Need(needed)) if needed == available => {
                 let Ok(mut bytes) = try_vec_with_capacity::<u8>(needed) else {
@@ -278,14 +286,21 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
                 let Some(opcode) = frame.opcode().ok().filter(|&op| op != Opcode::Write) else {
                     return Ok(None);
                 };
-                self.spawn_other(framed, frame.request_id(), opcode, bytes);
+                self.spawn_other(guard, framed, frame.request_id(), opcode, bytes);
                 Ok(Some(()))
             }
             Ok(Parsed::Need(_)) | Err(_) => Ok(None),
         }
     }
 
-    fn inline(&self, framed: Framed, frame: Frame<'_>, slice: &[u8], payload: usize) -> Option<()> {
+    fn inline(
+        &self,
+        guard: InFlightGuard,
+        framed: Framed,
+        frame: Frame<'_>,
+        slice: &[u8],
+        payload: usize,
+    ) -> Option<()> {
         let (id, opcode) = (frame.request_id(), frame.opcode().ok()?);
         if opcode != Opcode::Write && payload != 0 {
             return None;
@@ -310,14 +325,14 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
                     payload_start: CHAIN_HEAD_LEN + slice.len(),
                 };
                 let (open, handler, io_pool) = ctx();
-                self.spawn(
-                    async move { serve_chain_write(&open, &handler, &io_pool, write).await },
-                );
+                Self::spawn(guard, async move {
+                    serve_chain_write(&open, &handler, &io_pool, write).await;
+                });
             }
             Opcode::Read => {
                 let req = *frame.request::<ReadRequest>().ok()?.body();
                 let (open, handler, io_pool) = ctx();
-                self.spawn(async move {
+                Self::spawn(guard, async move {
                     serve_chain_read(&open, &handler, &io_pool, framed, id, req).await;
                 });
             }
@@ -329,6 +344,7 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
                 {
                     answer_framed(&framed, reply).ok()?;
                 }
+                drop(guard);
             }
             Opcode::Cancel => {
                 let target = frame
@@ -338,7 +354,7 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
                     .request_id
                     .get();
                 let (conn, handler) = (self.slot.channel.connection_id, Arc::clone(self.handler));
-                self.spawn(async move {
+                Self::spawn(guard, async move {
                     handler.on_cancel(conn, target).await;
                     drop(framed);
                 });
@@ -346,10 +362,28 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
             _ => {
                 let mut bytes = try_vec_with_capacity::<u8>(slice.len()).ok()?;
                 bytes.extend_from_slice(slice);
-                self.spawn_other(framed, id, opcode, bytes);
+                self.spawn_other(guard, framed, id, opcode, bytes);
             }
         }
         Some(())
+    }
+}
+
+pub(super) fn dispatch_open_frame_tracked<H: RequestHandler>(
+    handler: &Arc<H>,
+    io_pool: &IoPool,
+    slot: &OpenSlot,
+    guard: InFlightGuard,
+    framed: Framed,
+) {
+    let dispatch = FrameDispatch {
+        handler,
+        io_pool,
+        slot,
+    };
+    match dispatch.run(guard, framed) {
+        Ok(Some(())) | Err(Unreached::Stopped) => {}
+        Ok(None) | Err(Unreached::Outside) => slot.channel.trigger_stop(),
     }
 }
 
@@ -359,18 +393,14 @@ pub(super) fn dispatch_open_frame<H: RequestHandler>(
     slot: &OpenSlot,
     framed: Framed,
 ) {
+    let Some(guard) = slot.in_flight.try_track() else {
+        return;
+    };
     if *slot.channel.stopped.borrow() {
+        drop(guard);
         return;
     }
-    let dispatch = FrameDispatch {
-        handler,
-        io_pool,
-        slot,
-    };
-    match dispatch.run(framed) {
-        Ok(Some(())) | Err(Unreached::Stopped) => {}
-        Ok(None) | Err(Unreached::Outside) => slot.channel.trigger_stop(),
-    }
+    dispatch_open_frame_tracked(handler, io_pool, slot, guard, framed);
 }
 
 async fn serve_chain_read<H: RequestHandler>(

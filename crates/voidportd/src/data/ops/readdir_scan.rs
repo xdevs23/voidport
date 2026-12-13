@@ -283,7 +283,8 @@ pub(super) async fn pin_cold_entries(
         Err(err) if out_of_descriptors(err) => {
             let pfd = Arc::clone(parent_fd);
             ctx.plane
-                .io_pool
+                .host_io
+                .pool()
                 .spawn(move || pin_cold_batch(&pfd, &names, true))
                 .await
                 .map_err(|_| Errno::IO)?

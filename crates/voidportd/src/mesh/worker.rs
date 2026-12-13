@@ -17,7 +17,7 @@ use voidport_actor::{ActorRunner, IoPool, MemoryCoordinator, PsiPressureSource};
 use voidport_coherence::{
     CoherenceConfig, CoherenceRunner, CutGuard, spawn_coherence_actor_with_pool,
 };
-use voidport_host::{FileKind, HostIdentity, SynthesizedTimes};
+use voidport_host::{FileKind, HostIdentity, HostIo, SynthesizedTimes};
 use voidport_locks::{LinuxHostLockBackend, LockRunner, spawn_lock_actor_with_op_pool};
 use voidport_state::{
     Environment, LoadedState, NoopBridge, Registry, StateConfig, StateDocument, StateService,
@@ -51,7 +51,7 @@ struct WorkerActors {
     metadata_runner: ActorRunner,
     client_runner: ActorRunner,
     memory_coordinator: MemoryCoordinator,
-    io_pool: IoPool,
+    host_io: HostIo,
 }
 
 impl WorkerActors {
@@ -78,7 +78,8 @@ impl WorkerActors {
             stop_runner(name, runner).await;
         }
         self.memory_coordinator.stop().await;
-        self.io_pool.close().await;
+        self.host_io.shutdown().await;
+        self.host_io.pool().close().await;
     }
 }
 
@@ -185,6 +186,7 @@ fn spawn_worker_plane(
     init: &InitPayload,
     registry: Registry,
     io_pool: &IoPool,
+    host_io: &HostIo,
     soft_nofile: u64,
 ) -> io::Result<(
     Arc<DataPlane>,
@@ -262,7 +264,7 @@ fn spawn_worker_plane(
         metadata_runner,
         client_runner,
         memory_coordinator,
-        io_pool: io_pool.clone(),
+        host_io: host_io.clone(),
     };
     let plane = Arc::new(DataPlane {
         state,
@@ -274,7 +276,7 @@ fn spawn_worker_plane(
         budget,
         metadata,
         dax,
-        io_pool: io_pool.clone(),
+        host_io: host_io.clone(),
         signer: None,
         max_token_len: init.max_token_len,
         synthesized_times: init.synthesized_times,
@@ -298,18 +300,20 @@ fn spawn_worker_runtime(
     environment: Environment,
     init: &InitPayload,
     registry: Registry,
-    io_pool: IoPool,
+    io_pool: &IoPool,
     soft_nofile: u64,
 ) -> io::Result<WorkerRuntime> {
     let dax_window_len = u64::try_from(rustix::param::page_size())
         .map_err(|_| io::Error::other("invalid page size"))?;
+    let host_io = HostIo::new(io_pool.clone());
     let (plane, actors, client, memory, (released_rx, mut session_ended_rx, out_rx)) =
         spawn_worker_plane(
             state_file,
             &environment,
             init,
             registry,
-            &io_pool,
+            io_pool,
+            &host_io,
             soft_nofile,
         )?;
     let (draining_tx, draining_rx) = watch::channel(false);
@@ -351,7 +355,7 @@ fn spawn_worker_runtime(
         metadata: plane.metadata.clone(),
         plane: Arc::clone(&plane),
         client: client.clone(),
-        io_pool,
+        host_io,
         memory,
         dax_window_len,
         draining: false,
@@ -583,7 +587,7 @@ pub async fn run_worker(state_file: PathBuf, ipc_fd: OwnedFd) -> io::Result<()> 
         environment,
         &init,
         registry,
-        io_pool,
+        &io_pool,
         soft_nofile,
     )?;
     for &(cut_id, device, inode, new_size) in &init.active_cuts {

@@ -373,20 +373,20 @@ impl RingActor {
     }
 
     fn dispatch_pulled(&mut self) {
-        if self.chains.len() > 1
-            && let Ok(mut batch) = try_vec_with_capacity(self.chains.len())
+        if self.chains.len() == 1
+            && let Some(descriptor) = self.chains.pop()
         {
-            batch.extend(self.chains.drain(..).filter_map(|d| {
-                Chain::new(Arc::clone(&self.shared), d).and_then(ReadyChain::read)
-            }));
-            self.channels.serve_batch(batch);
-            return;
-        }
-        for descriptor in self.chains.drain(..) {
             if let Some(chain) = Chain::new(Arc::clone(&self.shared), descriptor) {
                 self.channels.serve(chain);
             }
+            return;
         }
+        let shared = Arc::clone(&self.shared);
+        self.channels.serve_batch(
+            self.chains
+                .drain(..)
+                .filter_map(|d| Chain::new(Arc::clone(&shared), d).and_then(ReadyChain::read)),
+        );
     }
 
     fn finish_batch(

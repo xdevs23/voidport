@@ -38,16 +38,18 @@ impl LookupRollback<'_> {
             .map_err(|_| Errno::NOMEM)
     }
 
-    fn drop_from(&mut self, len: usize) {
+    async fn drop_from(&mut self, len: usize) {
         for id in self.node_ids.drain(len..) {
-            self.session.forget(id, 1);
+            self.session.forget(id, 1).await;
         }
     }
 }
 
 impl Drop for LookupRollback<'_> {
     fn drop(&mut self) {
-        self.drop_from(0);
+        for id in self.node_ids.drain(..) {
+            self.session.forget_detached(id, 1);
+        }
     }
 }
 
@@ -107,13 +109,13 @@ fn push_close_fd(ctx: &OpCtx<'_>, out: &mut Vec<OwnedFd>, fd: OwnedFd) {
         out.push(fd);
     } else {
         defer_close_vec(ctx, std::mem::take(out));
-        ctx.plane.io_pool.defer_close(fd);
+        ctx.plane.host_io.pool().defer_close(fd);
     }
 }
 
 fn defer_close_vec(ctx: &OpCtx<'_>, fds: Vec<OwnedFd>) {
     if !fds.is_empty() {
-        ctx.plane.io_pool.defer_close_batch(fds);
+        ctx.plane.host_io.pool().defer_close_batch(fds);
     }
 }
 
@@ -301,7 +303,9 @@ async fn pin_missing_entries(
             push_close_fd(view.ctx, &mut extra_close, fd);
         }
         nodes.truncate(cut);
-        rollback.drop_from(rollback_base + nodes.iter().flatten().count());
+        rollback
+            .drop_from(rollback_base + nodes.iter().flatten().count())
+            .await;
     }
     for (idx, pinned) in to_pin.into_iter().zip(opened) {
         let Some((fd, attr, vmode)) = pinned else {
@@ -411,7 +415,7 @@ async fn emit_rule_children(
             Ok(resolved) => {
                 let needed = entry_wire_len(child.name());
                 if emit.used_bytes.saturating_add(needed) > emit.budget_bytes {
-                    view.ctx.session.forget(resolved.node.id, 1);
+                    view.ctx.session.forget(resolved.node.id, 1).await;
                     return if emit.emitted == 0 {
                         Err(Errno::OVERFLOW)
                     } else {
@@ -497,7 +501,7 @@ pub async fn readdirplus(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutc
         )
         .await?;
         if let Some(fd) = scan.opened_list_fd {
-            ctx.session.set_dir_list_fd(handle_id, fd);
+            ctx.session.set_dir_list_fd(handle_id, fd).await?;
         }
         !emit_host_entries(&view, parent_fd, scan.entries, &mut emit).await? && scan.exhausted
     } else {

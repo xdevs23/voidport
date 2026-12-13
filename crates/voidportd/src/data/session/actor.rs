@@ -19,11 +19,14 @@ use voidport_transport::Peer;
 use voidport_transport::subscribe::{NotificationQueue, namespace_removed_frame};
 
 use super::conn::{ConnectionSlot, NoticeAck, NoticePump, convert_share_set};
-use super::msg::{AttachedConnection, BatchInternItem, RevisitCandidate, SessionInit, SessionMsg};
-use super::{CancelTarget, DirHandleData, OpenHandle};
+use super::msg::{
+    AttachedConnection, BatchInternItem, ForgetTicket, RevisitCandidate, SessionInit, SessionMsg,
+};
+use super::read_view::{SessionReadView, SessionReadWriter};
+use super::{CancelTarget, OpenHandle};
 use crate::data::descriptor_budget::{DescriptorBudget, PinId};
 use crate::data::ids::{Generations, IdSpace};
-use crate::data::node::{NamespaceReconcile, NodeEntry, NodeSnapshot, NodeTable};
+use crate::data::node::{NamespaceReconcile, NodeSnapshot, NodeTable};
 use crate::data::{ResultTraceExt as _, put_map, shrink_map_if_sparse, shrink_set_if_sparse};
 use crate::reclaim::ReleaseSignal;
 
@@ -38,8 +41,8 @@ pub(super) struct SessionActor {
     pub(super) removed_names: RemovedNames,
     mutability: Mutability,
     pub(super) nodes: NodeTable,
+    pub(super) read_writer: SessionReadWriter,
     handle_ids: IdSpace,
-    handles: HashMap<u64, OpenHandle>,
     pub(super) next_conn: u64,
     open_conns: usize,
     pub(super) connections: HashMap<u64, ConnectionSlot>,
@@ -62,37 +65,44 @@ impl SessionActor {
         tombstoned_tx: watch::Sender<bool>,
         notices: NoticePump,
         ack_rx: mpsc::UnboundedReceiver<NoticeAck>,
-    ) -> Result<Self, Errno> {
+    ) -> Result<(Self, SessionReadView), Errno> {
         let generations = Generations::seeded();
         let mut nodes = NodeTable::new(generations.space());
+        let root_snap = init.root.snapshot();
+        let root_indexed = init.root.indexed && !init.root.unnamed;
         nodes.insert_root(init.root).map_err(|_| Errno::NOMEM)?;
-        Ok(Self {
-            id: init.id,
-            peer: init.peer,
-            name: init.name,
-            subpath: init.subpath,
-            current_ns: Some(init.namespace),
-            ns_tx,
-            tombstoned_tx,
-            removed_names: init.removed_names,
-            mutability: init.mutability,
-            nodes,
-            handle_ids: generations.space(),
-            handles: HashMap::new(),
-            next_conn: 0,
-            open_conns: 0,
-            connections: HashMap::new(),
-            subscriber_conn: None,
-            subscribe_ready: false,
-            share_stop: None,
-            ended: false,
-            in_flight_cancels: HashMap::new(),
-            pending_cancels: HashSet::new(),
-            budget: init.budget,
-            releases: init.releases,
-            notices,
-            ack_rx: Some(ack_rx),
-        })
+        let (mut read_writer, read_view) = SessionReadWriter::new();
+        read_writer.insert_root(root_snap, root_indexed)?;
+        Ok((
+            Self {
+                id: init.id,
+                peer: init.peer,
+                name: init.name,
+                subpath: init.subpath,
+                current_ns: Some(init.namespace),
+                ns_tx,
+                tombstoned_tx,
+                removed_names: init.removed_names,
+                mutability: init.mutability,
+                nodes,
+                read_writer,
+                handle_ids: generations.space(),
+                next_conn: 0,
+                open_conns: 0,
+                connections: HashMap::new(),
+                subscriber_conn: None,
+                subscribe_ready: false,
+                share_stop: None,
+                ended: false,
+                in_flight_cancels: HashMap::new(),
+                pending_cancels: HashSet::new(),
+                budget: init.budget,
+                releases: init.releases,
+                notices,
+                ack_rx: Some(ack_rx),
+            },
+            read_view,
+        ))
     }
 
     pub(super) fn active_queue(&self) -> Option<NotificationQueue> {
@@ -164,21 +174,28 @@ impl SessionActor {
         mut on_drop_pin: impl FnMut(PinId),
     ) -> Result<NodeSnapshot, Errno> {
         let host_path = item.host_path;
-        let interned =
-            match self
-                .nodes
-                .intern(item.key, item.path, item.ino, item.backing, item.given)
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    if let Some(pin) = err.dropped_pin {
-                        on_drop_pin(pin);
-                    }
-                    return Err(Errno::NOMEM);
+        let read_writer = &self.read_writer;
+        let (interned, prepared) = match self.nodes.intern_with(
+            item.key,
+            item.path,
+            item.ino,
+            item.backing,
+            item.given,
+            |snap, replaced_id| read_writer.prepare_intern(snap, replaced_id),
+        ) {
+            Ok(res) => res,
+            Err(err) => {
+                if let Some(pin) = err.dropped_pin {
+                    on_drop_pin(pin);
                 }
-            };
+                return Err(Errno::NOMEM);
+            }
+        };
         if let Some(pin) = interned.dropped_pin {
             on_drop_pin(pin);
+        }
+        if let Some(prepared) = prepared {
+            self.read_writer.apply_prepared(prepared);
         }
         if interned.existed
             && let (Some(existing_pin), Some(hp)) = (interned.snapshot.pin, host_path)
@@ -206,7 +223,13 @@ impl SessionActor {
                         let (s, dropped) = self.nodes.forget(snap.id, 1);
                         shrank |= s;
                         to_drop.extend(dropped);
+                        if self.nodes.get(snap.id).is_none()
+                            && self.read_writer.remove_node(snap.id).is_err()
+                        {
+                            tracing::warn!(node_id = snap.id, "OOM rolling back session read view");
+                        }
                     }
+                    self.read_writer.publish();
                     self.budget.drop_pins(to_drop);
                     if shrank {
                         self.releases.notify();
@@ -215,6 +238,7 @@ impl SessionActor {
                 }
             }
         }
+        self.read_writer.publish();
         self.budget.drop_pins(to_drop);
         Ok(snaps)
     }
@@ -334,11 +358,15 @@ impl SessionActor {
             return NamespaceReconcile::default();
         }
         let old = self.current_ns.replace(Arc::clone(next));
-        drop(self.ns_tx.send_replace(Arc::clone(next)));
         let mut reconciled = match old {
-            Some(previous) => self.nodes.reconcile_namespace(&previous, next),
+            Some(previous) => {
+                let res = self.nodes.reconcile_namespace(&previous, next);
+                self.read_writer.sync_from_node_table(&self.nodes);
+                res
+            }
             None => NamespaceReconcile::default(),
         };
+        drop(self.ns_tx.send_replace(Arc::clone(next)));
         if self.mutability == Mutability::Immutable {
             self.close_all_immutable();
             reconciled.recall_synthesized.clear();
@@ -379,10 +407,7 @@ impl SessionActor {
     ) {
         self.ended = true;
         self.stop_share_task(true);
-        for (_, handle) in self.handles.drain() {
-            handle.release_handle().release();
-        }
-        self.handles.shrink_to_fit();
+        self.read_writer.release_and_clear_all();
         let pins = self.nodes.drain_pins();
         self.budget.drop_pins(pins);
         let mut runners = Vec::new();
@@ -439,22 +464,20 @@ impl SessionActor {
         });
     }
     fn insert_handle(&mut self, handle: OpenHandle) -> Result<u64, Errno> {
-        try_reserve_map(&mut self.handles, 1).map_err(|_| Errno::NOMEM)?;
         let id = self.handle_ids.take();
-        put_map(&mut self.handles, id, handle);
+        self.read_writer.insert_handle(id, handle)?;
         Ok(id)
     }
 
     fn remove_handle(&mut self, id: u64) -> Option<OpenHandle> {
-        let removed = self.handles.remove(&id);
+        let removed = self.read_writer.remove_handle(id);
         if let Some(h) = &removed {
             h.release_handle().release();
         }
-        shrink_map_if_sparse(&mut self.handles);
         removed
     }
 
-    fn on_forget(&mut self, id: u64, nlookup: u64) {
+    fn on_forget(&mut self, id: u64, nlookup: u64, ticket: ForgetTicket, reply: Option<Reply<()>>) {
         let (shrank, dropped_pin) = self.nodes.forget(id, nlookup);
         if let Some(pin) = dropped_pin {
             self.budget.drop_pin(pin);
@@ -463,7 +486,15 @@ impl SessionActor {
             self.releases.notify();
         }
         if self.nodes.get(id).is_none() {
+            if self.read_writer.remove_node(id).is_err() {
+                tracing::warn!(node_id = id, "OOM removing forgotten node from read view");
+            }
+            self.read_writer.publish();
             self.notices.forget_parent(id);
+        }
+        drop(ticket);
+        if let Some(reply) = reply {
+            reply.send(());
         }
     }
 
@@ -485,71 +516,51 @@ impl SessionActor {
             peer: self.peer.address().to_owned(),
             connections: self.open_conns,
             nodes: self.nodes.len(),
-            handles: self.handles.len(),
+            handles: self.read_writer.handle_count(),
             subscribed: self.subscriber_conn.is_some(),
         }
     }
 
-    fn dir_handle(
-        &self,
-        node_id: u64,
-        handle_id: u64,
-    ) -> Result<(NodeSnapshot, DirHandleData), Errno> {
-        let node = self.nodes.get(node_id).ok_or(Errno::STALE)?;
-        if !node.is_directory() {
-            return Err(Errno::NOTDIR);
-        }
-        match self.handles.get(&handle_id) {
-            Some(OpenHandle::Directory(dir)) if dir.node_id == node.id => {
-                Ok((node.snapshot(), dir.clone()))
-            }
-            Some(OpenHandle::File(file)) if file.node_id == node.id => Err(Errno::NOTDIR),
-            _ => Err(Errno::BADF),
-        }
-    }
-
-    fn lookup_nodes(
-        &self,
-        parent_id: u64,
-        name: &voidport_rules::Name,
-    ) -> Option<(NodeSnapshot, Option<NodeSnapshot>)> {
-        let parent = self.nodes.get(parent_id)?;
-        let child = self.nodes.lookup_by_path(&parent.path.child(name));
-        Some((parent.snapshot(), child))
-    }
-
     fn on_rebind(&mut self, moves: &[crate::data::node::NodeMove], reply: oneshot::Sender<()>) {
         self.budget.update_paths(self.nodes.rebind(moves));
+        if moves.iter().any(|mv| mv.entry.kind.is_directory()) {
+            self.read_writer.sync_from_node_table(&self.nodes);
+        } else {
+            for mv in moves {
+                let ids = self.nodes.ids_for_host(mv.entry);
+                self.read_writer.sync_nodes_from_table(ids, &self.nodes);
+            }
+        }
         if reply.send(()).is_err() {
             tracing::trace!("rebind waiter dropped");
         }
     }
 
-    fn set_dir_list_fd(&mut self, id: u64, list_fd: Arc<std::os::fd::OwnedFd>) {
-        if let Some(OpenHandle::Directory(dir)) = self.handles.get_mut(&id) {
-            dir.list_fd = Some(list_fd);
-        }
+    fn set_dir_list_fd(
+        &mut self,
+        id: u64,
+        list_fd: Arc<std::os::fd::OwnedFd>,
+    ) -> Result<(), Errno> {
+        self.read_writer.set_dir_list_fd(id, list_fd)
     }
 
     fn handle_session_msg(&mut self, msg: SessionMsg, ctx: &mut ActorContext<SessionMsg>) {
         match msg {
             SessionMsg::AttachConnection(r) => r.send(self.attach_slot()),
             SessionMsg::DetachConnection(cid, r) => self.handle_detach(cid, r, ctx),
-            SessionMsg::Node(id, r) => r.send(self.nodes.get(id).map(NodeEntry::snapshot)),
-            SessionMsg::LookupNodes(pid, nm, r) => r.send(self.lookup_nodes(pid, &nm)),
             SessionMsg::Revisit(k, exp, g, r) => r.send(self.nodes.revisit(&k, exp, g)),
             SessionMsg::RevisitBatch(c, r) => r.send(self.revisit_batch(c)),
             SessionMsg::Intern(item, r) => {
                 let budget = self.budget.clone();
-                r.send(self.intern_item(item, |p| budget.drop_pin(p)));
+                let res = self.intern_item(item, |p| budget.drop_pin(p));
+                self.read_writer.publish();
+                r.send(res);
             }
             SessionMsg::InternBatch(items, r) => r.send(self.intern_batch(items)),
-            SessionMsg::Forget(id, n) => self.on_forget(id, n),
+            SessionMsg::Forget(id, n, ticket, r) => self.on_forget(id, n, ticket, r),
             SessionMsg::InsertHandle(h, r) => r.send(self.insert_handle(h)),
-            SessionMsg::GetHandle(id, r) => r.send(self.handles.get(&id).cloned()),
-            SessionMsg::DirHandle(nid, hid, r) => r.send(self.dir_handle(nid, hid)),
             SessionMsg::RemoveHandle(id, r) => r.send(self.remove_handle(id)),
-            SessionMsg::SetDirListFd(id, fd) => self.set_dir_list_fd(id, fd),
+            SessionMsg::SetDirListFd(id, fd, r) => r.send(self.set_dir_list_fd(id, fd)),
             SessionMsg::Subscribe(cid, sub, q, r) => self.handle_subscribe(cid, sub, q, r, ctx),
             SessionMsg::SubscribeReady(cid) => self.on_subscribe_ready(cid),
             SessionMsg::Unsubscribe(r) => {
@@ -613,6 +624,7 @@ impl Actor for SessionActor {
         &mut self,
         _ctx: &mut ActorContext<Self::Message>,
     ) -> impl Future<Output = ()> + Send {
+        self.read_writer.clear_all();
         let pins = self.nodes.drain_pins();
         if !pins.is_empty() {
             self.budget.drop_pins(pins);
@@ -634,11 +646,11 @@ mod tests {
     use voidport_state::{Environment, StateDocument, build_namespace};
     use voidport_transport::Transport;
 
-    use super::super::SessionHandle;
+    use super::super::{DirHandleData, FileHandleData, SessionHandle};
     use super::*;
     use crate::data::descriptor_budget::{DescriptorLimit, PinSpec, Placement};
     use crate::data::ino::InoHold;
-    use crate::data::node::{NodeBacking, NodeKey, ROOT_NODE_ID};
+    use crate::data::node::{GivenName, NodeBacking, NodeEntry, NodeKey, NodeMove, ROOT_NODE_ID};
 
     fn build_ns(dir: &Path, sub_mode: &str) -> Result<Arc<Namespace>, Box<dyn std::error::Error>> {
         let toml = format!(
@@ -860,7 +872,7 @@ mod tests {
         let (ns_tx, _ns_rx) = watch::channel(Arc::clone(&ns));
         let (tomb_tx, _tomb_rx) = watch::channel(false);
         let (notices, ack_rx) = NoticePump::new();
-        let mut actor = SessionActor::new(
+        let (mut actor, read_view) = SessionActor::new(
             SessionInit {
                 id: 99,
                 token: "tok-cancel".to_owned(),
@@ -880,6 +892,7 @@ mod tests {
             notices,
             ack_rx,
         )?;
+        assert!(read_view.node(ROOT_NODE_ID).is_some());
         let attached = actor.attach_slot()?;
         let cid = attached.connection_id;
         let reply: Arc<[u8]> = Arc::from([]);
@@ -941,6 +954,318 @@ mod tests {
                 runner.stop().await?;
             }
         }
+        budget_runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        drop((pressure, rel_rx, priv_tx));
+        Ok(())
+    }
+
+    async fn intern_rw_file(
+        session: &SessionHandle,
+        budget: &DescriptorBudget,
+        ns: &Namespace,
+        inner_path: &NamespacePath,
+        file_path: &Path,
+        ino: u64,
+    ) -> Result<
+        (
+            NodeSnapshot,
+            voidport_host::NodeIdentity,
+            voidport_host::Transfer,
+            voidport_rules::HostBacking,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let Resolution::HostBacked { backing, mode } = ns.rules().resolve_path(inner_path) else {
+            return Err("expected host-backed resolution".into());
+        };
+        let fd: OwnedFd = File::open(file_path)?.into();
+        let identity = HostAttr::of(fd.as_fd())?.node_identity();
+        let transfer = voidport_host::Transfer::of(fd.as_fd(), false)?;
+        let pin = budget
+            .install(PinSpec {
+                fd,
+                placement: Placement {
+                    path: inner_path.clone(),
+                    backing: backing.clone(),
+                },
+                host_path: backing.clone(),
+                identity,
+                immutable_fingerprint: None,
+            })
+            .await?;
+        let snap = session
+            .intern(BatchInternItem {
+                key: NodeKey::of(inner_path, identity.host_identity(), mode),
+                path: inner_path.clone(),
+                ino,
+                backing: NodeBacking::Host {
+                    pin,
+                    identity,
+                    mode,
+                    _ino_hold: InoHold::Host(ino),
+                },
+                host_path: None,
+                given: None,
+            })
+            .await?;
+        Ok((snap, identity, transfer, backing))
+    }
+
+    async fn open_test_handles(
+        session: &SessionHandle,
+        alpha_snap: &NodeSnapshot,
+        alpha_identity: voidport_host::NodeIdentity,
+        alpha_transfer: voidport_host::Transfer,
+        sub_dir: &Path,
+    ) -> Result<(u64, u64), Box<dyn std::error::Error>> {
+        let dir_handle_id = session
+            .insert_handle(OpenHandle::Directory(DirHandleData {
+                node_id: ROOT_NODE_ID,
+                pin: None,
+                pin_fd: None,
+                host_path: None,
+                list_fd: None,
+                identity: None,
+                ino: 1,
+                listed_host: false,
+                release: Arc::new(voidport_locks::HandleRelease::new()),
+            }))
+            .await?;
+        let alpha_pin = alpha_snap.pin.ok_or("missing alpha pin")?;
+        let file_handle_id = session
+            .insert_handle(OpenHandle::File(FileHandleData {
+                node_id: alpha_snap.id,
+                pin: alpha_pin,
+                identity: alpha_identity,
+                flags: rustix::fs::OFlags::RDONLY,
+                access: voidport_locks::LockAccess::of(rustix::fs::OFlags::RDONLY),
+                cached: false,
+                epoch: 0,
+                transfer: alpha_transfer,
+                own_fd: None,
+                pin_fd: None,
+                release: Arc::new(voidport_locks::HandleRelease::new()),
+                lock_token: 0,
+            }))
+            .await?;
+        let (dir_node, dir_data) = session.dir_handle(ROOT_NODE_ID, dir_handle_id).await?;
+        assert_eq!(dir_node.id, ROOT_NODE_ID);
+        assert!(dir_data.list_fd.is_none());
+        let list_fd: OwnedFd = File::open(sub_dir)?.into();
+        session
+            .set_dir_list_fd(dir_handle_id, Arc::new(list_fd))
+            .await?;
+        assert_eq!(
+            session.file_handle(file_handle_id).await?.node_id,
+            alpha_snap.id
+        );
+        assert_eq!(
+            session
+                .dir_handle(alpha_snap.id, file_handle_id)
+                .await
+                .err(),
+            Some(Errno::NOTDIR)
+        );
+        Ok((dir_handle_id, file_handle_id))
+    }
+
+    async fn verify_rebind_and_lookup(
+        session: &SessionHandle,
+        ns: &Namespace,
+        alpha_snap: &NodeSnapshot,
+        alpha_identity: voidport_host::NodeIdentity,
+        alpha_backing: voidport_rules::HostBacking,
+        alpha_ns: &NamespacePath,
+        beta_ns: &NamespacePath,
+    ) -> Result<voidport_rules::Name, Box<dyn std::error::Error>> {
+        let alpha_name = voidport_rules::Name::new("alpha.txt")?;
+        let beta_name = voidport_rules::Name::new("beta.txt")?;
+        let Resolution::HostBacked {
+            backing: beta_backing,
+            ..
+        } = ns.rules().resolve_path(beta_ns)
+        else {
+            return Err("expected host-backed beta".into());
+        };
+        assert_eq!(session.node(alpha_snap.id).await?.path, *alpha_ns);
+        let (parent, found) = session
+            .lookup_nodes(ROOT_NODE_ID, alpha_name.clone())
+            .await?;
+        assert_eq!(
+            (parent.id, found.map(|n| n.id)),
+            (ROOT_NODE_ID, Some(alpha_snap.id))
+        );
+        session.rename_given_name(
+            alpha_identity.host_identity(),
+            alpha_identity.host_identity(),
+            alpha_name.clone(),
+            GivenName {
+                parent_id: ROOT_NODE_ID,
+                parent_host: alpha_identity.host_identity(),
+                name: beta_name.clone(),
+            },
+        );
+        session
+            .enqueue_rebind(vec![NodeMove {
+                entry: alpha_identity.host_identity(),
+                old_host: Some(alpha_backing.clone()),
+                new_host: beta_backing.clone(),
+                old_place: Some(Placement {
+                    path: alpha_ns.clone(),
+                    backing: alpha_backing,
+                }),
+                new_place: Some(Placement {
+                    path: beta_ns.clone(),
+                    backing: beta_backing,
+                }),
+            }])
+            .ok_or("expected rebind receiver")?
+            .await?;
+        assert_eq!(session.node(alpha_snap.id).await?.path, *beta_ns);
+        assert!(
+            session
+                .lookup_nodes(ROOT_NODE_ID, alpha_name)
+                .await?
+                .1
+                .is_none()
+        );
+        assert_eq!(
+            session
+                .lookup_nodes(ROOT_NODE_ID, beta_name.clone())
+                .await?
+                .1
+                .map(|n| n.id),
+            Some(alpha_snap.id)
+        );
+        Ok(beta_name)
+    }
+
+    fn spawn_concurrent_readers(
+        session: &SessionHandle,
+        alpha_id: u64,
+        beta_name: &voidport_rules::Name,
+        file_handle_id: u64,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        (0..4)
+            .map(|_| {
+                let (s, bn) = (session.clone(), beta_name.clone());
+                tokio::spawn(async move {
+                    for _ in 0..200 {
+                        assert!(matches!(s.node(alpha_id).await, Ok(_) | Err(Errno::STALE)));
+                        assert!(matches!(
+                            s.lookup_nodes(ROOT_NODE_ID, bn.clone()).await,
+                            Ok(_) | Err(Errno::STALE)
+                        ));
+                        assert!(matches!(
+                            s.handle(file_handle_id).await,
+                            Ok(_) | Err(Errno::BADF)
+                        ));
+                    }
+                })
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_view_tracks_concurrent_mutations_and_teardown()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("session-read-view");
+        let sub_dir = dir.path().join("sub");
+        std::fs::create_dir(&sub_dir)?;
+        let (alpha_path, beta_path) = (sub_dir.join("alpha.txt"), sub_dir.join("beta.txt"));
+        drop(File::create(&alpha_path)?);
+        drop(File::create(&beta_path)?);
+
+        let ns = build_ns(dir.path(), "rw")?;
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (releases, rel_rx) = ReleaseSignal::new();
+        let (budget, budget_runner) = DescriptorBudget::spawn(
+            None,
+            DescriptorLimit::reached(64),
+            io_pool.clone(),
+            &memory,
+            releases.clone(),
+        );
+        let (priv_tx, priv_rx) = watch::channel(Arc::new(HashMap::new()));
+        let subpath = NamespacePath::parse("/tree/sub")?;
+        let env = TestSessionEnv {
+            namespace: Arc::clone(&ns),
+            privileged_rx: priv_rx,
+            budget: budget.clone(),
+            releases,
+            memory,
+        };
+        let (session, runner, conn) = spawn_test_session(7, Mutability::Mutable, &subpath, &env)?;
+        assert_eq!(conn.connection_id, 1);
+        assert_eq!(session.node(ROOT_NODE_ID).await?.path, subpath);
+
+        let alpha_ns = NamespacePath::parse("/tree/sub/alpha.txt")?;
+        let beta_ns = NamespacePath::parse("/tree/sub/beta.txt")?;
+        let (alpha_snap, alpha_identity, alpha_transfer, alpha_backing) =
+            intern_rw_file(&session, &budget, &ns, &alpha_ns, &alpha_path, 101).await?;
+        let beta_name = verify_rebind_and_lookup(
+            &session,
+            &ns,
+            &alpha_snap,
+            alpha_identity,
+            alpha_backing,
+            &alpha_ns,
+            &beta_ns,
+        )
+        .await?;
+
+        let (dir_handle_id, file_handle_id) = open_test_handles(
+            &session,
+            &alpha_snap,
+            alpha_identity,
+            alpha_transfer,
+            &sub_dir,
+        )
+        .await?;
+        let readers = spawn_concurrent_readers(&session, alpha_snap.id, &beta_name, file_handle_id);
+
+        let (second, _, _, _) =
+            intern_rw_file(&session, &budget, &ns, &alpha_ns, &beta_path, 102).await?;
+        assert_eq!(session.node(second.id).await?.id, second.id);
+        assert!(session.remove_handle(file_handle_id).await.is_some());
+        assert_eq!(
+            session.handle(file_handle_id).await.err(),
+            Some(Errno::BADF)
+        );
+
+        session.push_unnamed(alpha_identity.host_identity(), None, None);
+        session.forget(alpha_snap.id, 1).await;
+        assert_eq!(session.summary().await.ok_or("missing summary")?.handles, 1);
+        assert_eq!(session.node(alpha_snap.id).await.err(), Some(Errno::STALE));
+        assert!(
+            session
+                .lookup_nodes(ROOT_NODE_ID, beta_name)
+                .await?
+                .1
+                .is_none()
+        );
+        for task in readers {
+            task.await?;
+        }
+        assert!(
+            session
+                .dir_handle(ROOT_NODE_ID, dir_handle_id)
+                .await?
+                .1
+                .list_fd
+                .is_some()
+        );
+
+        session.teardown(None, None).await;
+        assert_eq!(session.node(ROOT_NODE_ID).await.err(), Some(Errno::STALE));
+        assert_eq!(session.node(second.id).await.err(), Some(Errno::STALE));
+        assert_eq!(session.handle(dir_handle_id).await.err(), Some(Errno::BADF));
+
+        runner.stop().await?;
         budget_runner.stop().await?;
         coord.stop().await;
         io_pool.close().await;

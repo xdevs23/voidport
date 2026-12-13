@@ -127,7 +127,7 @@ async fn dispatch_inner(
     match opcode {
         Opcode::Hello => Err(Errno::PROTO),
         Opcode::Forget => {
-            attr::forget(ctx, &frame)?;
+            attr::forget(ctx, &frame).await?;
             Ok(FrameOutcome::Silent)
         }
         Opcode::Lookup => node::lookup(ctx, &frame).await,

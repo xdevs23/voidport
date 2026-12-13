@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::fmt;
 use std::future::Future;
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use rustix::io::{Errno, ReadWriteFlags};
 use tokio::sync::{oneshot, watch};
+pub use voidport_host::{SharedFd, TransferFd};
 use voidport_linux_limits::LIMITS;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::opcode::Opcode;
@@ -86,18 +86,6 @@ pub enum FrameOutcome {
     Silent,
     Error(Errno),
 }
-
-pub trait TransferFd: fmt::Debug + Send + Sync + 'static {
-    fn borrow_fd(&self) -> Option<BorrowedFd<'_>>;
-}
-
-impl TransferFd for OwnedFd {
-    fn borrow_fd(&self) -> Option<BorrowedFd<'_>> {
-        Some(self.as_fd())
-    }
-}
-
-pub type SharedFd = Arc<dyn TransferFd>;
 
 pub enum ReadPlan {
     Ready {

@@ -260,7 +260,8 @@ async fn truncate_opened_regular(
     let cut = ctx.plane.begin_cut(host_id, 0).await?;
     let result = ctx
         .plane
-        .io_pool
+        .host_io
+        .pool()
         .spawn(move || {
             let fd = guard.as_fd().ok_or(Errno::BADF)?;
             let before = read_mode
@@ -463,7 +464,7 @@ pub async fn create(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
     {
         Ok(pair) => pair,
         Err(err) => {
-            ctx.session.forget(resolved.node.id, 1);
+            ctx.session.forget(resolved.node.id, 1).await;
             return Err(err);
         }
     };

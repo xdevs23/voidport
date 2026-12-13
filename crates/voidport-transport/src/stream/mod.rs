@@ -9,7 +9,7 @@ mod writer;
 use std::collections::HashSet;
 use std::future::Future;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 
 use rustix::event::{PollFd, PollFlags, Timespec};
@@ -18,7 +18,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UnixStream, tcp, unix};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use voidport_actor::{IoPool, MemoryHandle};
+use voidport_actor::{MemoryHandle, try_vec_with_capacity};
+use voidport_host::HostIo;
 use voidport_linux_limits::LIMITS;
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
@@ -28,7 +29,6 @@ use voidport_proto::ops::connection::{CancelRequest, PingRequest, PingResponse};
 
 use crate::callback::{FrameOutcome, HelloOutcome, Peer, RequestHandler, StreamRoute};
 use crate::subscribe::{NoticeError, pump_notifications};
-use crate::wire::Out;
 
 use framing::send_error_frame;
 pub(crate) use framing::{
@@ -38,19 +38,37 @@ pub use framing::{releases_leases, validate_hello_header};
 pub use handed::{HandedReader, HandedStream, HandedWriter, handed_stream_from_fd};
 pub(crate) use writer::{ActiveHandlers, StreamNoticeSink, WaitingGate, WriterHandle};
 
+fn query_send_buffer(fd: impl AsFd) -> Option<usize> {
+    rustix::net::sockopt::socket_send_buffer_size(fd)
+        .ok()
+        .filter(|&bytes| bytes > 0)
+}
+
 pub trait Socket: AsyncWrite + Unpin + Send + 'static {
     fn poll_writable(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+
+    fn send_buffer_budget(&self) -> Option<usize> {
+        None
+    }
 }
 
 impl Socket for tcp::OwnedWriteHalf {
     async fn poll_writable(&mut self) -> io::Result<()> {
         self.as_ref().writable().await
     }
+
+    fn send_buffer_budget(&self) -> Option<usize> {
+        query_send_buffer(self.as_ref())
+    }
 }
 
 impl Socket for unix::OwnedWriteHalf {
     async fn poll_writable(&mut self) -> io::Result<()> {
         self.as_ref().writable().await
+    }
+
+    fn send_buffer_budget(&self) -> Option<usize> {
+        query_send_buffer(self.as_ref())
     }
 }
 
@@ -71,6 +89,10 @@ impl Socket for voidport_vsock::WriteHalf {
                 }
             });
         std::future::ready(ready)
+    }
+
+    fn send_buffer_budget(&self) -> Option<usize> {
+        query_send_buffer(self)
     }
 }
 
@@ -111,7 +133,7 @@ impl DataStream for UnixStream {
 
 #[derive(Clone, Debug)]
 pub struct StreamConfig {
-    pub io_pool: IoPool,
+    pub host_io: HostIo,
     pub memory: Option<MemoryHandle>,
     pub draining: watch::Receiver<bool>,
 }
@@ -123,7 +145,7 @@ pub(crate) struct StreamCtx<W, H> {
     pub(crate) waiting_gate: Arc<WaitingGate>,
     pub(crate) handlers: Arc<ActiveHandlers>,
     pub(crate) retire_tx: mpsc::UnboundedSender<u64>,
-    pub(crate) io_pool: IoPool,
+    pub(crate) host_io: HostIo,
     pub(crate) memory: Option<MemoryHandle>,
     pub(crate) stop_tx: Arc<watch::Sender<bool>>,
     pub(crate) stopped: watch::Receiver<bool>,
@@ -139,7 +161,7 @@ impl<W, H> Clone for StreamCtx<W, H> {
             waiting_gate: Arc::clone(&self.waiting_gate),
             handlers: Arc::clone(&self.handlers),
             retire_tx: self.retire_tx.clone(),
-            io_pool: self.io_pool.clone(),
+            host_io: self.host_io.clone(),
             memory: self.memory.clone(),
             stop_tx: Arc::clone(&self.stop_tx),
             stopped: self.stopped.clone(),
@@ -160,13 +182,23 @@ impl<W: Socket, H: RequestHandler> StreamCtx<W, H> {
     }
 
     pub(crate) async fn answer_bytes(&self, request_id: u64, bytes: &[u8]) {
-        let Ok(mut sink) = self.writer.acquire(self.stopped.clone()).await else {
+        let Ok(mut frame) = try_vec_with_capacity::<u8>(bytes.len()) else {
             self.retire(request_id);
+            self.stop();
             return;
         };
+        frame.extend_from_slice(bytes);
+        self.answer_owned(request_id, frame).await;
+    }
+
+    pub(crate) async fn answer_owned(&self, request_id: u64, bytes: Vec<u8>) {
         self.retire(request_id);
-        if sink.put(bytes).await.is_err() || sink.flush().await.is_err() {
-            sink.mark_failed();
+        if self
+            .writer
+            .send_frame(bytes, self.stopped.clone())
+            .await
+            .is_err()
+        {
             self.stop();
         }
     }
@@ -262,10 +294,10 @@ pub async fn serve_stream_after_hello<S: DataStream, H: RequestHandler>(
         return Err(err);
     }
 
-    let (writer_handle, waiting_gate, writer_task) = WriterHandle::spawn(writer);
-    let (retire_tx, retire_rx) = mpsc::unbounded_channel();
     let (stop_tx, stopped) = watch::channel(false);
     let stop_tx = Arc::new(stop_tx);
+    let (writer_handle, waiting_gate, writer_task) = WriterHandle::spawn(writer, stopped.clone());
+    let (retire_tx, retire_rx) = mpsc::unbounded_channel();
     let handlers = Arc::new(ActiveHandlers::default());
 
     let ctx = StreamCtx {
@@ -275,7 +307,7 @@ pub async fn serve_stream_after_hello<S: DataStream, H: RequestHandler>(
         waiting_gate: Arc::clone(&waiting_gate),
         handlers: Arc::clone(&handlers),
         retire_tx,
-        io_pool: config.io_pool,
+        host_io: config.host_io,
         memory: config.memory,
         stop_tx,
         stopped: stopped.clone(),
@@ -491,7 +523,7 @@ where
                     .on_frame(task_ctx.connection_id, request_id, opcode, bytes)
                     .await;
                 match outcome {
-                    FrameOutcome::Reply(reply) => task_ctx.answer_bytes(request_id, &reply).await,
+                    FrameOutcome::Reply(reply) => task_ctx.answer_owned(request_id, reply).await,
                     FrameOutcome::Fixed(frame) => task_ctx.answer_bytes(request_id, &frame).await,
                     FrameOutcome::FixedThen(frame, on_queued) => {
                         task_ctx.answer_bytes(request_id, &frame).await;

@@ -400,6 +400,10 @@ pub enum ToWorker {
         req_id: u64,
         result: Result<u64, i32>,
     },
+    CountedInoBatch {
+        req_id: u64,
+        results: Result<Vec<Result<u64, i32>>, i32>,
+    },
     MetadataSubscribed {
         req_id: u64,
         result: Result<(u64, Vec<(NodeIdentityWire, u32)>), MetadataErrorWire>,
@@ -469,6 +473,10 @@ pub enum FromWorker {
     AllocateCountedIno {
         req_id: u64,
         numbered: NumberedWire,
+    },
+    AllocateCountedInoBatch {
+        req_id: u64,
+        numbered: Vec<NumberedWire>,
     },
     ReleaseCountedIno {
         numbered: NumberedWire,

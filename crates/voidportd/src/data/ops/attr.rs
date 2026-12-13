@@ -10,7 +10,6 @@ use voidport_coherence::{
     OpenFileRequest,
 };
 use voidport_host::metadata::{PrivilegedBits, StripReason, XattrMetadataStore};
-use voidport_host::open::reopen;
 use voidport_host::{
     FileKind, FileOffset, HostAttr, NodeIdentity, PresentOutcome, chown_fd, ftruncate,
     synthesized_attr, utimens_fd,
@@ -35,47 +34,38 @@ use crate::data::descriptor_budget::PinId;
 use crate::data::metadata::PrivilegedView;
 use crate::data::node::NodeSnapshot;
 
-fn present_host_attr(
-    attr: &HostAttr,
-    fd: Option<BorrowedFd<'_>>,
+pub async fn forget(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<(), Errno> {
+    let req = frame.request::<ForgetRequest>().map_err(|_| Errno::INVAL)?;
+    ctx.session
+        .forget(req.head().node_id.get(), req.body().nlookup.get())
+        .await;
+    Ok(())
+}
+
+async fn stat_and_present(
+    ctx: &OpCtx<'_>,
+    fd: Arc<OwnedFd>,
     ino: u64,
     namespace: &Namespace,
     privileged: &PrivilegedView,
 ) -> Result<Attr, Errno> {
-    let vmode = match fd {
-        Some(f) => XattrMetadataStore::read_virtual_mode_for(f, attr)?,
-        None => None,
+    let host = HostAttr::of_io(&ctx.plane.host_io, Arc::clone(&fd)).await?;
+    let vmode = if XattrMetadataStore::needs_virtual_mode(&host) {
+        ctx.plane
+            .host_io
+            .pool()
+            .spawn(move || XattrMetadataStore::read_virtual_mode(fd.as_fd()))
+            .await
+            .map_err(|_| Errno::IO)??
+    } else {
+        None
     };
-    let identity = attr.node_identity();
-    match attr.present(ino, namespace.ownership(), privileged.of(&identity), vmode) {
+    let identity = host.node_identity();
+    match host.present(ino, namespace.ownership(), privileged.of(&identity), vmode) {
         PresentOutcome::Visible(out) => Ok(out),
         PresentOutcome::HiddenOwner => Err(Errno::NOENT),
         PresentOutcome::DeviceNumberTooWide => Err(Errno::OVERFLOW),
     }
-}
-
-pub fn forget(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<(), Errno> {
-    let req = frame.request::<ForgetRequest>().map_err(|_| Errno::INVAL)?;
-    ctx.session
-        .forget(req.head().node_id.get(), req.body().nlookup.get());
-    Ok(())
-}
-
-async fn stat_attr_on_pool(
-    ctx: &OpCtx<'_>,
-    fd: Arc<OwnedFd>,
-    ino: u64,
-    namespace: Arc<Namespace>,
-    privileged: PrivilegedView,
-) -> Result<Attr, Errno> {
-    ctx.plane
-        .io_pool
-        .spawn(move || {
-            let host = HostAttr::of(fd.as_fd())?;
-            present_host_attr(&host, Some(fd.as_fd()), ino, &namespace, &privileged)
-        })
-        .await
-        .map_err(|_| Errno::IO)?
 }
 
 async fn acquire_attr_grant(
@@ -119,26 +109,20 @@ async fn stat_host_with_grants(
 ) -> Result<(Attr, Grants), Errno> {
     if !matches!(node.kind, FileKind::Regular | FileKind::Directory) {
         return Ok((
-            stat_attr_on_pool(ctx, fd, node.ino, namespace, privileged).await?,
+            stat_and_present(ctx, fd, node.ino, &namespace, &privileged).await?,
             Grants::NONE,
         ));
     }
     if node.mode.is_some_and(EffectiveMode::is_immutable) {
         let (attr, grants) = tokio::join!(
-            stat_attr_on_pool(
-                ctx,
-                Arc::clone(&fd),
-                node.ino,
-                Arc::clone(&namespace),
-                privileged,
-            ),
+            stat_and_present(ctx, Arc::clone(&fd), node.ino, &namespace, &privileged),
             acquire_attr_grant(ctx, node, fd, Coverage::Immutable, &namespace),
         );
         return Ok((attr?, grants));
     }
     let grants =
         acquire_attr_grant(ctx, node, Arc::clone(&fd), Coverage::HostLease, &namespace).await;
-    let attr = stat_attr_on_pool(ctx, fd, node.ino, namespace, privileged).await?;
+    let attr = stat_and_present(ctx, fd, node.ino, &namespace, &privileged).await?;
     Ok((attr, grants))
 }
 
@@ -246,13 +230,13 @@ async fn open_truncate_fd(
         {
             return Ok((TruncateFd::Lease(guard), None));
         }
-        let f = Arc::clone(target.fd);
         let fd = ctx
             .plane
             .budget
-            .open_making_room(move || {
-                let f = Arc::clone(&f);
-                move || reopen(f.as_fd(), OFlags::WRONLY)
+            .retry_emfile(|| {
+                let f = Arc::clone(target.fd);
+                let host_io = ctx.plane.host_io.clone();
+                async move { host_io.reopen(f, OFlags::WRONLY).await }
             })
             .await?;
         return Ok((TruncateFd::Owned(Arc::new(fd)), None));
@@ -312,7 +296,8 @@ async fn apply_truncate(
         Ok(cut) => {
             let res = ctx
                 .plane
-                .io_pool
+                .host_io
+                .pool()
                 .spawn(move || {
                     let fd = trunc_fd.as_fd()?;
                     let before = HostAttr::of(fd)?.host_mode();
@@ -359,7 +344,8 @@ async fn apply_mode(
 ) -> Result<(), Errno> {
     let (fd_mode, kind) = (Arc::clone(target.fd), target.node.kind);
     ctx.plane
-        .io_pool
+        .host_io
+        .pool()
         .spawn(move || apply_mode_with_floor(fd_mode.as_fd(), kind, delivered))
         .await
         .map_err(|_| Errno::IO)??;
@@ -384,7 +370,8 @@ async fn apply_chown(
     let fd_chown = Arc::clone(target.fd);
     let mode_before = ctx
         .plane
-        .io_pool
+        .host_io
+        .pool()
         .spawn(move || {
             let before = HostAttr::of(fd_chown.as_fd())?.host_mode();
             chown_fd(fd_chown.as_fd(), uid, gid)?;
@@ -440,7 +427,8 @@ async fn apply_times(
     };
     let fd_time = Arc::clone(fd);
     ctx.plane
-        .io_pool
+        .host_io
+        .pool()
         .spawn(move || utimens_fd(fd_time.as_fd(), &times))
         .await
         .map_err(|_| Errno::IO)??;
@@ -524,20 +512,8 @@ pub async fn setattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
         apply_chown(ctx, &target, ids).await?;
     }
     apply_times(ctx, &fd, valid, body).await?;
-    let (priv_after, ns_after, ino) = (
-        ctx.session.privileged(&namespace),
-        Arc::clone(&namespace),
-        node.ino,
-    );
-    let attr = ctx
-        .plane
-        .io_pool
-        .spawn(move || {
-            let host = HostAttr::of(fd.as_fd())?;
-            present_host_attr(&host, Some(fd.as_fd()), ino, &ns_after, &priv_after)
-        })
-        .await
-        .map_err(|_| Errno::IO)??;
+    let priv_after = ctx.session.privileged(&namespace);
+    let attr = stat_and_present(ctx, fd, node.ino, &namespace, &priv_after).await?;
     let reply = ctx.reply(&SetattrResponse { attr })?;
     own_change.commit();
     Ok(reply)

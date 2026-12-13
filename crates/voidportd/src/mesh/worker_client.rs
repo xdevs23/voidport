@@ -23,7 +23,7 @@ use super::protocol::{
     StripReasonWire, decode_privileged_map, encode_outgoing, errno_from_i32,
 };
 use crate::data::ResultTraceExt as _;
-use crate::data::ino::{DeviceSlotFuture, DeviceSlotResolver, Numbered};
+use crate::data::ino::{CountedInoBatchFuture, DeviceSlotFuture, DeviceSlotResolver, Numbered};
 use crate::data::metadata::{MetadataFuture, PrivilegedMap, RemoteMetadata};
 
 fn disconnected_metadata_error() -> MetadataError {
@@ -49,6 +49,10 @@ pub(super) enum WorkerReply {
     CountedIno {
         req_id: u64,
         result: Result<u64, i32>,
+    },
+    CountedInoBatch {
+        req_id: u64,
+        results: Result<Vec<Result<u64, i32>>, i32>,
     },
     MetadataSubscribed {
         req_id: u64,
@@ -79,6 +83,10 @@ enum ClientMsg {
     ResolveCountedIno {
         numbered: Numbered,
         reply: Reply<Result<u64, Errno>>,
+    },
+    ResolveCountedInoBatch {
+        numbered: Vec<Numbered>,
+        reply: Reply<Result<Vec<Result<u64, Errno>>, Errno>>,
     },
     MetadataSubscribe {
         namespace: NamespaceName,
@@ -113,6 +121,7 @@ enum ClientMsg {
 
 type AllocReplyMap = HashMap<u64, Reply<Result<(u64, String), Errno>>>;
 type U64ReplyMap = HashMap<u64, Reply<Result<u64, Errno>>>;
+type CountedBatchReplyMap = HashMap<u64, Reply<Result<Vec<Result<u64, Errno>>, Errno>>>;
 type MetaSubscribeReplyMap = HashMap<u64, Reply<Result<(u64, PrivilegedMap), MetadataError>>>;
 type MetaBoolReplyMap = HashMap<u64, Reply<Result<bool, MetadataError>>>;
 
@@ -124,6 +133,7 @@ struct WorkerClientActor {
     verify_join: U64ReplyMap,
     device_slot: U64ReplyMap,
     counted_ino: U64ReplyMap,
+    counted_ino_batch: CountedBatchReplyMap,
     meta_subscribe: MetaSubscribeReplyMap,
     meta_bool: MetaBoolReplyMap,
     cut_begin: U64ReplyMap,
@@ -139,6 +149,7 @@ impl WorkerClientActor {
             verify_join: HashMap::new(),
             device_slot: HashMap::new(),
             counted_ino: HashMap::new(),
+            counted_ino_batch: HashMap::new(),
             meta_subscribe: HashMap::new(),
             meta_bool: HashMap::new(),
             cut_begin: HashMap::new(),
@@ -178,6 +189,9 @@ impl WorkerClientActor {
         for (_, r) in self.counted_ino.drain() {
             r.send(Err(Errno::NODEV));
         }
+        for (_, r) in self.counted_ino_batch.drain() {
+            r.send(Err(Errno::NODEV));
+        }
         for (_, r) in self.meta_subscribe.drain() {
             r.send(Err(disconnected_metadata_error()));
         }
@@ -209,6 +223,24 @@ impl WorkerClientActor {
             WorkerReply::CountedIno { req_id, result } => {
                 if let Some(waiter) = self.counted_ino.remove(&req_id) {
                     waiter.send(result.map_err(errno_from_i32));
+                }
+            }
+            WorkerReply::CountedInoBatch { req_id, results } => {
+                if let Some(waiter) = self.counted_ino_batch.remove(&req_id) {
+                    let decoded = match results {
+                        Ok(items) => {
+                            let Ok(mut out) = voidport_actor::try_vec_with_capacity(items.len())
+                            else {
+                                return waiter.send(Err(Errno::NOMEM));
+                            };
+                            for r in items {
+                                out.push(r.map_err(errno_from_i32));
+                            }
+                            Ok(out)
+                        }
+                        Err(err) => Err(errno_from_i32(err)),
+                    };
+                    waiter.send(decoded);
                 }
             }
             WorkerReply::MetadataSubscribed { req_id, result } => {
@@ -327,6 +359,17 @@ impl Actor for WorkerClientActor {
                     numbered: NumberedWire::from(&numbered),
                 }) {
                     drop(self.counted_ino.insert(req_id, reply));
+                } else {
+                    reply.send(Err(Errno::NODEV));
+                }
+            }
+            ClientMsg::ResolveCountedInoBatch { numbered, reply } => {
+                let req_id = self.alloc_req_id();
+                if self.send(&FromWorker::AllocateCountedInoBatch {
+                    req_id,
+                    numbered: numbered.iter().map(NumberedWire::from).collect(),
+                }) {
+                    drop(self.counted_ino_batch.insert(req_id, reply));
                 } else {
                     reply.send(Err(Errno::NODEV));
                 }
@@ -521,6 +564,15 @@ impl DeviceSlotResolver for WorkerMeshClient {
         Box::pin(async move {
             self.inner
                 .ask(|reply| ClientMsg::ResolveCountedIno { numbered, reply })
+                .await
+                .map_err(|_| Errno::NODEV)?
+        })
+    }
+
+    fn resolve_counted_ino_batch(&self, numbered: Vec<Numbered>) -> CountedInoBatchFuture<'_> {
+        Box::pin(async move {
+            self.inner
+                .ask(|reply| ClientMsg::ResolveCountedInoBatch { numbered, reply })
                 .await
                 .map_err(|_| Errno::NODEV)?
         })

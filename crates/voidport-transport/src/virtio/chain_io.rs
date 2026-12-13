@@ -25,12 +25,17 @@ pub(crate) struct Framed {
 }
 
 impl Framed {
-    pub(crate) fn split(chain: Chain, reply_len: u32) -> Option<Self> {
-        let reply_len = usize::try_from(reply_len).ok()?;
-        if !chain.accessible() || reply_len > chain.writable().len() {
-            return None;
+    pub(crate) fn try_split(chain: Chain, reply_len: u32) -> Result<Self, Chain> {
+        match usize::try_from(reply_len) {
+            Ok(reply_len) if chain.accessible() && reply_len <= chain.writable().len() => {
+                Ok(Self { chain, reply_len })
+            }
+            _ => Err(chain),
         }
-        Some(Self { chain, reply_len })
+    }
+
+    pub(crate) fn split(chain: Chain, reply_len: u32) -> Option<Self> {
+        Self::try_split(chain, reply_len).ok()
     }
 
     pub(crate) fn listen(chain: Chain, reply_len: u32) -> Option<Self> {

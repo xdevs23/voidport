@@ -257,27 +257,20 @@ async fn try_warm_host_child(
     else {
         return Ok(None);
     };
-    let (pfd, nm, efd) = (
-        Arc::clone(parent_fd),
-        name.clone(),
-        Arc::clone(&existing_fd),
-    );
-    let Some((host_attr, vmode)) = plane
-        .io_pool
-        .spawn(move || {
-            let attr = HostAttr::of_child(pfd.as_fd(), &nm)?;
-            if !expected.matches(&attr.node_identity()) {
-                return Ok::<_, Errno>(None);
-            }
-            Ok(Some((
-                attr,
-                XattrMetadataStore::read_virtual_mode_for(efd.as_fd(), &attr)?,
-            )))
-        })
-        .await
-        .map_err(|_| Errno::IO)??
-    else {
+    let host_attr = HostAttr::of_child_io(&plane.host_io, Arc::clone(parent_fd), name).await?;
+    if !expected.matches(&host_attr.node_identity()) {
         return Ok(None);
+    }
+    let vmode = if XattrMetadataStore::needs_virtual_mode(&host_attr) {
+        let efd = Arc::clone(&existing_fd);
+        plane
+            .host_io
+            .pool()
+            .spawn(move || XattrMetadataStore::read_virtual_mode(efd.as_fd()))
+            .await
+            .map_err(|_| Errno::IO)??
+    } else {
+        None
     };
     let identity = host_attr.node_identity();
     let attr = present_attr(
@@ -406,7 +399,7 @@ async fn admit_pinned_with_fd(
     let attr = match present_attr(child.host_attr, ino, namespace, privileged, child.vmode) {
         Ok(a) => a,
         Err(err) => {
-            ctx.plane.io_pool.defer_close(child.fd);
+            ctx.plane.host_io.pool().defer_close(child.fd);
             return Err(err);
         }
     };
@@ -422,7 +415,7 @@ async fn admit_pinned_with_fd(
     )
     .await
     {
-        ctx.plane.io_pool.defer_close(child.fd);
+        ctx.plane.host_io.pool().defer_close(child.fd);
         return Ok((resolved, None));
     }
     let immutable_fingerprint = (child.mode.is_immutable() && identity.kind == FileKind::Regular)
@@ -637,7 +630,8 @@ pub async fn readlink(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
         .await?;
     let target = ctx
         .plane
-        .io_pool
+        .host_io
+        .pool()
         .spawn(move || readlink_fd(fd.as_fd()))
         .await
         .map_err(|_| Errno::IO)??;
@@ -663,7 +657,8 @@ pub async fn statfs(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
         .await?;
     let response = ctx
         .plane
-        .io_pool
+        .host_io
+        .pool()
         .spawn(move || {
             let stat = fstatfs(fd.as_fd())?;
             let to_u32 = |v| u32::try_from(v).map_err(|_| Errno::OVERFLOW);

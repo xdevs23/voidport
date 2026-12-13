@@ -2,8 +2,10 @@
 
 mod actor;
 mod conn;
+mod hamt;
 mod msg;
 mod outcome;
+mod read_view;
 
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -26,7 +28,8 @@ use self::actor::SessionActor;
 pub use self::conn::CancelTarget;
 use self::conn::NoticePump;
 pub use self::msg::{AttachedConnection, BatchInternItem, RevisitCandidate, SessionInit};
-use self::msg::{OutcomeMsg, SessionMsg};
+use self::msg::{ForgetTicket, OutcomeMsg, SessionMsg};
+use self::read_view::SessionReadView;
 use crate::data::ResultTraceExt as _;
 use crate::data::descriptor_budget::PinId;
 use crate::data::metadata::{PrivilegedMap, PrivilegedView};
@@ -101,6 +104,10 @@ pub struct SessionHandle {
     removed_names: RemovedNames,
     mutability: Mutability,
     inner: ActorHandle<SessionMsg>,
+    read_view: SessionReadView,
+    pending_forgets: Arc<AtomicUsize>,
+    forget_drained_tx: watch::Sender<u64>,
+    forget_drained_rx: watch::Receiver<u64>,
     ns_rx: watch::Receiver<Arc<Namespace>>,
     tombstoned_rx: watch::Receiver<bool>,
     privileged_rx: watch::Receiver<Arc<PrivilegedMap>>,
@@ -118,8 +125,10 @@ impl SessionHandle {
         let privileged_rx = init.privileged_rx.clone();
         let (ns_tx, ns_rx) = watch::channel(Arc::clone(&init.namespace));
         let (tombstoned_tx, tombstoned_rx) = watch::channel(false);
+        let (forget_drained_tx, forget_drained_rx) = watch::channel(0u64);
         let (notices, ack_rx) = NoticePump::new();
-        let mut actor = SessionActor::new(init, ns_tx, tombstoned_tx, notices, ack_rx)?;
+        let (mut actor, read_view) =
+            SessionActor::new(init, ns_tx, tombstoned_tx, notices, ack_rx)?;
         let attached = actor.attach_slot()?;
         let (inner, runner) = spawn_actor_with_memory(actor, memory);
         let handle = Self {
@@ -130,6 +139,10 @@ impl SessionHandle {
             removed_names,
             mutability,
             inner,
+            read_view,
+            pending_forgets: Arc::new(AtomicUsize::new(0)),
+            forget_drained_tx,
+            forget_drained_rx,
             ns_rx,
             tombstoned_rx,
             privileged_rx,
@@ -207,6 +220,51 @@ impl SessionHandle {
         }
     }
 
+    async fn wait_forgets_drained(&self) {
+        if self.pending_forgets.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut rx = self.forget_drained_rx.clone();
+        loop {
+            let seen = *rx.borrow_and_update();
+            if self.pending_forgets.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            if rx.wait_for(|&epoch| epoch != seen).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    pub async fn node(&self, id: u64) -> Result<NodeSnapshot, Errno> {
+        self.wait_forgets_drained().await;
+        self.read_view.node(id).ok_or(Errno::STALE)
+    }
+
+    pub async fn lookup_nodes(
+        &self,
+        parent_id: u64,
+        name: impl std::borrow::Borrow<Name>,
+    ) -> Result<(NodeSnapshot, Option<NodeSnapshot>), Errno> {
+        self.wait_forgets_drained().await;
+        self.read_view
+            .lookup_nodes(parent_id, name.borrow())
+            .ok_or(Errno::STALE)
+    }
+
+    pub fn handle(&self, id: u64) -> std::future::Ready<Result<OpenHandle, Errno>> {
+        std::future::ready(self.read_view.handle(id).ok_or(Errno::BADF))
+    }
+
+    pub async fn dir_handle(
+        &self,
+        node_id: u64,
+        handle_id: u64,
+    ) -> Result<(NodeSnapshot, DirHandleData), Errno> {
+        self.wait_forgets_drained().await;
+        self.read_view.dir_handle(node_id, handle_id)
+    }
+
     pub async fn directory(&self, id: u64) -> Result<NodeSnapshot, Errno> {
         let node = self.node(id).await?;
         if !node.is_directory() {
@@ -215,11 +273,16 @@ impl SessionHandle {
         Ok(node)
     }
 
-    pub async fn file_handle(&self, id: u64) -> Result<FileHandleData, Errno> {
-        match self.handle(id).await? {
-            OpenHandle::File(f) => Ok(f),
-            OpenHandle::Directory(_) => Err(Errno::ISDIR),
-        }
+    pub fn file_handle(&self, id: u64) -> std::future::Ready<Result<FileHandleData, Errno>> {
+        let res = self
+            .read_view
+            .handle(id)
+            .ok_or(Errno::BADF)
+            .and_then(|handle| match handle {
+                OpenHandle::File(f) => Ok(f),
+                OpenHandle::Directory(_) => Err(Errno::ISDIR),
+            });
+        std::future::ready(res)
     }
 
     pub fn cancel_all_waits(&self) {
@@ -274,11 +337,6 @@ macro_rules! session_ask {
             self.inner.ask(|reply| session_ask!(@msg $($variant)::+ { $($arg,)* reply })).await.map_err(|_| $err)?
         }
     };
-    (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ok:ty, Errno> => some $variant:ident, $err:expr;) => {
-        pub async fn $name(&self $(, $arg: $ty)*) -> Result<$ok, Errno> {
-            self.inner.ask(|reply| SessionMsg::$variant($($arg,)* reply)).await.map_err(|_| $err)?.ok_or($err)
-        }
-    };
     (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ok:ty, Errno> => ok $variant:ident, $err:expr;) => {
         pub async fn $name(&self $(, $arg: $ty)*) -> Result<$ok, Errno> {
             self.inner.ask(|reply| SessionMsg::$variant($($arg,)* reply)).await.map_err(|_| $err)
@@ -308,8 +366,23 @@ macro_rules! session_ask {
 }
 
 impl SessionHandle {
+    pub async fn forget(&self, id: u64, nlookup: u64) {
+        let ticket = ForgetTicket::acquire(&self.pending_forgets, &self.forget_drained_tx);
+        self.inner
+            .ask(|reply| SessionMsg::Forget(id, nlookup, ticket, Some(reply)))
+            .await
+            .or_trace("forget");
+    }
+
+    pub fn forget_detached(&self, id: u64, nlookup: u64) {
+        let ticket = ForgetTicket::acquire(&self.pending_forgets, &self.forget_drained_tx);
+        self.fire(
+            SessionMsg::Forget(id, nlookup, ticket, None),
+            "forget_detached",
+        );
+    }
+
     session_fire! {
-        pub fn forget(&self, id: u64, nlookup: u64) => Forget;
         pub fn register_cancel(&self, connection_id: u64, request_id: u64, target: CancelTarget) => RegisterCancel;
         pub fn unregister_cancel(&self, connection_id: u64, request_id: u64) => UnregisterCancel;
         pub fn cancel_request(&self, connection_id: u64, request_id: u64) => CancelRequest;
@@ -318,7 +391,6 @@ impl SessionHandle {
         pub fn push_removed_name(&self, parent_host: HostIdentity, name: Name, identity: Option<HostIdentity>, silent: bool) => PushRemovedName;
         pub fn push_unnamed(&self, identity: HostIdentity, exclude_parent: Option<HostIdentity>, exclude_name: Option<Name>) => PushUnnamed;
         pub fn rename_given_name(&self, identity: HostIdentity, old_parent: HostIdentity, old_name: Name, new_given: GivenName) => RenameGivenName;
-        pub fn set_dir_list_fd(&self, id: u64, list_fd: Arc<OwnedFd>) => SetDirListFd;
         pub fn record_read(&self, connection_id: u64, request_id: u64, settled: bool) => Outcome::RecordRead;
         pub fn keep_reply(&self, connection_id: u64, request_id: u64, reply_bytes: Arc<[u8]>, is_intr: bool) => Outcome::KeepReply;
     }
@@ -329,16 +401,13 @@ impl SessionHandle {
 
     session_ask!(pub async fn attach_connection(&self) -> Result<AttachedConnection, Errno> => res AttachConnection, Errno::NOENT;);
     session_ask!(pub async fn detach_connection(&self, connection_id: u64) -> bool => or DetachConnection, true;);
-    session_ask!(pub async fn node(&self, id: u64) -> Result<NodeSnapshot, Errno> => some Node, Errno::STALE;);
-    session_ask!(pub async fn lookup_nodes(&self, parent_id: u64, name: Name) -> Result<(NodeSnapshot, Option<NodeSnapshot>), Errno> => some LookupNodes, Errno::STALE;);
     session_ask!(pub async fn revisit(&self, key: NodeKey, expected: Option<NodeIdentity>, given: Option<GivenName>) -> Option<NodeSnapshot> => flat Revisit;);
     session_ask!(pub async fn revisit_batch(&self, candidates: Vec<RevisitCandidate>) -> Result<Vec<Option<NodeSnapshot>>, Errno> => ok RevisitBatch, Errno::NODEV;);
     session_ask!(pub async fn intern(&self, item: BatchInternItem) -> Result<NodeSnapshot, Errno> => res Intern, Errno::NODEV;);
     session_ask!(pub async fn intern_batch(&self, items: Vec<BatchInternItem>) -> Result<Vec<NodeSnapshot>, Errno> => res InternBatch, Errno::NODEV;);
     session_ask!(pub async fn insert_handle(&self, handle: OpenHandle) -> Result<u64, Errno> => res InsertHandle, Errno::NODEV;);
-    session_ask!(pub async fn handle(&self, id: u64) -> Result<OpenHandle, Errno> => some GetHandle, Errno::BADF;);
-    session_ask!(pub async fn dir_handle(&self, node_id: u64, handle_id: u64) -> Result<(NodeSnapshot, DirHandleData), Errno> => res DirHandle, Errno::STALE;);
     session_ask!(pub async fn remove_handle(&self, id: u64) -> Option<OpenHandle> => flat RemoveHandle;);
+    session_ask!(pub async fn set_dir_list_fd(&self, id: u64, list_fd: Arc<OwnedFd>) -> Result<(), Errno> => res SetDirListFd, Errno::NODEV;);
     session_ask!(pub async fn subscribe(&self, connection_id: u64, subscription: ShareSubscription, on_queued: oneshot::Receiver<()>) -> Result<(), Errno> => res Subscribe, Errno::NODEV;);
     session_ask!(pub async fn unsubscribe(&self) => unit Unsubscribe;);
     session_ask!(pub async fn teardown(&self, coherence: Option<CoherenceHandle>, locks: Option<LockHandle>) => unit Teardown;);

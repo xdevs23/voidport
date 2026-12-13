@@ -13,6 +13,7 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use voidport_actor::IoPool;
 use voidport_control::Listener;
+use voidport_host::HostIo;
 use voidport_linux_limits::LIMITS;
 use voidport_proto::frame::Frame;
 use voidport_proto::message::ResponseOutcome;
@@ -232,8 +233,9 @@ async fn ordered_shutdown_runs_pre_drain_while_connection_live() -> TestResult {
         disconnect_seen: AtomicBool::new(false),
     });
 
+    let host_io = HostIo::new(io_pool.clone());
     let gate = AcceptGate::new(Arc::new(NoopEviction));
-    let services = ListenerServices::new(Arc::clone(&handler), sockets, io_pool.clone(), gate);
+    let services = ListenerServices::new(Arc::clone(&handler), sockets, host_io.clone(), gate);
     let listeners = DataListeners::new(vec![bound], services);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -275,6 +277,7 @@ async fn ordered_shutdown_runs_pre_drain_while_connection_live() -> TestResult {
     drop(client);
     server.await?;
     assert!(handler.disconnect_seen.load(Ordering::SeqCst));
+    host_io.shutdown().await;
     io_pool.close().await;
     Ok(())
 }
@@ -387,8 +390,9 @@ async fn vhost_user_route_hands_off_owned_fd_without_leaking() -> TestResult {
         target: 9,
         handed_tx,
     });
+    let host_io = HostIo::new(io_pool.clone());
     let gate = AcceptGate::new(Arc::new(NoopEviction));
-    let services = ListenerServices::new(handler, sockets, io_pool.clone(), gate);
+    let services = ListenerServices::new(handler, sockets, host_io.clone(), gate);
     let listeners = DataListeners::new(vec![bound], services);
     let controller = listeners.controller();
 
@@ -434,6 +438,7 @@ async fn vhost_user_route_hands_off_owned_fd_without_leaking() -> TestResult {
 
     assert!(shutdown_tx.send(()).is_ok());
     server.await?;
+    host_io.shutdown().await;
     io_pool.close().await;
     Ok(())
 }

@@ -723,8 +723,8 @@ async fn in_flight_tasks_waits_for_active_guards_and_drains_thousands() -> TestR
     let tracker = InFlightTasks::new();
     tracker.wait_zero().await;
 
-    let guard_a = tracker.track();
-    let guard_b = tracker.track();
+    let guard_a = tracker.try_track().ok_or("tracker unexpectedly closed")?;
+    let guard_b = tracker.try_track().ok_or("tracker unexpectedly closed")?;
     let done = Arc::new(AtomicBool::new(false));
     let done_clone = Arc::clone(&done);
     let waiter_started = Arc::new(Notify::new());
@@ -750,7 +750,7 @@ async fn in_flight_tasks_waits_for_active_guards_and_drains_thousands() -> TestR
     let completed = Arc::new(AtomicUsize::new(0));
     let total = 4_000usize;
     for _ in 0..total {
-        let guard = tracker.track();
+        let guard = tracker.try_track().ok_or("tracker unexpectedly closed")?;
         let count = Arc::clone(&completed);
         drop(tokio::spawn(async move {
             let prev = count.fetch_add(1, Ordering::AcqRel);
@@ -758,8 +758,9 @@ async fn in_flight_tasks_waits_for_active_guards_and_drains_thousands() -> TestR
             drop(guard);
         }));
     }
-    tracker.wait_zero().await;
+    tracker.close_and_wait().await;
     assert_eq!(completed.load(Ordering::Acquire), total);
+    assert!(tracker.try_track().is_none());
     Ok(())
 }
 
@@ -1120,6 +1121,271 @@ async fn close_chain_delivered_after_ring_gate_stops_still_closes_channel() -> T
         events_rx.recv().await,
         Some(LifecycleEvent::Disconnect { conn: conn2 })
     );
+
+    channels_runner.stop().await?;
+    dax_runner.stop().await?;
+    io_pool.close().await;
+    Ok(())
+}
+
+struct DirectDispatchHandler {
+    next_conn: AtomicU64,
+    connected_tx: mpsc::UnboundedSender<u64>,
+    frames_tx: mpsc::UnboundedSender<(u64, u64)>,
+    disconnected_tx: mpsc::UnboundedSender<u64>,
+}
+
+impl RequestHandler for DirectDispatchHandler {
+    fn on_hello(
+        &self,
+        _peer: &Peer,
+        request_id: u64,
+        _frame_bytes: Vec<u8>,
+        _dax: Option<DaxShmemBackend>,
+    ) -> impl Future<Output = HelloOutcome> + Send {
+        let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        std::future::ready(match encode_hello_reply(request_id, conn) {
+            Ok(reply_bytes) => {
+                assert!(self.connected_tx.send(conn).is_ok());
+                HelloOutcome::Accepted(Box::new(HelloAccepted {
+                    connection_id: conn,
+                    reply_bytes,
+                    notifications: None,
+                    close: None,
+                }))
+            }
+            Err(_) => HelloOutcome::Refused(Errno::IO),
+        })
+    }
+
+    fn on_frame(
+        &self,
+        connection_id: u64,
+        request_id: u64,
+        _opcode: Opcode,
+        _frame_bytes: Vec<u8>,
+    ) -> impl Future<Output = FrameOutcome> + Send {
+        assert!(self.frames_tx.send((connection_id, request_id)).is_ok());
+        std::future::ready(FrameOutcome::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_read(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _request: ReadRequest,
+    ) -> impl Future<Output = ReadPlan> + Send {
+        std::future::ready(ReadPlan::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_write(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _node_id: u64,
+        _request: WriteRequest,
+    ) -> impl Future<Output = WritePlan> + Send {
+        std::future::ready(WritePlan::Error(Errno::NOSYS))
+    }
+
+    fn on_disconnect(&self, connection_id: u64) -> impl Future<Output = ()> + Send {
+        if self.disconnected_tx.send(connection_id).is_err() {
+            tracing::trace!(connection_id, "disconnect receiver dropped");
+        }
+        std::future::ready(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_virtio_frames_dispatch_directly_without_channels_actor() -> TestResult {
+    let io_pool = IoPool::new()?;
+    let (_drain_tx, draining) = watch::channel(false);
+    let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
+    let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
+    let (disconnected_tx, _disconnected_rx) = mpsc::unbounded_channel();
+    let (dax, dax_runner) = DaxShmemBackend::spawn(io_pool.clone());
+    let handler = Arc::new(DirectDispatchHandler {
+        next_conn: AtomicU64::new(1),
+        connected_tx,
+        frames_tx,
+        disconnected_tx,
+    });
+    let (channels, channels_runner) = ChannelsHandle::spawn(
+        handler,
+        Peer::new(Transport::VhostUser, "vhost-user"),
+        io_pool.clone(),
+        dax,
+        draining,
+    );
+
+    let (hello, mut hello_fin, _mw_hello) =
+        build_frame_chain(ChannelNumber(5), &encode_hello_request(1, b"ns")?)?;
+    channels.serve(hello);
+    let conn = connected_rx.recv().await.ok_or("channel 5 never opened")?;
+    assert!(hello_fin.recv().await.ok_or("hello missing")?.written > 0);
+    assert!(
+        channels
+            .open_slots_snapshot()
+            .contains_key(&ChannelNumber(5))
+    );
+
+    channels_runner.stop().await?;
+
+    let (ping_single, mut ping_single_fin, _mw_ps) =
+        build_frame_chain(ChannelNumber(5), &encode_ping_request(2)?)?;
+    channels.serve(ping_single);
+    assert!(
+        ping_single_fin
+            .recv()
+            .await
+            .ok_or("direct single ping missing")?
+            .written
+            > 0
+    );
+
+    let (ping_batch, mut ping_batch_fin, _mw_pb) =
+        build_frame_chain(ChannelNumber(5), &encode_ping_request(3)?)?;
+    let (frame_batch, mut frame_batch_fin, _mw_fb) =
+        build_frame_chain(ChannelNumber(5), &encode_recalled_request(4, 99)?)?;
+    let batch = [ping_batch, frame_batch]
+        .into_iter()
+        .map(|chain| ReadyChain::read(chain).ok_or("expected readable chain head"))
+        .collect::<Result<Vec<_>, _>>()?;
+    channels.serve_batch(batch);
+    assert!(
+        ping_batch_fin
+            .recv()
+            .await
+            .ok_or("direct batch ping missing")?
+            .written
+            > 0
+    );
+    assert!(
+        frame_batch_fin
+            .recv()
+            .await
+            .ok_or("direct batch frame missing")?
+            .written
+            > 0
+    );
+    assert_eq!(frames_rx.recv().await, Some((conn, 4)));
+
+    dax_runner.stop().await?;
+    io_pool.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_virtio_open_slots_snapshot_falls_back_to_channels_actor_after_close() -> TestResult {
+    let io_pool = IoPool::new()?;
+    let (_drain_tx, draining) = watch::channel(false);
+    let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
+    let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
+    let (disconnected_tx, mut disconnected_rx) = mpsc::unbounded_channel();
+    let (dax, dax_runner) = DaxShmemBackend::spawn(io_pool.clone());
+    let handler = Arc::new(DirectDispatchHandler {
+        next_conn: AtomicU64::new(1),
+        connected_tx,
+        frames_tx,
+        disconnected_tx,
+    });
+    let (channels, channels_runner) = ChannelsHandle::spawn(
+        handler,
+        Peer::new(Transport::VhostUser, "vhost-user"),
+        io_pool.clone(),
+        dax,
+        draining,
+    );
+    let (hello, mut hello_fin, _mw_hello) =
+        build_frame_chain(ChannelNumber(6), &encode_hello_request(10, b"ns")?)?;
+    channels.serve(hello);
+    let conn = connected_rx.recv().await.ok_or("channel 6 never opened")?;
+    assert!(hello_fin.recv().await.ok_or("hello missing")?.written > 0);
+
+    let stale_snapshot = channels.open_slots_snapshot();
+    assert!(stale_snapshot.contains_key(&ChannelNumber(6)));
+
+    let close_control = build_control_chain(ChannelNumber(6), ChainKind::Close)?;
+    channels.serve(close_control.chain);
+    assert_eq!(disconnected_rx.recv().await, Some(conn));
+    assert!(
+        !channels
+            .open_slots_snapshot()
+            .contains_key(&ChannelNumber(6))
+    );
+
+    let (stale_frame, mut stale_fin, _mw_stale) =
+        build_frame_chain(ChannelNumber(6), &encode_recalled_request(11, 100)?)?;
+    let ready_stale = ReadyChain::read(stale_frame).ok_or("stale frame head unreadable")?;
+    let fallback = channels
+        .try_dispatch_open_frame(&stale_snapshot, ready_stale)
+        .ok_or("closing slot must fall back to ChannelsActor")?;
+    channels.serve_batch(vec![fallback]);
+    assert_eq!(
+        stale_fin
+            .recv()
+            .await
+            .ok_or("stale chain not finished")?
+            .written,
+        0
+    );
+    assert!(frames_rx.try_recv().is_err());
+
+    channels_runner.stop().await?;
+    dax_runner.stop().await?;
+    io_pool.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn virtio_frame_after_close_in_batch_preserves_order_via_slow_pending() -> TestResult {
+    let io_pool = IoPool::new()?;
+    let (_drain_tx, draining) = watch::channel(false);
+    let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
+    let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
+    let (disconnected_tx, mut disconnected_rx) = mpsc::unbounded_channel();
+    let (dax, dax_runner) = DaxShmemBackend::spawn(io_pool.clone());
+    let handler = Arc::new(DirectDispatchHandler {
+        next_conn: AtomicU64::new(1),
+        connected_tx,
+        frames_tx,
+        disconnected_tx,
+    });
+    let (channels, channels_runner) = ChannelsHandle::spawn(
+        handler,
+        Peer::new(Transport::VhostUser, "vhost-user"),
+        io_pool.clone(),
+        dax,
+        draining,
+    );
+    let (hello, mut hello_fin, _mw_hello) =
+        build_frame_chain(ChannelNumber(7), &encode_hello_request(20, b"ns")?)?;
+    channels.serve(hello);
+    let conn = connected_rx.recv().await.ok_or("channel 7 never opened")?;
+    assert!(hello_fin.recv().await.ok_or("hello missing")?.written > 0);
+    assert!(
+        channels
+            .open_slots_snapshot()
+            .contains_key(&ChannelNumber(7))
+    );
+
+    let close_control = build_control_chain(ChannelNumber(7), ChainKind::Close)?;
+    let (after_close, mut after_close_fin, _mw_after) =
+        build_frame_chain(ChannelNumber(7), &encode_recalled_request(21, 200)?)?;
+    let ready_close = ReadyChain::read(close_control.chain).ok_or("close head unreadable")?;
+    let ready_after = ReadyChain::read(after_close).ok_or("after-close head unreadable")?;
+    channels.serve_batch(vec![ready_close, ready_after]);
+
+    assert_eq!(disconnected_rx.recv().await, Some(conn));
+    assert_eq!(
+        after_close_fin
+            .recv()
+            .await
+            .ok_or("after-close chain not finished")?
+            .written,
+        0
+    );
+    assert!(frames_rx.try_recv().is_err());
 
     channels_runner.stop().await?;
     dax_runner.stop().await?;

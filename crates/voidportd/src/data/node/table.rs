@@ -71,6 +71,13 @@ impl NodeTable {
         self.entries.get(&id)
     }
 
+    #[must_use]
+    pub fn ids_for_host(&self, host_id: HostIdentity) -> &[u64] {
+        self.identities
+            .get(&host_id)
+            .map_or(&[], SmallSet::as_slice)
+    }
+
     fn unindex_path(&mut self, path: &NamespacePath, id: u64) {
         if self.by_path.get(path) == Some(&id) {
             del_map(&mut self.by_path, path);
@@ -127,14 +134,15 @@ impl NodeTable {
         Some(entry.snapshot())
     }
 
-    pub fn intern(
+    pub fn intern_with<T>(
         &mut self,
         key: NodeKey,
         path: NamespacePath,
         ino: u64,
         backing: NodeBacking,
         given: Option<GivenName>,
-    ) -> Result<Interned, InternOom> {
+        prepare_new: impl FnOnce(&NodeSnapshot, Option<u64>) -> Result<T, OomError>,
+    ) -> Result<(Interned, Option<T>), InternOom> {
         let existing_id = self.keys.get(&key).copied();
         if let Some(existing_id) = existing_id
             && let Some(existing) = self.entries.get_mut(&existing_id)
@@ -151,11 +159,14 @@ impl NodeTable {
                 if let Some(given) = given {
                     existing.push_given_name(given);
                 }
-                return Ok(Interned {
-                    snapshot: existing.snapshot(),
-                    existed: true,
-                    dropped_pin: backing.pin(),
-                });
+                return Ok((
+                    Interned {
+                        snapshot: existing.snapshot(),
+                        existed: true,
+                        dropped_pin: backing.pin(),
+                    },
+                    None,
+                ));
             }
         }
         let reserve_res = try_reserve_map(&mut self.entries, 1)
@@ -176,6 +187,27 @@ impl NodeTable {
             });
         }
 
+        let replaced_id =
+            existing_id.filter(|eid| self.entries.get(eid).is_some_and(|e| !e.unnamed));
+        let id = self.ids.take();
+        let entry = NodeEntry {
+            id,
+            ino,
+            nlookup: 1,
+            path,
+            backing,
+            given_names: given.map(|g| Box::new(SmallSet::one(g))),
+            indexed: true,
+            unnamed: false,
+        };
+        debug_assert_eq!(entry.node_key().as_ref(), Some(&key));
+        let snapshot = entry.snapshot();
+        let Ok(prepared) = prepare_new(&snapshot, replaced_id) else {
+            return Err(InternOom {
+                dropped_pin: entry.pin(),
+            });
+        };
+
         let mut dropped_pin = None;
         if let Some(existing_id) = existing_id
             && let Some(existing) = self.entries.get_mut(&existing_id)
@@ -195,33 +227,23 @@ impl NodeTable {
             }
         }
 
-        let id = self.ids.take();
-        if let NodeBacking::Host { identity, .. } = &backing {
+        if let NodeBacking::Host { identity, .. } = &entry.backing {
             self.identities
                 .entry(identity.host_identity())
                 .or_default()
                 .push(id);
         }
-        let entry = NodeEntry {
-            id,
-            ino,
-            nlookup: 1,
-            path,
-            backing,
-            given_names: given.map(|g| Box::new(SmallSet::one(g))),
-            indexed: true,
-            unnamed: false,
-        };
-        debug_assert_eq!(entry.node_key().as_ref(), Some(&key));
-        let snapshot = entry.snapshot();
         put_map(&mut self.by_path, entry.path.clone(), id);
         put_map(&mut self.keys, key, id);
         drop(self.entries.insert(id, entry));
-        Ok(Interned {
-            snapshot,
-            existed: false,
-            dropped_pin,
-        })
+        Ok((
+            Interned {
+                snapshot,
+                existed: false,
+                dropped_pin,
+            },
+            Some(prepared),
+        ))
     }
 
     pub fn forget(&mut self, id: u64, nlookup: u64) -> (bool, Option<PinId>) {
@@ -670,7 +692,7 @@ mod tests {
             })
             .await?;
         let key = NodeKey::of(path, identity.host_identity(), mode);
-        let interned = table.intern(
+        let (interned, _) = table.intern_with(
             key.clone(),
             path.clone(),
             ino,
@@ -681,6 +703,7 @@ mod tests {
                 _ino_hold: InoHold::Host(ino),
             },
             None,
+            |_, _| Ok(()),
         )?;
         assert!(!interned.existed);
         assert!(interned.dropped_pin.is_none());

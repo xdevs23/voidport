@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustix::io::Errno;
 use tokio::sync::{oneshot, watch};
@@ -16,7 +17,7 @@ use voidport_transport::Peer;
 use voidport_transport::subscribe::{NoticeProvider, NotificationQueue, RecallNotice};
 
 use super::conn::NoticeAck;
-use super::{CancelTarget, DirHandleData, OpenHandle, RequestOutcome};
+use super::{CancelTarget, OpenHandle, RequestOutcome};
 use crate::data::descriptor_budget::DescriptorBudget;
 use crate::data::metadata::PrivilegedMap;
 use crate::data::node::{
@@ -93,15 +94,34 @@ pub(super) enum OutcomeMsg {
     },
 }
 
+pub(super) struct ForgetTicket {
+    pending: Arc<AtomicUsize>,
+    drained_tx: watch::Sender<u64>,
+}
+
+impl ForgetTicket {
+    pub(super) fn acquire(pending: &Arc<AtomicUsize>, drained_tx: &watch::Sender<u64>) -> Self {
+        let prev = pending.fetch_add(1, Ordering::AcqRel);
+        debug_assert!(prev < usize::MAX);
+        Self {
+            pending: Arc::clone(pending),
+            drained_tx: drained_tx.clone(),
+        }
+    }
+}
+
+impl Drop for ForgetTicket {
+    fn drop(&mut self) {
+        if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.drained_tx
+                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        }
+    }
+}
+
 pub(super) enum SessionMsg {
     AttachConnection(Reply<Result<AttachedConnection, Errno>>),
     DetachConnection(u64, Reply<bool>),
-    Node(u64, Reply<Option<NodeSnapshot>>),
-    LookupNodes(
-        u64,
-        Name,
-        Reply<Option<(NodeSnapshot, Option<NodeSnapshot>)>>,
-    ),
     Revisit(
         NodeKey,
         Option<NodeIdentity>,
@@ -114,16 +134,10 @@ pub(super) enum SessionMsg {
         Vec<BatchInternItem>,
         Reply<Result<Vec<NodeSnapshot>, Errno>>,
     ),
-    Forget(u64, u64),
+    Forget(u64, u64, ForgetTicket, Option<Reply<()>>),
     InsertHandle(OpenHandle, Reply<Result<u64, Errno>>),
-    GetHandle(u64, Reply<Option<OpenHandle>>),
-    DirHandle(
-        u64,
-        u64,
-        Reply<Result<(NodeSnapshot, DirHandleData), Errno>>,
-    ),
     RemoveHandle(u64, Reply<Option<OpenHandle>>),
-    SetDirListFd(u64, Arc<std::os::fd::OwnedFd>),
+    SetDirListFd(u64, Arc<std::os::fd::OwnedFd>, Reply<Result<(), Errno>>),
     Subscribe(
         u64,
         ShareSubscription,

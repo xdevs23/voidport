@@ -183,6 +183,9 @@ impl<'o, O: Out> ReplySink<'o, O> {
 impl<O: Out> Sink for ReplySink<'_, O> {
     async fn write(&mut self, buffer: PieceBuffer, len: usize) -> Result<Taken, End> {
         self.piece(&buffer[..len]).await.map_err(End::Socket)?;
-        Ok(Taken { buffer, len })
+        Ok(Taken {
+            buffer: Some(buffer),
+            len,
+        })
     }
 }

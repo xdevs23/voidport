@@ -84,6 +84,8 @@ impl Drop for WorkerReservation {
     }
 }
 
+pub(super) type CountedInoBatchEntry = (Option<Numbered>, Result<u64, Errno>);
+
 pub(super) enum CoordMsg {
     SelectSpilloverWorker {
         reply: Reply<Result<Option<WorkerReservation>, Errno>>,
@@ -161,6 +163,11 @@ pub(super) enum CoordMsg {
         req_id: u64,
         numbered: Option<Numbered>,
         result: Result<u64, Errno>,
+    },
+    CountedInoBatchAllocated {
+        worker_id: WorkerId,
+        req_id: u64,
+        entries: Result<Vec<CountedInoBatchEntry>, Errno>,
     },
     SendToWorker {
         worker_id: WorkerId,

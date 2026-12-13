@@ -172,6 +172,8 @@ impl SessionActor {
         exclude_name: Option<&Name>,
     ) {
         self.nodes.mark_unnamed_identity(identity);
+        self.read_writer
+            .unindex_nodes(self.nodes.ids_for_host(identity));
         if self.removed_names != RemovedNames::Asked {
             return;
         }

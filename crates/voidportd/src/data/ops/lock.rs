@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::os::fd::{AsFd as _, BorrowedFd};
+use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -8,7 +8,6 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_coherence::{CoherenceError, IoGuard};
 use voidport_host::FileKind;
-use voidport_host::open::reopen;
 use voidport_locks::{
     FlockMode, FlockRequest, FlockUnlockRequest, HandleId, HandleRelease, HostLockFd,
     HostLockToken, LockConflict, LockDescriptor, LockError, LockKind, LockRange, OwnerId,
@@ -256,9 +255,10 @@ pub(super) async fn reopen_pin(
     let budget = &ctx.plane.budget;
     let pinned = budget.descriptor(pin, ctx.session.namespace()).await?;
     let opened = budget
-        .open_making_room(|| {
+        .retry_emfile(|| {
             let p = Arc::clone(&pinned);
-            move || reopen(p.as_fd(), flags)
+            let host_io = ctx.plane.host_io.clone();
+            async move { host_io.reopen(p, flags).await }
         })
         .await?;
     Ok(Arc::new(opened))
@@ -453,7 +453,7 @@ pub async fn release(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
                         .or_trace("close_handle");
                 }
                 if let Some(fd) = f.pin_fd.and_then(Arc::into_inner) {
-                    ctx.plane.io_pool.defer_close(fd);
+                    ctx.plane.host_io.pool().defer_close(fd);
                 }
             }
             OpenHandle::Directory(d) => {
@@ -477,7 +477,7 @@ pub async fn release(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
                     .flatten()
                     .filter_map(Arc::into_inner)
                 {
-                    ctx.plane.io_pool.defer_close(fd);
+                    ctx.plane.host_io.pool().defer_close(fd);
                 }
             }
         }

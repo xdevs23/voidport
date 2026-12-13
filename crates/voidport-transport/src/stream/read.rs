@@ -168,7 +168,7 @@ pub(crate) async fn handle_read<W: Socket, H: RequestHandler>(
     };
 
     let mut cut_fn = |_, rest| wire::cut(transfer.piece_len(), rest, transfer.offset_alignment());
-    let mut source = FileSource::new(ctx.io_pool.clone(), fd, transfer, offset);
+    let mut source = FileSource::new(ctx.host_io.clone(), fd, transfer, offset);
     let mut first = wire::first_piece(&mut source, &mut [], buffer, size, &mut cut_fn).await;
     if first.is_end() {
         first.release_end_buffer();

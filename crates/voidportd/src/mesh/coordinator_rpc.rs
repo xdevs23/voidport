@@ -3,7 +3,8 @@
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use voidport_actor::ActorContext;
+use rustix::io::Errno;
+use voidport_actor::{ActorContext, try_push_vec, try_vec_with_capacity};
 use voidport_control::{NamespaceName, SessionSummary};
 use voidport_host::{
     FileKind, HostIdentity, HostLocator, LeaseKind, NodeIdentity, PrivilegedBits, RecordMove,
@@ -18,7 +19,7 @@ use super::protocol::{
     StripReasonWire, ToWorker, WorkerId, encode_outgoing, encode_privileged_map, errno_to_i32,
 };
 use super::should_spill_local;
-use crate::data::ino::Numbered;
+use crate::data::ino::{InoHandle, Numbered};
 use crate::data::{ResultTraceExt as _, del_map, del_set, put_map, put_set};
 
 struct MetadataSetArgs {
@@ -103,6 +104,9 @@ impl MeshCoordinatorActor {
             }
             FromWorker::AllocateCountedIno { req_id, numbered } => {
                 self.spawn_counted_ino(wid, req_id, numbered, ctx);
+            }
+            FromWorker::AllocateCountedInoBatch { req_id, numbered } => {
+                self.spawn_counted_ino_batch(wid, req_id, numbered, ctx);
             }
             FromWorker::ReleaseCountedIno { numbered } => {
                 self.handle_release_counted_ino(wid, numbered);
@@ -329,6 +333,35 @@ impl MeshCoordinatorActor {
                 && let Some(num) = num_opt
             {
                 ino.release_counted_remote(vec![num]);
+            }
+        });
+    }
+
+    fn spawn_counted_ino_batch(
+        &self,
+        wid: WorkerId,
+        req_id: u64,
+        numbered: Vec<NumberedWire>,
+        ctx: &mut ActorContext<CoordMsg>,
+    ) {
+        let ino = self.ino.clone();
+        let weak = ctx.weak_self();
+        ctx.spawn(async move {
+            let entries = resolve_counted_ino_batch_remote(&ino, numbered).await;
+            if let Some(coord) = weak.upgrade() {
+                coord
+                    .send(CoordMsg::CountedInoBatchAllocated {
+                        worker_id: wid,
+                        req_id,
+                        entries,
+                    })
+                    .or_trace("coord stopped before CountedInoBatchAllocated");
+            } else if let Ok(entries) = entries {
+                let to_release: Vec<Numbered> = entries
+                    .into_iter()
+                    .filter_map(|(num, res)| res.ok().and(num))
+                    .collect();
+                ino.release_counted_remote(to_release);
             }
         });
     }
@@ -605,4 +638,44 @@ async fn deliver_metadata_bool_reply(
             })
             .or_trace("coord stopped before MetadataBool batch");
     }
+}
+
+async fn resolve_counted_ino_batch_remote(
+    ino: &InoHandle,
+    numbered: Vec<NumberedWire>,
+) -> Result<Vec<super::coordinator::CountedInoBatchEntry>, Errno> {
+    let mut parsed = try_vec_with_capacity(numbered.len()).map_err(|_| Errno::NOMEM)?;
+    let mut entries = try_vec_with_capacity(numbered.len()).map_err(|_| Errno::NOMEM)?;
+    let mut valid = Vec::new();
+    for wire in numbered {
+        match Numbered::try_from(wire) {
+            Ok(num) => {
+                try_push_vec(&mut valid, num.clone()).map_err(|_| Errno::NOMEM)?;
+                parsed.push(Ok(num));
+            }
+            Err(err) => parsed.push(Err(err)),
+        }
+    }
+    let batch_results = if valid.is_empty() {
+        Ok(Vec::new())
+    } else {
+        ino.hold_counted_remote_batch(valid).await
+    };
+    let mut results_iter = match batch_results {
+        Ok(res) => Ok(res.into_iter()),
+        Err(err) => Err(err),
+    };
+    for item in parsed {
+        match item {
+            Ok(num) => {
+                let res = match &mut results_iter {
+                    Ok(iter) => iter.next().unwrap_or(Err(Errno::IO)),
+                    Err(err) => Err(*err),
+                };
+                entries.push((Some(num), res));
+            }
+            Err(err) => entries.push((None, Err(err))),
+        }
+    }
+    Ok(entries)
 }

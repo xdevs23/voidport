@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use rustix::fs::OFlags;
 use rustix::io::{Errno, ReadWriteFlags};
 use voidport_coherence::{CoherenceError, DirectMode, IoGuard};
 use voidport_host::metadata::StripReason;
-use voidport_host::{FileOffset, HostAttr, direct};
+use voidport_host::{FileOffset, HostAttr, HostIo};
 use voidport_locks::LockKind;
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::file::{
@@ -109,7 +109,7 @@ pub async fn prepare_write(ctx: &OpCtx<'_>, node_id: u64, req: WriteRequest) -> 
 }
 
 async fn strip_privileged_on_write(
-    io_pool: &voidport_actor::IoPool,
+    host_io: &HostIo,
     budget: &DescriptorBudget,
     metadata: &MetadataHandle,
     session: &SessionHandle,
@@ -123,14 +123,7 @@ async fn strip_privileged_on_write(
     let node = session.node(node_id).await?;
     let pin = node.pin.ok_or(Errno::STALE)?;
     let identity = node.identity.ok_or(Errno::STALE)?;
-    let fd_stat = Arc::clone(fd);
-    let mode_before = io_pool
-        .spawn(move || {
-            let raw = fd_stat.borrow_fd().ok_or(Errno::BADF)?;
-            HostAttr::of(raw).map(|a| a.host_mode())
-        })
-        .await
-        .map_err(|_| Errno::IO)??;
+    let mode_before = HostAttr::of_io(host_io, Arc::clone(fd)).await?.host_mode();
     strip_privileged_with(
         budget,
         metadata,
@@ -158,13 +151,6 @@ enum ActiveFd {
 }
 
 impl ActiveFd {
-    fn as_fd(&self) -> Result<BorrowedFd<'_>, Errno> {
-        match self {
-            Self::Lease(guard) => guard.as_fd().ok_or(Errno::BADF),
-            Self::Owned(fd) => Ok(fd.as_fd()),
-        }
-    }
-
     fn into_shared(self) -> SharedFd {
         match self {
             Self::Lease(guard) => Arc::new(LeaseFd(guard)),
@@ -194,7 +180,7 @@ fn defer_write_fd(
     strip_priv: bool,
 ) -> voidport_transport::callback::DeferredFd {
     let coherence = ctx.plane.coherence.clone();
-    let io_pool = ctx.plane.io_pool.clone();
+    let host_io = ctx.plane.host_io.clone();
     let budget = ctx.plane.budget.clone();
     let metadata = ctx.plane.metadata.clone();
     let session = ctx.session.clone();
@@ -222,7 +208,7 @@ fn defer_write_fd(
         drop(cancel_guard);
         let fd: SharedFd = Arc::new(LeaseFd(guard));
         if strip_priv {
-            strip_privileged_on_write(&io_pool, &budget, &metadata, &session, node_id, &fd).await?;
+            strip_privileged_on_write(&host_io, &budget, &metadata, &session, node_id, &fd).await?;
         }
         Ok(fd)
     })
@@ -256,7 +242,7 @@ async fn prepare_write_inner(
 
     if strip_priv {
         strip_privileged_on_write(
-            &ctx.plane.io_pool,
+            &ctx.plane.host_io,
             &ctx.plane.budget,
             &ctx.plane.metadata,
             ctx.session,
@@ -365,17 +351,9 @@ pub async fn fsync(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, E
     };
     if let Some(active) = active {
         ctx.plane
-            .io_pool
-            .spawn(move || {
-                let fd = active.as_fd()?;
-                if datasync {
-                    direct::fdatasync(fd)
-                } else {
-                    direct::fsync(fd)
-                }
-            })
-            .await
-            .map_err(|_| Errno::IO)??;
+            .host_io
+            .fsync(active.into_shared(), datasync)
+            .await?;
     }
     ctx.reply(&FsyncResponse {})
 }

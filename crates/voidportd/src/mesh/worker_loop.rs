@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 use voidport_actor::{IoPool, MemoryHandle};
 use voidport_coherence::{CoherenceError, CoherenceHandle, CutGuard};
 use voidport_control::NamespaceName;
-use voidport_host::{FileKind, HostIdentity, LeaseKind};
+use voidport_host::{FileKind, HostIdentity, HostIo, LeaseKind};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::{ReadRequest, WriteRequest};
 use voidport_state::{Environment, NamespaceChange, StateDocument, StateService, rebuild_registry};
@@ -102,7 +102,7 @@ pub(super) struct WorkerLoopState {
     pub(super) budget: DescriptorBudget,
     pub(super) metadata: MetadataHandle,
     pub(super) client: WorkerMeshClient,
-    pub(super) io_pool: IoPool,
+    pub(super) host_io: HostIo,
     pub(super) memory: MemoryHandle,
     pub(super) dax_window_len: u64,
     pub(super) draining: bool,
@@ -224,6 +224,10 @@ impl WorkerLoopState {
                 self.client
                     .deliver(WorkerReply::CountedIno { req_id, result });
             }
+            ToWorker::CountedInoBatch { req_id, results } => {
+                self.client
+                    .deliver(WorkerReply::CountedInoBatch { req_id, results });
+            }
             ToWorker::MetadataSubscribed { req_id, result } => {
                 self.client
                     .deliver(WorkerReply::MetadataSubscribed { req_id, result });
@@ -309,7 +313,7 @@ impl WorkerLoopState {
         });
         let peer = Peer::new(spec.transport, spec.address);
         let config = StreamConfig {
-            io_pool: self.io_pool.clone(),
+            host_io: self.host_io.clone(),
             memory: Some(self.memory.clone()),
             draining: self.draining_rx.clone(),
         };
@@ -408,7 +412,7 @@ impl WorkerLoopState {
         };
         let client = self.client.clone();
         let config = VhostUserConfig {
-            io_pool: self.io_pool.clone(),
+            host_io: self.host_io.clone(),
             memory: Some(self.memory.clone()),
             draining: self.draining_rx.clone(),
             window_files: Arc::new(CoherenceWindowFiles::new(self.coherence.mapped_files())),

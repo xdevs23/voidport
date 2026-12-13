@@ -12,7 +12,8 @@ use voidport_actor::{OomError, try_vec_with_capacity};
 pub use voidport_host::{FileOffset, Transfer};
 
 pub use io_ends::{
-    FileSink, FileSource, SocketSource, after_read, write_at, write_collected, written_or_errno,
+    FileSink, FileSource, SocketSource, after_read, write_at, write_collected, write_collected_io,
+    written_or_errno,
 };
 pub use reply::{Ended, Out, ReplySink, write_all_vectored};
 
@@ -61,6 +62,18 @@ impl PieceBuffer {
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    pub(crate) fn into_parts(self) -> (Vec<u8>, usize, usize) {
+        (self.storage, self.start, self.len)
+    }
+
+    pub(crate) const fn from_parts(storage: Vec<u8>, start: usize, len: usize) -> Self {
+        Self {
+            storage,
+            start,
+            len,
+        }
+    }
 }
 
 impl Deref for PieceBuffer {
@@ -107,7 +120,7 @@ pub struct Filled {
 
 #[derive(Debug)]
 pub struct Taken {
-    pub buffer: PieceBuffer,
+    pub buffer: Option<PieceBuffer>,
     pub len: usize,
 }
 
@@ -262,23 +275,25 @@ pub async fn carry_from<S: Source, K: Sink>(
         moved = moved.saturating_add(taken as u64);
         if taken < len {
             let (ending, read_ahead) = sink_ending(Ending::Short, following);
-            drop(read_ahead);
             return Carried {
                 moved,
                 ending,
-                buffer: Some(taken_back),
+                buffer: taken_back.or(read_ahead).or(spare),
             };
         }
         let next = match (following, then) {
             (Some(following), _) => {
-                spare = Some(taken_back);
+                if let Some(buf) = taken_back {
+                    spare = Some(buf);
+                }
                 following
             }
-            (None, Then::More) => {
-                next_piece(source, stages, taken_back, moved, want, &mut cut_fn).await
-            }
-            (None, Then::Exhausted) => Next::End(Ending::Exhausted, Some(taken_back)),
-            (None, Then::Stop) => Next::End(Ending::Stopped, Some(taken_back)),
+            (None, Then::More) => match taken_back {
+                Some(buf) => next_piece(source, stages, buf, moved, want, &mut cut_fn).await,
+                None => Next::End(Ending::Short, None),
+            },
+            (None, Then::Exhausted) => Next::End(Ending::Exhausted, taken_back),
+            (None, Then::Stop) => Next::End(Ending::Stopped, taken_back),
         };
         piece = match next {
             Next::Piece(filled) => filled,

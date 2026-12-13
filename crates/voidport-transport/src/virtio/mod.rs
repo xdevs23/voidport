@@ -19,7 +19,8 @@ use std::thread::JoinHandle;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use vhost::vhost_user::BackendReqHandler;
-use voidport_actor::{IoPool, MemoryHandle};
+use voidport_actor::MemoryHandle;
+use voidport_host::HostIo;
 use voidport_vhost::backend::{ConnectionEnd, Handler};
 use voidport_vhost::window_files::WindowFiles;
 
@@ -30,7 +31,7 @@ use self::ring::Serving;
 use crate::callback::{Peer, RequestHandler};
 
 pub struct VhostUserConfig {
-    pub io_pool: IoPool,
+    pub host_io: HostIo,
     pub memory: Option<MemoryHandle>,
     pub draining: watch::Receiver<bool>,
     pub window_files: Arc<dyn WindowFiles + Send + Sync>,
@@ -74,9 +75,14 @@ pub fn serve_vhost_user<H: RequestHandler>(
     let shutdown_stream = std_stream.try_clone()?;
     let eof_stream = std_stream.try_clone()?;
     let runtime = Handle::current();
-    let (dax, dax_runner) = DaxShmemBackend::spawn(config.io_pool.clone());
-    let (channels, channels_runner) =
-        ChannelsHandle::spawn(handler, peer, config.io_pool, dax.clone(), config.draining);
+    let (dax, dax_runner) = DaxShmemBackend::spawn(config.host_io.pool().clone());
+    let (channels, channels_runner) = ChannelsHandle::spawn(
+        handler,
+        peer,
+        config.host_io.pool().clone(),
+        dax.clone(),
+        config.draining,
+    );
     let serving = Serving {
         channels: channels.clone(),
         memory: config.memory,

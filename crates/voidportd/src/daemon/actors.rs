@@ -12,7 +12,7 @@ use voidport_actor::{ActorRunner, IoPool, MemoryCoordinator, MemoryHandle};
 use voidport_coherence::{
     CoherenceConfig, CoherenceHandle, CoherenceRunner, spawn_coherence_actor_with_pool,
 };
-use voidport_host::SynthesizedTimes;
+use voidport_host::{HostIo, SynthesizedTimes};
 use voidport_locks::{LinuxHostLockBackend, LockHandle, LockRunner, spawn_lock_actor_with_op_pool};
 use voidport_state::{
     LoadedState, NoopBridge, RecordHome, RuntimeBridge, Signer, Snapshot, StateConfig, StateService,
@@ -36,7 +36,7 @@ pub(super) struct DaemonActors {
     mesh: MeshCoordinator,
     sessions: SessionsHandle,
     metadata: MetadataHandle,
-    io_pool: IoPool,
+    host_io: HostIo,
     mesh_runner: ActorRunner,
     sessions_runner: ActorRunner,
     locks_runner: LockRunner,
@@ -129,6 +129,7 @@ struct MeshPlaneInputs<'a> {
     metadata: &'a MetadataHandle,
     signer: Arc<Signer>,
     io_pool: &'a IoPool,
+    host_io: &'a HostIo,
     memory: &'a MemoryHandle,
     releases: ReleaseSignal,
 }
@@ -151,6 +152,7 @@ fn build_mesh_and_plane(inputs: MeshPlaneInputs<'_>) -> BuiltMeshPlane {
         metadata,
         signer,
         io_pool,
+        host_io,
         memory,
         releases,
     } = inputs;
@@ -187,7 +189,7 @@ fn build_mesh_and_plane(inputs: MeshPlaneInputs<'_>) -> BuiltMeshPlane {
         budget: core.budget.clone(),
         metadata: metadata.clone(),
         dax: core.dax.clone(),
-        io_pool: io_pool.clone(),
+        host_io: host_io.clone(),
         signer: Some(signer),
         max_token_len,
         synthesized_times,
@@ -212,7 +214,7 @@ impl SpawnedCore {
         self,
         mesh: (MeshCoordinator, ActorRunner),
         metadata: (MetadataHandle, ActorRunner),
-        io_pool: IoPool,
+        host_io: HostIo,
         state_runner: ActorRunner,
         memory_coordinator: MemoryCoordinator,
         reclaim: (watch::Sender<bool>, JoinHandle<()>),
@@ -221,7 +223,7 @@ impl SpawnedCore {
             mesh: mesh.0,
             sessions: self.sessions,
             metadata: metadata.0,
-            io_pool,
+            host_io,
             mesh_runner: mesh.1,
             sessions_runner: self.sessions_runner,
             locks_runner: self.locks_runner,
@@ -249,6 +251,7 @@ impl DaemonActors {
         runtime: (IoPool, MemoryHandle, MemoryCoordinator),
     ) -> Result<(Arc<Service>, StateService, DataListeners<DataPlane>, Self), StartupError> {
         let (io_pool, memory, memory_coordinator) = runtime;
+        let host_io = HostIo::new(io_pool.clone());
         let state_file = state_config.state_file.clone();
         let node_descriptor_budget = loaded
             .document
@@ -293,6 +296,7 @@ impl DaemonActors {
             metadata: &metadata,
             signer: Arc::new(signer),
             io_pool: &io_pool,
+            host_io: &host_io,
             memory: &memory,
             releases,
         });
@@ -307,7 +311,7 @@ impl DaemonActors {
             ListenerServices {
                 handler: Arc::clone(&built.plane),
                 sockets,
-                io_pool: io_pool.clone(),
+                host_io: host_io.clone(),
                 memory: Some(memory.clone()),
                 accept_gate: built.accept_gate,
                 window_files: Arc::new(CoherenceWindowFiles::new(core.coherence.mapped_files())),
@@ -335,7 +339,7 @@ impl DaemonActors {
         let actors = core.into_actors(
             (built.mesh, built.mesh_runner),
             (metadata, metadata_runner),
-            io_pool,
+            host_io,
             state_runner,
             memory_coordinator,
             (reclaim_stop, reclaim_task),
@@ -369,6 +373,7 @@ impl DaemonActors {
         self.metadata.flush_all().await;
         stop_runner("metadata", self.metadata_runner).await;
         self.memory_coordinator.stop().await;
-        self.io_pool.close().await;
+        self.host_io.shutdown().await;
+        self.host_io.pool().close().await;
     }
 }

@@ -11,7 +11,7 @@ use rustix::io::Errno;
 use tokio::sync::watch;
 use voidport_actor::{
     Actor, ActorContext, ActorHandle, ActorRunner, Control, MemoryHandle, PressureLevel, Reply,
-    WeakActorHandle, spawn_actor_with_memory, try_reserve_map, try_reserve_vec,
+    WeakActorHandle, spawn_actor_with_memory, try_push_vec, try_reserve_map, try_reserve_vec,
     try_vec_with_capacity,
 };
 use voidport_control::NamespaceName;
@@ -23,10 +23,21 @@ use crate::data::{ResultTraceExt as _, del_map, put_map, shrink_map_if_sparse};
 use crate::reclaim::ReleaseSignal;
 
 pub type DeviceSlotFuture<'a> = Pin<Box<dyn Future<Output = Result<u64, Errno>> + Send + 'a>>;
+pub type CountedInoBatchFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<Result<u64, Errno>>, Errno>> + Send + 'a>>;
 
 pub trait DeviceSlotResolver: Send + Sync + 'static {
     fn resolve_device_slot(&self, device: u64) -> DeviceSlotFuture<'_>;
     fn resolve_counted_ino(&self, numbered: Numbered) -> DeviceSlotFuture<'_>;
+    fn resolve_counted_ino_batch(&self, numbered: Vec<Numbered>) -> CountedInoBatchFuture<'_> {
+        Box::pin(async move {
+            let mut out = try_vec_with_capacity(numbered.len()).map_err(|_| Errno::NOMEM)?;
+            for item in numbered {
+                out.push(self.resolve_counted_ino(item).await);
+            }
+            Ok(out)
+        })
+    }
     fn release_counted_ino(&self, _numbered: Numbered) {}
 }
 
@@ -116,27 +127,32 @@ struct NumberEntry {
     remote_holders: usize,
 }
 
-enum DeviceWaiter {
-    Hold(Numbered, Reply<Result<InoHold, Errno>>),
-    Slot(Reply<Result<u64, Errno>>),
+enum HoldTarget {
+    Single(Reply<Result<InoHold, Errno>>),
+    Batch { batch_id: u64, index: usize },
 }
 
-impl DeviceWaiter {
-    fn fail(self, err: Errno) {
-        match self {
-            Self::Hold(_, reply) => reply.send(Err(err)),
-            Self::Slot(reply) => reply.send(Err(err)),
-        }
-    }
+struct PendingBatch {
+    slots: Vec<Option<InoHold>>,
+    remaining: usize,
+    reply: Reply<Result<Vec<InoHold>, Errno>>,
+}
+
+enum DeviceWaiter {
+    Hold(Numbered, HoldTarget),
+    Slot(Reply<Result<u64, Errno>>),
 }
 
 enum InoMsg {
     Hold(Numbered, Reply<Result<InoHold, Errno>>),
+    HoldBatch(Vec<Numbered>, Reply<Result<Vec<InoHold>, Errno>>),
     HoldCountedRemote(Numbered, Reply<Result<u64, Errno>>),
+    HoldCountedRemoteBatch(Vec<Numbered>, Reply<Result<Vec<Result<u64, Errno>>, Errno>>),
     ReleaseCountedRemote(Vec<Numbered>),
     DeviceSlot(u64, Reply<Result<u64, Errno>>),
     DeviceSlotResolved(u64, Result<u64, Errno>),
     CountedInoResolved(Numbered, Result<u64, Errno>),
+    CountedInoBatchResolved(Vec<(Numbered, Result<u64, Errno>)>),
     Release(Numbered),
 }
 
@@ -161,6 +177,17 @@ fn park_in_map<K: Eq + std::hash::Hash, W>(
     Ok(true)
 }
 
+fn collect_batch_holds(slots: Vec<Option<InoHold>>) -> Result<Vec<InoHold>, Errno> {
+    let mut holds = try_vec_with_capacity(slots.len()).map_err(|_| Errno::NOMEM)?;
+    for slot in slots {
+        let Some(hold) = slot else {
+            return Err(Errno::IO);
+        };
+        holds.push(hold);
+    }
+    Ok(holds)
+}
+
 fn make_kept(actor: WeakActorHandle<InoMsg>, numbered: Numbered, ino: u64) -> InoHold {
     InoHold::Kept(Box::new(KeptNumber {
         actor,
@@ -175,7 +202,9 @@ struct InoActor {
     devices_tx: watch::Sender<Arc<HashMap<u64, u64>>>,
     resolver: Option<Arc<dyn DeviceSlotResolver>>,
     pending_devices: HashMap<u64, Vec<DeviceWaiter>>,
-    pending_counted: HashMap<Numbered, Vec<Reply<Result<InoHold, Errno>>>>,
+    pending_counted: HashMap<Numbered, Vec<HoldTarget>>,
+    next_batch_id: u64,
+    pending_batches: HashMap<u64, PendingBatch>,
     counted: u64,
     numbers: HashMap<Numbered, NumberEntry>,
     releases: ReleaseSignal,
@@ -205,9 +234,13 @@ impl InoActor {
         try_reserve_map(&mut self.numbers, 1).map_err(|_| Errno::NOMEM)
     }
 
-    fn record_device_slot(&mut self, device: u64, slot: u64) -> Result<(), Errno> {
+    fn publish_devices(&self) {
+        drop(self.devices_tx.send_replace(Arc::new(self.devices.clone())));
+    }
+
+    fn record_device_slot_unpublished(&mut self, device: u64, slot: u64) -> Result<bool, Errno> {
         if self.devices.contains_key(&device) {
-            return Ok(());
+            return Ok(false);
         }
         if try_reserve_map(&mut self.devices, 1).is_err() {
             if self.reclaim_unheld() {
@@ -216,20 +249,181 @@ impl InoActor {
             try_reserve_map(&mut self.devices, 1).map_err(|_| Errno::NOMEM)?;
         }
         put_map(&mut self.devices, device, slot);
-        drop(self.devices_tx.send_replace(Arc::new(self.devices.clone())));
+        Ok(true)
+    }
+
+    fn record_device_slot(&mut self, device: u64, slot: u64) -> Result<(), Errno> {
+        if self.record_device_slot_unpublished(device, slot)? {
+            self.publish_devices();
+        }
         Ok(())
     }
 
-    fn allocate_local_device_slot(&mut self, device: u64) -> Result<Option<u64>, Errno> {
+    fn allocate_local_device_slot_unpublished(
+        &mut self,
+        device: u64,
+    ) -> Result<(Option<u64>, bool), Errno> {
         if let Some(&slot) = self.devices.get(&device) {
-            return Ok(Some(slot));
+            return Ok((Some(slot), false));
         }
         let next_slot = u64::try_from(self.devices.len() + 1).map_err(|_| Errno::NOSPC)?;
         if next_slot > DEVICE_SLOTS {
-            return Ok(None);
+            return Ok((None, false));
         }
-        self.record_device_slot(device, next_slot)?;
-        Ok(Some(next_slot))
+        let added = self.record_device_slot_unpublished(device, next_slot)?;
+        Ok((Some(next_slot), added))
+    }
+
+    fn allocate_local_device_slot(&mut self, device: u64) -> Result<Option<u64>, Errno> {
+        let (slot, added) = self.allocate_local_device_slot_unpublished(device)?;
+        if added {
+            self.publish_devices();
+        }
+        Ok(slot)
+    }
+
+    fn take_batch_id(&mut self) -> u64 {
+        let id = self.next_batch_id;
+        self.next_batch_id = self.next_batch_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn fail_device_waiter(&mut self, waiter: DeviceWaiter, err: Errno) {
+        match waiter {
+            DeviceWaiter::Hold(_, target) => self.complete_hold(target, Err(err)),
+            DeviceWaiter::Slot(reply) => reply.send(Err(err)),
+        }
+    }
+
+    fn complete_hold(&mut self, target: HoldTarget, result: Result<InoHold, Errno>) {
+        match target {
+            HoldTarget::Single(reply) => reply.send(result),
+            HoldTarget::Batch { batch_id, index } => {
+                let done = match result {
+                    Ok(hold) => {
+                        let Some(batch) = self.pending_batches.get_mut(&batch_id) else {
+                            return;
+                        };
+                        if let Some(slot) = batch.slots.get_mut(index) {
+                            *slot = Some(hold);
+                        }
+                        batch.remaining = batch.remaining.saturating_sub(1);
+                        batch.remaining == 0
+                    }
+                    Err(err) => {
+                        if let Some(batch) = self.pending_batches.remove(&batch_id) {
+                            shrink_map_if_sparse(&mut self.pending_batches);
+                            batch.reply.send(Err(err));
+                        }
+                        return;
+                    }
+                };
+                if done && let Some(batch) = self.pending_batches.remove(&batch_id) {
+                    shrink_map_if_sparse(&mut self.pending_batches);
+                    batch.reply.send(collect_batch_holds(batch.slots));
+                }
+            }
+        }
+    }
+
+    fn spawn_device_slot_lookup(&self, device: u64, ctx: &mut ActorContext<InoMsg>) {
+        let Some(resolver) = self.resolver.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let weak = ctx.weak_self();
+        ctx.spawn(async move {
+            let result = resolver.resolve_device_slot(device).await;
+            if let Some(actor) = weak.upgrade() {
+                actor
+                    .send(InoMsg::DeviceSlotResolved(device, result))
+                    .or_trace("ino actor stopped before device slot resolved");
+            }
+        });
+    }
+
+    fn spawn_counted_batch_lookup(&self, mut items: Vec<Numbered>, ctx: &mut ActorContext<InoMsg>) {
+        let Some(resolver) = self.resolver.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let weak = ctx.weak_self();
+        if items.len() == 1
+            && let Some(numbered) = items.pop()
+        {
+            ctx.spawn(async move {
+                let result = resolver.resolve_counted_ino(numbered.clone()).await;
+                if let Some(actor) = weak.upgrade() {
+                    actor
+                        .send(InoMsg::CountedInoResolved(numbered, result))
+                        .or_trace("ino actor stopped before counted ino resolved");
+                }
+            });
+            return;
+        }
+        ctx.spawn(async move {
+            let pairs: Vec<(Numbered, Result<u64, Errno>)> =
+                match resolver.resolve_counted_ino_batch(items.clone()).await {
+                    Ok(results) if results.len() == items.len() => {
+                        items.into_iter().zip(results).collect()
+                    }
+                    Ok(results) => {
+                        for (item, res) in items.iter().zip(&results) {
+                            if res.is_ok() {
+                                resolver.release_counted_ino(item.clone());
+                            }
+                        }
+                        items.into_iter().map(|n| (n, Err(Errno::IO))).collect()
+                    }
+                    Err(err) => items.into_iter().map(|n| (n, Err(err))).collect(),
+                };
+            if let Some(actor) = weak.upgrade() {
+                actor
+                    .send(InoMsg::CountedInoBatchResolved(pairs))
+                    .or_trace("ino actor stopped before counted ino batch resolved");
+            } else {
+                for (item, res) in pairs {
+                    if res.is_ok() {
+                        resolver.release_counted_ino(item);
+                    }
+                }
+            }
+        });
+    }
+
+    fn park_device_waiter_deferred(
+        &mut self,
+        device: u64,
+        waiter: DeviceWaiter,
+    ) -> Result<bool, (DeviceWaiter, Errno)> {
+        match park_in_map(&mut self.pending_devices, device, waiter) {
+            Ok(first) => Ok(first),
+            Err((waiter, Errno::NOMEM)) => {
+                if self.reclaim_unheld() {
+                    tracing::trace!("reclaimed unheld inode entries on pending device nomem");
+                }
+                park_in_map(&mut self.pending_devices, device, waiter)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn park_counted_waiter_deferred(
+        &mut self,
+        numbered: Numbered,
+        target: HoldTarget,
+    ) -> Result<bool, (HoldTarget, Errno)> {
+        match park_in_map(&mut self.pending_counted, numbered.clone(), target) {
+            Ok(first) => Ok(first),
+            Err((target, Errno::NOMEM)) => {
+                if self.reclaim_unheld() {
+                    tracing::trace!("reclaimed unheld inode entries on pending counted nomem");
+                }
+                park_in_map(&mut self.pending_counted, numbered, target)
+            }
+            Err(other) => Err(other),
+        }
     }
 
     fn park_device_waiter(
@@ -238,33 +432,32 @@ impl InoActor {
         waiter: DeviceWaiter,
         ctx: &mut ActorContext<InoMsg>,
     ) {
-        let Some(resolver) = self.resolver.as_ref().map(Arc::clone) else {
-            return waiter.fail(Errno::NODEV);
-        };
-        let spawned = match park_in_map(&mut self.pending_devices, device, waiter) {
-            Ok(first) => first,
-            Err((waiter, Errno::NOMEM)) => {
-                if self.reclaim_unheld() {
-                    tracing::trace!("reclaimed unheld inode entries on pending device nomem");
-                }
-                match park_in_map(&mut self.pending_devices, device, waiter) {
-                    Ok(first) => first,
-                    Err((waiter, err)) => return waiter.fail(err),
-                }
-            }
-            Err((waiter, err)) => return waiter.fail(err),
-        };
-        if spawned {
-            let weak = ctx.weak_self();
-            ctx.spawn(async move {
-                let result = resolver.resolve_device_slot(device).await;
-                if let Some(actor) = weak.upgrade() {
-                    actor
-                        .send(InoMsg::DeviceSlotResolved(device, result))
-                        .or_trace("ino actor stopped before device slot resolved");
-                }
-            });
+        if self.resolver.is_none() {
+            return self.fail_device_waiter(waiter, Errno::NODEV);
         }
+        match self.park_device_waiter_deferred(device, waiter) {
+            Ok(true) => self.spawn_device_slot_lookup(device, ctx),
+            Ok(false) => {}
+            Err((waiter, err)) => self.fail_device_waiter(waiter, err),
+        }
+    }
+
+    fn rollback_batch_waiters(&mut self, batch_id: u64) {
+        self.pending_devices.retain(|_, waiters| {
+            waiters.retain(|w| {
+                !matches!(
+                    w,
+                    DeviceWaiter::Hold(_, HoldTarget::Batch { batch_id: id, .. }) if *id == batch_id
+                )
+            });
+            !waiters.is_empty()
+        });
+        self.pending_counted.retain(|_, waiters| {
+            waiters.retain(
+                |t| !matches!(t, HoldTarget::Batch { batch_id: id, .. } if *id == batch_id),
+            );
+            !waiters.is_empty()
+        });
     }
 
     fn hold_counted(
@@ -336,42 +529,29 @@ impl InoActor {
     fn resolve_or_hold_counted(
         &mut self,
         numbered: Numbered,
-        reply: Reply<Result<InoHold, Errno>>,
+        target: HoldTarget,
+        new_counted: Option<&mut Vec<Numbered>>,
         ctx: &mut ActorContext<InoMsg>,
     ) {
         if let Some(entry) = self.numbers.get_mut(&numbered) {
             entry.holders = entry.holders.saturating_add(1);
-            return reply.send(Ok(make_kept(ctx.weak_self(), numbered, entry.ino)));
+            let hold = make_kept(ctx.weak_self(), numbered, entry.ino);
+            return self.complete_hold(target, Ok(hold));
         }
-        if let Some(resolver) = self.resolver.as_ref().map(Arc::clone) {
-            let spawned = match park_in_map(&mut self.pending_counted, numbered.clone(), reply) {
-                Ok(first) => first,
-                Err((reply, Errno::NOMEM)) => {
-                    if self.reclaim_unheld() {
-                        tracing::trace!("reclaimed unheld inode entries on pending counted nomem");
-                    }
-                    match park_in_map(&mut self.pending_counted, numbered.clone(), reply) {
-                        Ok(first) => first,
-                        Err((reply, err)) => return reply.send(Err(err)),
-                    }
-                }
-                Err((reply, err)) => return reply.send(Err(err)),
-            };
-            if spawned {
-                let weak = ctx.weak_self();
-                ctx.spawn(async move {
-                    let result = resolver.resolve_counted_ino(numbered.clone()).await;
-                    if let Some(actor) = weak.upgrade() {
-                        actor
-                            .send(InoMsg::CountedInoResolved(numbered, result))
-                            .or_trace("ino actor stopped before counted ino resolved");
-                    }
-                });
+        if self.resolver.is_some() {
+            match self.park_counted_waiter_deferred(numbered.clone(), target) {
+                Ok(true) => match new_counted {
+                    Some(batch) => batch.push(numbered),
+                    None => self.spawn_counted_batch_lookup(vec![numbered], ctx),
+                },
+                Ok(false) => {}
+                Err((target, err)) => self.complete_hold(target, Err(err)),
             }
             return;
         }
         let weak = ctx.weak_self();
-        reply.send(self.hold_counted(numbered, weak));
+        let res = self.hold_counted(numbered, weak);
+        self.complete_hold(target, res);
     }
 
     fn handle_counted_ino_resolved(
@@ -389,7 +569,7 @@ impl InoActor {
             Ok(ino) => ino,
             Err(err) => {
                 for waiter in waiters {
-                    waiter.send(Err(err));
+                    self.complete_hold(waiter, Err(err));
                 }
                 return;
             }
@@ -399,7 +579,7 @@ impl InoActor {
         } else {
             if self.reserve_numbers().is_err() {
                 for waiter in waiters {
-                    waiter.send(Err(Errno::NOMEM));
+                    self.complete_hold(waiter, Err(Errno::NOMEM));
                 }
                 if let Some(resolver) = &self.resolver {
                     resolver.release_counted_ino(numbered.clone());
@@ -418,7 +598,7 @@ impl InoActor {
         }
         let weak = ctx.weak_self();
         for waiter in waiters {
-            waiter.send(Ok(make_kept(weak.clone(), numbered.clone(), ino)));
+            self.complete_hold(waiter, Ok(make_kept(weak.clone(), numbered.clone(), ino)));
         }
     }
 
@@ -435,7 +615,11 @@ impl InoActor {
                 return reply.send(Ok(InoHold::Host(self.slotted_ino(slot, inode))));
             }
             if self.resolver.is_some() {
-                return self.park_device_waiter(device, DeviceWaiter::Hold(numbered, reply), ctx);
+                return self.park_device_waiter(
+                    device,
+                    DeviceWaiter::Hold(numbered, HoldTarget::Single(reply)),
+                    ctx,
+                );
             }
             match self.allocate_local_device_slot(device) {
                 Ok(Some(slot)) => {
@@ -445,7 +629,153 @@ impl InoActor {
                 Err(err) => return reply.send(Err(err)),
             }
         }
-        self.resolve_or_hold_counted(numbered, reply, ctx);
+        self.resolve_or_hold_counted(numbered, HoldTarget::Single(reply), None, ctx);
+    }
+
+    fn handle_hold_batch_local(
+        &mut self,
+        keys: Vec<Numbered>,
+        reply: Reply<Result<Vec<InoHold>, Errno>>,
+        ctx: &ActorContext<InoMsg>,
+    ) {
+        let Ok(mut holds) = try_vec_with_capacity(keys.len()) else {
+            return reply.send(Err(Errno::NOMEM));
+        };
+        let weak = ctx.weak_self();
+        let mut devices_changed = false;
+        for numbered in keys {
+            if let Numbered::Host { device, inode } = numbered
+                && inode < COUNTED
+            {
+                match self.allocate_local_device_slot_unpublished(device) {
+                    Ok((Some(slot), added)) => {
+                        devices_changed |= added;
+                        holds.push(InoHold::Host(self.slotted_ino(slot, inode)));
+                        continue;
+                    }
+                    Ok((None, _)) => {}
+                    Err(err) => {
+                        if devices_changed {
+                            self.publish_devices();
+                        }
+                        return reply.send(Err(err));
+                    }
+                }
+            }
+            match self.hold_counted(numbered, weak.clone()) {
+                Ok(hold) => holds.push(hold),
+                Err(err) => {
+                    if devices_changed {
+                        self.publish_devices();
+                    }
+                    return reply.send(Err(err));
+                }
+            }
+        }
+        if devices_changed {
+            self.publish_devices();
+        }
+        reply.send(Ok(holds));
+    }
+
+    fn handle_hold_batch(
+        &mut self,
+        keys: Vec<Numbered>,
+        reply: Reply<Result<Vec<InoHold>, Errno>>,
+        ctx: &mut ActorContext<InoMsg>,
+    ) {
+        if keys.is_empty() {
+            return reply.send(Ok(Vec::new()));
+        }
+        if self.resolver.is_none() {
+            return self.handle_hold_batch_local(keys, reply, ctx);
+        }
+        let Ok(mut slots) = try_vec_with_capacity::<Option<InoHold>>(keys.len()) else {
+            return reply.send(Err(Errno::NOMEM));
+        };
+        slots.resize_with(keys.len(), || None);
+        let batch_id = self.take_batch_id();
+        let weak = ctx.weak_self();
+        let mut remaining = 0usize;
+        let mut new_devices = Vec::new();
+        let mut new_counted = Vec::new();
+        for (index, numbered) in keys.into_iter().enumerate() {
+            if let Numbered::Host { device, inode } = numbered
+                && inode < COUNTED
+            {
+                if let Some(&slot) = self.devices.get(&device) {
+                    if let Some(slot_cell) = slots.get_mut(index) {
+                        *slot_cell = Some(InoHold::Host(self.slotted_ino(slot, inode)));
+                    }
+                    continue;
+                }
+                match self.park_device_waiter_deferred(
+                    device,
+                    DeviceWaiter::Hold(numbered, HoldTarget::Batch { batch_id, index }),
+                ) {
+                    Ok(first) => {
+                        if first && try_push_vec(&mut new_devices, device).is_err() {
+                            self.rollback_batch_waiters(batch_id);
+                            return reply.send(Err(Errno::NOMEM));
+                        }
+                        remaining += 1;
+                    }
+                    Err((_, err)) => {
+                        self.rollback_batch_waiters(batch_id);
+                        return reply.send(Err(err));
+                    }
+                }
+                continue;
+            }
+            if let Some(entry) = self.numbers.get_mut(&numbered) {
+                entry.holders = entry.holders.saturating_add(1);
+                if let Some(slot_cell) = slots.get_mut(index) {
+                    *slot_cell = Some(make_kept(weak.clone(), numbered, entry.ino));
+                }
+                continue;
+            }
+            match self.park_counted_waiter_deferred(
+                numbered.clone(),
+                HoldTarget::Batch { batch_id, index },
+            ) {
+                Ok(first) => {
+                    if first && try_push_vec(&mut new_counted, numbered).is_err() {
+                        self.rollback_batch_waiters(batch_id);
+                        return reply.send(Err(Errno::NOMEM));
+                    }
+                    remaining += 1;
+                }
+                Err((_, err)) => {
+                    self.rollback_batch_waiters(batch_id);
+                    return reply.send(Err(err));
+                }
+            }
+        }
+        if remaining == 0 {
+            return reply.send(collect_batch_holds(slots));
+        }
+        if try_reserve_map(&mut self.pending_batches, 1).is_err() {
+            if self.reclaim_unheld() {
+                tracing::trace!("reclaimed unheld inode entries on pending batch nomem");
+            }
+            if try_reserve_map(&mut self.pending_batches, 1).is_err() {
+                self.rollback_batch_waiters(batch_id);
+                return reply.send(Err(Errno::NOMEM));
+            }
+        }
+        put_map(
+            &mut self.pending_batches,
+            batch_id,
+            PendingBatch {
+                slots,
+                remaining,
+                reply,
+            },
+        );
+        for device in new_devices {
+            self.spawn_device_slot_lookup(device, ctx);
+        }
+        self.spawn_counted_batch_lookup(new_counted, ctx);
     }
 
     fn handle_device_slot(
@@ -482,18 +812,22 @@ impl InoActor {
             Ok(_) => Err(Errno::INVAL),
             Err(err) => Err(err),
         };
+        let mut new_counted = Vec::new();
         for waiter in waiters {
             match (waiter, outcome) {
-                (DeviceWaiter::Hold(Numbered::Host { inode, .. }, reply), Ok(slot)) => {
-                    reply.send(Ok(InoHold::Host(self.slotted_ino(slot, inode))));
+                (DeviceWaiter::Hold(Numbered::Host { inode, .. }, target), Ok(slot)) => {
+                    self.complete_hold(target, Ok(InoHold::Host(self.slotted_ino(slot, inode))));
                 }
-                (DeviceWaiter::Hold(numbered, reply), Ok(_) | Err(Errno::NOSPC)) => {
-                    self.resolve_or_hold_counted(numbered, reply, ctx);
+                (DeviceWaiter::Hold(numbered, target), Ok(_) | Err(Errno::NOSPC)) => {
+                    self.resolve_or_hold_counted(numbered, target, Some(&mut new_counted), ctx);
                 }
-                (DeviceWaiter::Hold(_, reply), Err(err)) => reply.send(Err(err)),
+                (DeviceWaiter::Hold(_, target), Err(err)) => {
+                    self.complete_hold(target, Err(err));
+                }
                 (DeviceWaiter::Slot(reply), res) => reply.send(res),
             }
         }
+        self.spawn_counted_batch_lookup(new_counted, ctx);
     }
 
     fn reclaim_unheld(&mut self) -> bool {
@@ -504,6 +838,7 @@ impl InoActor {
         shrink_map_if_sparse(&mut self.numbers);
         shrink_map_if_sparse(&mut self.pending_devices);
         shrink_map_if_sparse(&mut self.pending_counted);
+        shrink_map_if_sparse(&mut self.pending_batches);
         let freed = self.numbers.len() < before;
         if self.numbers.capacity() < cap_before || freed {
             self.releases.notify();
@@ -522,8 +857,20 @@ impl Actor for InoActor {
     ) -> impl std::future::Future<Output = Control<Self::Message>> + Send {
         match msg {
             InoMsg::Hold(numbered, reply) => self.handle_hold(numbered, reply, ctx),
+            InoMsg::HoldBatch(keys, reply) => self.handle_hold_batch(keys, reply, ctx),
             InoMsg::HoldCountedRemote(numbered, reply) => {
                 reply.send(self.hold_counted_remote_entry(numbered));
+            }
+            InoMsg::HoldCountedRemoteBatch(numbered, reply) => {
+                let res = try_vec_with_capacity(numbered.len())
+                    .map(|mut out| {
+                        for item in numbered {
+                            out.push(self.hold_counted_remote_entry(item));
+                        }
+                        out
+                    })
+                    .map_err(|_| Errno::NOMEM);
+                reply.send(res);
             }
             InoMsg::ReleaseCountedRemote(numbered) => self.handle_release_counted_remote(numbered),
             InoMsg::DeviceSlot(device, reply) => self.handle_device_slot(device, reply, ctx),
@@ -532,6 +879,11 @@ impl Actor for InoActor {
             }
             InoMsg::CountedInoResolved(numbered, result) => {
                 self.handle_counted_ino_resolved(&numbered, result, ctx);
+            }
+            InoMsg::CountedInoBatchResolved(entries) => {
+                for (numbered, result) in entries {
+                    self.handle_counted_ino_resolved(&numbered, result, ctx);
+                }
             }
             InoMsg::Release(numbered) => self.handle_release(numbered),
         }
@@ -579,6 +931,8 @@ impl InoHandle {
             resolver,
             pending_devices: HashMap::new(),
             pending_counted: HashMap::new(),
+            next_batch_id: 1,
+            pending_batches: HashMap::new(),
             counted: FIRST_INO - 1,
             numbers: HashMap::new(),
             releases,
@@ -616,6 +970,19 @@ impl InoHandle {
             .map_err(|_| Errno::NODEV)?
     }
 
+    pub async fn hold_counted_remote_batch(
+        &self,
+        numbered: Vec<Numbered>,
+    ) -> Result<Vec<Result<u64, Errno>>, Errno> {
+        if numbered.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.inner
+            .ask(|reply| InoMsg::HoldCountedRemoteBatch(numbered, reply))
+            .await
+            .map_err(|_| Errno::NODEV)?
+    }
+
     pub fn release_counted_remote(&self, numbered: Vec<Numbered>) {
         if !numbered.is_empty() {
             self.inner
@@ -635,22 +1002,52 @@ impl InoHandle {
     }
 
     pub async fn hold_batch(&self, keys: Vec<Numbered>) -> Result<Vec<InoHold>, Errno> {
-        let mut holds = try_vec_with_capacity(keys.len()).map_err(|_| Errno::NOMEM)?;
-        let mut iter = keys.into_iter();
-        while let Some(miss) = {
+        let len = keys.len();
+        let mut hits = try_vec_with_capacity(len).map_err(|_| Errno::NOMEM)?;
+        let mut slots: Vec<Option<InoHold>> = Vec::new();
+        let mut miss_indices = Vec::new();
+        let mut miss_keys = Vec::new();
+        {
             let devices = self.devices.borrow();
-            iter.by_ref()
-                .find(|key| match self.fast_hold(key, &devices) {
-                    Some(hold) => {
-                        holds.push(hold);
-                        false
+            for (index, key) in keys.into_iter().enumerate() {
+                match self.fast_hold(&key, &devices) {
+                    Some(hold) if slots.is_empty() => hits.push(hold),
+                    Some(hold) => slots.push(Some(hold)),
+                    None => {
+                        if slots.is_empty() {
+                            slots = try_vec_with_capacity(len).map_err(|_| Errno::NOMEM)?;
+                            slots.extend(hits.drain(..).map(Some));
+                        }
+                        slots.push(None);
+                        try_push_vec(&mut miss_indices, index).map_err(|_| Errno::NOMEM)?;
+                        try_push_vec(&mut miss_keys, key).map_err(|_| Errno::NOMEM)?;
                     }
-                    None => true,
-                })
-        } {
-            holds.push(self.hold(miss).await?);
+                }
+            }
         }
-        Ok(holds)
+        if miss_keys.is_empty() {
+            return Ok(hits);
+        }
+        let resolved = self
+            .inner
+            .ask(|reply| InoMsg::HoldBatch(miss_keys, reply))
+            .await
+            .map_err(|_| Errno::NODEV)??;
+        if resolved.len() != miss_indices.len() {
+            return Err(Errno::IO);
+        }
+        for (index, hold) in miss_indices.into_iter().zip(resolved) {
+            if let Some(slot) = slots.get_mut(index) {
+                *slot = Some(hold);
+            }
+        }
+        for slot in slots {
+            let Some(hold) = slot else {
+                return Err(Errno::IO);
+            };
+            hits.push(hold);
+        }
+        Ok(hits)
     }
 
     pub async fn hold(&self, numbered: Numbered) -> Result<InoHold, Errno> {
@@ -715,6 +1112,8 @@ mod tests {
     struct PrimaryResolver {
         primary: InoHandle,
         calls: AtomicUsize,
+        counted_calls: AtomicUsize,
+        counted_batch_calls: AtomicUsize,
         gates: mpsc::UnboundedSender<(u64, oneshot::Sender<()>)>,
     }
 
@@ -730,7 +1129,17 @@ mod tests {
         }
 
         fn resolve_counted_ino(&self, numbered: Numbered) -> DeviceSlotFuture<'_> {
-            Box::pin(async move { self.primary.hold_counted_remote(numbered).await })
+            Box::pin(async move {
+                assert!(self.counted_calls.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+                self.primary.hold_counted_remote(numbered).await
+            })
+        }
+
+        fn resolve_counted_ino_batch(&self, numbered: Vec<Numbered>) -> CountedInoBatchFuture<'_> {
+            Box::pin(async move {
+                assert!(self.counted_batch_calls.fetch_add(1, Ordering::SeqCst) < usize::MAX);
+                self.primary.hold_counted_remote_batch(numbered).await
+            })
         }
 
         fn release_counted_ino(&self, numbered: Numbered) {
@@ -828,6 +1237,8 @@ mod tests {
         let resolver = Arc::new(PrimaryResolver {
             primary: primary.clone(),
             calls: AtomicUsize::new(0),
+            counted_calls: AtomicUsize::new(0),
+            counted_batch_calls: AtomicUsize::new(0),
             gates: gates_tx,
         });
 
@@ -931,6 +1342,8 @@ mod tests {
             resolver: None,
             pending_devices: HashMap::new(),
             pending_counted: HashMap::new(),
+            next_batch_id: 1,
+            pending_batches: HashMap::new(),
             counted: FIRST_INO - 1,
             numbers: HashMap::new(),
             releases,
@@ -967,6 +1380,8 @@ mod tests {
         let resolver = Arc::new(PrimaryResolver {
             primary: primary.clone(),
             calls: AtomicUsize::new(0),
+            counted_calls: AtomicUsize::new(0),
+            counted_batch_calls: AtomicUsize::new(0),
             gates: gates_tx,
         });
         let (_p2, s2) = ManualPressure::new();
@@ -1000,6 +1415,119 @@ mod tests {
 
         drop(sync_worker);
         drop(fresh_hold);
+        run_worker.stop().await?;
+        run_primary.stop().await?;
+        coord2.stop().await;
+        coord1.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hold_batch_deduplicates_devices_and_batches_counted_inos()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (p1, s1) = ManualPressure::new();
+        let (mem1, coord1) = MemoryCoordinator::start(s1);
+        let (rel1, rx1) = ReleaseSignal::new();
+        let (primary, run_primary) = InoHandle::spawn(&mem1, rel1)?;
+
+        let (gates_tx, mut gates_rx) = mpsc::unbounded_channel();
+        let resolver = Arc::new(PrimaryResolver {
+            primary: primary.clone(),
+            calls: AtomicUsize::new(0),
+            counted_calls: AtomicUsize::new(0),
+            counted_batch_calls: AtomicUsize::new(0),
+            gates: gates_tx,
+        });
+
+        let (p2, s2) = ManualPressure::new();
+        let (mem2, coord2) = MemoryCoordinator::start(s2);
+        let (rel2, rx2) = ReleaseSignal::new();
+        let (worker, run_worker) = InoHandle::spawn_with_keys(
+            primary.scramble_keys(),
+            Some(Arc::clone(&resolver) as Arc<dyn DeviceSlotResolver>),
+            &mem2,
+            rel2,
+        );
+
+        let warm_gate = tokio::spawn({
+            let w = worker.clone();
+            async move { w.hold(host_numbered(10, 1)).await }
+        });
+        let (dev, release) = gates_rx.recv().await.ok_or("warm gate closed")?;
+        assert_eq!(dev, 10);
+        release.send(()).map_err(|()| "warm release dropped")?;
+        let warm_hold = warm_gate.await??;
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+
+        let ns = NamespaceName::new("batch")?;
+        let synth_a = Numbered::synthesized(&ns, &NamespacePath::parse("/a")?);
+        let synth_b = Numbered::synthesized(&ns, &NamespacePath::parse("/b")?);
+        let big_c = host_numbered(20, COUNTED + 9);
+        let keys = vec![
+            host_numbered(10, 2),
+            host_numbered(20, 100),
+            synth_a.clone(),
+            host_numbered(20, 101),
+            host_numbered(30, 200),
+            synth_b.clone(),
+            synth_a.clone(),
+            host_numbered(30, 201),
+            big_c.clone(),
+            host_numbered(10, 3),
+        ];
+
+        let primary_holds = primary.hold_batch(keys.clone()).await?;
+        assert_eq!(primary_holds.len(), keys.len());
+
+        let worker_task = tokio::spawn({
+            let w = worker.clone();
+            let k = keys.clone();
+            async move { w.hold_batch(k).await }
+        });
+
+        let mut released_devs = HashSet::new();
+        for _ in 0..2 {
+            let (d, tx) = gates_rx.recv().await.ok_or("batch gate closed")?;
+            assert!(released_devs.insert(d));
+            tx.send(()).map_err(|()| "batch gate dropped")?;
+        }
+        assert_eq!(released_devs, HashSet::from([20u64, 30u64]));
+
+        let worker_holds = worker_task.await??;
+        assert_eq!(worker_holds.len(), keys.len());
+        for (w, p) in worker_holds.iter().zip(&primary_holds) {
+            assert_eq!(w.ino(), p.ino());
+        }
+        assert_eq!(worker_holds[2].ino(), worker_holds[6].ino());
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(resolver.counted_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(resolver.counted_batch_calls.load(Ordering::SeqCst), 1);
+
+        let fast_keys = vec![
+            host_numbered(10, 9),
+            host_numbered(20, 8),
+            host_numbered(30, 7),
+        ];
+        let fast_holds = worker.hold_batch(fast_keys.clone()).await?;
+        let primary_fast = primary.hold_batch(fast_keys).await?;
+        for (w, p) in fast_holds.iter().zip(&primary_fast) {
+            assert_eq!(w.ino(), p.ino());
+        }
+        assert_eq!(resolver.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(resolver.counted_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(resolver.counted_batch_calls.load(Ordering::SeqCst), 1);
+
+        drop((
+            p1,
+            rx1,
+            p2,
+            rx2,
+            warm_hold,
+            worker_holds,
+            primary_holds,
+            fast_holds,
+            primary_fast,
+        ));
         run_worker.stop().await?;
         run_primary.stop().await?;
         coord2.stop().await;

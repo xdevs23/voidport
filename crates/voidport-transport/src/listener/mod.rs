@@ -10,8 +10,9 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use voidport_actor::{ActorHandle, ActorRunner, IoPool, MemoryHandle, spawn_actor};
+use voidport_actor::{ActorHandle, ActorRunner, MemoryHandle, spawn_actor};
 use voidport_control::{Listener, ListenerInfo};
+use voidport_host::HostIo;
 use voidport_vhost::window_files::{NoWindow, WindowFiles};
 
 use crate::callback::RequestHandler;
@@ -42,7 +43,7 @@ pub enum AddError<E> {
 pub struct ListenerServices<H> {
     pub handler: Arc<H>,
     pub sockets: Arc<dyn ListenerSockets>,
-    pub io_pool: IoPool,
+    pub host_io: HostIo,
     pub memory: Option<MemoryHandle>,
     pub accept_gate: AcceptGate,
     pub window_files: Arc<dyn WindowFiles + Send + Sync>,
@@ -54,13 +55,13 @@ impl<H> ListenerServices<H> {
     pub fn new(
         handler: Arc<H>,
         sockets: Arc<dyn ListenerSockets>,
-        io_pool: IoPool,
+        host_io: HostIo,
         accept_gate: AcceptGate,
     ) -> Self {
         Self {
             handler,
             sockets,
-            io_pool,
+            host_io,
             memory: None,
             accept_gate,
             window_files: Arc::new(NoWindow),
@@ -78,7 +79,7 @@ pub struct DataListeners<H> {
 #[derive(Clone)]
 pub struct ListenersController {
     sockets: Arc<dyn ListenerSockets>,
-    io_pool: IoPool,
+    host_io: HostIo,
     handle: ActorHandle<ListenersMsg>,
 }
 
@@ -135,7 +136,8 @@ impl ListenersController {
         let sockets = Arc::clone(&self.sockets);
         let cfg = config.clone();
         let bound = self
-            .io_pool
+            .host_io
+            .pool()
             .spawn(move || sockets.bind(&cfg))
             .await
             .map_err(|_| AddError::Stopped)?
@@ -143,7 +145,8 @@ impl ListenersController {
 
         let id = bound.id;
         let persist_res = self
-            .io_pool
+            .host_io
+            .pool()
             .spawn(persist)
             .await
             .map_err(|_| AddError::Stopped)?;
@@ -170,7 +173,7 @@ impl ListenersController {
 
     async fn rollback_holder_socket(&self, id: crate::endpoint::HeldId) {
         let sockets = Arc::clone(&self.sockets);
-        match self.io_pool.spawn(move || sockets.close(id)).await {
+        match self.host_io.pool().spawn(move || sockets.close(id)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 tracing::warn!(?id, %error, "failed to close listener in holder during rollback");
@@ -200,7 +203,7 @@ impl ListenersController {
             }
         }
         let sockets = Arc::clone(&self.sockets);
-        match self.io_pool.spawn(move || sockets.close(id)).await {
+        match self.host_io.pool().spawn(move || sockets.close(id)).await {
             Ok(res) => res.map(|()| true).map_err(CloseError::Sockets),
             Err(_) => Err(CloseError::Stopped(ListenersStopped)),
         }
@@ -220,7 +223,7 @@ impl<H: RequestHandler> DataListeners<H> {
         let live = listeners.into_iter().map(Live::bound).collect();
         let actor = ListenersActor {
             handler: Arc::clone(&services.handler),
-            io_pool: services.io_pool.clone(),
+            host_io: services.host_io.clone(),
             memory: services.memory,
             accept_gate: services.accept_gate,
             window_files: services.window_files,
@@ -237,7 +240,7 @@ impl<H: RequestHandler> DataListeners<H> {
             handler: services.handler,
             controller: ListenersController {
                 sockets: services.sockets,
-                io_pool: services.io_pool,
+                host_io: services.host_io,
                 handle,
             },
             runner: Some(runner),
@@ -330,7 +333,8 @@ impl<H: RequestHandler> DataListeners<H> {
         if !conversations.is_empty()
             && let Err(err) = self
                 .controller
-                .io_pool
+                .host_io
+                .pool()
                 .spawn(move || {
                     for conv in conversations {
                         conv.end();

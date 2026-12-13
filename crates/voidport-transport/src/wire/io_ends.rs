@@ -7,8 +7,8 @@ use std::sync::Arc;
 use rustix::io::{Errno, ReadWriteFlags};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::sync::watch;
-use voidport_actor::{IoPool, try_vec_with_capacity};
-use voidport_host::{pread, pwrite, pwritev2, pwritev2_append};
+use voidport_actor::try_vec_with_capacity;
+use voidport_host::{HostIo, pread, pwrite, pwritev2, pwritev2_append};
 
 use super::{
     Carried, End, Ending, FileOffset, Filled, PieceBuffer, Sink, Source, Taken, Then, Transfer,
@@ -47,7 +47,7 @@ impl<R: AsyncRead + Unpin + Send> Source for SocketSource<'_, R> {
 
 #[derive(Debug)]
 pub struct FileSource {
-    io_pool: IoPool,
+    host_io: HostIo,
     fd: SharedFd,
     transfer: Transfer,
     offset: Result<FileOffset, Errno>,
@@ -56,13 +56,13 @@ pub struct FileSource {
 impl FileSource {
     #[must_use]
     pub const fn new(
-        io_pool: IoPool,
+        host_io: HostIo,
         fd: SharedFd,
         transfer: Transfer,
         offset: FileOffset,
     ) -> Self {
         Self {
-            io_pool,
+            host_io,
             fd,
             transfer,
             offset: Ok(offset),
@@ -75,8 +75,29 @@ impl Source for FileSource {
         let offset = self.offset.map_err(End::File)?;
         let fd = Arc::clone(&self.fd);
         let direct = self.transfer.is_direct();
+        if !direct {
+            let (storage, start, buf_len) = buffer.into_parts();
+            let end = start.checked_add(len).ok_or(End::File(Errno::INVAL))?;
+            let (storage, read_len) = self
+                .host_io
+                .pread_range(fd, offset.get(), storage, start..end)
+                .await
+                .map_err(End::File)?;
+            let then = if read_len == 0 {
+                Then::Exhausted
+            } else {
+                Then::More
+            };
+            self.offset = offset.advanced(read_len);
+            return Ok(Filled {
+                buffer: PieceBuffer::from_parts(storage, start, buf_len),
+                len: read_len,
+                then,
+            });
+        }
         let (buffer, res) = self
-            .io_pool
+            .host_io
+            .pool()
             .spawn(move || {
                 let res = fd.borrow_fd().ok_or(Errno::BADF).and_then(|raw| {
                     let read = pread(raw, &mut buffer[..len], offset)?;
@@ -119,7 +140,7 @@ pub fn after_read(
 
 #[derive(Debug)]
 pub struct FileSink {
-    io_pool: IoPool,
+    host_io: HostIo,
     fd: SharedFd,
     transfer: Transfer,
     flags: ReadWriteFlags,
@@ -129,14 +150,14 @@ pub struct FileSink {
 impl FileSink {
     #[must_use]
     pub const fn new(
-        io_pool: IoPool,
+        host_io: HostIo,
         fd: SharedFd,
         transfer: Transfer,
         flags: ReadWriteFlags,
         offset: FileOffset,
     ) -> Self {
         Self {
-            io_pool,
+            host_io,
             fd,
             transfer,
             flags,
@@ -148,11 +169,22 @@ impl FileSink {
 impl Sink for FileSink {
     async fn write(&mut self, buffer: PieceBuffer, len: usize) -> Result<Taken, End> {
         let offset = self.offset.map_err(End::File)?;
-        let fd = Arc::clone(&self.fd);
         let direct = self.transfer.is_direct();
         let flags = self.flags;
+        if !direct && flags.is_empty() {
+            let (buffer, written) = write_piece_io(&self.host_io, &self.fd, buffer, len, offset)
+                .await
+                .map_err(End::File)?;
+            self.offset = offset.advanced(written);
+            return Ok(Taken {
+                buffer,
+                len: written,
+            });
+        }
+        let fd = Arc::clone(&self.fd);
         let (buffer, res) = self
-            .io_pool
+            .host_io
+            .pool()
             .spawn(move || {
                 let written = fd
                     .borrow_fd()
@@ -165,10 +197,72 @@ impl Sink for FileSink {
         let written = res.map_err(End::File)?;
         self.offset = offset.advanced(written);
         Ok(Taken {
-            buffer,
+            buffer: Some(buffer),
             len: written,
         })
     }
+}
+
+async fn write_piece_io(
+    host_io: &HostIo,
+    fd: &SharedFd,
+    buffer: PieceBuffer,
+    len: usize,
+    offset: FileOffset,
+) -> Result<(Option<PieceBuffer>, usize), Errno> {
+    let (mut storage, start, buf_len) = buffer.into_parts();
+    let end = start.checked_add(len).ok_or(Errno::INVAL)?;
+    let mut written = 0usize;
+    while written < len {
+        let at = match offset.advanced(written) {
+            Ok(at) => at,
+            Err(errno) if written == 0 => return Err(errno),
+            Err(_) => break,
+        };
+        let (returned, res) = host_io
+            .pwrite_range(Arc::clone(fd), at.get(), storage, start + written..end)
+            .await;
+        storage = returned;
+        match res {
+            Ok(0) => break,
+            Ok(count) => written += count,
+            Err(errno) if written == 0 => return Err(errno),
+            Err(_) => break,
+        }
+    }
+    let returned_buf = start
+        .checked_add(buf_len)
+        .is_some_and(|need| storage.len() >= need)
+        .then(|| PieceBuffer::from_parts(storage, start, buf_len));
+    Ok((returned_buf, written))
+}
+
+pub async fn write_collected_io(
+    host_io: &HostIo,
+    fd: &SharedFd,
+    pieces: Vec<PieceBuffer>,
+    offset: FileOffset,
+) -> Result<usize, Errno> {
+    let mut written = 0usize;
+    for piece in pieces {
+        let piece_len = piece.len();
+        let at = match offset.advanced(written) {
+            Ok(at) => at,
+            Err(errno) if written == 0 => return Err(errno),
+            Err(_) => break,
+        };
+        match write_piece_io(host_io, fd, piece, piece_len, at).await {
+            Ok((_, count)) => {
+                written += count;
+                if count < piece_len {
+                    break;
+                }
+            }
+            Err(errno) if written == 0 => return Err(errno),
+            Err(_) => break,
+        }
+    }
+    Ok(written)
 }
 
 fn write_piece(

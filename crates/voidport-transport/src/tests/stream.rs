@@ -2,11 +2,13 @@
 
 use std::fs::OpenOptions;
 use std::future::Future;
-use std::io::Write as _;
+use std::io::{self, IoSlice, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::fd::{AsFd as _, OwnedFd};
-use std::sync::Arc;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier};
+use std::task::{Context, Poll};
 
 use rustix::io::{Errno, ReadWriteFlags};
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use voidport_actor::IoPool;
+use voidport_host::HostIo;
 use voidport_linux_limits::LIMITS;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::fixed::FixedFrame;
@@ -36,13 +39,13 @@ use super::{
 };
 use crate::callback::{
     FrameOutcome, HelloAccepted, HelloLimits, HelloOutcome, Peer, ReadPlan, RequestHandler,
-    SharedFd, StreamRoute, WritePlan,
+    SharedFd, StreamRoute, TransferFd, WritePlan,
 };
 use crate::endpoint::Transport;
 use crate::holder::{Outgoing, PairEnd};
 use crate::stream::read::ReadAhead;
 use crate::stream::{
-    DataStream, StreamConfig, WriterHandle, handed_stream_from_fd, serve_stream,
+    DataStream, Socket, StreamConfig, WriterHandle, handed_stream_from_fd, serve_stream,
     serve_stream_after_hello, validate_hello_header,
 };
 use crate::virtio::dax::DaxShmemBackend;
@@ -235,7 +238,7 @@ fn filled_temp_file(blocks: usize, byte: u8) -> std::io::Result<std::fs::File> {
 
 fn spawn_test_stream(
     handler: Arc<StreamTestHandler>,
-    io_pool: &IoPool,
+    host_io: &HostIo,
     draining: watch::Receiver<bool>,
 ) -> std::io::Result<(tokio::task::JoinHandle<std::io::Result<()>>, UnixStream)> {
     let (server_sock, client_sock) = UnixStream::pair()?;
@@ -244,7 +247,7 @@ fn spawn_test_stream(
         Peer::new(Transport::Unix, "unix"),
         handler,
         StreamConfig {
-            io_pool: io_pool.clone(),
+            host_io: host_io.clone(),
             memory: None,
             draining,
         },
@@ -278,8 +281,9 @@ async fn bounded_hello_rejects_oversized_and_bad_version_before_alloc() -> TestR
     let (handler, _stored_rx, _recalled_rx) =
         make_stream_handler(tempfile::tempfile()?, ReadWriteFlags::empty(), limits)?;
     let io_pool = IoPool::new()?;
+    let host_io = HostIo::new(io_pool.clone());
     let (_drain_tx, draining) = watch::channel(false);
-    let (server, mut client_sock) = spawn_test_stream(handler, &io_pool, draining)?;
+    let (server, mut client_sock) = spawn_test_stream(handler, &host_io, draining)?;
 
     client_sock
         .write_all(&raw_hello_header(77, &giant_ns))
@@ -293,6 +297,7 @@ async fn bounded_hello_rejects_oversized_and_bad_version_before_alloc() -> TestR
     );
     drop(client_sock);
     server.await??;
+    host_io.shutdown().await;
     io_pool.close().await;
     Ok(())
 }
@@ -311,8 +316,9 @@ async fn overlapped_multi_piece_write_and_append_write() -> TestResult {
     let (handler, mut stored_rx, _recalled_rx) =
         make_stream_handler(file, ReadWriteFlags::empty(), HelloLimits::default())?;
     let io_pool = IoPool::new()?;
+    let host_io = HostIo::new(io_pool.clone());
     let (_drain_tx, draining) = watch::channel(false);
-    let (server, mut client_sock) = spawn_test_stream(handler, &io_pool, draining.clone())?;
+    let (server, mut client_sock) = spawn_test_stream(handler, &host_io, draining.clone())?;
 
     client_sock
         .write_all(&encode_hello_request(1, b"ns")?)
@@ -351,7 +357,7 @@ async fn overlapped_multi_piece_write_and_append_write() -> TestResult {
     let append_file = OpenOptions::new().read(true).write(true).open(&path)?;
     let (append_handler, _stored_rx2, _recalled_rx2) =
         make_stream_handler(append_file, ReadWriteFlags::APPEND, HelloLimits::default())?;
-    let (srv2, mut c2) = spawn_test_stream(append_handler, &io_pool, draining)?;
+    let (srv2, mut c2) = spawn_test_stream(append_handler, &host_io, draining)?;
     c2.write_all(&encode_hello_request(1, b"ns")?).await?;
     let _hr2 = read_next_frame(&mut c2).await?;
     let tail = b"appended-tail";
@@ -370,6 +376,7 @@ async fn overlapped_multi_piece_write_and_append_write() -> TestResult {
     let final_bytes = std::fs::read(&path)?;
     assert_eq!(final_bytes.len(), payload.len() + tail.len());
     assert_eq!(&final_bytes[payload.len()..], tail);
+    host_io.shutdown().await;
     io_pool.close().await;
     Ok(())
 }
@@ -380,8 +387,9 @@ async fn short_write_stores_reply_before_draining_remaining_payload() -> TestRes
     let (handler, mut stored_rx, _recalled_rx) =
         make_stream_handler(dev_full, ReadWriteFlags::empty(), HelloLimits::default())?;
     let io_pool = IoPool::new()?;
+    let host_io = HostIo::new(io_pool.clone());
     let (_drain_tx, draining) = watch::channel(false);
-    let (server, mut client_sock) = spawn_test_stream(handler, &io_pool, draining)?;
+    let (server, mut client_sock) = spawn_test_stream(handler, &host_io, draining)?;
 
     client_sock
         .write_all(&encode_hello_request(1, b"ns")?)
@@ -414,6 +422,7 @@ async fn short_write_stores_reply_before_draining_remaining_payload() -> TestRes
 
     drop(client_sock);
     server.await??;
+    host_io.shutdown().await;
     io_pool.close().await;
     Ok(())
 }
@@ -422,8 +431,8 @@ async fn short_write_stores_reply_before_draining_remaining_payload() -> TestRes
 async fn recalled_bypasses_blocked_writer_and_cancelled_acquire_preserves_writer() -> TestResult {
     let (_s1, s2) = UnixStream::pair()?;
     let (_r, w) = s2.into_split();
-    let (writer_handle, _gate, writer_task) = WriterHandle::spawn(w);
     let (_stop_tx, stopped) = watch::channel(false);
+    let (writer_handle, _gate, writer_task) = WriterHandle::spawn(w, stopped.clone());
 
     let lease1 = writer_handle
         .acquire(stopped.clone())
@@ -450,8 +459,9 @@ async fn recalled_bypasses_blocked_writer_and_cancelled_acquire_preserves_writer
         HelloLimits::default(),
     )?;
     let io_pool = IoPool::new()?;
+    let host_io = HostIo::new(io_pool.clone());
     let (_drain_tx, draining) = watch::channel(false);
-    let (server, mut client_sock) = spawn_test_stream(handler, &io_pool, draining)?;
+    let (server, mut client_sock) = spawn_test_stream(handler, &host_io, draining)?;
 
     client_sock
         .write_all(&encode_hello_request(1, b"ns")?)
@@ -477,6 +487,7 @@ async fn recalled_bypasses_blocked_writer_and_cancelled_acquire_preserves_writer
 
     drop(client_sock);
     drop(server.await?);
+    host_io.shutdown().await;
     io_pool.close().await;
     Ok(())
 }
@@ -485,11 +496,12 @@ async fn recalled_bypasses_blocked_writer_and_cancelled_acquire_preserves_writer
 async fn readahead_yields_immediately_to_queued_waiter() -> TestResult {
     let fd = Arc::new(OwnedFd::from(filled_temp_file(64, 0x33)?));
     let io_pool = IoPool::new()?;
+    let host_io = HostIo::new(io_pool.clone());
 
     let (mut client_read, server_sock) = UnixStream::pair()?;
     let (_server_r, server_w) = server_sock.into_split();
-    let (writer_handle, waiting_gate, writer_task) = WriterHandle::spawn(server_w);
     let (_stop_tx, stopped) = watch::channel(false);
+    let (writer_handle, waiting_gate, writer_task) = WriterHandle::spawn(server_w, stopped.clone());
     let (_drain_tx, draining) = watch::channel(false);
 
     let drainer = tokio::spawn(async move {
@@ -515,7 +527,7 @@ async fn readahead_yields_immediately_to_queued_waiter() -> TestResult {
 
     let transfer = Transfer::of(fd.as_fd(), false)?;
     let mut reply = ReplySink::new::<ReadResponse>(&mut lease, 1)?;
-    let mut source = FileSource::new(io_pool.clone(), fd, transfer, FileOffset::ZERO);
+    let mut source = FileSource::new(host_io.clone(), fd, transfer, FileOffset::ZERO);
     let ending = ReadAhead {
         transfer,
         stopped,
@@ -534,6 +546,7 @@ async fn readahead_yields_immediately_to_queued_waiter() -> TestResult {
     drop(writer_handle);
     writer_task.await?;
     drainer.await?;
+    host_io.shutdown().await;
     io_pool.close().await;
     Ok(())
 }
@@ -613,6 +626,7 @@ async fn hello_reply_write_failure_invokes_on_disconnect() -> TestResult {
         disconnected_tx,
     });
     let io_pool = IoPool::new()?;
+    let host_io = HostIo::new(io_pool.clone());
     let (_drain_tx, draining) = watch::channel(false);
     let (server_sock, mut client_sock) = UnixStream::pair()?;
     let server = tokio::spawn(serve_stream(
@@ -620,7 +634,7 @@ async fn hello_reply_write_failure_invokes_on_disconnect() -> TestResult {
         Peer::new(Transport::Unix, "unix"),
         handler,
         StreamConfig {
-            io_pool: io_pool.clone(),
+            host_io: host_io.clone(),
             memory: None,
             draining,
         },
@@ -639,6 +653,7 @@ async fn hello_reply_write_failure_invokes_on_disconnect() -> TestResult {
         "writing HELLO reply to closed peer must fail"
     );
     assert_eq!(disconnected_rx.recv().await, Some(42));
+    host_io.shutdown().await;
     io_pool.close().await;
     Ok(())
 }
@@ -646,6 +661,7 @@ async fn hello_reply_write_failure_invokes_on_disconnect() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oversized_request_payload_rejected_before_allocating() -> TestResult {
     let io_pool = IoPool::new()?;
+    let host_io = HostIo::new(io_pool.clone());
     let (_drain_tx, draining) = watch::channel(false);
 
     let cases = [
@@ -677,7 +693,7 @@ async fn oversized_request_payload_rejected_before_allocating() -> TestResult {
                 ReadWriteFlags::empty(),
                 HelloLimits::default(),
             )?;
-        let (server, mut client_sock) = spawn_test_stream(handler, &io_pool, draining.clone())?;
+        let (server, mut client_sock) = spawn_test_stream(handler, &host_io, draining.clone())?;
         client_sock
             .write_all(&encode_hello_request(1, b"ns")?)
             .await?;
@@ -692,6 +708,7 @@ async fn oversized_request_payload_rejected_before_allocating() -> TestResult {
         drop(client_sock);
     }
 
+    host_io.shutdown().await;
     io_pool.close().await;
     Ok(())
 }
@@ -839,7 +856,7 @@ async fn verify_stream_handoff<S, C>(
     peer_address: &str,
     server_stream: S,
     mut client_stream: C,
-    io_pool: &IoPool,
+    host_io: &HostIo,
 ) -> TestResult
 where
     S: DataStream,
@@ -874,13 +891,13 @@ where
         Peer::new(transport, peer_address),
         Arc::clone(&router),
         StreamConfig {
-            io_pool: io_pool.clone(),
+            host_io: host_io.clone(),
             memory: None,
             draining: router_draining,
         },
     ));
 
-    let worker_io_pool = io_pool.clone();
+    let worker_host_io = host_io.clone();
     let worker_task = tokio::spawn(async move {
         let (msg, mut fds) = worker_pair
             .receive::<HandoffEnvelope>(2)
@@ -897,7 +914,7 @@ where
             msg.hello_bytes,
             worker_handler,
             StreamConfig {
-                io_pool: worker_io_pool,
+                host_io: worker_host_io,
                 memory: None,
                 draining: worker_draining,
             },
@@ -934,6 +951,7 @@ where
 async fn route_hello_handoff_serves_unix_and_tcp_without_losing_bytes_or_leaking_fds() -> TestResult
 {
     let io_pool = IoPool::new()?;
+    let host_io = HostIo::new(io_pool.clone());
 
     let (unix_server, unix_client) = UnixStream::pair()?;
     verify_stream_handoff(
@@ -941,7 +959,7 @@ async fn route_hello_handoff_serves_unix_and_tcp_without_losing_bytes_or_leaking
         "unix-handoff",
         unix_server,
         unix_client,
-        &io_pool,
+        &host_io,
     )
     .await?;
 
@@ -955,10 +973,11 @@ async fn route_hello_handoff_serves_unix_and_tcp_without_losing_bytes_or_leaking
         &peer_addr.to_string(),
         tcp_server,
         tcp_client,
-        &io_pool,
+        &host_io,
     )
     .await?;
 
+    host_io.shutdown().await;
     io_pool.close().await;
     Ok(())
 }
@@ -966,6 +985,7 @@ async fn route_hello_handoff_serves_unix_and_tcp_without_losing_bytes_or_leaking
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn route_hello_refuse_sends_error_without_invoking_on_hello() -> TestResult {
     let io_pool = IoPool::new()?;
+    let host_io = HostIo::new(io_pool.clone());
     let (router_fd, _worker_fd) = channel::pair()?;
     let router = Arc::new(HandoffRouter {
         route: StreamRoute::Refuse(Errno::BUSY),
@@ -979,7 +999,7 @@ async fn route_hello_refuse_sends_error_without_invoking_on_hello() -> TestResul
         Peer::new(Transport::Unix, "unix-refuse"),
         Arc::clone(&router),
         StreamConfig {
-            io_pool: io_pool.clone(),
+            host_io: host_io.clone(),
             memory: None,
             draining,
         },
@@ -998,6 +1018,7 @@ async fn route_hello_refuse_sends_error_without_invoking_on_hello() -> TestResul
     drop(client_sock);
     server.await??;
     assert!(!router.local_hello_called.load(Ordering::SeqCst));
+    host_io.shutdown().await;
     io_pool.close().await;
     Ok(())
 }
@@ -1036,5 +1057,412 @@ async fn reply_sink_finish_placed_after_start_writes_single_header() -> TestResu
     expected.extend_from_slice(&expected_len);
     expected.extend_from_slice(&expected_closing);
     assert_eq!(out.0, expected);
+    Ok(())
+}
+
+struct CountingVectoredSocket {
+    events_tx: mpsc::UnboundedSender<(Vec<u8>, usize)>,
+    budget: Option<usize>,
+}
+
+impl AsyncWrite for CountingVectoredSocket {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        assert!(self.events_tx.send((buf.to_vec(), 0)).is_ok());
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let mut combined = Vec::new();
+        for buf in bufs {
+            combined.extend_from_slice(buf);
+        }
+        let written = combined.len();
+        assert!(self.events_tx.send((combined, bufs.len())).is_ok());
+        Poll::Ready(Ok(written))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Socket for CountingVectoredSocket {
+    fn poll_writable(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn send_buffer_budget(&self) -> Option<usize> {
+        self.budget
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_batches_queued_frames_into_single_writev_and_preserves_borrow_order() -> TestResult
+{
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let sock = CountingVectoredSocket {
+        events_tx,
+        budget: None,
+    };
+    let (_stop_tx, stopped) = watch::channel(false);
+    let (writer, gate, task) = WriterHandle::spawn(sock, stopped.clone());
+
+    let hold_lease = writer
+        .acquire(stopped.clone())
+        .await
+        .map_err(|_| "initial lease failed")?;
+
+    let frames: [Vec<u8>; 4] = [
+        b"frame-1|".to_vec(),
+        b"frame-2|".to_vec(),
+        b"frame-3|".to_vec(),
+        b"frame-4|".to_vec(),
+    ];
+    let mut senders = Vec::with_capacity(frames.len());
+    for (idx, bytes) in frames.iter().cloned().enumerate() {
+        let handle = writer.clone();
+        let stop_rx = stopped.clone();
+        senders.push(tokio::spawn(async move {
+            handle.send_frame(bytes, stop_rx).await
+        }));
+        gate.wait_for_count(idx + 1).await;
+    }
+
+    let borrow_writer = writer.clone();
+    let borrow_stop = stopped.clone();
+    let borrow_task = tokio::spawn(async move {
+        let mut lease = borrow_writer.acquire(borrow_stop).await?;
+        lease
+            .put(b"borrowed-5|")
+            .await
+            .map_err(crate::wire::End::Socket)?;
+        lease.flush().await.map_err(crate::wire::End::Socket)?;
+        Ok::<(), crate::wire::End>(())
+    });
+    gate.wait_for_count(frames.len() + 1).await;
+
+    let trailing_writer = writer.clone();
+    let trailing_stop = stopped.clone();
+    let trailing_task = tokio::spawn(async move {
+        trailing_writer
+            .send_frame(b"frame-6|".to_vec(), trailing_stop)
+            .await
+    });
+    gate.wait_for_count(frames.len() + 2).await;
+
+    drop(hold_lease);
+
+    for sender in senders {
+        assert!(sender.await?.is_ok());
+    }
+    assert!(borrow_task.await?.is_ok());
+    assert!(trailing_task.await?.is_ok());
+
+    drop(writer);
+    task.await?;
+
+    let mut bytes = Vec::new();
+    let mut iov_counts = Vec::new();
+    while let Ok((chunk, iovs)) = events_rx.try_recv() {
+        bytes.extend_from_slice(&chunk);
+        iov_counts.push(iovs);
+    }
+    assert_eq!(
+        bytes,
+        b"frame-1|frame-2|frame-3|frame-4|borrowed-5|frame-6|"
+    );
+    assert_eq!(iov_counts, vec![4, 1, 1]);
+    Ok(())
+}
+
+struct BlockingTransferFd {
+    fd: OwnedFd,
+    entered_tx: mpsc::UnboundedSender<()>,
+    release: Arc<Barrier>,
+    fd_leader: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for BlockingTransferFd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockingTransferFd").finish_non_exhaustive()
+    }
+}
+
+impl TransferFd for BlockingTransferFd {
+    fn borrow_fd(&self) -> Option<BorrowedFd<'_>> {
+        let wait = || {
+            assert!(self.entered_tx.send(()).is_ok());
+            self.release.wait().is_leader()
+        };
+        let leader = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(wait)
+        } else {
+            wait()
+        };
+        self.fd_leader.store(leader, Ordering::SeqCst);
+        Some(self.fd.as_fd())
+    }
+}
+
+struct CollectedWriteHandler {
+    file_fd: SharedFd,
+    transfer: Transfer,
+    stored_tx: mpsc::UnboundedSender<(u64, Vec<u8>)>,
+}
+
+impl RequestHandler for CollectedWriteHandler {
+    fn on_hello(
+        &self,
+        _peer: &Peer,
+        request_id: u64,
+        _frame_bytes: Vec<u8>,
+        _dax: Option<DaxShmemBackend>,
+    ) -> impl Future<Output = HelloOutcome> + Send {
+        let outcome = match encode_hello_reply(request_id, 1) {
+            Ok(reply_bytes) => HelloOutcome::Accepted(Box::new(HelloAccepted {
+                connection_id: 1,
+                reply_bytes,
+                notifications: None,
+                close: None,
+            })),
+            Err(_) => HelloOutcome::Refused(Errno::IO),
+        };
+        std::future::ready(outcome)
+    }
+
+    fn on_frame(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _opcode: Opcode,
+        _frame_bytes: Vec<u8>,
+    ) -> impl Future<Output = FrameOutcome> + Send {
+        std::future::ready(FrameOutcome::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_read(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _request: ReadRequest,
+    ) -> impl Future<Output = ReadPlan> + Send {
+        std::future::ready(ReadPlan::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_write(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _node_id: u64,
+        request: WriteRequest,
+    ) -> impl Future<Output = WritePlan> + Send {
+        let plan = match FileOffset::try_from(request.offset.get()) {
+            Ok(offset) => WritePlan::Collected {
+                fd: Arc::clone(&self.file_fd),
+                transfer: self.transfer,
+                flags: ReadWriteFlags::empty(),
+                offset,
+            },
+            Err(errno) => WritePlan::Error(errno),
+        };
+        std::future::ready(plan)
+    }
+
+    fn on_store_write_reply(
+        &self,
+        _connection_id: u64,
+        request_id: u64,
+        reply_bytes: Vec<u8>,
+    ) -> impl Future<Output = ()> + Send {
+        assert!(self.stored_tx.send((request_id, reply_bytes)).is_ok());
+        std::future::ready(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn collected_ready_write_spawns_off_read_loop_without_blocking_ping() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("collected.bin");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    let transfer = Transfer::of(file.as_fd(), false)?;
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Barrier::new(2));
+    let fd_leader = Arc::new(AtomicBool::new(false));
+    let (stored_tx, mut stored_rx) = mpsc::unbounded_channel();
+    let handler = Arc::new(CollectedWriteHandler {
+        file_fd: Arc::new(BlockingTransferFd {
+            fd: OwnedFd::from(file),
+            entered_tx,
+            release: Arc::clone(&release),
+            fd_leader: Arc::clone(&fd_leader),
+        }),
+        transfer,
+        stored_tx,
+    });
+
+    let io_pool = IoPool::new()?;
+    let host_io = HostIo::new(io_pool.clone());
+    let (_drain_tx, draining) = watch::channel(false);
+    let (server_sock, mut client_sock) = UnixStream::pair()?;
+    let server = tokio::spawn(serve_stream(
+        server_sock,
+        Peer::new(Transport::Unix, "unix-collected"),
+        handler,
+        StreamConfig {
+            host_io: host_io.clone(),
+            memory: None,
+            draining,
+        },
+    ));
+
+    client_sock
+        .write_all(&encode_hello_request(1, b"ns")?)
+        .await?;
+    let hello_reply = read_next_frame(&mut client_sock).await?;
+    let hello_frame = Frame::parse(&hello_reply, &LIMITS)?;
+    assert_eq!(hello_frame.request_id(), 1);
+    assert!(matches!(
+        hello_frame.response::<HelloReply>()?,
+        ResponseOutcome::Success(_)
+    ));
+
+    let payload = b"non-blocking-collected-write-payload";
+    client_sock
+        .write_all(&encode_write_request(
+            2,
+            10,
+            0,
+            u32::try_from(payload.len())?,
+        )?)
+        .await?;
+    client_sock.write_all(payload).await?;
+
+    assert_eq!(entered_rx.recv().await, Some(()));
+
+    client_sock.write_all(&encode_ping_request(3)?).await?;
+    let ping_reply = read_next_frame(&mut client_sock).await?;
+    let ping_frame = Frame::parse(&ping_reply, &LIMITS)?;
+    assert_eq!(ping_frame.request_id(), 3);
+    assert!(matches!(
+        ping_frame.response::<PingResponse>()?,
+        ResponseOutcome::Success(_)
+    ));
+
+    let test_leader = tokio::task::spawn_blocking(move || release.wait().is_leader()).await?;
+    let write_reply = read_next_frame(&mut client_sock).await?;
+    let write_frame = Frame::parse(&write_reply, &LIMITS)?;
+    assert_eq!(write_frame.request_id(), 2);
+    assert_ne!(test_leader, fd_leader.load(Ordering::SeqCst));
+    let ResponseOutcome::Success(write_resp) = write_frame.response::<WriteResponse>()? else {
+        return Err("expected WriteResponse success".into());
+    };
+    assert_eq!(
+        write_resp.body().written.get(),
+        u32::try_from(payload.len())?
+    );
+    let (stored_id, stored_reply) = stored_rx.recv().await.ok_or("write reply not stored")?;
+    assert_eq!(stored_id, 2);
+    assert_eq!(stored_reply, write_reply);
+
+    drop(client_sock);
+    server.await??;
+    assert_eq!(std::fs::read(&path)?, payload);
+    host_io.shutdown().await;
+    io_pool.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_gate_applies_backpressure_above_send_buffer_budget() -> TestResult {
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
+    let sock = CountingVectoredSocket {
+        events_tx,
+        budget: Some(64),
+    };
+    let (_stop_tx, stopped) = watch::channel(false);
+    let (writer, gate, task) = WriterHandle::spawn(sock, stopped.clone());
+
+    let hold_lease = writer
+        .acquire(stopped.clone())
+        .await
+        .map_err(|_| "initial lease failed")?;
+
+    let w1 = writer.clone();
+    let s1 = stopped.clone();
+    let f1 = tokio::spawn(async move { w1.send_frame(vec![b'a'; 40], s1).await });
+    gate.wait_for_count(1).await;
+    gate.wait_clear(stopped.clone()).await;
+
+    let w2 = writer.clone();
+    let s2 = stopped.clone();
+    let f2 = tokio::spawn(async move { w2.send_frame(vec![b'b'; 40], s2).await });
+    gate.wait_for_count(2).await;
+
+    let cleared = Arc::new(AtomicBool::new(false));
+    let cleared_flag = Arc::clone(&cleared);
+    let wait_gate = Arc::clone(&gate);
+    let wait_stop = stopped.clone();
+    let started = Arc::new(Notify::new());
+    let started_tx = Arc::clone(&started);
+    let waiter = tokio::spawn(async move {
+        let fut = wait_gate.wait_clear(wait_stop);
+        started_tx.notify_one();
+        fut.await;
+        cleared_flag.store(true, Ordering::SeqCst);
+    });
+    started.notified().await;
+    tokio::task::yield_now().await;
+    assert!(!cleared.load(Ordering::SeqCst));
+
+    drop(hold_lease);
+    assert!(f1.await?.is_ok());
+    assert!(f2.await?.is_ok());
+    waiter.await?;
+    assert!(cleared.load(Ordering::SeqCst));
+
+    let payload_guard = gate.enter_payload(80);
+    let payload_cleared = Arc::new(AtomicBool::new(false));
+    let payload_flag = Arc::clone(&payload_cleared);
+    let payload_gate = Arc::clone(&gate);
+    let payload_stop = stopped.clone();
+    let payload_started = Arc::new(Notify::new());
+    let payload_started_tx = Arc::clone(&payload_started);
+    let payload_waiter = tokio::spawn(async move {
+        let fut = payload_gate.wait_clear(payload_stop);
+        payload_started_tx.notify_one();
+        fut.await;
+        payload_flag.store(true, Ordering::SeqCst);
+    });
+    payload_started.notified().await;
+    tokio::task::yield_now().await;
+    assert!(!payload_cleared.load(Ordering::SeqCst));
+
+    drop(payload_guard);
+    payload_waiter.await?;
+    assert!(payload_cleared.load(Ordering::SeqCst));
+
+    drop(writer);
+    task.await?;
     Ok(())
 }

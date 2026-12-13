@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 use tokio::sync::watch;
-use voidport_actor::{IoPool, try_vec_with_capacity};
+use voidport_actor::try_vec_with_capacity;
 use voidport_coherence::{ChannelId, CoherenceError, CoherenceHandle};
 use voidport_control::{ListenerInfo, NamespaceName};
 use voidport_host::open::pin_relative_no_symlinks;
-use voidport_host::{ChildXattrProbe, HostAttr, HostIdentity, SynthesizedTimes};
+use voidport_host::{ChildXattrProbe, HostAttr, HostIdentity, HostIo, SynthesizedTimes};
 use voidport_linux_limits::LIMITS;
 use voidport_locks::LockHandle;
 use voidport_proto::PROTOCOL_VERSION;
@@ -44,7 +44,7 @@ pub struct DataPlane {
     pub budget: DescriptorBudget,
     pub metadata: MetadataHandle,
     pub dax: DaxRouter,
-    pub io_pool: IoPool,
+    pub host_io: HostIo,
     pub signer: Option<Arc<Signer>>,
     pub max_token_len: usize,
     pub synthesized_times: SynthesizedTimes,

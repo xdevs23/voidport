@@ -6,8 +6,9 @@ use std::sync::Arc;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use voidport_actor::{Actor, ActorContext, ActorHandle, Control, IoPool, MemoryHandle, Reply};
+use voidport_actor::{Actor, ActorContext, ActorHandle, Control, MemoryHandle, Reply};
 use voidport_control::{Listener, ListenerInfo};
+use voidport_host::HostIo;
 use voidport_vhost::window_files::WindowFiles;
 
 use crate::callback::RequestHandler;
@@ -127,7 +128,7 @@ pub(super) struct ShutdownConnections {
 
 pub(super) struct ListenersActor<H> {
     pub(super) handler: Arc<H>,
-    pub(super) io_pool: IoPool,
+    pub(super) host_io: HostIo,
     pub(super) memory: Option<MemoryHandle>,
     pub(super) accept_gate: AcceptGate,
     pub(super) window_files: Arc<dyn WindowFiles + Send + Sync>,
@@ -144,7 +145,7 @@ impl<H: RequestHandler> ListenersActor<H> {
     fn accept_ctx(&self, actor: ActorHandle<ListenersMsg>) -> AcceptContext<H> {
         AcceptContext {
             handler: Arc::clone(&self.handler),
-            io_pool: self.io_pool.clone(),
+            host_io: self.host_io.clone(),
             memory: self.memory.clone(),
             accept_gate: self.accept_gate.clone(),
             window_files: Arc::clone(&self.window_files),
@@ -168,7 +169,8 @@ impl<H: RequestHandler> ListenersActor<H> {
         self.conversations = kept;
         if !finished.is_empty()
             && self
-                .io_pool
+                .host_io
+                .pool()
                 .submit_detached(move || {
                     for conv in finished {
                         conv.end();
