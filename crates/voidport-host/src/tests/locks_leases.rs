@@ -135,7 +135,7 @@ async fn closes_refcounts_shared_watches_and_reports_close_write() -> TestResult
 
     drop(writer);
     let close_batch = rx.recv().await.ok_or("missing close_write event")?;
-    assert!(close_batch.changed.contains(&wd_read));
+    assert!(close_batch.closed.contains(&wd_read));
 
     closes.unwatch(wd_read, LeaseKind::Read, None);
     assert_eq!(closes.holder_count(wd_read), 0);

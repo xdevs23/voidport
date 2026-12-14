@@ -285,15 +285,15 @@ async fn teardown_lease_defers_unlock_until_watch_installed_and_recovers_stale_p
         closes.watch(fx.watch_pin.as_fd(), fx.watch_kind),
         "install kernel inotify watch",
     );
-    let (mut events_rx, inotify_reader) = spawn_inotify_reader(&closes);
 
     must(fx.watch_reply.send(Ok(watch_id)), "complete WatchCmd::Add");
 
     must(must(fx.ack_task.await, "join ack"), "ack ask");
     must(writer_task.await, "external writer unblocks and closes");
 
+    let (mut events_rx, inotify_reader) = spawn_inotify_reader(&closes);
     let events = must_some(events_rx.recv().await, "inotify events channel closed");
-    assert!(events.changed.contains(&watch_id));
+    assert!(events.closed.contains(&watch_id));
     must(
         fx.handle.send(CoherenceMsg::InotifyEvents(events)),
         "forward inotify event",
@@ -514,6 +514,7 @@ async fn retry_waiting_defers_while_watch_give_up_queued_and_recovers_on_release
     must(
         fx.handle.send(CoherenceMsg::InotifyEvents(Closed {
             changed: Vec::new(),
+            closed: Vec::new(),
             lost: Vec::new(),
             overflowed: true,
         })),
@@ -776,6 +777,7 @@ async fn retry_waiting_defers_while_dax_write_give_up_pending_after_disconnect()
     must(
         handle.send(CoherenceMsg::InotifyEvents(Closed {
             changed: vec![watch_id],
+            closed: Vec::new(),
             lost: Vec::new(),
             overflowed: false,
         })),

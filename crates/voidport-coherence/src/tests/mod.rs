@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod close_retry_tests;
 mod dax_deleg_tests;
 mod ext_break_tests;
 mod lease_tests;

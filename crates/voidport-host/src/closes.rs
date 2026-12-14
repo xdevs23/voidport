@@ -8,7 +8,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use rustix::io::Errno;
 use tokio::io::unix::AsyncFd;
-use voidport_actor::{try_reserve_map, try_vec_with_capacity};
+use voidport_actor::{try_push_vec, try_reserve_map, try_vec_with_capacity};
 
 use crate::lease::LeaseKind;
 use crate::open::proc_path;
@@ -58,6 +58,7 @@ impl WatchId {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Closed {
     pub changed: Vec<WatchId>,
+    pub closed: Vec<WatchId>,
     pub lost: Vec<WatchId>,
     pub overflowed: bool,
 }
@@ -157,7 +158,11 @@ pub async fn read_inotify_fd(inotify: OwnedFd, mut closed: impl FnMut(Closed)) -
         let mut ready = events.readable().await?;
         let seen = drain_fd(events.get_ref().as_fd(), &mut buffer)?;
         ready.clear_ready();
-        if !seen.changed.is_empty() || !seen.lost.is_empty() || seen.overflowed {
+        if !seen.changed.is_empty()
+            || !seen.closed.is_empty()
+            || !seen.lost.is_empty()
+            || seen.overflowed
+        {
             closed(seen);
         }
     }
@@ -172,10 +177,22 @@ fn drain_fd(fd: BorrowedFd<'_>, buffer: &mut [MaybeUninit<u8>]) -> io::Result<Cl
                 seen.overflowed = true;
             }
             Ok(event) if event.events().contains(ReadFlags::IGNORED) => {
-                seen.lost.push(WatchId(event.wd()));
+                try_push_vec(&mut seen.lost, WatchId(event.wd()))
+                    .map_err(|_| io::Error::from(Errno::NOMEM))?;
+            }
+            Ok(event)
+                if event
+                    .events()
+                    .intersects(ReadFlags::CLOSE_WRITE | ReadFlags::CLOSE_NOWRITE) =>
+            {
+                if try_push_vec(&mut seen.closed, WatchId(event.wd())).is_err() {
+                    seen.overflowed = true;
+                }
             }
             Ok(event) => {
-                seen.changed.push(WatchId(event.wd()));
+                if try_push_vec(&mut seen.changed, WatchId(event.wd())).is_err() {
+                    seen.overflowed = true;
+                }
             }
             Err(Errno::AGAIN) => return Ok(seen),
             Err(Errno::INTR) => {}

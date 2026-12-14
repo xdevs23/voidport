@@ -105,7 +105,7 @@ impl From<voidport_meta::FileKind> for FileKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HostIdentity {
     pub device: u64,
     pub inode: u64,

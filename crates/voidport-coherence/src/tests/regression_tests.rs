@@ -991,6 +991,7 @@ async fn lost_inotify_watch_fails_waiting_entries_when_reinstall_impossible() {
     must(
         handle.send(CoherenceMsg::InotifyEvents(Closed {
             changed: Vec::new(),
+            closed: Vec::new(),
             lost: vec![watch_fail],
             overflowed: false,
         })),
@@ -1091,6 +1092,7 @@ async fn lost_inotify_watch_reinstalls_and_recovers_waiting_entry() {
     must(
         handle.send(CoherenceMsg::InotifyEvents(Closed {
             changed: Vec::new(),
+            closed: Vec::new(),
             lost: vec![stale_watch],
             overflowed: false,
         })),

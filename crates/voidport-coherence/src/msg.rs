@@ -292,7 +292,9 @@ pub(crate) enum CoherenceMsg {
     HostBreak(RawFd),
     HostBreakUnknown,
     InotifyEvents(Closed),
+    WatchLost(WatchId),
     InotifyLost,
+    CloseRetryDue(Key, u64),
     WatchInstalled {
         key: Key,
         kind: LeaseKind,

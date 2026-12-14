@@ -525,10 +525,11 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                         if let Err(errno) =
                             self.install_watch(k, crate::actor_lease_watch::WaitingRetry::None, ctx)
                         {
-                            if let Some(e) = self.lease_mut(k)
-                                && let Ls::Waiting { failed, .. } = &mut e.state
-                            {
-                                *failed = Some(errno);
+                            if let Some(e) = self.lease_mut(k) {
+                                e.cancel_close_retry();
+                                if let Ls::Waiting { failed, .. } = &mut e.state {
+                                    *failed = Some(errno);
+                                }
                             }
                             drain = true;
                         }

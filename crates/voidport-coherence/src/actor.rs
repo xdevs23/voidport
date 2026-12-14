@@ -502,7 +502,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
             M::HostBreakUnknown => self.handle_host_break_unknown(ctx),
             M::InotifyEvents(closed) => self.handle_inotify_events(&closed, ctx),
+            M::WatchLost(watch) => self.handle_watch_lost(watch, ctx),
             M::InotifyLost => self.handle_inotify_lost(ctx),
+            M::CloseRetryDue(k, op) => self.handle_close_retry_due(k, op, ctx),
             M::WatchInstalled {
                 key,
                 kind,
@@ -588,6 +590,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> Actor for CoherenceActor<N, D> {
 
     fn on_stop(&mut self, ctx: &mut Ctx) -> impl Future<Output = ()> + Send {
         self.recalls.cancel_all_timers();
+        self.leases
+            .inner
+            .for_each_mut(|_, e| e.cancel_close_retry());
         drop(std::mem::take(&mut self.lingering));
         async move {
             ctx.join_children().await;

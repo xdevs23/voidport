@@ -160,6 +160,14 @@ impl SessionSet {
         }
     }
 
+    pub(crate) fn next_after(&self, after: Option<SessionId>) -> Option<SessionId> {
+        self.as_slice()
+            .iter()
+            .copied()
+            .filter(|&s| after.is_none_or(|prev| s > prev))
+            .min()
+    }
+
     pub(crate) fn shrink_if_sparse(&mut self) {
         if let SessionSetInner::Many(list) = &mut self.0 {
             shrink_vec_if_sparse(&mut list.0);

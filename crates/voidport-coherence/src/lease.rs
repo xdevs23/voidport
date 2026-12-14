@@ -6,9 +6,10 @@ use std::sync::{Arc, Weak};
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use voidport_actor::{OomError, Reply, try_reserve_map, try_reserve_vec};
 use voidport_host::{HostIdentity, LeaseKind, Transfer, WatchId, open_without_waiting, reopen};
+use voidport_session::backoff::Pauses;
 
 use crate::msg::Key;
 use crate::shard::FdReg;
@@ -161,6 +162,30 @@ impl FdDirect {
     }
 }
 
+pub(crate) struct PendingCloseRetry {
+    pub(crate) op: u64,
+    pub(crate) cancel: oneshot::Sender<()>,
+}
+
+impl PendingCloseRetry {
+    pub(crate) fn cancel(self) {
+        drop(self.cancel);
+    }
+}
+
+pub(crate) struct CloseRetry {
+    pub(crate) pauses: Pauses,
+    pub(crate) pending: Option<PendingCloseRetry>,
+}
+
+impl CloseRetry {
+    pub(crate) fn cancel_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.cancel();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FileEntry {
     pub(crate) node_id: u64,
@@ -186,6 +211,7 @@ pub(crate) struct FileEntry {
     pub(crate) reopen_op: Option<u64>,
     pub(crate) give_ups_in_flight: usize,
     pub(crate) retry_waiting: bool,
+    pub(crate) close_retry: Option<CloseRetry>,
     pub(crate) pending_opens: Vec<ParkedOpen>,
     pub(crate) parked_io: Vec<ParkedIo>,
 }
@@ -316,6 +342,24 @@ impl FileEntry {
                     .any(|(req, _)| req.flags.contains(OFlags::DIRECT)))
     }
 
+    pub(crate) fn arm_close_retry(&mut self) {
+        if let Some(retry) = &mut self.close_retry {
+            retry.cancel_pending();
+            retry.pauses.restart();
+        } else {
+            self.close_retry = Some(CloseRetry {
+                pauses: Pauses::from_entropy(),
+                pending: None,
+            });
+        }
+    }
+
+    pub(crate) fn cancel_close_retry(&mut self) {
+        if let Some(mut retry) = self.close_retry.take() {
+            retry.cancel_pending();
+        }
+    }
+
     pub(crate) fn can_prune(&self) -> bool {
         self.handles == 0
             && self.cached == 0
@@ -329,6 +373,7 @@ impl FileEntry {
             && self.reopen_op.is_none()
             && self.give_ups_in_flight == 0
             && self.unleased.is_none()
+            && self.close_retry.is_none()
             && matches!(self.state, Ls::Closed)
     }
 

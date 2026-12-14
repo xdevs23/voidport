@@ -4,6 +4,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 mod actor;
+mod actor_close_retry;
 mod actor_dax;
 mod actor_dax_cut;
 mod actor_deleg;

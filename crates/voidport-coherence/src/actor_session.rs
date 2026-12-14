@@ -61,6 +61,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         self.bridge = BridgePhase::Lost;
         self.drain_startup(ctx);
         self.release_all_pending_watch_give_ups(false, ctx);
+        self.leases
+            .inner
+            .for_each_mut(|_, e| e.cancel_close_retry());
         for k in self.leases.inner.all_keys().unwrap_or_default() {
             if self.lease(k).is_some_and(|e| {
                 e.coverage == Coverage::HostLease && matches!(e.state, LeaseState::Held { .. })
@@ -112,6 +115,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         for id in self.leases.inner.identities_of(s) {
             self.release_pending_watch_give_ups_for_key((s, id), false, ctx);
             if let Some(e) = self.lease_mut((s, id)) {
+                e.cancel_close_retry();
                 if let LeaseState::Waiting { failed, .. } = &mut e.state {
                     *failed = Some(Errno::IO);
                 }
@@ -550,6 +554,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             self.release_all_pending_watch_give_ups(true, ctx);
             for k in self.leases.inner.all_keys().unwrap_or_default() {
                 if let Some(e) = self.lease_mut(k) {
+                    e.cancel_close_retry();
                     e.fail_parked(CoherenceError::Stopping);
                 }
                 match self.lease(k).map(|e| &e.state) {

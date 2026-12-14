@@ -164,6 +164,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                         WaitingRetry::OnFreshWatch
                     };
                     self.enter_waiting_state(k, Some(fd), access, retry, true, ctx);
+                    if !try_again {
+                        self.schedule_close_retry(k, ctx);
+                    }
                     self.drain_parked_io(k, ctx);
                     self.maybe_start_direct_flip(k, ctx);
                     self.wake_identity_except(k.1, Some(k.0), ctx);
@@ -262,6 +265,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         oom: OomError,
         ctx: &mut Ctx,
     ) {
+        self.drop_waiting_watch(k);
         if let Some((_, reply)) = pending {
             reply.send(Err(CoherenceError::Oom(oom)));
         }

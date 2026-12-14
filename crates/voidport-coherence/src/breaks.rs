@@ -10,7 +10,7 @@ use rustix::io::Errno;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{mpsc, oneshot};
-use voidport_actor::{WeakActorHandle, try_reserve_map};
+use voidport_actor::{WeakActorHandle, try_push_vec, try_reserve_map, try_vec_with_capacity};
 use voidport_host::closes::read_inotify_fd;
 use voidport_host::{Breaks, Closed, Closes, WatchId};
 
@@ -260,41 +260,94 @@ fn apply_watch_cmd(cmd: WatchCmd, closes: &mut Closes, watch_shards: &mut HashMa
     }
 }
 
+fn push_or_overflow(list: &mut Vec<WatchId>, watch: WatchId, overflowed: &mut bool) {
+    if try_push_vec(list, watch).is_err() {
+        *overflowed = true;
+    }
+}
+
+fn send_watch_lost(
+    watch: WatchId,
+    watch_shards: &HashMap<WatchId, usize>,
+    shards: &[WeakActorHandle<CoherenceMsg>],
+) {
+    if let Some(&shard) = watch_shards.get(&watch)
+        && let Some(target) = shards.get(shard)
+    {
+        send_to(target, CoherenceMsg::WatchLost(watch));
+    }
+}
+
+fn drop_lost_watches(
+    lost: &[WatchId],
+    closes: &mut Closes,
+    watch_shards: &mut HashMap<WatchId, usize>,
+) {
+    if !lost.is_empty() {
+        closes.drop_lost(lost);
+        for watch in lost {
+            del_map(watch_shards, watch);
+        }
+    }
+}
+
 fn route_closed_events(
     events: &Closed,
     closes: &mut Closes,
     watch_shards: &mut HashMap<WatchId, usize>,
     shards: &[WeakActorHandle<CoherenceMsg>],
 ) {
-    let mut per_shard: Vec<Closed> = (0..shards.len())
-        .map(|_| Closed {
+    let Ok(mut per_shard) = try_vec_with_capacity::<Closed>(shards.len()) else {
+        for &watch in &events.lost {
+            send_watch_lost(watch, watch_shards, shards);
+        }
+        drop_lost_watches(&events.lost, closes, watch_shards);
+        return broadcast(shards, || {
+            CoherenceMsg::InotifyEvents(Closed {
+                changed: Vec::new(),
+                closed: Vec::new(),
+                lost: Vec::new(),
+                overflowed: true,
+            })
+        });
+    };
+    for _ in 0..shards.len() {
+        per_shard.push(Closed {
             changed: Vec::new(),
+            closed: Vec::new(),
             lost: Vec::new(),
             overflowed: events.overflowed,
-        })
-        .collect();
-    for watch in &events.lost {
-        if let Some(&shard) = watch_shards.get(watch)
+        });
+    }
+    for &watch in &events.lost {
+        if let Some(&shard) = watch_shards.get(&watch)
             && let Some(bucket) = per_shard.get_mut(shard)
+            && try_push_vec(&mut bucket.lost, watch).is_err()
+            && let Some(target) = shards.get(shard)
         {
-            bucket.lost.push(*watch);
+            send_to(target, CoherenceMsg::WatchLost(watch));
         }
     }
-    if !events.lost.is_empty() {
-        closes.drop_lost(&events.lost);
-        for watch in &events.lost {
-            del_map(watch_shards, watch);
-        }
-    }
+    drop_lost_watches(&events.lost, closes, watch_shards);
     for watch in &events.changed {
         if let Some(&shard) = watch_shards.get(watch)
             && let Some(bucket) = per_shard.get_mut(shard)
         {
-            bucket.changed.push(*watch);
+            push_or_overflow(&mut bucket.changed, *watch, &mut bucket.overflowed);
+        }
+    }
+    for watch in &events.closed {
+        if let Some(&shard) = watch_shards.get(watch)
+            && let Some(bucket) = per_shard.get_mut(shard)
+        {
+            push_or_overflow(&mut bucket.closed, *watch, &mut bucket.overflowed);
         }
     }
     for (idx, bucket) in per_shard.into_iter().enumerate() {
-        if (!bucket.changed.is_empty() || !bucket.lost.is_empty() || bucket.overflowed)
+        if (!bucket.changed.is_empty()
+            || !bucket.closed.is_empty()
+            || !bucket.lost.is_empty()
+            || bucket.overflowed)
             && let Some(target) = shards.get(idx)
         {
             send_to(target, CoherenceMsg::InotifyEvents(bucket));
