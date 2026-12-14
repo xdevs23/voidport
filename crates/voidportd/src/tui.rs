@@ -12,11 +12,12 @@ use anyhow::{Context as _, Result};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use voidport_spawn::Stream;
-use voidport_tui::{LaunchNotes, Options, Presentation, Serving, Stopper};
+use voidport_tui::{LaunchNotes, Presentation, Serving, Stopper};
 use voidportd::holder::Ended;
 use voidportd::launch::LaunchSummary;
 
 pub const LOG_FILE: &str = "voidportd.log";
+pub const INTERFACE_LOG_FILE: &str = "tui.log";
 
 #[derive(Debug)]
 enum Destination {
@@ -136,28 +137,26 @@ fn filter() -> tracing_subscriber::EnvFilter {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Logging {
-    Discard,
-    File(PathBuf),
-}
+pub struct Logging(PathBuf);
 
 impl Logging {
     #[must_use]
-    pub fn choose(log_file: Option<PathBuf>, state_file: Option<&Path>) -> Self {
-        match (log_file, state_file) {
-            (Some(path), _) => Self::File(path),
-            (None, Some(state_file)) => Self::File(
-                state_file
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(LOG_FILE),
-            ),
-            (None, None) => Self::Discard,
-        }
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    #[must_use]
+    pub fn beside_state(log_file: Option<PathBuf>, state_file: &Path) -> Self {
+        Self(log_file.unwrap_or_else(|| {
+            state_file
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(LOG_FILE)
+        }))
     }
 
     pub fn redirect(&self) -> Result<()> {
-        let next = self.open()?.map_or(Destination::Discard, Destination::File);
+        let next = Destination::File(self.open()?);
         let (tx, rx) = mpsc::sync_channel(1);
         if logger().send(LogMsg::Redirect(next, tx)).is_ok() && rx.recv().is_err() {
             anyhow::bail!("diagnostics thread stopped before redirect completed");
@@ -166,11 +165,8 @@ impl Logging {
     }
 
     #[must_use]
-    pub fn file(&self) -> Option<&Path> {
-        match self {
-            Self::Discard => None,
-            Self::File(path) => Some(path),
-        }
+    pub fn file(&self) -> &Path {
+        &self.0
     }
 
     pub fn redirect_serving(&self) -> Result<ServingLog> {
@@ -178,28 +174,22 @@ impl Logging {
         self.open().map(ServingLog)
     }
 
-    fn open(&self) -> Result<Option<File>> {
-        match self {
-            Self::Discard => Ok(None),
-            Self::File(path) => std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map(Some)
-                .with_context(|| format!("cannot open log file {}", path.display())),
-        }
+    fn open(&self) -> Result<File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.0)
+            .with_context(|| format!("cannot open log file {}", self.0.display()))
     }
 }
 
 #[derive(Debug)]
-pub struct ServingLog(Option<File>);
+pub struct ServingLog(File);
 
 impl ServingLog {
     #[must_use]
     pub fn stream(&self) -> Stream<'_> {
-        self.0
-            .as_ref()
-            .map_or(Stream::Null, |file| Stream::Descriptor(file.as_fd()))
+        Stream::Descriptor(self.0.as_fd())
     }
 }
 
@@ -219,9 +209,9 @@ pub fn notes(summary: &LaunchSummary) -> LaunchNotes {
 
 pub async fn attach(
     socket: PathBuf,
+    interface_log: PathBuf,
     terminated: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), voidport_tui::Error> {
-    let options = Options::new(socket);
     let (ready, stopper) = oneshot::channel::<Stopper>();
     let forwarding = tokio::spawn(async move {
         if let Ok(stopper) = stopper.await {
@@ -230,9 +220,14 @@ pub async fn attach(
         }
     });
     let presented = tokio::task::spawn_blocking(move || {
-        voidport_tui::run(&options, Presentation::Attach, move |stopper| {
-            drop(ready.send(stopper));
-        })
+        voidport_tui::run(
+            &socket,
+            &interface_log,
+            Presentation::Attach,
+            move |stopper| {
+                drop(ready.send(stopper));
+            },
+        )
     })
     .await
     .map_err(|_| voidport_tui::Error::Terminal(io::Error::other("interface thread panicked")))?;
@@ -243,14 +238,17 @@ pub async fn attach(
 #[must_use]
 pub fn present_serving(
     socket: PathBuf,
+    interface_log: PathBuf,
     notes: Option<LaunchNotes>,
     stop: Arc<Notify>,
 ) -> Presenting {
     let (ready, stopper) = oneshot::channel();
+    let log = interface_log.clone();
     let interface = tokio::task::spawn_blocking(move || {
         let quit = Arc::clone(&stop);
         let presented = voidport_tui::run(
-            &Options::new(socket),
+            &socket,
+            &interface_log,
             Presentation::Serving(Serving {
                 notes,
                 shutdown: Box::new(move || quit.notify_one()),
@@ -262,17 +260,26 @@ pub fn present_serving(
         stop.notify_one();
         presented
     });
-    Presenting { stopper, interface }
+    Presenting {
+        stopper,
+        interface,
+        log,
+    }
 }
 
 #[derive(Debug)]
 pub struct Presenting {
     stopper: oneshot::Receiver<Stopper>,
     interface: JoinHandle<Result<(), voidport_tui::Error>>,
+    log: PathBuf,
 }
 
-const SERVING_FAILED: &str =
-    "serving process ended before ready; fix the cause in the log file, then start voidportd again";
+fn serving_failed(log: &Path) -> String {
+    format!(
+        "serving process exited before ready; inspect {} for the cause and restart voidportd",
+        log.display()
+    )
+}
 
 impl Presenting {
     pub async fn finish(self, ended: Ended) -> Result<(), voidport_tui::Error> {
@@ -282,12 +289,23 @@ impl Presenting {
                     stopper.stop();
                     Ok(())
                 }
-                Ended::Failed => Err(SERVING_FAILED.to_owned()),
+                Ended::Failed => Err(serving_failed(&self.log)),
             };
             stopper.server_stopped(outcome);
         }
         self.interface.await.map_err(|_| {
             voidport_tui::Error::Terminal(io::Error::other("interface thread panicked"))
         })?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serving_failure_message_includes_log_path() {
+        let text = serving_failed(Path::new("/var/lib/voidport/voidportd.log"));
+        assert!(text.contains("/var/lib/voidport/voidportd.log"), "{text}");
     }
 }

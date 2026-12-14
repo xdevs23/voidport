@@ -6,7 +6,6 @@ use support::Fixture;
 use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
 use voidport_test_support::tui::Harness;
 use voidport_tui::client::Session;
-use voidport_tui::event::Event;
 use voidport_tui::model::Screen;
 
 fn name(raw: &str) -> NamespaceName {
@@ -64,8 +63,7 @@ fn the_sessions_view_shows_a_mount_and_drops_it_after_the_unmount() {
     let fixture = Fixture::start("tui-sessions");
     let mut interface =
         Harness::attach(fixture.server.socket()).expect("the control socket accepts");
-    interface.model.screen = Screen::Sessions;
-    interface.feed(Event::Tick);
+    interface.focus(Screen::Sessions);
     assert!(
         interface.until(|model| model.sessions.ready().is_some_and(Vec::is_empty)),
         "the interface never read an empty session list"
@@ -109,7 +107,7 @@ fn the_sessions_view_shows_a_mount_and_drops_it_after_the_unmount() {
         interface
             .model
             .status
-            .message
+            .message()
             .contains(&session.id.to_string()),
         "the interface said nothing about the session that ended: {:?}",
         interface.model.status

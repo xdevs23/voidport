@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-#[cfg(test)]
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
 pub mod ahead;

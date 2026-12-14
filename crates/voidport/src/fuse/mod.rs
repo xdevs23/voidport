@@ -297,7 +297,7 @@ impl VoidportFs {
                 self.tasks.spawn_on(
                     async move {
                         inflight
-                            .raise_once_signalled(answered, jittered_pauses(), signals_of)
+                            .raise_once_signalled(answered, Pauses::from_entropy(), signals_of)
                             .await;
                     },
                     &self.runtime,
@@ -1135,12 +1135,6 @@ fn signals_of(thread: Pid, wait: Wait) -> Signals {
             Signals::Unreadable
         }
     }
-}
-
-fn jittered_pauses() -> Pauses {
-    use std::hash::{BuildHasher as _, Hasher as _, RandomState};
-
-    Pauses::seeded(RandomState::new().build_hasher().finish())
 }
 
 fn caller_of(request: Request) -> Caller {

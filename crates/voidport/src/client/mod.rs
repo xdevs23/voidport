@@ -249,7 +249,7 @@ impl Client {
                     machine: Machine::connected(pool),
                     probe: None,
                     reason: None,
-                    pauses: Pauses::seeded(seed()),
+                    pauses: Pauses::from_entropy(),
                     tick: 0,
                 }),
                 changes,
@@ -814,12 +814,6 @@ const fn kept_bound<R: ResponseBody>() -> usize {
     let reply = voidport_proto::frame::FrameWriter::response_len::<R>(0);
     let error = voidport_proto::frame::FrameWriter::ERROR_RESPONSE_LEN;
     if reply > error { reply } else { error }
-}
-
-fn seed() -> u64 {
-    use std::hash::{BuildHasher as _, Hasher as _, RandomState};
-
-    RandomState::new().build_hasher().finish()
 }
 
 fn connect_failure(error: &ConnectError) -> (Failure, Death) {

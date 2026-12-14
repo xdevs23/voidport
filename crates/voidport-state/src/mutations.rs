@@ -44,6 +44,7 @@ pub(crate) enum MutateOp {
 pub(crate) enum ClassifiedRequest {
     Read(ReadOp),
     Mutate(MutateOp),
+    Stream,
 }
 
 fn doc_edit(
@@ -127,6 +128,7 @@ pub(crate) fn classify(request: Request) -> ClassifiedRequest {
         Request::Resolve { namespace, path } => {
             ClassifiedRequest::Read(ReadOp::Resolve { namespace, path })
         }
+        Request::Subscribe {} => ClassifiedRequest::Stream,
         Request::SessionList {} => ClassifiedRequest::Read(ReadOp::SessionList),
         Request::SessionListOnceDisconnected {} => {
             ClassifiedRequest::Read(ReadOp::SessionListOnceDisconnected)

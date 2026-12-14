@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 pub mod worker;
 
 use std::path::Path;
@@ -5,11 +7,17 @@ use std::path::Path;
 use voidport_control::client::{Client, ClientError, Closer};
 use voidport_control::{ControlError, Reply, Request, Response};
 
-pub use worker::{Backoff, Command, Worker};
+pub use worker::{Command, StopError, Worker};
 
 #[derive(Debug)]
 pub struct Session {
     client: Client,
+}
+
+impl From<Client> for Session {
+    fn from(client: Client) -> Self {
+        Self { client }
+    }
 }
 
 impl Session {
@@ -26,7 +34,7 @@ impl Session {
     }
 
     #[must_use]
-    pub(crate) fn socket(&self) -> &Path {
+    pub fn socket(&self) -> &Path {
         self.client.socket()
     }
 

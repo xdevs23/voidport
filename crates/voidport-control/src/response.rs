@@ -8,14 +8,14 @@ use crate::policy::{
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase", deny_unknown_fields)]
-pub enum Response {
-    Ok { result: Reply },
+pub enum Response<T = Reply> {
+    Ok { result: T },
     Error { error: ControlError },
 }
 
-impl Response {
+impl<T> Response<T> {
     #[must_use]
-    pub fn ok(result: Reply) -> Self {
+    pub fn ok(result: T) -> Self {
         Self::Ok { result }
     }
 
@@ -33,10 +33,17 @@ impl Response {
     }
 }
 
-impl From<ControlError> for Response {
+impl<T> From<ControlError> for Response<T> {
     fn from(error: ControlError) -> Self {
         Self::error(error)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "notice", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Notice {
+    Subscribed {},
+    Changed {},
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,13 +254,47 @@ mod tests {
     }
 
     #[test]
+    fn notices_use_response_envelope() {
+        let cases = [
+            (
+                Response::ok(Notice::Subscribed {}),
+                r#"{"status":"ok","result":{"notice":"subscribed"}}"#,
+            ),
+            (
+                Response::ok(Notice::Changed {}),
+                r#"{"status":"ok","result":{"notice":"changed"}}"#,
+            ),
+            (
+                Response::error(ControlError::new(ErrorCode::UnknownOperation, "subscribe")),
+                r#"{"status":"error","error":{"code":"unknown-operation","message":"subscribe"}}"#,
+            ),
+        ];
+        for (notice, encoded) in cases {
+            assert_eq!(
+                serde_json::to_string(&notice).expect("serializable"),
+                encoded
+            );
+            assert_eq!(
+                serde_json::from_str::<Response<Notice>>(encoded).expect("parses"),
+                notice
+            );
+        }
+        assert!(
+            serde_json::from_str::<Response<Notice>>(
+                r#"{"status":"ok","result":{"reply":"done"}}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn errors_carry_a_code_and_a_message() {
         let error = ControlError::new(ErrorCode::InvalidConfiguration, "namespace \"p\": bad rule");
         assert_eq!(
             error.to_string(),
             "invalid-configuration: namespace \"p\": bad rule"
         );
-        let response = Response::from(error.clone());
+        let response = Response::<Reply>::from(error.clone());
         assert_eq!(response.as_error(), Some(&error));
         assert_eq!(Response::ok(Reply::Done {}).as_error(), None);
     }

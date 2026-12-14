@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+mod banner;
 mod logs;
 mod modes;
 mod namespaces;
@@ -7,34 +10,56 @@ mod ownership;
 mod rules;
 mod sessions;
 
+use std::path::Path;
+
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::model::view::View;
-use crate::model::{Connection, MIN_HEIGHT, MIN_WIDTH, Model, SCREENS, Screen, Tone};
+use crate::model::{MIN_HEIGHT, MIN_WIDTH, Model, SCREENS, Screen, Status, Tone};
+
+const SEPARATOR: &str = " · ";
 
 pub fn draw(frame: &mut Frame, model: &Model) {
     let area = frame.area();
     if !model.fits() {
-        frame.render_widget(too_small(model), area);
+        frame.render_widget(too_small(model, (MIN_WIDTH, MIN_HEIGHT)), area);
         return;
     }
 
-    let banner = u16::from(!model.connection.is_connected());
-    let [tabs, banner_area, body, status] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(banner),
+    let tabs = tab_bar(model);
+    let banner = banner::banner(model);
+    let status = status_line(model);
+    let tabs_rows = rows(&tabs, area.width);
+    let banner_rows = banner.as_ref().map_or(0, |banner| rows(banner, area.width));
+    let status_rows = rows(&status, area.width);
+    let needed = [
+        tabs_rows,
+        banner_rows,
+        least_body_rows(model, area.width),
+        status_rows,
+    ]
+    .into_iter()
+    .fold(0, u16::saturating_add);
+    if needed > area.height {
+        frame.render_widget(too_small(model, (area.width, needed)), area);
+        return;
+    }
+
+    let [tabs_area, banner_area, body, status_area] = Layout::vertical([
+        Constraint::Length(tabs_rows),
+        Constraint::Length(banner_rows),
         Constraint::Min(1),
-        Constraint::Length(1),
+        Constraint::Length(status_rows),
     ])
     .areas(area);
 
-    frame.render_widget(tab_bar(model), tabs);
-    if banner > 0 {
-        frame.render_widget(connection_banner(model), banner_area);
+    frame.render_widget(tabs, tabs_area);
+    if let Some(banner) = banner {
+        frame.render_widget(banner, banner_area);
     }
     match model.screen {
         Screen::Overview => overview::draw(frame, model, body),
@@ -45,18 +70,17 @@ pub fn draw(frame: &mut Frame, model: &Model) {
         Screen::Sessions => sessions::draw(frame, model, body),
         Screen::Logs => logs::draw(frame, model, body),
     }
-    frame.render_widget(status_line(model), status);
+    frame.render_widget(status, status_area);
 
     overlay::draw(frame, model, area);
 }
 
-fn too_small(model: &Model) -> Paragraph<'static> {
+fn too_small(model: &Model, least: (u16, u16)) -> Paragraph<'static> {
+    let (width, height) = least;
     Paragraph::new(vec![
         Line::from("terminal too small"),
-        Line::from(format!(
-            "voidport-tui needs at least {MIN_WIDTH}x{MIN_HEIGHT}"
-        )),
-        Line::from(format!("this one is {}x{}", model.size.0, model.size.1)),
+        Line::from(format!("voidport-tui needs at least {width}x{height}")),
+        Line::from(format!("current size is {}x{}", model.size.0, model.size.1)),
     ])
     .wrap(Wrap { trim: true })
 }
@@ -80,23 +104,27 @@ fn tab_bar(model: &Model) -> Paragraph<'static> {
     Paragraph::new(Line::from(spans))
 }
 
-fn connection_banner(model: &Model) -> Paragraph<'static> {
-    let text = match &model.connection {
-        Connection::Connecting => "connecting to the control socket…".to_owned(),
-        Connection::Connected => String::new(),
-        Connection::Lost { reason, attempt } => {
-            format!("disconnected: {reason} — reconnecting (attempt {attempt})")
-        }
-    };
-    Paragraph::new(Line::from(Span::styled(
-        text,
-        Style::default().fg(Color::Black).bg(Color::Red),
-    )))
+fn rows(paragraph: &Paragraph<'_>, width: u16) -> u16 {
+    u16::try_from(paragraph.line_count(width)).unwrap_or(u16::MAX)
+}
+
+fn least_body_rows(model: &Model, width: u16) -> u16 {
+    let state = (model.screen == Screen::Logs)
+        .then(|| logs::state_row(model))
+        .flatten();
+    let block = panel("");
+    let inner = block.inner(Rect::new(0, 0, width, 0)).width;
+    rows(&state.unwrap_or_default().block(block), inner).saturating_add(1)
 }
 
 fn status_line(model: &Model) -> Paragraph<'static> {
     let version = model.version.clone().unwrap_or_else(|| "?".to_owned());
-    let tone = match model.status.tone {
+    let message = match &model.status {
+        Status::Empty => String::new(),
+        Status::Refreshing => "refreshing".to_owned(),
+        Status::Said(said) => said.message.clone(),
+    };
+    let tone = match model.status.tone() {
         Tone::Info => Style::default().fg(Color::Gray),
         Tone::Success => Style::default().fg(Color::Green),
         Tone::Failure => Style::default().fg(Color::Red),
@@ -105,28 +133,45 @@ fn status_line(model: &Model) -> Paragraph<'static> {
     Paragraph::new(Line::from(vec![
         Span::raw(format!("{} ", model.socket)),
         Span::raw(format!("· voidportd {version} · ")),
-        Span::styled(model.status.message.clone(), tone),
+        Span::styled(message, tone),
         Span::raw("  (? for help)"),
     ]))
+    .wrap(Wrap { trim: true })
 }
 
 fn panel(title: impl Into<String>) -> Block<'static> {
     Block::bordered().title(title.into())
 }
 
-fn placeholder<T>(view: &View<T>) -> Option<Vec<Line<'static>>> {
+fn placeholder<T>(view: &View<T>, interface_log: &Path) -> Option<Vec<Line<'static>>> {
     match view {
         View::Ready(_) => None,
         View::Idle => Some(vec![Line::from("…")]),
-        View::Loading => Some(vec![Line::from("reading…")]),
-        View::Failed(message) => Some(vec![
-            Line::from(Span::styled(
-                "cannot read this view",
-                Style::default().fg(Color::Red),
-            )),
-            Line::from(message.clone()),
-        ]),
+        View::Loading => Some(vec![Line::from("loading…")]),
+        View::Failed(message) => Some(failed(
+            "failed to load view from voidportd",
+            message.clone(),
+            interface_log,
+        )),
     }
+}
+
+fn failed(what: &'static str, cause: String, interface_log: &Path) -> Vec<Line<'static>> {
+    let failure = Style::default().fg(Color::Red);
+    vec![
+        Line::from(Span::styled(what, failure)),
+        Line::from(cause),
+        Line::from(Span::styled("press r to refresh", failure)),
+        Line::from(logged_to_note(interface_log)),
+    ]
+}
+
+fn logged_to_note(interface_log: &Path) -> String {
+    format!("details logged to {}", interface_log.display())
+}
+
+fn logged_retries_note(widest: bool, interface_log: &Path) -> Option<String> {
+    widest.then(|| format!("failed attempts are logged to {}", interface_log.display()))
 }
 
 fn row(columns: &[(&str, usize)]) -> String {

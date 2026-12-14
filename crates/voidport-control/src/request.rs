@@ -9,20 +9,35 @@ use crate::response::{ControlError, ErrorCode};
 
 macro_rules! requests {
     (
-        $(
-            $(#[$attribute:meta])*
-            $variant:ident $fields:tt => $operation:literal
-        ),+ $(,)?
+        calls {
+            $(
+                $(#[$call_attribute:meta])*
+                $call:ident $call_fields:tt => $call_operation:literal
+            ),+ $(,)?
+        }
+        streams {
+            $(
+                $(#[$stream_attribute:meta])*
+                $stream:ident $stream_fields:tt => $stream_operation:literal
+            ),+ $(,)?
+        }
     ) => {
-        pub const OPERATIONS: &[&str] = &[$($operation),+];
+        pub const OPERATIONS: &[&str] = &[$($call_operation,)+ $($stream_operation),+];
+        pub const CALLS: &[&str] = &[$($call_operation),+];
+        pub const STREAMS: &[&str] = &[$($stream_operation),+];
 
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(tag = "op", deny_unknown_fields)]
         pub enum Request {
             $(
-                $(#[$attribute])*
-                #[serde(rename = $operation)]
-                $variant $fields,
+                $(#[$call_attribute])*
+                #[serde(rename = $call_operation)]
+                $call $call_fields,
+            )+
+            $(
+                $(#[$stream_attribute])*
+                #[serde(rename = $stream_operation)]
+                $stream $stream_fields,
             )+
         }
 
@@ -30,7 +45,8 @@ macro_rules! requests {
             #[must_use]
             pub fn operation(&self) -> &'static str {
                 match self {
-                    $(Self::$variant { .. } => $operation,)+
+                    $(Self::$call { .. } => $call_operation,)+
+                    $(Self::$stream { .. } => $stream_operation,)+
                 }
             }
         }
@@ -38,70 +54,75 @@ macro_rules! requests {
 }
 
 requests! {
-    ServerInfo {} => "server-info",
-    NamespaceList {} => "namespace-list",
-    NamespaceShow {
-        name: NamespaceName,
-    } => "namespace-show",
-    NamespaceCreate {
-        namespace: NamespaceSpec,
-    } => "namespace-create",
-    NamespaceDelete {
-        name: NamespaceName,
-    } => "namespace-delete",
-    RuleAdd {
-        namespace: NamespaceName,
-        rule: Rule,
-    } => "rule-add",
-    RuleRemove {
-        namespace: NamespaceName,
-        path: String,
-        #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
-        r#match: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        names_file: Option<String>,
-    } => "rule-remove",
-    XattrAdd {
-        namespace: NamespaceName,
-        rule: XattrRule,
-    } => "xattr-add",
-    XattrRemove {
-        namespace: NamespaceName,
-        #[serde(rename = "match")]
-        r#match: String,
-    } => "xattr-remove",
-    OwnershipSet {
-        namespace: NamespaceName,
-        ownership: OwnershipSpec,
-    } => "ownership-set",
-    PermissionSet {
-        namespace: NamespaceName,
-        mode: PermissionMode,
-    } => "permission-set",
-    DirectIoSet {
-        namespace: NamespaceName,
-        posture: HostDirectIo,
-    } => "direct-io-set",
-    PrivilegedBitsSet {
-        namespace: NamespaceName,
-        enabled: bool,
-    } => "privileged-bits-set",
-    AuthSet {
-        namespace: NamespaceName,
-        mode: AuthMode,
-    } => "auth-set",
-    SessionList {} => "session-list",
-    SessionListOnceDisconnected {} => "session-list-once-disconnected",
-    ListenerAdd {
-        listener: Listener,
-    } => "listener-add",
-    ListenerRemove {
-        endpoint: String,
-    } => "listener-remove",
-    Resolve {
-        namespace: NamespaceName,
-        path: String,
-    } => "resolve",
+    calls {
+        ServerInfo {} => "server-info",
+        NamespaceList {} => "namespace-list",
+        NamespaceShow {
+            name: NamespaceName,
+        } => "namespace-show",
+        NamespaceCreate {
+            namespace: NamespaceSpec,
+        } => "namespace-create",
+        NamespaceDelete {
+            name: NamespaceName,
+        } => "namespace-delete",
+        RuleAdd {
+            namespace: NamespaceName,
+            rule: Rule,
+        } => "rule-add",
+        RuleRemove {
+            namespace: NamespaceName,
+            path: String,
+            #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+            r#match: Option<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            names_file: Option<String>,
+        } => "rule-remove",
+        XattrAdd {
+            namespace: NamespaceName,
+            rule: XattrRule,
+        } => "xattr-add",
+        XattrRemove {
+            namespace: NamespaceName,
+            #[serde(rename = "match")]
+            r#match: String,
+        } => "xattr-remove",
+        OwnershipSet {
+            namespace: NamespaceName,
+            ownership: OwnershipSpec,
+        } => "ownership-set",
+        PermissionSet {
+            namespace: NamespaceName,
+            mode: PermissionMode,
+        } => "permission-set",
+        DirectIoSet {
+            namespace: NamespaceName,
+            posture: HostDirectIo,
+        } => "direct-io-set",
+        PrivilegedBitsSet {
+            namespace: NamespaceName,
+            enabled: bool,
+        } => "privileged-bits-set",
+        AuthSet {
+            namespace: NamespaceName,
+            mode: AuthMode,
+        } => "auth-set",
+        SessionList {} => "session-list",
+        SessionListOnceDisconnected {} => "session-list-once-disconnected",
+        ListenerAdd {
+            listener: Listener,
+        } => "listener-add",
+        ListenerRemove {
+            endpoint: String,
+        } => "listener-remove",
+        Resolve {
+            namespace: NamespaceName,
+            path: String,
+        } => "resolve",
+    }
+    streams {
+        Subscribe {} => "subscribe",
+    }
 }
 
 pub fn parse_request(line: &[u8]) -> Result<Request, ControlError> {
@@ -287,6 +308,7 @@ mod tests {
                 },
                 r#"{"op":"resolve","namespace":"p","path":"/a/b"}"#,
             ),
+            (Request::Subscribe {}, r#"{"op":"subscribe"}"#),
         ]);
     }
 
@@ -367,9 +389,11 @@ mod tests {
                 namespace: name("p"),
                 path: "/".to_owned(),
             },
+            Request::Subscribe {},
         ];
         let names: Vec<&str> = requests.iter().map(Request::operation).collect();
         assert_eq!(names, OPERATIONS);
+        assert_eq!(names, [CALLS, STREAMS].concat());
     }
 
     #[test]

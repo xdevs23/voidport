@@ -1,5 +1,6 @@
 use super::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use voidport_control::client::ClientError;
 use voidport_control::{
     AuthMode, ControlError, ErrorCode, HostDirectIo, IdMapping, IdSentinel, ListenerInfo,
     NamespaceName, NamespaceSpec, NamespaceSummary, OwnershipMode, OwnershipSpec, PermissionMode,
@@ -7,20 +8,31 @@ use voidport_control::{
 };
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use crate::event::{Correlation, Effect, Event, Failure, Fetch};
+use rustix::io::Errno;
+use voidport_inotify::{WaitError, WaitStep};
+
+use crate::event::{Correlation, Effect, Event, Failure, Fetch, Part, Retry, Shortage};
 use crate::keys::tests::ACTIONS;
 use crate::keys::{self, Action, BINDINGS, Context};
-use crate::model::logs::Level;
-use crate::model::{Dialog, Mode, Model, SCREENS, Screen, Tone};
-use crate::tail::LogRead;
+use crate::model::logs::{Level, Watch};
+use crate::model::{Dialog, Mode, Model, Outage, SCREENS, Screen, Status, Tone};
+use crate::tail::{Ended, LogRead, Panicked};
 
 fn name(raw: &str) -> NamespaceName {
     NamespaceName::new(raw).expect("valid namespace name")
 }
 
+const INTERFACE_LOG: &str = "/var/lib/voidport/tui.log";
+
 fn model() -> Model {
-    Model::new(Mode::Attach, "/run/voidport/control.sock", None)
+    Model::new(
+        Mode::Attach,
+        "/run/voidport/control.sock",
+        INTERFACE_LOG,
+        None,
+    )
 }
 
 fn apply(model: &mut Model, event: Event) {
@@ -148,6 +160,12 @@ fn tailed(model: &mut Model, path: &str, lines: &[String]) {
     );
 }
 
+fn follow_log(path: &str) -> Effect {
+    Effect::FollowLog {
+        path: PathBuf::from(path),
+    }
+}
+
 fn read_log(path: &str) -> Effect {
     Effect::ReadLog {
         path: PathBuf::from(path),
@@ -164,53 +182,69 @@ fn newest(model: &Model) -> String {
 }
 
 #[test]
-fn the_tick_re_reads_every_visible_view() {
+fn refresh_re_reads_every_visible_view() {
     let mut model = model();
     assert_eq!(
-        update(&mut model, Event::Tick),
+        update(&mut model, Event::Refresh),
         vec![
             Effect::Fetch(Fetch::ServerInfo),
             Effect::Fetch(Fetch::Sessions)
         ],
-        "the overview shows the server and a session count"
+    );
+    apply(
+        &mut model,
+        Event::Fetched {
+            fetch: Fetch::Sessions,
+            result: Ok(Reply::SessionList {
+                sessions: Vec::new(),
+            }),
+        },
     );
 
     model.screen = Screen::Sessions;
     assert_eq!(
-        update(&mut model, Event::Tick),
+        update(&mut model, Event::Refresh),
         vec![Effect::Fetch(Fetch::Sessions)]
     );
 }
 
 #[test]
-fn focusing_a_screen_re_reads_it_at_once() {
+fn focusing_a_screen_reads_missing_views_at_once() {
     let mut model = model();
     let effects = press_for_effects(&mut model, KeyCode::Char('2'));
     assert_eq!(model.screen, Screen::Namespaces);
     assert_eq!(effects, vec![Effect::Fetch(Fetch::Namespaces)]);
 
-    loaded(&mut model);
+    apply(
+        &mut model,
+        Event::Fetched {
+            fetch: Fetch::Namespaces,
+            result: Ok(Reply::NamespaceList {
+                namespaces: vec![summary("alpha", 1), summary("project", 2)],
+            }),
+        },
+    );
     let effects = press_for_effects(&mut model, KeyCode::Tab);
     assert_eq!(model.screen, Screen::Rules);
     assert_eq!(
         effects,
-        vec![
-            Effect::Fetch(Fetch::Namespaces),
-            Effect::Fetch(Fetch::Namespace(name("alpha")))
-        ],
-        "a per-namespace screen reads the list and the namespace"
+        vec![Effect::Fetch(Fetch::Namespace(name("alpha")))],
     );
 }
 
 #[test]
-fn an_external_mutation_is_visible_within_one_tick() {
+fn an_external_mutation_is_visible_after_refresh_notice() {
     let mut model = model();
     model.screen = Screen::Namespaces;
+    assert_eq!(
+        update(&mut model, Event::Refresh),
+        vec![Effect::Fetch(Fetch::Namespaces)]
+    );
     loaded(&mut model);
     assert_eq!(model.namespace_keys(), vec!["alpha", "project"]);
 
     assert_eq!(
-        update(&mut model, Event::Tick),
+        update(&mut model, Event::Refresh),
         vec![Effect::Fetch(Fetch::Namespaces)]
     );
     apply(
@@ -227,11 +261,7 @@ fn an_external_mutation_is_visible_within_one_tick() {
         },
     );
     assert_eq!(model.namespace_keys(), vec!["alpha", "new", "project"]);
-    assert_eq!(
-        model.namespace_selection.selected(),
-        Some("alpha"),
-        "a selection survives a refresh by key"
-    );
+    assert_eq!(model.namespace_selection.selected(), Some("alpha"));
 }
 
 #[test]
@@ -256,7 +286,7 @@ fn an_item_deleted_elsewhere_clears_the_selection_with_a_note() {
         "the deleted item's neighbour is not a selection the operator made"
     );
     assert!(
-        model.status.message.contains("project"),
+        model.status.message().contains("project"),
         "{:?}",
         model.status
     );
@@ -331,7 +361,7 @@ fn a_mutation_is_pending_until_it_is_answered_then_re_reads() {
         model.pending.as_ref().map(|p| p.correlation),
         Some(correlation)
     );
-    assert_eq!(model.status.tone, Tone::Pending);
+    assert_eq!(model.status.tone(), Tone::Pending);
 
     let effects = update(
         &mut model,
@@ -341,12 +371,8 @@ fn a_mutation_is_pending_until_it_is_answered_then_re_reads() {
         },
     );
     assert!(model.pending.is_none());
-    assert_eq!(model.status.tone, Tone::Success);
-    assert_eq!(
-        effects,
-        vec![Effect::Fetch(Fetch::Namespaces)],
-        "success re-reads the view that issued it"
-    );
+    assert_eq!(model.status.tone(), Tone::Success);
+    assert_eq!(effects, vec![Effect::Fetch(Fetch::Namespaces)],);
 }
 
 #[test]
@@ -374,9 +400,9 @@ fn a_rejection_renders_the_servers_error_and_changes_nothing_else() {
     );
     assert!(effects.is_empty(), "a rejection re-reads nothing");
     assert!(model.pending.is_none());
-    assert_eq!(model.status.tone, Tone::Failure);
+    assert_eq!(model.status.tone(), Tone::Failure);
     assert!(
-        model.status.message.contains("no namespace \"alpha\""),
+        model.status.message().contains("no namespace \"alpha\""),
         "{:?}",
         model.status
     );
@@ -425,41 +451,30 @@ fn only_one_mutation_is_in_flight_at_a_time() {
     press(&mut model, KeyCode::Char('d'));
     let effects = press_for_effects(&mut model, KeyCode::Char('y'));
     assert!(effects.is_empty(), "the second is refused, not queued");
-    assert_eq!(model.status.tone, Tone::Failure);
+    assert_eq!(model.status.tone(), Tone::Failure);
 }
 
 #[test]
-fn losing_the_connection_banners_and_reconnecting_re_reads_everything() {
+fn losing_the_connection_banners_and_reconnecting_re_reads_visible_views() {
     let mut model = model();
     model.screen = Screen::Namespaces;
     loaded(&mut model);
 
     apply(
         &mut model,
-        Event::Disconnected {
-            reason: "the socket died".to_owned(),
-            attempt: 2,
-        },
+        Event::Disconnected(Outage {
+            cause: Arc::new(ClientError::Closed),
+            failed: 2,
+            widest: false,
+            unwatched: false,
+        }),
     );
     assert!(!model.connection.is_connected());
-    assert_eq!(model.status.tone, Tone::Failure);
 
     let effects = update(&mut model, Event::Connected);
     assert!(model.connection.is_connected());
-    assert_eq!(
-        model.namespaces.ready(),
-        None,
-        "a reconnect may be a different server; nothing read before it is evidence"
-    );
-    assert_eq!(
-        effects,
-        vec![
-            Effect::Fetch(Fetch::ServerInfo),
-            Effect::Fetch(Fetch::Namespaces),
-            Effect::Fetch(Fetch::Sessions),
-            Effect::Fetch(Fetch::Namespace(name("alpha"))),
-        ]
-    );
+    assert_eq!(model.namespaces.ready(), None);
+    assert_eq!(effects, vec![Effect::Fetch(Fetch::Namespaces)]);
     assert_eq!(model.server.ready(), None);
     assert_eq!(model.sessions.ready(), None);
     assert_eq!(model.namespace.ready(), None);
@@ -475,10 +490,7 @@ fn a_form_in_progress_survives_a_reconnect() {
 
     apply(
         &mut model,
-        Event::Disconnected {
-            reason: "gone".to_owned(),
-            attempt: 1,
-        },
+        Event::Disconnected(Outage::new(Arc::new(ClientError::Closed))),
     );
     apply(&mut model, Event::Connected);
     let Some(Dialog::Form(form)) = &model.dialog else {
@@ -490,26 +502,29 @@ fn a_form_in_progress_survives_a_reconnect() {
 #[test]
 fn quitting_asks_the_edge_to_leave() {
     let mut quitting = model();
-    assert_eq!(
-        press_for_effects(&mut quitting, KeyCode::Char('q')),
-        vec![Effect::Quit]
-    );
+    assert!(press_for_effects(&mut quitting, KeyCode::Char('q')).contains(&Effect::Quit));
     assert!(quitting.finished);
 
     let mut model = model();
     let control_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert_eq!(
-        update(&mut model, Event::Key(control_c)),
-        vec![Effect::Quit]
-    );
+    assert!(update(&mut model, Event::Key(control_c)).contains(&Effect::Quit));
     assert!(model.finished, "Ctrl-C is a key in raw mode, and it quits");
 }
 
 #[test]
 fn an_outside_stop_quits_the_same_way() {
-    let mut model = model();
-    assert_eq!(update(&mut model, Event::Stop), vec![Effect::Quit]);
-    assert!(model.finished);
+    let mut stopped = model();
+    assert!(update(&mut stopped, Event::Stop).contains(&Effect::Quit));
+    assert!(stopped.finished);
+
+    let mut ended = model();
+    assert!(update(&mut ended, Event::InputEnded).contains(&Effect::Quit));
+    assert!(ended.finished);
+
+    let mut failed = model();
+    let error = Arc::new(std::io::Error::other("terminal disconnected"));
+    assert!(update(&mut failed, Event::InputFailed(error)).contains(&Effect::Quit));
+    assert!(failed.finished);
 }
 
 #[test]
@@ -574,17 +589,16 @@ fn quit_and_suspend_win_inside_every_modal_state() {
     ] {
         let mut suspending = model();
         open(&mut suspending);
-        assert_eq!(
-            update(&mut suspending, Event::Key(chord(KeyCode::Char('z')))),
-            vec![Effect::Suspend],
+        assert!(
+            update(&mut suspending, Event::Key(chord(KeyCode::Char('z'))))
+                .contains(&Effect::Suspend),
             "Ctrl-Z did nothing"
         );
 
         let mut quitting = model();
         open(&mut quitting);
-        assert_eq!(
-            update(&mut quitting, Event::Key(chord(KeyCode::Char('c')))),
-            vec![Effect::Quit],
+        assert!(
+            update(&mut quitting, Event::Key(chord(KeyCode::Char('c')))).contains(&Effect::Quit),
             "Ctrl-C did nothing"
         );
         assert!(quitting.finished);
@@ -633,10 +647,7 @@ fn refreshing_re_reads_now() {
 fn suspending_asks_the_edge_to_suspend() {
     let mut model = model();
     let control_z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL);
-    assert_eq!(
-        update(&mut model, Event::Key(control_z)),
-        vec![Effect::Suspend]
-    );
+    assert!(update(&mut model, Event::Key(control_z)).contains(&Effect::Suspend));
 }
 
 #[test]
@@ -714,14 +725,22 @@ fn a_filter_started_over_is_cancelled_with_escape() {
 fn opening_a_namespace_shows_its_rules() {
     let mut model = model();
     model.screen = Screen::Namespaces;
-    loaded(&mut model);
+    apply(
+        &mut model,
+        Event::Fetched {
+            fetch: Fetch::Namespaces,
+            result: Ok(Reply::NamespaceList {
+                namespaces: vec![summary("alpha", 1), summary("project", 2)],
+            }),
+        },
+    );
     let effects = press_for_effects(&mut model, KeyCode::Enter);
     assert_eq!(model.screen, Screen::Rules);
     assert!(effects.contains(&Effect::Fetch(Fetch::Namespace(name("alpha")))));
 }
 
 #[test]
-fn moving_the_namespace_selection_re_reads_the_per_namespace_views() {
+fn moving_the_namespace_selection_invalidates_per_namespace_view_until_needed() {
     let mut model = model();
     model.screen = Screen::Namespaces;
     loaded(&mut model);
@@ -729,13 +748,14 @@ fn moving_the_namespace_selection_re_reads_the_per_namespace_views() {
 
     let effects = press_for_effects(&mut model, KeyCode::Char('j'));
     assert_eq!(model.namespace_selection.selected(), Some("project"));
+    assert_eq!(effects, Vec::new());
+    assert!(model.namespace_spec().is_none());
+
+    let effects = press_for_effects(&mut model, KeyCode::Enter);
+    assert_eq!(model.screen, Screen::Rules);
     assert_eq!(
         effects,
         vec![Effect::Fetch(Fetch::Namespace(name("project")))]
-    );
-    assert!(
-        model.namespace_spec().is_none(),
-        "what was read belonged to the other namespace"
     );
 }
 
@@ -754,7 +774,13 @@ fn creating_a_namespace_goes_through_a_form() {
             .iter()
             .filter_map(|effect| match effect {
                 Effect::Mutate { request, .. } => Some(request.clone()),
-                Effect::Fetch(_) | Effect::ReadLog { .. } | Effect::Quit | Effect::Suspend => None,
+                Effect::Fetch(_)
+                | Effect::FollowLog { .. }
+                | Effect::ReadLog { .. }
+                | Effect::StopFollowingLog
+                | Effect::RestartWaits
+                | Effect::Quit
+                | Effect::Suspend => None,
             })
             .collect::<Vec<_>>(),
         vec![Request::NamespaceCreate {
@@ -774,7 +800,7 @@ fn a_form_refused_locally_stays_open_and_sends_nothing() {
     let effects = press_for_effects(&mut model, KeyCode::Enter);
     assert_eq!(effects, Vec::new());
     assert!(matches!(model.dialog, Some(Dialog::Form(_))));
-    assert_eq!(model.status.tone, Tone::Failure);
+    assert_eq!(model.status.tone(), Tone::Failure);
 }
 
 #[test]
@@ -988,9 +1014,9 @@ fn a_rule_row_the_server_no_longer_has_clears_the_selection() {
     );
     assert_eq!(model.rule_selection.selected(), None);
     assert!(
-        model.status.message.contains("--match 'docs-*'"),
+        model.status.message().contains("--match 'docs-*'"),
         "{}",
-        model.status.message
+        model.status.message()
     );
     assert!(model.selected_rule().is_none());
 }
@@ -1144,28 +1170,36 @@ fn an_untouched_mode_buffer_follows_the_server_and_a_touched_one_does_not() {
 fn an_operation_needing_a_selection_says_so() {
     let mut model = model();
     model.screen = Screen::Namespaces;
-    assert_eq!(
-        press_for_effects(&mut model, KeyCode::Char('d')),
-        Vec::new()
+    assert!(
+        !press_for_effects(&mut model, KeyCode::Char('d'))
+            .iter()
+            .any(|effect| matches!(effect, Effect::Mutate { .. }))
     );
-    assert_eq!(model.status.tone, Tone::Failure);
+    assert_eq!(model.status.tone(), Tone::Failure);
 
     model.screen = Screen::Rules;
-    assert_eq!(
-        press_for_effects(&mut model, KeyCode::Char('a')),
-        Vec::new()
+    assert!(
+        !press_for_effects(&mut model, KeyCode::Char('a'))
+            .iter()
+            .any(|effect| matches!(effect, Effect::Mutate { .. }))
     );
-    assert_eq!(
-        press_for_effects(&mut model, KeyCode::Char('d')),
-        Vec::new()
+    assert!(
+        !press_for_effects(&mut model, KeyCode::Char('d'))
+            .iter()
+            .any(|effect| matches!(effect, Effect::Mutate { .. }))
     );
     model.screen = Screen::Ownership;
-    assert_eq!(
-        press_for_effects(&mut model, KeyCode::Char('e')),
-        Vec::new()
+    assert!(
+        !press_for_effects(&mut model, KeyCode::Char('e'))
+            .iter()
+            .any(|effect| matches!(effect, Effect::Mutate { .. }))
     );
     model.screen = Screen::Modes;
-    assert_eq!(press_for_effects(&mut model, KeyCode::Enter), Vec::new());
+    assert!(
+        !press_for_effects(&mut model, KeyCode::Enter)
+            .iter()
+            .any(|effect| matches!(effect, Effect::Mutate { .. }))
+    );
 }
 
 #[test]
@@ -1263,7 +1297,7 @@ fn exercise(context: Context, key: KeyEvent) {
     match action {
         Action::Quit => {
             assert!(model.finished, "{what} did not finish");
-            assert_eq!(effects, vec![Effect::Quit], "{what}");
+            assert!(effects.contains(&Effect::Quit), "{what}");
         }
         Action::ToggleHelp => assert!(model.help, "{what}"),
         Action::NextScreen => assert_eq!(model.screen, Screen::Namespaces.step(true), "{what}"),
@@ -1272,7 +1306,7 @@ fn exercise(context: Context, key: KeyEvent) {
         }
         Action::Focus(screen) => assert_eq!(model.screen, screen, "{what}"),
         Action::Refresh => assert!(!effects.is_empty(), "{what} read nothing"),
-        Action::Suspend => assert_eq!(effects, vec![Effect::Suspend], "{what}"),
+        Action::Suspend => assert!(effects.contains(&Effect::Suspend), "{what}"),
         Action::Follow => assert!(model.logs.following(), "{what}"),
         Action::CycleLevel => assert_eq!(model.logs.level(), Level::Debug, "{what}"),
         Action::SelectNext
@@ -1445,21 +1479,15 @@ fn sessions(model: &mut Model) {
 
 #[test]
 fn a_presented_server_stopping_ends_the_interface() {
-    let mut model = Model::new(Mode::Serving, "/srv/control.sock", None);
-    apply(
-        &mut model,
-        Event::ServerStopped {
-            reason: Some("a listener died".to_owned()),
-        },
-    );
+    let mut model = Model::new(Mode::Serving, "/srv/control.sock", INTERFACE_LOG, None);
+    apply(&mut model, Event::ServerStopped);
     assert!(model.finished);
-    assert_eq!(model.status.tone, Tone::Failure);
-    assert!(model.status.message.contains("a listener died"));
 }
 
 #[test]
 fn a_resize_is_remembered_so_the_placeholder_can_be_decided() {
     let mut model = model();
+    apply(&mut model, Event::Refresh);
     assert_eq!(
         update(
             &mut model,
@@ -1501,19 +1529,16 @@ fn the_overview_reports_what_the_server_said_including_its_endpoints() {
 }
 
 #[test]
-fn the_logs_screen_tails_the_file_the_server_named() {
+fn the_logs_screen_follows_and_reads_the_file_the_server_named() {
     let mut model = model();
     informed(&mut model, Some(LOG_FILE));
 
     let effects = press_for_effects(&mut model, KeyCode::Char('7'));
     assert_eq!(model.screen, Screen::Logs);
+    assert_eq!(effects, vec![follow_log(LOG_FILE)]);
     assert_eq!(
-        effects,
-        vec![Effect::Fetch(Fetch::ServerInfo), read_log(LOG_FILE)]
-    );
-    assert_eq!(
-        update(&mut model, Event::Tick),
-        vec![Effect::Fetch(Fetch::ServerInfo), read_log(LOG_FILE)]
+        update(&mut model, Event::LogChanged),
+        vec![read_log(LOG_FILE)]
     );
 
     tailed(&mut model, LOG_FILE, &records(3));
@@ -1527,6 +1552,9 @@ fn the_logs_screen_tails_the_file_the_server_named() {
     );
     assert_eq!(newest(&model), record("WARN", "a listener went away"));
     assert_eq!(model.logs.lines().len(), 4);
+
+    let effects = press_for_effects(&mut model, KeyCode::Char('1'));
+    assert!(effects.contains(&Effect::StopFollowingLog));
 }
 
 #[test]
@@ -1536,7 +1564,9 @@ fn a_log_screen_nobody_is_looking_at_reads_no_file() {
     for screen in SCREENS.iter().filter(|screen| **screen != Screen::Logs) {
         model.screen = *screen;
         assert!(
-            !update(&mut model, Event::Tick).contains(&read_log(LOG_FILE)),
+            !update(&mut model, Event::Refresh)
+                .iter()
+                .any(|effect| matches!(effect, Effect::FollowLog { .. } | Effect::ReadLog { .. })),
             "{screen:?} read the log file"
         );
     }
@@ -1620,9 +1650,10 @@ fn a_log_file_that_cannot_be_read_is_named_and_the_interface_stays_healthy() {
     );
     assert!(!model.finished, "an unreadable log file ended the session");
     assert!(model.server.ready().is_some(), "the other views suffered");
+    apply(&mut model, Event::Refresh);
     assert!(
-        update(&mut model, Event::Tick).contains(&read_log("/elsewhere/voidportd.log")),
-        "the tail gave up on the file"
+        update(&mut model, Event::LogChanged).contains(&read_log("/elsewhere/voidportd.log")),
+        "log change events keep reading the file"
     );
     tailed(&mut model, "/elsewhere/voidportd.log", &records(1));
     assert_eq!(model.logs.trouble, None);
@@ -1636,9 +1667,8 @@ fn a_server_that_names_no_log_file_is_not_tailed() {
     model.screen = Screen::Logs;
     assert_eq!(model.log_file(), None);
     assert_eq!(
-        update(&mut model, Event::Tick),
+        update(&mut model, Event::Refresh),
         vec![Effect::Fetch(Fetch::ServerInfo)],
-        "there is no file to read"
     );
 }
 
@@ -1662,4 +1692,81 @@ fn a_different_log_file_is_not_a_continuation_of_the_old_one() {
         model.logs.source.as_deref(),
         Some("/srv/voidport/other.log")
     );
+}
+
+#[test]
+fn refresh_restarts_stopped_waits_and_stopped_log_watch() {
+    let mut model = model();
+    informed(&mut model, Some(LOG_FILE));
+    drop(press_for_effects(&mut model, KeyCode::Char('7')));
+
+    let wait_err = Arc::new(WaitError {
+        path: PathBuf::from("/run/voidport/control.sock"),
+        step: WaitStep::Poll,
+        source: Errno::INVAL,
+    });
+    apply(
+        &mut model,
+        Event::WaitStopped {
+            part: Part::Answering,
+            cause: Arc::clone(&wait_err),
+        },
+    );
+    apply(
+        &mut model,
+        Event::LogWatch(Watch::Stopped(Arc::new(Ended::Panicked(Panicked {
+            path: PathBuf::from(LOG_FILE),
+        })))),
+    );
+
+    let effects = press_for_effects(&mut model, KeyCode::Char('r'));
+    assert!(effects.contains(&Effect::RestartWaits), "{effects:?}");
+    assert!(effects.contains(&follow_log(LOG_FILE)), "{effects:?}");
+    assert!(matches!(model.logs.watch, Watch::Watching));
+
+    let retry = Retry {
+        tries: 1,
+        cause: wait_err,
+        shortage: Shortage::Memory,
+        widest: false,
+    };
+    apply(
+        &mut model,
+        Event::WaitRetrying {
+            part: Part::Following,
+            retry,
+        },
+    );
+    assert!(matches!(model.changes, Changes::Retrying(_)));
+    apply(&mut model, Event::Following);
+    assert!(matches!(model.changes, Changes::Following));
+}
+
+#[test]
+fn unknown_operation_refusal_reports_version_mismatch() {
+    let mut model = model();
+    model.screen = Screen::Namespaces;
+    loaded(&mut model);
+    press(&mut model, KeyCode::Char('d'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('y'));
+    let Some(Effect::Mutate { correlation, .. }) = effects.first().cloned() else {
+        panic!("expected a mutation");
+    };
+    apply(
+        &mut model,
+        Event::Answered {
+            correlation,
+            result: Err(Failure::Rejected(ControlError::new(
+                ErrorCode::UnknownOperation,
+                "unknown op",
+            ))),
+        },
+    );
+    assert_eq!(model.status.tone(), Tone::Failure);
+    assert!(
+        model.status.message().contains("version mismatch"),
+        "{:?}",
+        model.status
+    );
+    assert_ne!(model.status, Status::Empty);
 }

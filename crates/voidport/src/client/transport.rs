@@ -7,7 +7,7 @@ use rustix::net::sockopt::set_socket_keepalive;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UnixStream, tcp, unix};
 use tokio_vsock::{VsockAddr, VsockStream};
-use voidport_inotify::{SocketWatch, SocketWatchError};
+use voidport_inotify::{AppearanceWatch, AppearanceWatchError};
 use voidport_session::handshake::Failure;
 
 use super::network_watch::{NetworkWatch, NetworkWatchError};
@@ -48,7 +48,7 @@ impl Stream {
 
     pub fn watch(endpoint: &Endpoint) -> Result<Option<Watch>, WatchError> {
         Ok(match endpoint {
-            Endpoint::Unix { path } => Some(Watch::SocketFile(SocketWatch::new(path)?)),
+            Endpoint::Unix { path } => Some(Watch::SocketFile(AppearanceWatch::new(path)?)),
             Endpoint::Tcp { .. } => Some(Watch::Network(NetworkWatch::new()?)),
             Endpoint::Vsock { .. } | Endpoint::Virtio { .. } => None,
         })
@@ -78,14 +78,14 @@ impl Stream {
 
 #[derive(Debug)]
 pub enum Watch {
-    SocketFile(SocketWatch),
+    SocketFile(AppearanceWatch),
     Network(NetworkWatch),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum WatchError {
     #[error(transparent)]
-    SocketFile(#[from] SocketWatchError),
+    SocketFile(#[from] AppearanceWatchError),
     #[error(transparent)]
     Network(#[from] NetworkWatchError),
     #[error("cannot register the reconnect watch with the runtime")]

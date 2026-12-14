@@ -8,7 +8,7 @@ use super::{header, panel, placeholder};
 use crate::model::{Mode, Model};
 
 pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
-    let mut lines = placeholder(&model.server).unwrap_or_default();
+    let mut lines = placeholder(&model.server, &model.interface_log).unwrap_or_default();
     if let Some(facts) = model.server.ready() {
         lines.push(header("Server".to_owned()));
         lines.push(Line::from(format!("  version         {}", facts.version)));

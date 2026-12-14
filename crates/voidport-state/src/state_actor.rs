@@ -14,6 +14,7 @@ use voidport_host::RecordHome;
 use voidport_rules::NamespacePath;
 
 use crate::bridge::{NamespaceChange, RuntimeBridge, RuntimeEvent};
+use crate::changes::ControlChanges;
 use crate::document::{StateDocument, render_error};
 use crate::load::LoadedState;
 use crate::mutations::{
@@ -87,6 +88,7 @@ pub(crate) struct StateActor {
     record_home: RecordHome,
     snapshot: Arc<Snapshot>,
     snapshot_tx: watch::Sender<Arc<Snapshot>>,
+    changes: ControlChanges,
     io: IoPool,
     bridge: Arc<dyn RuntimeBridge>,
     subscribers: BTreeMap<u64, ShareSubscriber>,
@@ -100,6 +102,7 @@ impl StateActor {
         loaded: LoadedState,
         io: IoPool,
         bridge: Arc<dyn RuntimeBridge>,
+        changes: ControlChanges,
     ) -> Result<(Self, watch::Receiver<Arc<Snapshot>>), voidport_host::MetadataError> {
         let record_home = RecordHome::for_state_file(&config.state_file)?;
         let snapshot = Arc::new(Snapshot {
@@ -113,6 +116,7 @@ impl StateActor {
                 record_home,
                 snapshot,
                 snapshot_tx,
+                changes,
                 io,
                 bridge,
                 subscribers: BTreeMap::new(),
@@ -126,6 +130,7 @@ impl StateActor {
     fn publish_snapshot(&mut self, snapshot: Snapshot) {
         self.snapshot = Arc::new(snapshot);
         drop(self.snapshot_tx.send_replace(Arc::clone(&self.snapshot)));
+        self.changes.changed();
     }
 
     fn handle_read(
@@ -611,6 +616,7 @@ mod tests {
     use voidport_rules::NamespacePath;
 
     use super::{ShareSubscriber, StateActor};
+    use crate::ControlChanges;
     use crate::bridge::NoopBridge;
     use crate::document::Environment;
     use crate::load::LoadedState;
@@ -634,6 +640,7 @@ mod tests {
             LoadedState::default(),
             io.clone(),
             Arc::new(NoopBridge),
+            ControlChanges::default(),
         )?;
 
         let ns = NamespaceName::new("proj")?;

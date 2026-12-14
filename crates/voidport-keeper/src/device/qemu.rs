@@ -7,9 +7,9 @@ use vhost::vhost_user::message::{
 };
 use vhost::vhost_user::{Error, VhostUserFrontend as _, VhostUserProtocolFeatures};
 use vmm_sys_util::eventfd::{EFD_CLOEXEC, EventFd};
+use voidport_inotify::eventfd;
 use voidport_vhost::backend::{Address, Backend, Result, failed, not_offered};
 use voidport_vhost::device::PROTOCOL_FEATURES;
-use voidport_vhost::eventfd;
 
 use super::{Device, Forwarded, hand_window, window_files};
 use crate::memory::Memory;

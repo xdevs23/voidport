@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use virtio_queue::{DescriptorChain, QueueT as _};
 use vm_memory::GuestMemoryMmap;
 use voidport_actor::{MemoryHandle, OomError, try_vec_with_capacity};
-use voidport_vhost::eventfd;
+use voidport_inotify::eventfd;
 use voidport_vhost::inflight::Slot;
 use voidport_vhost::queue::{self, Features, Layout};
 

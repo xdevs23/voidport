@@ -86,7 +86,11 @@ impl DataPlane {
         if let Some(listeners) = listeners
             && let Ok(info) = listeners.info().await
         {
+            let changed = *self.listeners_info_tx.borrow() != info;
             drop(self.listeners_info_tx.send_replace(info));
+            if changed {
+                self.state.changes().changed();
+            }
         }
     }
 
@@ -245,6 +249,7 @@ impl DataPlane {
                 ids: self.ids,
                 budget: self.budget.clone(),
                 releases: self.releases.clone(),
+                changes: self.state.changes().clone(),
             };
             self.sessions.register_and_attach(init, dax_window).await
         }

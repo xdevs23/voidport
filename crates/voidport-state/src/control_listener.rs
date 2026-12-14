@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -13,7 +14,7 @@ use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use voidport_actor::{MemoryHandle, PressureLevel, try_reserve_vec};
-use voidport_control::{ControlError, ErrorCode, Request, Response};
+use voidport_control::{ControlError, ErrorCode, Notice, Reply, Request, Response};
 use voidport_host::out_of_descriptors;
 
 use crate::service::StateService;
@@ -211,28 +212,66 @@ async fn converse(
             return Ok(());
         }
 
-        let response = match voidport_control::parse_request(trim_line_ending(&line)) {
-            Err(error) => Response::error(error),
-            Ok(Request::SessionListOnceDisconnected {}) => {
-                drop(line);
-                let Some(resp) =
-                    session_list_once_disconnected(&service, &mut reader, &mut stop).await
-                else {
-                    return Ok(());
-                };
-                resp
-            }
-            Ok(request) => {
-                drop(line);
-                service.request(request).await
-            }
-        };
+        let response: Response<Reply> =
+            match voidport_control::parse_request(trim_line_ending(&line)) {
+                Err(error) => Response::error(error),
+                Ok(Request::Subscribe {}) => {
+                    drop(line);
+                    return publish_changes(&mut reader, &mut writer, &service, &mut stop).await;
+                }
+                Ok(Request::SessionListOnceDisconnected {}) => {
+                    drop(line);
+                    let Some(resp) =
+                        session_list_once_disconnected(&service, &mut reader, &mut stop).await
+                    else {
+                        return Ok(());
+                    };
+                    resp
+                }
+                Ok(request) => {
+                    drop(line);
+                    service.request(request).await
+                }
+            };
 
         if respond(&mut writer, &response, &mut stop, service.memory()).await?
             == Delivery::Abandoned
         {
             return Ok(());
         }
+    }
+}
+
+async fn publish_changes(
+    reader: &mut BufReader<OwnedReadHalf>,
+    writer: &mut OwnedWriteHalf,
+    service: &StateService,
+    stop: &mut watch::Receiver<bool>,
+) -> io::Result<()> {
+    let mut changes = service.changes().subscribe();
+    let mut response = Response::ok(Notice::Subscribed {});
+    loop {
+        let delivery = respond(writer, &response, stop, service.memory()).await?;
+        if delivery == Delivery::Abandoned || response.as_error().is_some() {
+            return Ok(());
+        }
+        response = tokio::select! {
+            biased;
+            () = wait_stopped(stop) => return Ok(()),
+            read = reader.fill_buf() => {
+                if read?.is_empty() {
+                    return Ok(());
+                }
+                Response::error(ControlError::new(
+                    ErrorCode::InvalidRequest,
+                    "subscribed control connections do not accept requests; open a separate connection",
+                ))
+            }
+            signalled = changes.changed() => {
+                signalled.map_err(io::Error::other)?;
+                Response::ok(Notice::Changed {})
+            }
+        };
     }
 }
 
@@ -311,9 +350,9 @@ enum Delivery {
     Abandoned,
 }
 
-async fn respond(
+async fn respond<T: Serialize>(
     writer: &mut OwnedWriteHalf,
-    response: &Response,
+    response: &Response<T>,
     stop: &mut watch::Receiver<bool>,
     memory: Option<&MemoryHandle>,
 ) -> io::Result<Delivery> {
@@ -625,6 +664,51 @@ mod tests {
         drop(client_end);
         assert!(shutdown_tx.send(()).is_ok());
         server_task.await??;
+        runner.stop().await?;
+        io.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subscribe_streams_confirmation_changes_and_rejects_client_input() -> TestResult {
+        let dir = TempDir::new()?;
+        let (service, runner, io) = spawn_test_service(&dir)?;
+        let (server_end, client_end) = UnixStream::pair()?;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(serve_connection(server_end, service.clone(), stop_rx));
+
+        let (read_half, mut write_half) = client_end.into_split();
+        let mut reader = BufReader::new(read_half);
+        write_half.write_all(b"{\"op\":\"subscribe\"}\n").await?;
+
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).await? > 0);
+        assert_eq!(
+            serde_json::from_str::<Response<Notice>>(&line)?,
+            Response::ok(Notice::Subscribed {})
+        );
+
+        service.changes().changed();
+        line.clear();
+        assert!(reader.read_line(&mut line).await? > 0);
+        assert_eq!(
+            serde_json::from_str::<Response<Notice>>(&line)?,
+            Response::ok(Notice::Changed {})
+        );
+
+        write_half.write_all(b"{\"op\":\"server-info\"}\n").await?;
+        line.clear();
+        assert!(reader.read_line(&mut line).await? > 0);
+        let refusal = serde_json::from_str::<Response<Notice>>(&line)?;
+        assert_eq!(
+            refusal.as_error().map(|error| error.code),
+            Some(ErrorCode::InvalidRequest)
+        );
+        line.clear();
+        assert_eq!(reader.read_line(&mut line).await?, 0);
+
+        drop(stop_tx);
+        task.await?;
         runner.stop().await?;
         io.close().await;
         Ok(())

@@ -81,7 +81,8 @@ it copies of those sockets over a socket pair. It also opens listeners
 added with `voidport-ctl listener add`.
 
 Send SIGTERM or SIGINT to the process you started. It stops the process
-that handles requests and then exits.
+that handles requests and then exits. A second SIGINT or SIGTERM terminates
+an unresponsive serving process at once.
 
 If the process that handles requests was ready and ends unexpectedly, the
 process you started immediately starts a replacement. The listening
@@ -148,6 +149,8 @@ not separate shares). When another rule already shares the directory, such as
 
 Without `--socket`, `voidport-ctl` and `voidportd --tui` use
 `$XDG_STATE_HOME/voidport/control.sock` and then `/run/voidport/control.sock`.
+When attaching with `voidportd --tui`, diagnostics default to
+`$XDG_STATE_HOME/voidport/tui.log` (or `--log-file PATH`).
 
 ## Mount
 

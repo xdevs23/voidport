@@ -23,7 +23,7 @@ pub use endpoint::{
 };
 pub use holder::{
     Answer, END_BEFORE_READY, Ended, HandOver, Handed, Held, Holder, HolderError, Launch,
-    LockDescriptors, Outgoing, PairEnd, PairError, Ready, Serving, Stopped, ToHolder,
+    LockDescriptors, Outgoing, PairEnd, PairError, Ready, Serving, StopRequests, Stopped, ToHolder,
     UNEXPECTED_END, hold, hold_in_process, serve,
 };
 pub use listener::{

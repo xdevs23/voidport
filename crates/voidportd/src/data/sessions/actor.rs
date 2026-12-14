@@ -73,6 +73,9 @@ impl SessionsActor {
     fn publish_sessions(&self) {
         let list: Vec<SessionHandle> = self.sessions.values().map(|s| s.handle.clone()).collect();
         drop(self.sessions_tx.send_replace(Arc::new(list)));
+        if let Some(state) = &self.state {
+            state.changes().changed();
+        }
     }
 
     fn flush_disconnect_waiters(&mut self, ctx: &mut ActorContext<SessionsMsg>) {
@@ -646,6 +649,7 @@ mod tests {
             ids,
             budget,
             releases,
+            changes: voidport_state::ControlChanges::default(),
         }
     }
 

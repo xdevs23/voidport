@@ -1,37 +1,17 @@
-use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::{Duration, Instant};
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvError, Sender, channel};
+use std::thread::JoinHandle;
 
 use voidport_control::client::ClientError;
 
-use crate::client::{Backoff, Command, Session, Worker};
-use crate::event::{Effect, Event};
+use crate::client::{Session, Worker};
+use crate::event::Event;
 use crate::model::{LaunchNotes, Mode, Model};
-use crate::tail::Tail;
-use crate::terminal::{Input, Terminal};
-use crate::update::update;
-
-pub(crate) const TICK: Duration = Duration::from_secs(1);
-
-pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
-
-#[derive(Clone, Debug)]
-pub struct Options {
-    pub socket: PathBuf,
-    pub backoff: Backoff,
-    pub tick: Duration,
-}
-
-impl Options {
-    #[must_use]
-    pub fn new(socket: impl Into<PathBuf>) -> Self {
-        Self {
-            socket: socket.into(),
-            backoff: Backoff::default(),
-            tick: TICK,
-        }
-    }
-}
+use crate::runner::{Runner, RunnerError};
+use crate::terminal::{Input, InputPanicked, Terminal};
 
 pub struct Serving {
     pub notes: Option<LaunchNotes>,
@@ -53,17 +33,22 @@ pub enum Presentation {
 }
 
 #[derive(Clone, Debug)]
-pub struct Stopper(Sender<Event>);
+pub struct Stopper {
+    events: Sender<Event>,
+    server: Sender<Result<(), String>>,
+}
 
 impl Stopper {
     pub fn stop(&self) {
-        let _interface_ended = self.0.send(Event::Stop);
+        if self.events.send(Event::Stop).is_err() {
+            tracing::debug!("TUI already stopped before stop signal");
+        }
     }
 
     pub fn server_stopped(&self, outcome: Result<(), String>) {
-        let _interface_ended = self.0.send(Event::ServerStopped {
-            reason: outcome.err(),
-        });
+        if self.server.send(outcome).is_err() {
+            tracing::debug!("TUI already closed before server stop report");
+        }
     }
 }
 
@@ -72,23 +57,40 @@ impl Stopper {
 pub enum Error {
     #[error(transparent)]
     Connect(#[from] ClientError),
-    #[error("the terminal could not be used")]
+    #[error("cannot prepare control socket reconnect wait")]
+    Start(#[source] voidport_inotify::WaitError),
+    #[error(transparent)]
+    Stop(RunnerError),
+    #[error("terminal I/O failed")]
     Terminal(#[source] std::io::Error),
-    #[error("the server stopped: {0}")]
+    #[error("terminal input failed")]
+    Input(#[source] Arc<std::io::Error>),
+    #[error("failed to restore terminal state")]
+    Restore(#[source] std::io::Error),
+    #[error("server failed: {0}")]
     Server(String),
-    #[error("the {0} thread of the interface panicked")]
-    Panicked(&'static str),
+    #[error("server stopped while TUI was open")]
+    ServerStopped,
+    #[error("server exited without reporting a status")]
+    ServerVanished,
+    #[error(transparent)]
+    Panicked(#[from] InputPanicked),
 }
 
 pub fn run(
-    options: &Options,
+    socket: &Path,
+    interface_log: &Path,
     presentation: Presentation,
     ready: impl FnOnce(Stopper),
 ) -> Result<(), Error> {
-    let session = Session::connect(&options.socket)?;
+    let session = Session::connect(socket)?;
 
     let (sender, events) = channel();
-    ready(Stopper(sender.clone()));
+    let (report_server, server_stopped) = channel();
+    ready(Stopper {
+        events: sender.clone(),
+        server: report_server,
+    });
 
     let (mode, notes, supervision) = match presentation {
         Presentation::Attach => (Mode::Attach, None, None),
@@ -98,37 +100,43 @@ pub fn run(
         }
     };
 
-    let mut model = Model::new(mode, options.socket.display().to_string(), notes);
-    let mut worker = Worker::spawn(session, options.backoff, sender.clone());
-    let mut input = Input::spawn(sender.clone());
+    let mut model = Model::new(
+        mode,
+        socket.display().to_string(),
+        interface_log.to_path_buf(),
+        notes,
+    );
+    let worker =
+        Worker::spawn(session, mode, interface_log, sender.clone()).map_err(Error::Start)?;
+    let mut runner = Runner::new(worker);
+    let mut input = Input::spawn(sender.clone(), interface_log);
     let mut terminal = Terminal::acquire().map_err(Error::Terminal)?;
     if let Ok(size) = terminal.size() {
         model.size = size;
     }
 
-    let outcome = pump(
-        &mut model,
-        &mut terminal,
-        &worker,
-        &events,
-        &sender,
-        options.tick,
-    );
+    let supervision = supervision.map(|shutdown| Supervision {
+        shutdown,
+        server: follow_server(server_stopped, sender.clone()),
+    });
+
     drop(sender);
+    let outcome = pump(&mut model, &mut terminal, &mut runner, &events);
 
-    let restored = terminal.restore().map_err(Error::Terminal);
+    let restored = terminal.restore().map_err(Error::Restore);
     drop(terminal);
-    let input_stopped = input.stop().map_err(|_| Error::Panicked("input"));
+    let input_stopped = input.stop().map_err(Error::Panicked);
 
-    let supervised = supervision.map(|shutdown| {
-        if !matches!(outcome, Ok(Stopped::ServerStopped(_))) {
+    let supervised = supervision.map(|Supervision { shutdown, server }| {
+        if !matches!(outcome, Ok(Stopped::ServerStopped)) {
             shutdown();
         }
+        server
     });
-    let worker_stopped = worker.stop().map_err(|_| Error::Panicked("client worker"));
+    let worker_stopped = runner.stop().map_err(Error::Stop);
     let server = match supervised {
         None => Ok(()),
-        Some(()) => join_server(&events, outcome.as_ref().ok()),
+        Some(server) => join_server(server, outcome.as_ref().ok()),
     };
 
     match outcome {
@@ -140,80 +148,99 @@ pub fn run(
 #[derive(Debug)]
 enum Stopped {
     Quit,
-    ServerStopped(Option<String>),
+    ServerStopped,
+}
+
+struct Supervision {
+    shutdown: Box<dyn FnOnce() + Send>,
+    server: ServerThread,
+}
+
+type ServerThread = JoinHandle<Result<Result<(), String>, RecvError>>;
+
+fn follow_server(ended: Receiver<Result<(), String>>, events: Sender<Event>) -> ServerThread {
+    std::thread::spawn(move || {
+        let end = ended.recv();
+        if events.send(Event::ServerStopped).is_err() {
+            tracing::debug!("TUI event loop exited before server stop notice");
+        }
+        end
+    })
 }
 
 fn pump(
     model: &mut Model,
     terminal: &mut Terminal,
-    worker: &Worker,
+    runner: &mut Runner,
     events: &Receiver<Event>,
-    sender: &Sender<Event>,
-    tick: Duration,
 ) -> Result<Stopped, Error> {
-    let mut deadline = Instant::now() + tick;
     let mut stopped = Stopped::Quit;
-    let mut tail = Tail::new();
     terminal.draw(model).map_err(Error::Terminal)?;
     while !model.finished {
-        let event = match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(event) => event,
-            Err(RecvTimeoutError::Timeout) => {
-                deadline = Instant::now() + tick;
-                Event::Tick
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
+        let Ok(event) = events.recv() else {
+            break;
         };
-        if let Event::ServerStopped { reason } = &event {
-            stopped = Stopped::ServerStopped(reason.clone());
+        if let Event::InputFailed(error) = event {
+            return Err(Error::Input(error));
         }
-        for effect in update(model, event) {
-            match effect {
-                Effect::Fetch(fetch) => worker.send(Command::Fetch(fetch)),
-                Effect::Mutate {
-                    correlation,
-                    request,
-                } => worker.send(Command::Mutate {
-                    correlation,
-                    request,
-                }),
-                Effect::ReadLog { path } => {
-                    let _interface_ended = sender.send(Event::LogRead(tail.read(&path)));
-                }
-                Effect::Suspend => terminal.suspend(model).map_err(Error::Terminal)?,
-                Effect::Quit => model.finished = true,
-            }
+        if let Event::ServerStopped = &event {
+            stopped = Stopped::ServerStopped;
+        }
+        if runner.feed(model, event) {
+            terminal.suspend(model).map_err(Error::Terminal)?;
         }
         terminal.draw(model).map_err(Error::Terminal)?;
     }
     Ok(stopped)
 }
 
-fn join_server(events: &Receiver<Event>, outcome: Option<&Stopped>) -> Result<(), Error> {
-    if let Some(Stopped::ServerStopped(reason)) = outcome {
-        return match reason {
-            Some(reason) => Err(Error::Server(reason.clone())),
-            None => Err(Error::Server(
-                "the server stopped while the interface was running".to_owned(),
-            )),
-        };
+fn join_server(server: ServerThread, outcome: Option<&Stopped>) -> Result<(), Error> {
+    let while_running = matches!(outcome, Some(Stopped::ServerStopped));
+    match server.join() {
+        Ok(Ok(Ok(()))) if while_running => Err(Error::ServerStopped),
+        Ok(Ok(Err(reason))) => Err(Error::Server(reason)),
+        Ok(Err(RecvError)) if while_running => Err(Error::ServerVanished),
+        Ok(Ok(Ok(())) | Err(RecvError)) => Ok(()),
+        Err(_panic) => Err(Error::ServerVanished),
     }
-    let deadline = Instant::now() + SHUTDOWN_GRACE;
-    loop {
-        match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Event::ServerStopped { reason: None }) => return Ok(()),
-            Ok(Event::ServerStopped { reason: Some(why) }) => return Err(Error::Server(why)),
-            Ok(_) => {}
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(Error::Server(format!(
-                    "it did not stop within {SHUTDOWN_GRACE:?}"
-                )));
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err(Error::Server(
-                    "the server thread ended unexpectedly".to_owned(),
-                ));
-            }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn followed(end: Option<Result<(), String>>) -> (ServerThread, Receiver<Event>) {
+        let (report, ended) = channel();
+        if let Some(end) = end {
+            report.send(end).expect("thread receives end");
         }
+        drop(report);
+        let (events, received) = channel();
+        (follow_server(ended, events), received)
+    }
+
+    #[test]
+    fn vanishing_server_ends_interface_with_error() {
+        let (server, events) = followed(None);
+        assert!(matches!(events.recv(), Ok(Event::ServerStopped)));
+        assert!(matches!(
+            join_server(server, Some(&Stopped::ServerStopped)),
+            Err(Error::ServerVanished)
+        ));
+    }
+
+    #[test]
+    fn vanishing_server_after_user_quit_is_not_an_interface_error() {
+        let (server, _events) = followed(None);
+        assert!(join_server(server, Some(&Stopped::Quit)).is_ok());
+    }
+
+    #[test]
+    fn reported_server_failure_is_propagated_after_quit() {
+        let (server, _events) = followed(Some(Err("disk full".to_owned())));
+        assert!(matches!(
+            join_server(server, Some(&Stopped::Quit)),
+            Err(Error::Server(reason)) if reason == "disk full"
+        ));
     }
 }

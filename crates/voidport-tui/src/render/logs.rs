@@ -1,59 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::path::Path;
+
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Wrap};
 
-use super::{panel, placeholder};
+use super::{SEPARATOR, failed, logged_retries_note, logged_to_note, panel, placeholder, rows};
+use crate::event::{Retry, Shortage, describe};
 use crate::model::Model;
-use crate::model::logs::Level;
+use crate::model::logs::{Level, Watch};
+use crate::tail::{Ended, WatchError};
 
 pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
-    let mut lines = placeholder(&model.server).unwrap_or_default();
+    let block = panel(" Logs ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let Some(source) = state_row(model) else {
+        let lines = placeholder(&model.server, &model.interface_log).unwrap_or_default();
+        frame.render_widget(Paragraph::new(lines), inner);
+        return;
+    };
+
     let path = model.log_file();
-    if model.server.ready().is_some() {
-        lines.push(source_line(model, path));
-        lines.push(position_line(model));
-    }
+    let [source_area, position_area, lines_area] = Layout::vertical([
+        Constraint::Length(rows(&source, inner.width)),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+    frame.render_widget(source, source_area);
+    frame.render_widget(position_line(model), position_area);
 
-    let height = usize::from(area.height).saturating_sub(2 + lines.len());
-    let window = model.logs.window(height);
-    if window.is_empty() && path.is_some() && model.logs.trouble.is_none() {
-        lines.push(Line::from("  nothing has been logged yet"));
-    }
-    lines.extend(
-        window
+    let lines = match (&model.logs.trouble, path) {
+        (_, None) => Vec::new(),
+        (Some(trouble), Some(_)) => failed(
+            "failed to read log file",
+            trouble.clone(),
+            &model.interface_log,
+        ),
+        (None, Some(_)) if model.logs.lines().len() == 0 => {
+            vec![Line::from("no log lines yet")]
+        }
+        (None, Some(_)) => model
+            .logs
+            .window(usize::from(lines_area.height))
             .into_iter()
-            .map(|line| Line::from(Span::styled(line.text.clone(), style(line.level)))),
-    );
+            .map(|line| Line::from(Span::styled(line.text.clone(), style(line.level))))
+            .collect(),
+    };
+    frame.render_widget(Paragraph::new(lines), lines_area);
+}
 
-    frame.render_widget(
-        Paragraph::new(lines).block(panel(" Logs — the server's own tracing ")),
-        area,
-    );
+pub(super) fn state_row(model: &Model) -> Option<Paragraph<'static>> {
+    let row = || Paragraph::new(source_line(model, model.log_file())).wrap(Wrap { trim: true });
+    model.server.ready().is_some().then(row)
 }
 
 fn source_line(model: &Model, path: Option<&str>) -> Line<'static> {
     let Some(path) = path else {
         return Line::from(Span::styled(
-            "this server names no log file: it writes its tracing to its own stderr".to_owned(),
+            "no server log file configured; voidportd writes logs to stderr",
             Style::default().fg(Color::Yellow),
         ));
     };
-    match &model.logs.trouble {
-        Some(trouble) => Line::from(Span::styled(
-            format!("cannot read {path}: {trouble}"),
-            Style::default().fg(Color::Red),
-        )),
-        None => Line::from(format!("tailing {path}")),
-    }
+    let (pieces, color) = match &model.logs.watch {
+        Watch::Watching => (vec![format!("watching {path}")], Color::Reset),
+        Watch::Retrying(retry) => (retrying(retry, &model.interface_log), Color::Yellow),
+        Watch::Stopped(ended) => (stopped(ended, &model.interface_log), Color::Red),
+    };
+    Line::from(Span::styled(
+        pieces.join(SEPARATOR),
+        Style::default().fg(color),
+    ))
+}
+
+fn retrying(retry: &Retry<WatchError>, interface_log: &Path) -> Vec<String> {
+    let mut pieces = vec![
+        match retry.tries {
+            1 => "log watch failed once; retrying after pause".to_owned(),
+            tries => format!("log watch failed {tries} times; retrying after pause"),
+        },
+        describe(&*retry.cause),
+        "press r to read new lines manually".to_owned(),
+        match retry.shortage {
+            Shortage::Memory => "free memory if this persists",
+            Shortage::Instances => {
+                "raise fs.inotify.max_user_instances or open-file limit if this persists"
+            }
+            Shortage::Files => "raise fs.file-max if system open files stay exhausted",
+            Shortage::Watches => {
+                "raise fs.inotify.max_user_watches or free memory if this persists"
+            }
+        }
+        .to_owned(),
+    ];
+    pieces.extend(logged_retries_note(retry.widest, interface_log));
+    pieces
+}
+
+const LOG_WATCH_STOPPED: &str = "log watch stopped; new lines will not appear automatically";
+
+fn stopped(ended: &Ended, interface_log: &Path) -> Vec<String> {
+    let action = match ended {
+        Ended::Failed(_) => "fix the cause and press r to restart the log watch",
+        Ended::Panicked(_) => "press r to restart the log watch",
+    };
+    vec![
+        LOG_WATCH_STOPPED.to_owned(),
+        describe(ended),
+        action.to_owned(),
+        logged_to_note(interface_log),
+    ]
 }
 
 fn position_line(model: &Model) -> Line<'static> {
     let position = if model.logs.following() {
         "following".to_owned()
     } else {
-        format!("{} lines back (f: follow)", model.logs.offset())
+        format!("{} lines up, f: follow", model.logs.offset())
     };
     Line::from(Span::styled(
         format!(

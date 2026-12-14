@@ -1,16 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 use std::io::{self, BufReader, Write as _};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use serde::de::DeserializeOwned;
+
 use crate::request::Request;
-use crate::response::{ControlError, Response};
+use crate::response::{ControlError, Notice, Response};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait {
     Send,
     Receive,
+    Confirmation,
+    Notice,
+    Close,
 }
 
 impl std::fmt::Display for Wait {
@@ -18,6 +25,9 @@ impl std::fmt::Display for Wait {
         f.write_str(match self {
             Self::Send => "sending a request",
             Self::Receive => "waiting for a response",
+            Self::Confirmation => "waiting for subscription confirmation",
+            Self::Notice => "waiting for a change notice",
+            Self::Close => "waiting for the server to close the connection",
         })
     }
 }
@@ -44,12 +54,18 @@ pub struct Client {
 
 impl Client {
     pub fn connect(socket: &Path) -> Result<Self, ClientError> {
-        let failed = |source: io::Error| ClientError::Connect {
+        let stream = UnixStream::connect(socket).map_err(|source| ClientError::Connect {
             socket: socket.to_path_buf(),
             source,
-        };
-        let stream = UnixStream::connect(socket).map_err(failed)?;
-        let read_half = stream.try_clone().map_err(failed)?;
+        })?;
+        Self::from_stream(socket, stream)
+    }
+
+    pub fn from_stream(socket: &Path, stream: UnixStream) -> Result<Self, ClientError> {
+        let read_half = stream.try_clone().map_err(|source| ClientError::Connect {
+            socket: socket.to_path_buf(),
+            source,
+        })?;
         Ok(Self {
             socket: socket.to_path_buf(),
             stream: Arc::new(stream),
@@ -68,14 +84,37 @@ impl Client {
     }
 
     pub fn call(&mut self, request: &Request) -> Result<Answer, ClientError> {
-        let line = serde_json::to_vec(request).map_err(ClientError::Encode)?;
-        self.send_line(&line)?;
-        let line = self.read_line()?.ok_or(ClientError::Closed)?;
-        let response = serde_json::from_str(&line).map_err(|source| ClientError::Malformed {
-            line: line.clone(),
-            source,
-        })?;
+        self.send_request(request)?;
+        let line = self.read_answer(Wait::Receive)?;
+        let response = parse(&line)?;
         Ok(Answer { line, response })
+    }
+
+    pub fn subscribe(mut self) -> Result<Subscription, ClientError> {
+        self.send_request(&Request::Subscribe {})?;
+        match parse::<Response<Notice>>(&self.read_answer(Wait::Confirmation)?)? {
+            Response::Ok {
+                result: Notice::Subscribed {},
+            } => Ok(Subscription { client: self }),
+            Response::Ok { result } => Err(ClientError::UnexpectedNotice(result)),
+            Response::Error { error } => Err(ClientError::SubscribeRefused(error)),
+        }
+    }
+
+    pub fn closed(mut self) -> Result<(), ClientError> {
+        match self.read(Wait::Close)? {
+            None => Ok(()),
+            Some(line) => Err(ClientError::Unrequested { line }),
+        }
+    }
+
+    fn send_request(&mut self, request: &Request) -> Result<(), ClientError> {
+        let line = serde_json::to_vec(request).map_err(ClientError::Encode)?;
+        self.send_line(&line)
+    }
+
+    fn read_answer(&mut self, wait: Wait) -> Result<String, ClientError> {
+        self.read(wait)?.ok_or(ClientError::Closed)
     }
 
     pub fn send_line(&mut self, line: &[u8]) -> Result<(), ClientError> {
@@ -95,11 +134,42 @@ impl Client {
     }
 
     pub fn read_line(&mut self) -> Result<Option<String>, ClientError> {
-        read_line(&mut self.reader).map_err(|source| ClientError::Io {
-            wait: Wait::Receive,
-            source,
-        })
+        self.read(Wait::Receive)
     }
+
+    fn read(&mut self, wait: Wait) -> Result<Option<String>, ClientError> {
+        read_line(&mut self.reader).map_err(|source| ClientError::Io { wait, source })
+    }
+}
+
+#[derive(Debug)]
+pub struct Subscription {
+    client: Client,
+}
+
+impl Subscription {
+    #[must_use]
+    pub fn closer(&self) -> Closer {
+        self.client.closer()
+    }
+
+    pub fn changed(&mut self) -> Result<(), ClientError> {
+        let line = self.client.read_answer(Wait::Notice)?;
+        match parse::<Response<Notice>>(&line)? {
+            Response::Ok {
+                result: Notice::Changed {},
+            } => Ok(()),
+            Response::Ok { result } => Err(ClientError::UnexpectedNotice(result)),
+            Response::Error { error } => Err(ClientError::NoticeFailed(error)),
+        }
+    }
+}
+
+fn parse<T: DeserializeOwned>(line: &str) -> Result<T, ClientError> {
+    serde_json::from_str(line).map_err(|source| ClientError::Malformed {
+        line: line.to_owned(),
+        source,
+    })
 }
 
 #[derive(Debug)]
@@ -113,8 +183,7 @@ impl Closer {
 
 fn read_line<R: io::BufRead>(reader: &mut R) -> io::Result<Option<String>> {
     let mut line = Vec::new();
-    let _read = reader.read_until(b'\n', &mut line)?;
-    if line.last() != Some(&b'\n') {
+    if reader.read_until(b'\n', &mut line)? == 0 || line.last() != Some(&b'\n') {
         return Ok(None);
     }
     decode(&line).map(Some)
@@ -124,7 +193,7 @@ fn decode(line: &[u8]) -> io::Result<String> {
     let text = std::str::from_utf8(line).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "the server sent a line that is not UTF-8",
+            "server sent a line that is not valid UTF-8",
         )
     })?;
     Ok(text.trim_end_matches(['\n', '\r']).to_owned())
@@ -133,23 +202,31 @@ fn decode(line: &[u8]) -> io::Result<String> {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ClientError {
-    #[error("cannot connect to the voidportd control socket {socket}")]
+    #[error("cannot connect to control socket {}", socket.display())]
     Connect {
         socket: PathBuf,
         #[source]
         source: io::Error,
     },
-    #[error("the control socket failed while {wait}")]
+    #[error("control connection failed while {wait}")]
     Io {
         wait: Wait,
         #[source]
         source: io::Error,
     },
-    #[error("the server closed the connection without answering")]
+    #[error(transparent)]
+    SubscribeRefused(ControlError),
+    #[error(transparent)]
+    NoticeFailed(ControlError),
+    #[error("{}", format_unexpected_notice(*.0))]
+    UnexpectedNotice(Notice),
+    #[error("server sent unexpected data on idle connection: {line}")]
+    Unrequested { line: String },
+    #[error("server closed the control connection before a complete message arrived")]
     Closed,
-    #[error("cannot encode the request")]
+    #[error("cannot encode control request as JSON")]
     Encode(#[source] serde_json::Error),
-    #[error("the server sent a response this client cannot read: {line}")]
+    #[error("server sent unreadable response or notice: {line}")]
     Malformed {
         line: String,
         #[source]
@@ -161,6 +238,13 @@ impl ClientError {
     #[must_use]
     pub fn is_disconnect(&self) -> bool {
         matches!(self, Self::Connect { .. } | Self::Io { .. } | Self::Closed)
+    }
+}
+
+fn format_unexpected_notice(notice: Notice) -> &'static str {
+    match notice {
+        Notice::Changed {} => "server sent a change notice before confirming the subscription",
+        Notice::Subscribed {} => "server confirmed the subscription more than once",
     }
 }
 
@@ -284,11 +368,7 @@ mod tests {
             .expect("the call returns")
             .expect_err("the connection was closed");
         assert!(matches!(error, ClientError::Closed), "{error}");
-        assert_eq!(
-            server.join().expect("the fake server finishes"),
-            0,
-            "the server sees the end of the stream"
-        );
+        assert_eq!(server.join().expect("the fake server finishes"), 0);
     }
 
     #[test]
@@ -324,10 +404,166 @@ mod tests {
             .call(&Request::ServerInfo {})
             .expect_err("the answer is not an envelope");
         assert!(matches!(error, ClientError::Malformed { .. }), "{error}");
-        assert!(
-            !error.is_disconnect(),
-            "a malformed line is about one message, not about the socket"
-        );
+        assert!(!error.is_disconnect());
         server.join().expect("the fake server finishes");
+    }
+
+    fn stream_server(
+        label: &str,
+        lines: &'static [&'static str],
+    ) -> (Socket, std::thread::JoinHandle<()>) {
+        let socket = Socket::new(label);
+        let listener = socket.listen();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a connection");
+            assert_eq!(read_request(&stream), r#"{"op":"subscribe"}"#);
+            for line in lines {
+                stream.write_all(line.as_bytes()).expect("a line");
+                stream.write_all(b"\n").expect("a newline");
+            }
+        });
+        (socket, server)
+    }
+
+    const SUBSCRIBED: &str = r#"{"status":"ok","result":{"notice":"subscribed"}}"#;
+    const CHANGED: &str = r#"{"status":"ok","result":{"notice":"changed"}}"#;
+
+    fn subscribe(socket: &Socket) -> Result<Subscription, ClientError> {
+        Client::connect(&socket.path())
+            .expect("the socket accepts")
+            .subscribe()
+    }
+
+    #[test]
+    fn accepted_subscription_streams_notices_until_close() {
+        let (socket, server) = stream_server("subscribed", &[SUBSCRIBED, CHANGED, CHANGED]);
+        let mut subscription = subscribe(&socket).expect("accepted");
+        subscription.changed().expect("first change");
+        subscription.changed().expect("second change");
+        let ended = subscription.changed().expect_err("server closed");
+        assert!(matches!(ended, ClientError::Closed), "{ended}");
+        assert!(ended.is_disconnect());
+        server.join().expect("fake server finishes");
+    }
+
+    #[test]
+    fn refused_subscription_returns_server_error() {
+        let (socket, server) = stream_server(
+            "refused",
+            &[r#"{"status":"error","error":{"code":"unknown-operation","message":"subscribe"}}"#],
+        );
+        let error = subscribe(&socket).expect_err("refused");
+        let ClientError::SubscribeRefused(refusal) = &error else {
+            panic!("not a refusal: {error}");
+        };
+        assert_eq!(refusal.code, crate::ErrorCode::UnknownOperation);
+        assert!(!error.is_disconnect());
+        server.join().expect("fake server finishes");
+    }
+
+    #[test]
+    fn reply_sent_for_subscription_is_malformed() {
+        let (socket, server) =
+            stream_server("reply", &[r#"{"status":"ok","result":{"reply":"done"}}"#]);
+        let error = subscribe(&socket).expect_err("malformed");
+        assert!(matches!(error, ClientError::Malformed { .. }), "{error}");
+        server.join().expect("fake server finishes");
+    }
+
+    #[test]
+    fn out_of_order_notice_names_protocol_violation() {
+        let (socket, server) = stream_server("order", &[CHANGED]);
+        let error = subscribe(&socket).expect_err("changed first");
+        assert!(
+            matches!(error, ClientError::UnexpectedNotice(Notice::Changed {})),
+            "{error}"
+        );
+        server.join().expect("fake server finishes");
+
+        let (socket, server) = stream_server("order-again", &[SUBSCRIBED, SUBSCRIBED]);
+        let mut subscription = subscribe(&socket).expect("accepted");
+        let error = subscription.changed().expect_err("duplicate confirmation");
+        assert!(
+            matches!(error, ClientError::UnexpectedNotice(Notice::Subscribed {})),
+            "{error}"
+        );
+        server.join().expect("fake server finishes");
+    }
+
+    #[test]
+    fn error_on_notice_stream_returns_notice_failed() {
+        let (socket, server) = stream_server(
+            "notice-error",
+            &[
+                SUBSCRIBED,
+                r#"{"status":"error","error":{"code":"invalid-request","message":"x"}}"#,
+            ],
+        );
+        let mut subscription = subscribe(&socket).expect("accepted");
+        let error = subscription.changed().expect_err("error on stream");
+        assert!(matches!(error, ClientError::NoticeFailed(_)), "{error}");
+        server.join().expect("fake server finishes");
+    }
+
+    #[test]
+    fn closed_succeeds_on_eof_and_rejects_unrequested_data() {
+        let socket = Socket::new("closed-wait");
+        let listener = socket.listen();
+        let server = std::thread::spawn(move || {
+            let (first, _) = listener.accept().expect("a connection");
+            drop(first);
+            let (mut second, _) = listener.accept().expect("a connection");
+            second.write_all(b"{}\n").expect("a line");
+        });
+        Client::connect(&socket.path())
+            .expect("the socket accepts")
+            .closed()
+            .expect("server closed");
+        let error = Client::connect(&socket.path())
+            .expect("the socket accepts")
+            .closed()
+            .expect_err("unrequested line");
+        assert!(matches!(error, ClientError::Unrequested { .. }), "{error}");
+        server.join().expect("fake server finishes");
+    }
+
+    #[test]
+    fn read_failure_reports_exact_wait_step() {
+        let socket = Socket::new("failed-read");
+        let listener = socket.listen();
+        let server = std::thread::spawn(move || {
+            let confirmed = format!("{SUBSCRIBED}\n");
+            for (subscribes, before) in [(true, ""), (true, confirmed.as_str()), (false, "")] {
+                let (mut stream, _) = listener.accept().expect("a connection");
+                if subscribes {
+                    assert_eq!(read_request(&stream), r#"{"op":"subscribe"}"#);
+                }
+                stream.write_all(before.as_bytes()).expect("prefix");
+                stream.write_all(b"\xff\n").expect("invalid utf8");
+            }
+        });
+        let wait_of = |error: ClientError| match error {
+            ClientError::Io { wait, .. } => wait,
+            other => panic!("not an I/O failure: {other}"),
+        };
+        assert_eq!(
+            wait_of(subscribe(&socket).expect_err("confirmation read failed")),
+            Wait::Confirmation
+        );
+        let mut subscription = subscribe(&socket).expect("accepted");
+        assert_eq!(
+            wait_of(subscription.changed().expect_err("notice read failed")),
+            Wait::Notice
+        );
+        assert_eq!(
+            wait_of(
+                Client::connect(&socket.path())
+                    .expect("connects")
+                    .closed()
+                    .expect_err("close read failed")
+            ),
+            Wait::Close
+        );
+        server.join().expect("fake server finishes");
     }
 }

@@ -23,6 +23,7 @@ vmm-sys-util = { workspace = true }
 voidport-actor = { workspace = true }
 voidport-control = { workspace = true }
 voidport-host = { workspace = true }
+voidport-inotify = { workspace = true }
 voidport-linux-limits = { workspace = true }
 voidport-proto = { workspace = true }
 voidport-session = { workspace = true }

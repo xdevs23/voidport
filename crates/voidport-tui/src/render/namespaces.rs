@@ -8,7 +8,7 @@ use crate::model::Model;
 use crate::model::list::window;
 
 pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
-    let mut lines = placeholder(&model.namespaces).unwrap_or_default();
+    let mut lines = placeholder(&model.namespaces, &model.interface_log).unwrap_or_default();
     if let Some(namespaces) = model.namespaces.ready() {
         lines.push(header(row(&[
             ("NAME", 24),

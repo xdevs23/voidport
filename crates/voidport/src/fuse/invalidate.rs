@@ -4,9 +4,8 @@ use std::sync::Arc;
 
 use tokio::sync::SetOnce;
 use voidport_fuse::{Errno, Notifier};
+use voidport_session::backoff::Pauses;
 use voidport_tasks::{BlockingPool, Unanswered};
-
-use crate::fuse::jittered_pauses;
 
 pub trait Invalidate: Send + Sync + std::fmt::Debug + 'static {
     fn invalidate(&self, node_id: u64, offset: u64, len: Option<u64>) -> Result<(), Errno>;
@@ -113,7 +112,7 @@ pub async fn until_dropped<F>(
 where
     F: Future<Output = Result<(), DropError>>,
 {
-    let mut pauses = jittered_pauses();
+    let mut pauses = Pauses::from_entropy();
     loop {
         match drop().await {
             Ok(()) => return Ok(()),

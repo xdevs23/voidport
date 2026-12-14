@@ -10,7 +10,7 @@ use std::future::Future;
 use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::PathBuf;
-use std::pin::{Pin, pin};
+use std::pin::pin;
 use std::process::{Child, ExitStatus};
 
 use rustix::io::Errno;
@@ -43,6 +43,25 @@ pub struct Launch<'fd> {
     pub stderr: Stream<'fd>,
 }
 
+pub trait StopRequests {
+    fn requested(&mut self) -> impl Future<Output = Option<&'static str>>;
+}
+
+struct StopOnce<F>(Option<F>);
+
+impl<F: Future<Output = ()> + Unpin> StopRequests for StopOnce<F> {
+    async fn requested(&mut self) -> Option<&'static str> {
+        match &mut self.0 {
+            Some(stop) => {
+                stop.await;
+                self.0 = None;
+                None
+            }
+            None => std::future::pending().await,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ended {
     Stopped,
@@ -52,13 +71,12 @@ pub enum Ended {
 pub async fn hold(
     held: &mut Held,
     launch: &Launch<'_>,
-    stop: impl Future<Output = ()>,
+    stop: &mut impl StopRequests,
     ready: impl FnOnce(),
 ) -> Ended {
-    let mut stop = pin!(stop);
     let mut ready = Some(ready);
     loop {
-        let (history, status) = follow(held, launch, stop.as_mut(), &mut ready).await;
+        let (history, status) = follow(held, launch, stop, &mut ready).await;
         let status = status.map(tracing::field::display);
         match history.after_exit() {
             AfterExit::Restart => tracing::warn!(status, "{UNEXPECTED_END}"),
@@ -82,13 +100,14 @@ pub async fn hold_in_process(
         ended.await;
         Ok(())
     };
-    let end = |error: ServingError| {
-        tracing::error!(%error, "in-process holder exchange error");
+    let end = |ending: Ending| {
+        ending.report();
         if let Err(shut_err) = pair.shut_down() {
             tracing::error!(error = %shut_err, "failed to shut down holder pair");
         }
     };
-    let history = exchange(held, &pair, exited, pin!(stop), &mut None::<fn()>, end).await;
+    let mut stop = StopOnce(Some(pin!(stop)));
+    let history = exchange(held, &pair, exited, &mut stop, &mut None::<fn()>, end).await;
     tracing::trace!(?history, "in-process holder exchange ended");
     Ok(())
 }
@@ -96,7 +115,7 @@ pub async fn hold_in_process(
 async fn follow(
     held: &mut Held,
     launch: &Launch<'_>,
-    stop: Pin<&mut impl Future<Output = ()>>,
+    stop: &mut impl StopRequests,
     ready: &mut Option<impl FnOnce()>,
 ) -> (ServingHistory, Option<ExitStatus>) {
     let ServingProcess {
@@ -111,8 +130,8 @@ async fn follow(
         }
     };
     let exited = async { exited.readable().await.map(drop) };
-    let end = |error: ServingError| {
-        tracing::error!(%error, "terminating serving process");
+    let end = |ending: Ending| {
+        ending.report();
         kill(&mut child);
     };
     let history = exchange(held, &pair, exited, stop, ready, end).await;
@@ -123,9 +142,9 @@ async fn exchange(
     held: &mut Held,
     pair: &PairEnd,
     exited: impl Future<Output = io::Result<()>>,
-    mut stop: Pin<&mut impl Future<Output = ()>>,
+    stop: &mut impl StopRequests,
     ready: &mut Option<impl FnOnce()>,
-    mut end: impl FnMut(ServingError),
+    mut end: impl FnMut(Ending),
 ) -> ServingHistory {
     let mut history = ServingHistory::default();
     let mut exited = pin!(exited);
@@ -140,7 +159,7 @@ async fn exchange(
             match next_unprompted(held, &mut hand_over, &mut stop_owed) {
                 Ok(next) => unsent = next,
                 Err(error) => {
-                    end(ServingError::Exchange(error));
+                    end(Ending::Failed(ServingError::Exchange(error)));
                     talking = false;
                 }
             }
@@ -150,9 +169,13 @@ async fn exchange(
         }
         let handled = tokio::select! {
             biased;
-            () = stop.as_mut(), if !history.stop_asked => {
-                history.stop_asked = true;
-                stop_owed = true;
+            signal = stop.requested() => {
+                if history.stop_asked {
+                    end(Ending::StopRepeated { signal });
+                } else {
+                    history.stop_asked = true;
+                    stop_owed = true;
+                }
                 Ok(())
             }
             (config, bound) = finished(&mut binding), if unsent.is_none() => {
@@ -165,13 +188,13 @@ async fn exchange(
             sent = send_unsent(pair, unsent.as_ref()), if talking => sent.map(|()| unsent = None),
             exited = exited.as_mut() => {
                 if let Err(error) = exited {
-                    end(ServingError::Follow(error));
+                    end(Ending::Failed(ServingError::Follow(error)));
                 }
                 break;
             }
         };
         if let Err(error) = handled {
-            end(ServingError::Exchange(error));
+            end(Ending::Failed(ServingError::Exchange(error)));
             talking = false;
         }
     }
@@ -192,7 +215,7 @@ async fn exchange(
             Err(error) => Err(error),
         };
         if let Err(error) = drained {
-            end(ServingError::Exchange(error));
+            end(Ending::Failed(ServingError::Exchange(error)));
             talking = false;
         }
     }
@@ -386,6 +409,24 @@ fn reap(child: &mut Child) -> Option<ExitStatus> {
         Err(error) => {
             tracing::error!(%error, "failed to reap serving child");
             None
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Ending {
+    Failed(ServingError),
+    StopRepeated { signal: Option<&'static str> },
+}
+
+impl Ending {
+    fn report(self) {
+        match self {
+            Self::Failed(error) => tracing::error!(%error, "terminating serving process"),
+            Self::StopRepeated { signal } => tracing::warn!(
+                signal,
+                "received second stop request during shutdown; terminating serving process immediately"
+            ),
         }
     }
 }

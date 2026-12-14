@@ -1,10 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use voidport_control::{AuthMode, PermissionMode, Request};
 
 use super::dialog;
-use crate::event::{Effect, Fetch};
+use crate::event::Effect;
 use crate::keys::{self, Action, Context};
 use crate::model::form::{AUTH_MODES, PERMISSION_MODES};
+use crate::model::logs::Watch;
 use crate::model::{Confirm, Dialog, Form, Model, Pending, Screen, Selection, Status};
 
 pub(super) const PAGE: isize = 10;
@@ -65,10 +68,7 @@ fn act(model: &mut Model, action: Action) -> Vec<Effect> {
         Action::NextScreen => focus(model, model.screen.step(true)),
         Action::PreviousScreen => focus(model, model.screen.step(false)),
         Action::Focus(screen) => focus(model, screen),
-        Action::Refresh => {
-            model.status = Status::info("refreshing");
-            super::refresh(model)
-        }
+        Action::Refresh => refresh(model),
         Action::Suspend => vec![Effect::Suspend],
         Action::SelectNext => step(model, 1),
         Action::SelectPrevious => step(model, -1),
@@ -113,9 +113,33 @@ fn act(model: &mut Model, action: Action) -> Vec<Effect> {
     }
 }
 
+fn refresh(model: &mut Model) -> Vec<Effect> {
+    model.fetches.stale_all();
+    if model.connection.is_connected() {
+        model.status = Status::Refreshing;
+    }
+    let stopped = model.connection.is_stopped() || model.changes.is_stopped();
+    let restart = stopped.then_some(Effect::RestartWaits);
+    restart.into_iter().chain(read_log(model)).collect()
+}
+
+fn read_log(model: &mut Model) -> Option<Effect> {
+    let path = model
+        .following
+        .clone()
+        .filter(|_| model.screen == Screen::Logs)?;
+    Some(match model.logs.watch {
+        Watch::Stopped(_) => {
+            model.logs.restart(path.display().to_string());
+            Effect::FollowLog { path }
+        }
+        Watch::Watching | Watch::Retrying(_) => Effect::ReadLog { path },
+    })
+}
+
 fn focus(model: &mut Model, screen: Screen) -> Vec<Effect> {
     model.screen = screen;
-    super::refresh(model)
+    Vec::new()
 }
 
 fn step(model: &mut Model, delta: isize) -> Vec<Effect> {
@@ -165,13 +189,7 @@ fn followed(model: &mut Model, before: Option<&str>) -> Vec<Effect> {
     }
     model.namespace.invalidate();
     model.rule_selection.clear();
-    match model.selected_namespace() {
-        Some(name) => {
-            model.namespace.requested();
-            vec![Effect::Fetch(Fetch::Namespace(name))]
-        }
-        None => Vec::new(),
-    }
+    Vec::new()
 }
 
 fn open(model: &mut Model, dialog: Dialog) -> Vec<Effect> {
@@ -181,15 +199,14 @@ fn open(model: &mut Model, dialog: Dialog) -> Vec<Effect> {
 
 fn delete_namespace(model: &mut Model) -> Vec<Effect> {
     let Some(name) = model.selected_namespace() else {
-        model.status = Status::failure("no namespace is selected");
+        model.status = Status::failure("select a namespace on Namespaces first");
         return Vec::new();
     };
     open(
         model,
         Dialog::Confirm(Confirm {
             prompt: format!(
-                "Delete namespace \"{name}\"? Sessions already mounted keep serving until they \
-                 disconnect; new mounts fail."
+                "Delete namespace \"{name}\"? Mounted sessions keep serving until disconnect; new mounts will fail."
             ),
             description: format!("delete namespace \"{name}\""),
             request: Request::NamespaceDelete { name },
@@ -199,7 +216,7 @@ fn delete_namespace(model: &mut Model) -> Vec<Effect> {
 
 fn add_rule(model: &mut Model) -> Vec<Effect> {
     let Some(name) = model.selected_namespace() else {
-        model.status = Status::failure("no namespace is selected");
+        model.status = Status::failure("select a namespace on Namespaces first");
         return Vec::new();
     };
     open(model, Dialog::Form(Form::rule_add(name)))
@@ -210,7 +227,7 @@ fn remove_rule(model: &mut Model) -> Vec<Effect> {
         .selected_rule()
         .map(|rule| (rule.key().to_string(), rule.clone()));
     let (Some(namespace), Some((key, rule))) = (model.selected_namespace(), selected) else {
-        model.status = Status::failure("no rule is selected");
+        model.status = Status::failure("select a rule first");
         return Vec::new();
     };
     open(
@@ -230,7 +247,7 @@ fn remove_rule(model: &mut Model) -> Vec<Effect> {
 
 fn edit_ownership(model: &mut Model) -> Vec<Effect> {
     let Some(spec) = model.namespace_spec() else {
-        model.status = Status::failure("the namespace has not been read yet");
+        model.status = Status::failure("wait for this namespace to finish loading first");
         return Vec::new();
     };
     let form = Form::ownership(spec.name.clone(), &spec.ownership);
@@ -254,7 +271,7 @@ fn cycle_mode(model: &mut Model) -> Vec<Effect> {
 
 fn apply_mode(model: &mut Model) -> Vec<Effect> {
     let Some(namespace) = model.selected_namespace() else {
-        model.status = Status::failure("no namespace is selected");
+        model.status = Status::failure("select a namespace on Namespaces first");
         return Vec::new();
     };
     let (request, description) = if model.modes.row == 0 {
@@ -293,7 +310,10 @@ fn apply_mode(model: &mut Model) -> Vec<Effect> {
 
 pub(super) fn submit(model: &mut Model, request: Request, description: String) -> Vec<Effect> {
     if let Some(pending) = &model.pending {
-        model.status = Status::failure(format!("{} is still in flight", pending.description));
+        model.status = Status::failure(format!(
+            "{} is still in progress; wait for its reply",
+            pending.description
+        ));
         return Vec::new();
     }
     let correlation = model.correlate();

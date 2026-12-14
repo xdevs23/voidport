@@ -1,33 +1,30 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 pub mod channel;
 mod device;
-mod dial_schedule;
 mod memory;
 mod record;
 mod ring;
 mod server;
 mod window;
 
-use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::io;
 use std::net::Shutdown;
-use std::ops::Range;
-use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use vhost::vhost_user::{BackendReqHandler, Error as VhostUserError};
-use voidport_inotify::{SocketWatch, SocketWatchError};
-use voidport_session::backoff::Pauses;
+use voidport_inotify::eventfd::Wake;
+use voidport_inotify::{
+    AppearanceWatchError, ReconnectError, ReconnectWait, WaitError, WaitStep, Woken,
+};
 use voidport_vhost::backend::{ConnectionEnd, Handler};
 use voidport_vhost::device::FsConfig;
-use voidport_vhost::eventfd;
 
 use self::device::Device;
-use self::dial_schedule::{DialSchedule, Dialed, NextDial};
 use self::server::{HandOverError, Server};
 use self::window::{StaleUnmapping, Window, WindowCleanup};
 
@@ -35,15 +32,19 @@ pub use self::window::{WindowLenError, check_window_len};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("the DAX window cannot be given to QEMU")]
+    #[error("invalid DAX window configuration")]
     Window(#[source] WindowLenError),
-    #[error("the eventfd that wakes the connection to voidportd could not be made")]
-    Wake(#[source] io::Error),
-    #[error("the thread that connects to voidportd could not start")]
+    #[error("cannot prepare reconnect wait for voidportd")]
+    Wake(#[source] WaitError),
+    #[error("cannot start voidportd link thread")]
     LinkThread(#[source] io::Error),
-    #[error("failed to start DAX stale-range unmap thread")]
+    #[error("cannot start DAX stale-range unmap thread")]
     UnmapThread(#[source] io::Error),
-    #[error("the connection to QEMU failed")]
+    #[error("stopped reconnecting to voidportd because wait failed")]
+    Wait(#[source] WaitError),
+    #[error("cannot duplicate QEMU socket descriptor")]
+    QemuDescriptor(#[source] io::Error),
+    #[error("QEMU connection failed")]
     Qemu(#[source] ConnectionEnd),
 }
 
@@ -69,17 +70,24 @@ pub fn serve(qemu: UnixStream, server: &Path, config: Config) -> Result<(), Erro
         config.fs_config,
         window,
     ))));
-    let wake = Arc::new(
-        rustix::event::eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-            .map_err(|errno| Error::Wake(errno.into()))?,
-    );
+    let qemu_closer = qemu.try_clone().map_err(Error::QemuDescriptor)?;
+    let mut reconnect = ReconnectWait::new(server).map_err(Error::Wake)?;
+    let wake = reconnect.wake();
     let ending = Arc::new(Ending::default());
     let link = {
-        let (device, wake, ending) = (Arc::clone(&device), Arc::clone(&wake), Arc::clone(&ending));
+        let (device, ending) = (Arc::clone(&device), Arc::clone(&ending));
         let server = server.to_path_buf();
         std::thread::Builder::new()
             .name("voidport-keeper-link".to_owned())
-            .spawn(move || stay_connected(&device, &server, has_window, &wake, &ending))
+            .spawn(move || {
+                let guard = CloseQemuOnAbort {
+                    qemu: qemu_closer,
+                    ending: &ending,
+                };
+                let outcome = stay_connected(&device, &server, has_window, &ending, &mut reconnect);
+                drop(guard);
+                outcome
+            })
             .map_err(Error::LinkThread)?
     };
     let mut handler = BackendReqHandler::from_stream(qemu, Arc::clone(&device));
@@ -92,13 +100,34 @@ pub fn serve(qemu: UnixStream, server: &Path, config: Config) -> Result<(), Erro
     };
     ending.end();
     signal(&wake);
-    if link.join().is_err() {
-        tracing::error!("the thread that connected to voidportd panicked");
-    }
+    let linked = link.join();
     let cleanup = lock(&device).backend().end();
     clean_up(cleanup);
     drop(unmapping);
-    ended_by
+    match linked {
+        Ok(Ok(())) => ended_by,
+        Ok(Err(error)) => Err(Error::Wait(error)),
+        Err(_panic) => {
+            tracing::error!("voidportd link thread panicked");
+            ended_by
+        }
+    }
+}
+
+struct CloseQemuOnAbort<'a> {
+    qemu: UnixStream,
+    ending: &'a Ending,
+}
+
+impl Drop for CloseQemuOnAbort<'_> {
+    fn drop(&mut self) {
+        if !self.ending.ended()
+            && let Err(error) = self.qemu.shutdown(Shutdown::Both)
+            && error.kind() != io::ErrorKind::NotConnected
+        {
+            tracing::debug!(%error, "shutdown of QEMU socket after link exit failed");
+        }
+    }
 }
 
 fn clean_up(cleanup: Option<WindowCleanup>) {
@@ -109,106 +138,67 @@ fn stay_connected(
     device: &Mutex<Handler<Device>>,
     server: &Path,
     has_window: bool,
-    wake: &OwnedFd,
     ending: &Ending,
-) {
-    let mut pauses = Pauses::seeded(seed());
-    let mut schedule: DialSchedule<SocketWatch> = DialSchedule::new(Instant::now());
+    reconnect: &mut ReconnectWait,
+) -> Result<(), WaitError> {
     let mut watch_failures = WatchFailures::default();
     while !ending.ended() {
         let watched = lock(device).backend().watched();
-        let (woken, signalled) = {
-            let mut waiting = PollSet::new(wake, &watched, schedule.appearing());
-            if let Err(errno) = waiting.wait(schedule.next_dial().timeout(Instant::now()))
-                && errno != Errno::INTR
-            {
-                tracing::warn!(%errno, "the keeper cannot wait for the device");
-            }
-            (waiting.watched_ready(), waiting.appeared())
-        };
-        if signalled && let Some(watch) = schedule.appearing() {
-            let appeared = watch.may_have_appeared();
-            if let Err(error) = schedule.read_watch(appeared, Instant::now()) {
+        let woken = match reconnect.wait(&watched) {
+            Ok(woken) => Some(woken),
+            Err(ReconnectError::Appearance(error)) => {
                 watch_failures.report(server, &error);
+                None
             }
-        }
-        if let Err(error) = eventfd::drain(wake) {
-            tracing::warn!(%error, "the wake-up of the connection to voidportd cannot be read");
-        }
+            Err(ReconnectError::Wait(error))
+                if error.step == WaitStep::Poll && error.source == Errno::NOMEM =>
+            {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "wait for voidportd hit memory shortage; retrying after pause"
+                );
+                let drawn = reconnect.wait_failed();
+                if !ending.pause(drawn.pause.duration()) {
+                    return Ok(());
+                }
+                continue;
+            }
+            Err(ReconnectError::Wait(error)) => {
+                tracing::error!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "wait for voidportd failed; stopping keeper"
+                );
+                return Err(error);
+            }
+        };
         let cleanup = {
             let mut locked = lock(device);
             let device = locked.backend();
-            if woken {
+            if woken == Some(Woken::Ready) {
                 device.check();
             }
             device.serve();
-            if !device.connected() && schedule.dial_after_loss(Instant::now()) {
-                pauses.restart();
+            if !device.connected() {
+                reconnect.lost();
             }
             device.take_cleanup()
         };
         clean_up(cleanup);
-        let dialed = schedule.dial_if_due(
-            Instant::now(),
-            || {
-                SocketWatch::new(server)
-                    .inspect_err(|error| watch_failures.report(server, error))
-                    .ok()
-            },
-            || connect(device, server, has_window, ending),
-            || NextDial::after(pauses.draw().pause, Instant::now()),
-        );
-        if let Some(dialed) = dialed {
-            if dialed == Dialed::Connected {
+        if woken == Some(Woken::Dial) {
+            if connect(device, server, has_window, ending) {
+                reconnect.connected();
                 watch_failures = WatchFailures::default();
+            } else if !reconnect.failed() {
+                tracing::debug!(
+                    server = %server.display(),
+                    "voidportd reconnect pause reached maximum width"
+                );
             }
             let cleanup = lock(device).backend().take_cleanup();
             clean_up(cleanup);
         }
     }
-}
-
-struct PollSet<'fd> {
-    descriptors: Vec<PollFd<'fd>>,
-    watched: Range<usize>,
-    appearing: Option<usize>,
-}
-
-impl<'fd> PollSet<'fd> {
-    fn new(
-        wake: &'fd OwnedFd,
-        watched: &'fd [OwnedFd],
-        appearing: Option<&'fd SocketWatch>,
-    ) -> Self {
-        let watched_range = 1..1 + watched.len();
-        let descriptors = std::iter::once(wake.as_fd())
-            .chain(watched.iter().map(AsFd::as_fd))
-            .chain(appearing.map(AsFd::as_fd))
-            .map(|descriptor| PollFd::from_borrowed_fd(descriptor, PollFlags::IN))
-            .collect();
-        Self {
-            descriptors,
-            appearing: appearing.map(|_| watched_range.end),
-            watched: watched_range,
-        }
-    }
-
-    fn wait(&mut self, timeout: Option<Timespec>) -> Result<(), Errno> {
-        poll(&mut self.descriptors, timeout.as_ref()).map(|_ready_count| ())
-    }
-
-    fn watched_ready(&self) -> bool {
-        self.descriptors[self.watched.clone()].iter().any(ready)
-    }
-
-    fn appeared(&self) -> bool {
-        self.appearing
-            .is_some_and(|index| ready(&self.descriptors[index]))
-    }
-}
-
-fn ready(descriptor: &PollFd<'_>) -> bool {
-    !descriptor.revents().is_empty()
+    Ok(())
 }
 
 #[derive(Default)]
@@ -217,12 +207,12 @@ struct WatchFailures {
 }
 
 impl WatchFailures {
-    fn report(&mut self, server: &Path, error: &SocketWatchError) {
+    fn report(&mut self, server: &Path, error: &AppearanceWatchError) {
         if !std::mem::replace(&mut self.reported, true) {
             tracing::warn!(
                 server = %server.display(),
                 error = error as &(dyn std::error::Error + 'static),
-                "The keeper cannot detect when the socket file for voidportd appears. It will try again after each full pause. Fix the reported error so the next attempt can start as soon as voidportd is available."
+                "cannot watch for voidportd socket file; falling back to reconnect pauses"
             );
         }
     }
@@ -237,7 +227,7 @@ fn connect(
     let stream = match UnixStream::connect(server) {
         Ok(stream) => stream,
         Err(error) => {
-            tracing::debug!(%error, server = %server.display(), "voidportd cannot be connected to");
+            tracing::debug!(%error, server = %server.display(), "cannot connect to voidportd");
             return false;
         }
     };
@@ -248,19 +238,22 @@ fn connect(
     match handed {
         None => false,
         Some(Ok(())) => {
-            tracing::info!(server = %server.display(), "voidportd runs the device");
+            tracing::info!(server = %server.display(), "handed device to voidportd");
             true
         }
-        Some(Err(_shut_down_as_qemu_went_away)) if ending.ended() => false,
+        Some(Err(_shut_down)) if ending.ended() => false,
         Some(Err(error)) => {
-            tracing::warn!(%error, server = %server.display(), "voidportd did not take the device over");
+            tracing::warn!(%error, server = %server.display(), "voidportd rejected device handoff");
             false
         }
     }
 }
 
 #[derive(Default)]
-struct Ending(Mutex<Link>);
+struct Ending {
+    link: Mutex<Link>,
+    changed: Condvar,
+}
 
 #[derive(Default)]
 enum Link {
@@ -273,13 +266,25 @@ enum Link {
 impl Ending {
     fn end(&self) {
         let link = std::mem::replace(&mut *self.link(), Link::Ended);
-        if let Link::Dialing(stream) = link {
-            let _refused_by_policy = stream.shutdown(Shutdown::Both);
+        self.changed.notify_all();
+        if let Link::Dialing(stream) = link
+            && let Err(error) = stream.shutdown(Shutdown::Both)
+            && error.kind() != io::ErrorKind::NotConnected
+        {
+            tracing::debug!(%error, "shutdown of dialing stream failed");
         }
     }
 
     fn ended(&self) -> bool {
         matches!(*self.link(), Link::Ended)
+    }
+
+    fn pause(&self, duration: Duration) -> bool {
+        let (link, _elapsed) = self
+            .changed
+            .wait_timeout_while(self.link(), duration, |link| !matches!(link, Link::Ended))
+            .unwrap_or_else(PoisonError::into_inner);
+        !matches!(*link, Link::Ended)
     }
 
     fn unless_ended(
@@ -306,7 +311,7 @@ impl Ending {
     }
 
     fn link(&self) -> MutexGuard<'_, Link> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.link.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -314,46 +319,8 @@ fn lock(device: &Mutex<Handler<Device>>) -> MutexGuard<'_, Handler<Device>> {
     device.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn signal(wake: &OwnedFd) {
-    if let Err(error) = eventfd::signal(wake) {
-        tracing::warn!(%error, "the connection to voidportd could not be woken");
-    }
-}
-
-fn seed() -> u64 {
-    RandomState::new().build_hasher().finish()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::os::unix::net::UnixListener;
-
-    use voidport_test_host::TempDir;
-
-    use super::*;
-
-    const NO_WAIT: Timespec = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-
-    #[test]
-    fn the_socket_file_of_voidportd_appearing_readies_the_wait_of_the_link_thread() {
-        let directory = TempDir::new("keeper-appearing");
-        let server = directory.join("voidportd.sock");
-        let watch = SocketWatch::new(&server).expect("a watch of the socket file");
-        let wake = rustix::event::eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-            .expect("an eventfd");
-
-        let mut waiting = PollSet::new(&wake, &[], Some(&watch));
-        waiting.wait(Some(NO_WAIT)).expect("a wait");
-        assert!(!waiting.appeared(), "no socket file yet");
-
-        drop(UnixListener::bind(&server).expect("the socket file of voidportd"));
-        let mut waiting = PollSet::new(&wake, &[], Some(&watch));
-        waiting.wait(Some(NO_WAIT)).expect("a wait");
-        assert!(waiting.appeared());
-        assert!(!waiting.watched_ready());
-        assert!(watch.may_have_appeared().expect("readable events"));
+fn signal(wake: &Wake) {
+    if let Err(error) = wake.signal() {
+        tracing::warn!(%error, "cannot wake voidportd link thread");
     }
 }

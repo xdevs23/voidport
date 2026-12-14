@@ -10,7 +10,13 @@ use voidport_control::Request;
 use voidport_pty::{ENTER_ALTERNATE, LEAVE_ALTERNATE, Pty, Spawn};
 
 fn voidportd(directory: &TempDir, arguments: &[&str]) -> Pty {
-    Pty::spawn(&Spawn::new(env!("CARGO_BIN_EXE_voidportd"), directory).args(arguments))
+    let state_home = directory.path().display().to_string();
+    Pty::spawn(
+        &Spawn::new(env!("CARGO_BIN_EXE_voidportd"), directory)
+            .args(arguments)
+            .env("XDG_STATE_HOME", &state_home)
+            .env("HOME", &state_home),
+    )
 }
 
 fn state(directory: &TempDir) -> String {
@@ -89,6 +95,10 @@ fn attaching_presents_a_running_server_and_leaves_it_serving() {
 
     let mut client = ControlClient::connect(server.socket()).expect("the server still serves");
     drop(client.expect_ok(&Request::ServerInfo {}));
+    assert!(
+        directory.join("voidport/tui.log").exists(),
+        "attached TUI should create default tui.log under XDG_STATE_HOME"
+    );
 }
 
 #[test]

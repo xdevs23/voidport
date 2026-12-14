@@ -1,5 +1,5 @@
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use voidport_pty::{CTRL_Z, ENTER_ALTERNATE, LEAVE_ALTERNATE, Pty, Spawn};
 use voidport_test_support::{RunningServer, TempDir, daemon_config, test_name};
@@ -8,9 +8,11 @@ use crate::support;
 use crate::support::pty::{
     ACKNOWLEDGEMENT, SCENARIO, SOCKET, STATE_FILE, acknowledge, await_observation, unique,
 };
+use voidport_tui::Presentation;
 use voidport_tui::model::{Mode, Model};
 use voidport_tui::terminal::Terminal;
-use voidport_tui::{Options, Presentation};
+
+const DISCARDED_LOG: &str = "/dev/null";
 
 const CLEAN: &str = "CHILD-CLEAN";
 
@@ -37,9 +39,13 @@ fn pty_child() {
 }
 
 fn attach_child() {
-    let socket = std::env::var(SOCKET).expect("the parent names a control socket");
-    let options = Options::new(socket);
-    match voidport_tui::run(&options, Presentation::Attach, |_| {}) {
+    let socket = PathBuf::from(std::env::var(SOCKET).expect("the parent names a control socket"));
+    match voidport_tui::run(
+        &socket,
+        Path::new(DISCARDED_LOG),
+        Presentation::Attach,
+        |_| {},
+    ) {
         Ok(()) => {
             println!("{CLEAN}");
             std::process::exit(0);
@@ -52,13 +58,13 @@ fn attach_child() {
 }
 
 fn serving_failure_child() {
-    let socket = std::env::var(SOCKET).expect("the parent names a control socket");
+    let socket = PathBuf::from(std::env::var(SOCKET).expect("the parent names a control socket"));
     let serving = Presentation::Serving(voidport_tui::Serving {
         notes: None,
         shutdown: Box::new(|| {}),
     });
     let mut reporting = None;
-    let error = voidport_tui::run(&Options::new(socket), serving, |stopper| {
+    let error = voidport_tui::run(&socket, Path::new(DISCARDED_LOG), serving, |stopper| {
         reporting = Some(std::thread::spawn(move || {
             await_observation();
             stopper.server_stopped(Err(INJECTED.to_owned()));
@@ -87,7 +93,7 @@ fn real_serving_failure_child() {
         shutdown: Box::new(|| {}),
     });
     let mut reporting = None;
-    let error = voidport_tui::run(&Options::new(socket), serving, |stopper| {
+    let error = voidport_tui::run(&socket, Path::new(DISCARDED_LOG), serving, |stopper| {
         reporting = Some(std::thread::spawn(move || {
             await_observation();
             server.stop();
@@ -105,7 +111,12 @@ fn real_serving_failure_child() {
 
 fn panic_child() {
     let mut terminal = Terminal::acquire().expect("a pty is a terminal");
-    let model = Model::new(Mode::Attach, "/run/voidport/control.sock", None);
+    let model = Model::new(
+        Mode::Attach,
+        "/run/voidport/control.sock",
+        DISCARDED_LOG,
+        None,
+    );
     terminal.draw(&model).expect("the frame draws");
     println!("{ENTER_ALTERNATE}");
     await_observation();
@@ -126,12 +137,15 @@ fn takeover_failure_child() {
 }
 
 fn missing_socket_child() {
-    let options = Options::new(
-        voidport_test_support::scratch_root()
-            .join(format!("{}.sock", unique("voidport-tui-absent"))),
-    );
-    let error = voidport_tui::run(&options, Presentation::Attach, |_| {})
-        .expect_err("nothing is listening there");
+    let socket = voidport_test_support::scratch_root()
+        .join(format!("{}.sock", unique("voidport-tui-absent")));
+    let error = voidport_tui::run(
+        &socket,
+        Path::new(DISCARDED_LOG),
+        Presentation::Attach,
+        |_| {},
+    )
+    .expect_err("nothing is listening there");
     eprintln!("{REFUSED}: {error}");
     std::process::exit(4);
 }
@@ -327,7 +341,7 @@ fn a_real_daemon_stopping_under_the_interface_restores_and_exits_nonzero() {
 
     let status = pty.wait();
     assert!(!status.success(), "a stopped daemon must exit nonzero");
-    let stopped = "while the interface was running";
+    let stopped = "server stopped while TUI was open";
     assert!(pty.wait_for(stopped), "{:?}", pty.output());
     let output = pty.output();
     let left = output

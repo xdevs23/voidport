@@ -2,10 +2,11 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixListener;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use voidport_control::{Listener, OwnershipSpec, Request};
+use voidport_control::client::ClientError;
+use voidport_control::{ControlError, ErrorCode, Listener, OwnershipSpec, Request};
 use voidport_tui::client::Session;
 use voidport_tui::event::Event;
-use voidport_tui::model::{Dialog, Screen, Tone, View};
+use voidport_tui::model::{Changes, Dialog, Screen, Tone, View};
 
 use voidport_test_support::tui::Harness;
 use voidport_test_support::{RunningServer, daemon_config};
@@ -144,7 +145,7 @@ fn namespace_create_and_delete_round_trip_behind_a_confirmation() {
         "the created namespace never appeared: {:?}",
         harness.model.status
     );
-    assert_eq!(harness.model.status.tone, Tone::Success);
+    assert_eq!(harness.model.status.tone(), Tone::Success);
 
     let mut client = server.connect();
     let listed = client.expect_ok(&Request::NamespaceList {});
@@ -179,11 +180,11 @@ fn a_rejected_creation_renders_the_servers_error_and_changes_nothing() {
     type_text(&mut harness, "project");
     press(&mut harness, KeyCode::Enter);
     assert!(
-        harness.until(|model| model.status.tone == Tone::Failure),
+        harness.until(|model| model.status.tone() == Tone::Failure),
         "the duplicate was not refused"
     );
     assert!(
-        harness.model.status.message.contains("already-exists"),
+        harness.model.status.message().contains("already-exists"),
         "{:?}",
         harness.model.status
     );
@@ -274,14 +275,14 @@ fn the_ownership_editor_round_trips_the_whole_policy_including_sentinels() {
     form.fields[4].value = "1001->1000, 1002->1000".to_owned();
     press(&mut harness, KeyCode::Enter);
     assert!(
-        harness.until(|model| model.status.tone == Tone::Failure),
+        harness.until(|model| model.status.tone() == Tone::Failure),
         "a non-injective map was accepted"
     );
     assert!(
         harness
             .model
             .status
-            .message
+            .message()
             .contains("invalid-configuration"),
         "{:?}",
         harness.model.status
@@ -302,8 +303,8 @@ fn the_permission_and_auth_setters_round_trip() {
 
     press(&mut harness, KeyCode::Enter);
     assert!(
-        harness.until(|model| model.status.tone == Tone::Success
-            && model.status.message.contains("permission")),
+        harness.until(|model| model.status.tone() == Tone::Success
+            && model.status.message().contains("permission")),
         "the permission setter was not answered: {:?}",
         harness.model.status
     );
@@ -311,9 +312,9 @@ fn the_permission_and_auth_setters_round_trip() {
     press(&mut harness, KeyCode::Char('j'));
     press(&mut harness, KeyCode::Enter);
     assert!(
-        harness.until(
-            |model| model.status.tone == Tone::Success && model.status.message.contains("auth")
-        ),
+        harness
+            .until(|model| model.status.tone() == Tone::Success
+                && model.status.message().contains("auth")),
         "the auth setter was not answered: {:?}",
         harness.model.status
     );
@@ -340,11 +341,6 @@ fn a_restarted_server_is_reconnected_to_and_every_view_is_re_read() {
     assert!(
         harness.until(|model| !model.connection.is_connected()),
         "the loss was never noticed"
-    );
-    assert!(
-        harness.model.status.tone == Tone::Failure,
-        "{:?}",
-        harness.model.status
     );
 
     let restarted =
@@ -405,8 +401,8 @@ fn quitting_ends_a_request_that_gets_no_response() {
 
     let mut harness = Harness::attach(&socket).expect("the control socket accepts");
     assert!(
-        harness.until(|model| model.connection.is_connected()),
-        "the interface never connected"
+        harness.until(|model| !matches!(model.server, View::Idle)),
+        "the interface never requested server-info"
     );
     request_arrived
         .recv()
@@ -534,6 +530,172 @@ fn an_unreadable_log_file_is_named_and_the_interface_keeps_working() {
     );
     assert_eq!(harness.model.namespace_keys(), vec!["project"]);
     harness.stop();
+}
+
+#[test]
+fn refusing_subscribe_with_unknown_operation_reports_not_following_while_refresh_still_works() {
+    let directory = TempDir::new("unknown-subscribe");
+    let socket = directory.join("control.sock");
+    let listener = UnixListener::bind(&socket).expect("a bindable socket path");
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(0_usize));
+    let seen = requests.clone();
+    let server = std::thread::spawn(move || {
+        let mut threads = Vec::new();
+        for incoming in listener.incoming().take(3) {
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            let seen = seen.clone();
+            threads.push(std::thread::spawn(move || {
+                let reader = BufReader::new(stream.try_clone().expect("clone"));
+                for line in reader.lines() {
+                    let Ok(line) = line else {
+                        return;
+                    };
+                    let reply: &[u8] = if line.contains("\"op\":\"subscribe\"") {
+                        b"{\"status\":\"error\",\"error\":{\"code\":\"unknown-operation\",\"message\":\"unknown operation\"}}\n"
+                    } else if line.contains("\"op\":\"server-info\"") {
+                        *seen
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+                        b"{\"status\":\"ok\",\"result\":{\"reply\":\"server-info\",\"version\":\"0.1.0\",\"state_file\":\"/tmp/state.toml\",\"control_socket\":\"/tmp/control.sock\",\"namespaces\":0,\"listeners\":[]}}\n"
+                    } else {
+                        b"{\"status\":\"ok\",\"result\":{\"reply\":\"session-list\",\"sessions\":[]}}\n"
+                    };
+                    if stream.write_all(reply).is_err() {
+                        return;
+                    }
+                    if line.contains("\"op\":\"subscribe\"") {
+                        return;
+                    }
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("handler joins");
+        }
+    });
+
+    let mut harness = Harness::attach(&socket).expect("the control socket accepts");
+    assert!(
+        harness.until(|model| matches!(
+            &model.changes,
+            Changes::NotFollowing { cause, ended: false }
+                if matches!(
+                    cause.as_ref(),
+                    ClientError::SubscribeRefused(ControlError {
+                        code: ErrorCode::UnknownOperation,
+                        ..
+                    })
+                )
+        )),
+        "expected NotFollowing for unknown-operation: {:?}",
+        harness.model.changes
+    );
+    assert!(
+        harness.until(|model| model.server.ready().is_some()),
+        "initial overview never loaded"
+    );
+    let before = *requests
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    press(&mut harness, KeyCode::Char('r'));
+    assert!(
+        harness.until(|_| {
+            *requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                > before
+        }),
+        "manual refresh did not re-read server-info"
+    );
+    harness.stop();
+    server.join().expect("fake server exits");
+}
+
+#[test]
+fn unrequested_bytes_on_change_stream_mark_not_following_and_r_restarts_it() {
+    let directory = TempDir::new("unrequested-stream");
+    let socket = directory.join("control.sock");
+    let listener = UnixListener::bind(&socket).expect("a bindable socket path");
+    let server = std::thread::spawn(move || {
+        let mut threads = Vec::new();
+        for (index, incoming) in listener.incoming().take(4).enumerate() {
+            let Ok(mut stream) = incoming else {
+                break;
+            };
+            threads.push(std::thread::spawn(move || {
+                if index == 2 {
+                    if stream.write_all(b"unexpected-idle-line\n").is_err() {
+                        return;
+                    }
+                    let mut reader = BufReader::new(stream);
+                    let mut discard = String::new();
+                    assert!(reader.read_line(&mut discard).is_ok());
+                    return;
+                }
+                let reader = BufReader::new(stream.try_clone().expect("clone"));
+                for line in reader.lines() {
+                    let Ok(line) = line else {
+                        return;
+                    };
+                    if line.contains("\"op\":\"subscribe\"") {
+                        if stream
+                            .write_all(b"{\"status\":\"ok\",\"result\":{\"notice\":\"subscribed\"}}\n")
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if index == 1 {
+                            if stream
+                                .write_all(
+                                    b"{\"status\":\"ok\",\"result\":{\"notice\":\"subscribed\"}}\n",
+                                )
+                                .is_err()
+                            {
+                                return;
+                            }
+                            return;
+                        }
+                    } else if line.contains("\"op\":\"server-info\"") {
+                        if stream
+                            .write_all(
+                                b"{\"status\":\"ok\",\"result\":{\"reply\":\"server-info\",\"version\":\"0.1.0\",\"state_file\":\"/tmp/state.toml\",\"control_socket\":\"/tmp/control.sock\",\"namespaces\":0,\"listeners\":[]}}\n",
+                            )
+                            .is_err()
+                        {
+                            return;
+                        }
+                    } else if stream
+                        .write_all(
+                            b"{\"status\":\"ok\",\"result\":{\"reply\":\"session-list\",\"sessions\":[]}}\n",
+                        )
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("handler joins");
+        }
+    });
+
+    let mut harness = Harness::attach(&socket).expect("the control socket accepts");
+    assert!(
+        harness.until(|model| matches!(model.changes, Changes::NotFollowing { ended: true, .. })),
+        "expected ended NotFollowing: {:?}",
+        harness.model.changes
+    );
+    press(&mut harness, KeyCode::Char('r'));
+    assert!(
+        harness.until(|model| matches!(model.changes, Changes::Following)),
+        "r did not restart change following: {:?}",
+        harness.model.changes
+    );
+    harness.stop();
+    server.join().expect("fake server exits");
 }
 
 #[test]

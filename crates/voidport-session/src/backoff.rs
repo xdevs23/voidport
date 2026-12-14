@@ -4,10 +4,31 @@ use core::time::Duration;
 pub struct Pause(u16);
 
 impl Pause {
+    pub const NONE: Self = Self(0);
+
     #[must_use]
     pub fn duration(self) -> Duration {
         Duration::from_millis(u64::from(self.0))
     }
+
+    #[must_use]
+    pub const fn millis(self) -> u16 {
+        self.0
+    }
+
+    #[must_use]
+    pub fn left_after(self, elapsed: Duration) -> Self {
+        let elapsed = u16::try_from(elapsed.as_millis()).unwrap_or(u16::MAX);
+        Self(self.0.saturating_sub(elapsed))
+    }
+}
+
+#[cfg(feature = "std")]
+#[must_use]
+pub fn entropy_seed() -> u64 {
+    use std::hash::{BuildHasher as _, Hasher as _, RandomState};
+
+    RandomState::new().build_hasher().finish()
 }
 
 #[derive(Clone, Debug)]
@@ -23,6 +44,12 @@ pub struct DrawnPause {
 }
 
 impl Pauses {
+    #[cfg(feature = "std")]
+    #[must_use]
+    pub fn from_entropy() -> Self {
+        Self::seeded(entropy_seed())
+    }
+
     #[must_use]
     pub const fn seeded(seed: u64) -> Self {
         Self {
@@ -101,6 +128,15 @@ mod tests {
                 grew: true
             }
         );
+    }
+
+    #[test]
+    fn remaining_pause_subtracts_elapsed_time_down_to_zero() {
+        let pause = Pause(120);
+        assert_eq!(pause.millis(), 120);
+        assert_eq!(pause.left_after(Duration::from_millis(50)), Pause(70));
+        assert_eq!(pause.left_after(Duration::from_millis(120)), Pause::NONE);
+        assert_eq!(pause.left_after(Duration::from_secs(1000)), Pause::NONE);
     }
 
     #[test]

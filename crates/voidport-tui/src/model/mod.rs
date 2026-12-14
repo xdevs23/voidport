@@ -1,12 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+pub mod fetches;
 pub mod form;
 pub mod list;
 pub mod logs;
 pub mod view;
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use voidport_control::client::ClientError;
 use voidport_control::{
     ListenerInfo, NamespaceName, NamespaceSpec, NamespaceSummary, Rule, SessionSummary,
 };
+use voidport_inotify::WaitError;
 
+pub use fetches::Fetches;
 pub use form::Form;
 pub(crate) use form::FormKind;
 pub(crate) use list::Reconciled;
@@ -14,7 +23,7 @@ pub use list::Selection;
 pub use logs::Logs;
 pub use view::View;
 
-use crate::event::Correlation;
+use crate::event::{Correlation, Retry};
 
 pub(crate) fn delete_last_character(text: &mut String) {
     text.truncate(
@@ -98,17 +107,64 @@ pub struct LaunchNotes {
     pub auth_note: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Connection {
-    Connecting,
     Connected,
-    Lost { reason: String, attempt: u32 },
+    Lost(Outage),
+    Retrying(Retry<WaitError>),
+    Stopped(Arc<WaitError>),
 }
 
 impl Connection {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         matches!(self, Self::Connected)
+    }
+
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        matches!(self, Self::Stopped(_))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Outage {
+    pub cause: Arc<ClientError>,
+    pub failed: u64,
+    pub widest: bool,
+    pub unwatched: bool,
+}
+
+impl Outage {
+    #[must_use]
+    pub fn new(cause: Arc<ClientError>) -> Self {
+        Self {
+            cause,
+            failed: 0,
+            widest: false,
+            unwatched: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Changes {
+    Following,
+    Retrying(Retry<WaitError>),
+    Stopped(Arc<WaitError>),
+    NotFollowing {
+        cause: Arc<ClientError>,
+        ended: bool,
+    },
+}
+
+impl Changes {
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        matches!(
+            self,
+            Self::Stopped(_) | Self::NotFollowing { ended: true, .. }
+        )
     }
 }
 
@@ -121,38 +177,63 @@ pub enum Tone {
     Pending,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Status {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Said {
     pub message: String,
     pub tone: Tone,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Status {
+    #[default]
+    Empty,
+    Refreshing,
+    Said(Said),
+}
+
 impl Status {
-    fn new(tone: Tone, message: impl Into<String>) -> Self {
-        Self {
+    fn said(tone: Tone, message: impl Into<String>) -> Self {
+        Self::Said(Said {
             message: message.into(),
             tone,
-        }
+        })
     }
 
     #[must_use]
     pub(crate) fn info(message: impl Into<String>) -> Self {
-        Self::new(Tone::Info, message)
+        Self::said(Tone::Info, message)
     }
 
     #[must_use]
     pub(crate) fn success(message: impl Into<String>) -> Self {
-        Self::new(Tone::Success, message)
+        Self::said(Tone::Success, message)
     }
 
     #[must_use]
     pub fn failure(message: impl Into<String>) -> Self {
-        Self::new(Tone::Failure, message)
+        Self::said(Tone::Failure, message)
     }
 
     #[must_use]
     pub(crate) fn pending(message: impl Into<String>) -> Self {
-        Self::new(Tone::Pending, message)
+        Self::said(Tone::Pending, message)
+    }
+
+    #[must_use]
+    pub fn tone(&self) -> Tone {
+        match self {
+            Self::Empty | Self::Refreshing => Tone::Info,
+            Self::Said(said) => said.tone,
+        }
+    }
+
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Empty => "",
+            Self::Refreshing => "refreshing",
+            Self::Said(said) => &said.message,
+        }
     }
 }
 
@@ -214,8 +295,10 @@ pub struct Model {
     pub finished: bool,
     pub mode: Mode,
     pub socket: String,
+    pub interface_log: PathBuf,
     pub notes: Option<LaunchNotes>,
     pub connection: Connection,
+    pub changes: Changes,
     pub version: Option<String>,
     pub status: Status,
     pub size: (u16, u16),
@@ -228,6 +311,8 @@ pub struct Model {
     pub sessions: View<Vec<SessionSummary>>,
     pub session_selection: Selection,
     pub logs: Logs,
+    pub following: Option<PathBuf>,
+    pub fetches: Fetches,
     pub dialog: Option<Dialog>,
     pub(crate) pending: Option<Pending>,
     pub next_correlation: u64,
@@ -245,7 +330,12 @@ pub struct ServerFacts {
 
 impl Model {
     #[must_use]
-    pub fn new(mode: Mode, socket: impl Into<String>, notes: Option<LaunchNotes>) -> Self {
+    pub fn new(
+        mode: Mode,
+        socket: impl Into<String>,
+        interface_log: impl Into<PathBuf>,
+        notes: Option<LaunchNotes>,
+    ) -> Self {
         Self {
             screen: Screen::default(),
             help: false,
@@ -253,10 +343,12 @@ impl Model {
             finished: false,
             mode,
             socket: socket.into(),
+            interface_log: interface_log.into(),
             notes,
-            connection: Connection::Connecting,
+            connection: Connection::Connected,
+            changes: Changes::Following,
             version: None,
-            status: Status::info("connecting"),
+            status: Status::Empty,
             size: (MIN_WIDTH, MIN_HEIGHT),
             server: View::Idle,
             namespaces: View::Idle,
@@ -267,6 +359,8 @@ impl Model {
             sessions: View::Idle,
             session_selection: Selection::default(),
             logs: Logs::default(),
+            following: None,
+            fetches: Fetches::default(),
             dialog: None,
             pending: None,
             next_correlation: 1,
@@ -392,7 +486,12 @@ mod tests {
     use super::*;
 
     fn model() -> Model {
-        Model::new(Mode::Attach, "/run/voidport/control.sock", None)
+        Model::new(
+            Mode::Attach,
+            "/run/voidport/control.sock",
+            "/var/lib/voidport/tui.log",
+            None,
+        )
     }
 
     #[test]
@@ -411,8 +510,9 @@ mod tests {
     fn a_new_model_knows_only_how_it_was_launched() {
         let model = model();
         assert_eq!(model.screen, Screen::Overview);
-        assert_eq!(model.connection, Connection::Connecting);
-        assert!(!model.connection.is_connected());
+        assert!(model.connection.is_connected());
+        assert!(matches!(model.changes, Changes::Following));
+        assert_eq!(model.status, Status::Empty);
         assert!(model.server.ready().is_none());
         assert!(model.selected_namespace().is_none());
         assert_eq!(model.keys(), Vec::<String>::new());

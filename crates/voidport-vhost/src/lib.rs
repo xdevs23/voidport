@@ -3,7 +3,6 @@
 pub mod backend;
 pub mod device;
 mod error;
-pub mod eventfd;
 pub mod inflight;
 pub mod memory;
 pub mod queue;

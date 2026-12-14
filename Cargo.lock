@@ -344,6 +344,7 @@ dependencies = [
  "crossterm_winapi",
  "derive_more",
  "document-features",
+ "futures-core",
  "mio",
  "parking_lot",
  "rustix",
@@ -3012,6 +3013,7 @@ dependencies = [
  "libc",
  "rustix",
  "thiserror 2.0.20",
+ "voidport-session",
  "voidport-test-host",
 ]
 
@@ -3032,7 +3034,6 @@ dependencies = [
  "vm-memory",
  "vmm-sys-util",
  "voidport-inotify",
- "voidport-session",
  "voidport-socket",
  "voidport-test-host",
  "voidport-vhost",
@@ -3336,6 +3337,7 @@ dependencies = [
  "voidport-actor",
  "voidport-control",
  "voidport-host",
+ "voidport-inotify",
  "voidport-linux-limits",
  "voidport-proto",
  "voidport-session",
@@ -3352,11 +3354,15 @@ name = "voidport-tui"
 version = "2.0.0-beta20"
 dependencies = [
  "crossterm",
+ "futures-core",
  "ratatui",
  "rustix",
  "thiserror 2.0.20",
+ "tracing",
  "voidport-control",
+ "voidport-inotify",
  "voidport-pty",
+ "voidport-session",
  "voidport-test-host",
  "voidport-test-support",
 ]

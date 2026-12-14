@@ -13,7 +13,8 @@ use voidport_transport::endpoint::{Endpoint, ListenerError};
 
 pub use voidport_transport::holder::{
     Answer, END_BEFORE_READY, Ended, HandOver, Handed, Holder, HolderError, Launch,
-    LockDescriptors, PairError, Ready, Serving, Stopped, ToHolder, UNEXPECTED_END, serve,
+    LockDescriptors, PairError, Ready, Serving, StopRequests, Stopped, ToHolder, UNEXPECTED_END,
+    serve,
 };
 
 use crate::seed::Seed;
@@ -65,7 +66,7 @@ impl Held {
 pub async fn hold(
     held: &mut Held,
     launch: &Launch<'_>,
-    stop: impl Future<Output = ()>,
+    stop: &mut impl StopRequests,
     ready: impl FnOnce(),
 ) -> Ended {
     voidport_transport::holder::hold(&mut held.0, launch, stop, ready).await

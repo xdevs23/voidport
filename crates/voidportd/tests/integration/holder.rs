@@ -3,11 +3,14 @@
 use voidport_test_server as support;
 
 use std::fs::{self, File};
+use std::mem::MaybeUninit;
 use std::net::{SocketAddr, TcpStream};
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process};
 use support::wire::WireClient;
 use support::{ControlClient, TempDir};
@@ -373,4 +376,50 @@ fn a_presented_launch_whose_serving_process_fails_at_start_says_so_on_the_termin
     assert!(shown.contains(&log_file.display().to_string()), "{shown}");
     let log = fs::read_to_string(&log_file).expect("the log is text");
     assert!(log.contains("declared twice"), "{log}");
+}
+
+fn watch_removal(path: &Path) -> OwnedFd {
+    let watcher = inotify::init(CreateFlags::CLOEXEC).expect("inotify instance");
+    let directory = path.parent().expect("socket has a parent directory");
+    let watch = inotify::add_watch(&watcher, directory, WatchFlags::DELETE)
+        .expect("watch socket directory for deletion");
+    assert!(watch >= 0);
+    watcher
+}
+
+fn wait_for_removal(watcher: &OwnedFd, path: &Path) {
+    let mut buffer = [MaybeUninit::uninit(); 4096];
+    while path.exists() {
+        let mut events = inotify::Reader::new(watcher, &mut buffer);
+        match events.next() {
+            Ok(_) | Err(Errno::INTR) => {}
+            Err(error) => {
+                panic!(
+                    "inotify read failed while waiting for {}: {error}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn second_stop_request_terminates_unresponsive_serving_process() {
+    let case = Case::new("holder-second-stop");
+    let readiness = ReadinessSocket::bind(case.directory.join("notify.sock"))
+        .expect("a bindable readiness socket");
+    let mut voidportd = Voidportd::start(&case, &readiness, "voidportd.log");
+    let serving = voidportd.serving();
+    let removal = watch_removal(&case.data);
+
+    kill_process(serving.pid(), Signal::STOP).expect("pause serving process");
+    kill_process(voidportd.pid(), Signal::TERM).expect("first stop request");
+    wait_for_removal(&removal, &case.data);
+    kill_process(voidportd.pid(), Signal::TERM).expect("second stop request");
+
+    let status = voidportd.process.child.wait().expect("voidportd exits");
+    assert!(status.success(), "{status:?}: {}", voidportd.log());
+    serving.wait_for_exit();
+    let log = voidportd.log();
+    assert!(log.contains("second stop request"), "{log}");
 }

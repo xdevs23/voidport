@@ -12,7 +12,7 @@ use voidport_host::{HostIdentity, NodeIdentity};
 use voidport_locks::LockHandle;
 use voidport_proto::ops::handshake::{Mutability, RemovedNames};
 use voidport_rules::{HostBacking, Name, NamespacePath};
-use voidport_state::{Namespace, ShareSubscription};
+use voidport_state::{ControlChanges, Namespace, ShareSubscription};
 use voidport_transport::Peer;
 use voidport_transport::subscribe::{NoticeProvider, NotificationQueue, RecallNotice};
 
@@ -66,6 +66,7 @@ pub struct SessionInit {
     pub ids: IdSpace,
     pub budget: DescriptorBudget,
     pub releases: ReleaseSignal,
+    pub changes: ControlChanges,
 }
 
 pub(super) enum OutcomeMsg {

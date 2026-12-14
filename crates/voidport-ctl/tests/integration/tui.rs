@@ -57,7 +57,7 @@ fn a_mutation_made_through_the_cli_reaches_a_watching_interface() {
         "the deleted namespace kept the selection"
     );
     assert!(
-        interface.model.status.message.contains("from-the-cli"),
+        interface.model.status.message().contains("from-the-cli"),
         "{:?}",
         interface.model.status
     );

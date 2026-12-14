@@ -5,8 +5,8 @@ use vhost::vhost_user::{Frontend, VhostUserFrontend as _};
 use vhost::{VhostBackend as _, VringConfigData};
 use virtio_queue::{Queue, QueueOwnedT as _, QueueT as _};
 use vm_memory::GuestMemoryMmap;
+use voidport_inotify::eventfd;
 use voidport_vhost::backend::Address;
-use voidport_vhost::eventfd;
 use voidport_vhost::inflight::Inflight;
 use voidport_vhost::queue::{self, Features};
 

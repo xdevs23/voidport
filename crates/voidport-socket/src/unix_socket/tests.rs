@@ -1,6 +1,6 @@
 use std::os::unix::fs::FileTypeExt as _;
 
-use voidport_inotify::SocketWatch;
+use voidport_inotify::AppearanceWatch;
 use voidport_test_host::TempDir;
 
 use super::*;
@@ -291,7 +291,7 @@ fn a_vanished_abandoned_socket_is_already_reclaimed() {
 fn a_client_watching_for_the_socket_file_sees_it_appear_and_connects() {
     let directory = TempDir::new("socket-publish");
     let path = directory.join("data.sock");
-    let watch = SocketWatch::new(&path).expect("the directory is watched");
+    let watch = AppearanceWatch::new(&path).expect("the directory is watched");
     let socket = UnixSocket::bind(&path).expect("the socket binds");
     assert_eq!(socket.path(), path);
     assert!(watch.may_have_appeared().expect("the events are read"));

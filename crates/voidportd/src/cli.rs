@@ -44,9 +44,9 @@ pub struct Args {
     /// control socket and quitting leaves it serving.
     #[arg(long, global = true)]
     pub tui: bool,
-    /// Where the server's own diagnostics go while the interface owns the
-    /// terminal. Defaults to a file beside the state file when serving, and to
-    /// nowhere when attaching.
+    /// Where server and TUI diagnostics are written while the interface owns
+    /// the terminal. Defaults to `voidportd.log` beside the state file when
+    /// serving, and `tui.log` in the user state directory when attaching.
     #[arg(long, value_name = "PATH", global = true)]
     pub log_file: Option<PathBuf>,
     /// What to serve. Without a subcommand the server serves `--state`.

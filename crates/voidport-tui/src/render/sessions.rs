@@ -8,7 +8,7 @@ use crate::model::Model;
 use crate::model::list::window;
 
 pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
-    let mut lines = placeholder(&model.sessions).unwrap_or_default();
+    let mut lines = placeholder(&model.sessions, &model.interface_log).unwrap_or_default();
     if let Some(sessions) = model.sessions.ready() {
         lines.push(header(row(&[
             ("ID", 6),
@@ -62,8 +62,5 @@ pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
         lines.push(line);
     }
 
-    frame.render_widget(
-        Paragraph::new(lines).block(panel(" Sessions — refreshed every tick ")),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines).block(panel(" Sessions ")), area);
 }

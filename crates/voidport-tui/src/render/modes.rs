@@ -12,7 +12,7 @@ pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
         None => lines.push(Line::from("no namespace is selected")),
         Some(name) => {
             lines.push(Line::from(format!("namespace \"{name}\"")));
-            lines.extend(placeholder(&model.namespace).unwrap_or_default());
+            lines.extend(placeholder(&model.namespace, &model.interface_log).unwrap_or_default());
         }
     }
     if let Some(spec) = model.namespace_spec() {

@@ -102,6 +102,7 @@ clap = { version = "=4.6.6", features = ["derive"] }
 clap_mangen = "=0.3.3"
 # The version selected by the `crossterm_0_29` feature of `ratatui`.
 crossterm = "=0.29.0"
+futures-core = "=0.3.34"
 # The major version signed with by `jsonwebtoken`.
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = [
     "pkcs8",

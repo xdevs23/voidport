@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 voidport-inotify = { workspace = true }
-voidport-session = { workspace = true }
 voidport-socket = { workspace = true }
 voidport-vhost = { workspace = true }
 

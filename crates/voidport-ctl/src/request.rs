@@ -340,7 +340,7 @@ mod tests {
                     .operation()
             })
             .collect();
-        assert_eq!(operations, voidport_control::OPERATIONS);
+        assert_eq!(operations, voidport_control::CALLS);
     }
 
     #[test]

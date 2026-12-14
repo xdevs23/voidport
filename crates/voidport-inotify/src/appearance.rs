@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 use std::ffi::OsString;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -10,31 +12,46 @@ use rustix::io::Errno;
 use crate::EVENT_ROOM;
 
 #[derive(Debug, thiserror::Error)]
-pub enum SocketWatchError {
-    #[error("cannot create an inotify instance to watch for the socket file")]
-    Init(#[source] Errno),
-    #[error("cannot watch the directory {} for the socket file", directory.display())]
+pub enum AppearanceWatchError {
+    #[error("cannot create inotify instance to watch for {}", path.display())]
+    Init {
+        path: PathBuf,
+        #[source]
+        source: Errno,
+    },
+    #[error("cannot watch directory {} for {}", directory.display(), path.display())]
     Add {
+        path: PathBuf,
         directory: PathBuf,
         #[source]
         source: Errno,
     },
-    #[error("the socket path {} does not end in a file name to watch for", path.display())]
+    #[error("path {} has no file name to watch", path.display())]
     NoName { path: PathBuf },
-    #[error("cannot read inotify events")]
-    Read(#[source] Errno),
+    #[error("cannot read inotify events for {}", path.display())]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: Errno,
+    },
 }
 
 #[derive(Debug)]
-pub struct SocketWatch {
+pub struct AppearanceWatch {
     changes: OwnedFd,
+    path: PathBuf,
     name: OsString,
 }
 
-impl SocketWatch {
-    pub fn new(path: &Path) -> Result<Self, SocketWatchError> {
-        let changes = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
-            .map_err(SocketWatchError::Init)?;
+impl AppearanceWatch {
+    pub fn new(path: &Path) -> Result<Self, AppearanceWatchError> {
+        let changes =
+            inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).map_err(|source| {
+                AppearanceWatchError::Init {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            })?;
         let mut missing = None;
         for (entry, directory) in path.ancestors().zip(path.ancestors().skip(1)) {
             let Some(name) = entry.file_name() else { break };
@@ -54,12 +71,14 @@ impl SocketWatch {
                 Ok(_watch) => {
                     return Ok(Self {
                         changes,
+                        path: path.to_path_buf(),
                         name: name.to_os_string(),
                     });
                 }
                 Err(Errno::NOENT) => missing = Some(directory),
                 Err(source) => {
-                    return Err(SocketWatchError::Add {
+                    return Err(AppearanceWatchError::Add {
+                        path: path.to_path_buf(),
                         directory: directory.to_path_buf(),
                         source,
                     });
@@ -67,17 +86,18 @@ impl SocketWatch {
             }
         }
         Err(match missing {
-            Some(directory) => SocketWatchError::Add {
+            Some(directory) => AppearanceWatchError::Add {
+                path: path.to_path_buf(),
                 directory: directory.to_path_buf(),
                 source: Errno::NOENT,
             },
-            None => SocketWatchError::NoName {
+            None => AppearanceWatchError::NoName {
                 path: path.to_path_buf(),
             },
         })
     }
 
-    pub fn may_have_appeared(&self) -> Result<bool, SocketWatchError> {
+    pub fn may_have_appeared(&self) -> Result<bool, AppearanceWatchError> {
         let mut buffer = [MaybeUninit::uninit(); EVENT_ROOM];
         let mut events = inotify::Reader::new(&self.changes, &mut buffer);
         loop {
@@ -85,7 +105,12 @@ impl SocketWatch {
                 Ok(event) if self.tells(&event) => return Ok(true),
                 Ok(_) | Err(Errno::INTR) => {}
                 Err(Errno::AGAIN) => return Ok(false),
-                Err(errno) => return Err(SocketWatchError::Read(errno)),
+                Err(source) => {
+                    return Err(AppearanceWatchError::Read {
+                        path: self.path.clone(),
+                        source,
+                    });
+                }
             }
         }
     }
@@ -101,13 +126,13 @@ impl SocketWatch {
     }
 }
 
-impl AsFd for SocketWatch {
+impl AsFd for AppearanceWatch {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.changes.as_fd()
     }
 }
 
-impl AsRawFd for SocketWatch {
+impl AsRawFd for AppearanceWatch {
     fn as_raw_fd(&self) -> RawFd {
         self.changes.as_raw_fd()
     }
@@ -123,9 +148,9 @@ mod tests {
 
     #[test]
     fn the_name_moved_in_is_reported_and_other_names_are_not() {
-        let directory = TempDir::new("socket-watch");
+        let directory = TempDir::new("appearance-watch");
         let path = directory.join("data.sock");
-        let watch = SocketWatch::new(&path).expect("a watch");
+        let watch = AppearanceWatch::new(&path).expect("a watch");
         let _other = UnixListener::bind(directory.join("other.sock")).expect("a socket");
         assert!(!watch.may_have_appeared().expect("readable events"));
         let hidden = directory.join(".data.sock");
@@ -136,9 +161,9 @@ mod tests {
 
     #[test]
     fn a_missing_directory_is_watched_for_in_its_parent() {
-        let directory = TempDir::new("socket-watch");
+        let directory = TempDir::new("appearance-watch");
         let missing = directory.join("run");
-        let watch = SocketWatch::new(&missing.join("data.sock")).expect("a watch");
+        let watch = AppearanceWatch::new(&missing.join("data.sock")).expect("a watch");
         assert!(!watch.may_have_appeared().expect("readable events"));
         fs::create_dir(&missing).expect("the directory");
         assert!(watch.may_have_appeared().expect("readable events"));
@@ -147,16 +172,16 @@ mod tests {
     #[test]
     fn a_path_without_a_file_name_is_refused() {
         assert!(matches!(
-            SocketWatch::new(Path::new("/")),
-            Err(SocketWatchError::NoName { .. })
+            AppearanceWatch::new(Path::new("/")),
+            Err(AppearanceWatchError::NoName { .. })
         ));
     }
 
     #[test]
     fn a_removed_directory_ends_what_the_watch_can_tell() {
-        let directory = TempDir::new("socket-watch");
+        let directory = TempDir::new("appearance-watch");
         let watched = directory.directory("run");
-        let watch = SocketWatch::new(&watched.join("data.sock")).expect("a watch");
+        let watch = AppearanceWatch::new(&watched.join("data.sock")).expect("a watch");
         fs::remove_dir(&watched).expect("the removal");
         assert!(watch.may_have_appeared().expect("readable events"));
     }

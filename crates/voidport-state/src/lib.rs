@@ -5,6 +5,7 @@
 
 pub mod bridge;
 pub mod build;
+pub mod changes;
 pub mod control_listener;
 pub mod document;
 pub mod launch;
@@ -30,6 +31,7 @@ pub use bridge::{
     RuntimeBridge, RuntimeEvent,
 };
 pub use build::{NamespaceError, build_namespace, build_ownership, build_rules, build_xattr_rules};
+pub use changes::ControlChanges;
 pub use control_listener::{FdEvictionFuture, FdEvictor, FdRecovery, serve};
 pub use document::{
     Environment, ServerSettings, ServerSettingsError, StateDocument, containing_directory,

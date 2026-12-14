@@ -20,11 +20,11 @@ pub use policy::{
     NamespaceNameError, NamespaceSpec, OwnershipMode, OwnershipSpec, PermissionMode, Rule, RuleKey,
     ShareMode, UnknownMode, UnmappedPolicy, XattrRule, XattrVerdict,
 };
-pub use request::{OPERATIONS, Request, parse_request};
+pub use request::{CALLS, OPERATIONS, Request, STREAMS, parse_request};
 pub use response::{
-    AdmittedMode, ControlError, ErrorCode, ListenerInfo, NamespaceSummary, PathResolution, Reply,
-    Response, SessionSummary,
+    AdmittedMode, ControlError, ErrorCode, ListenerInfo, NamespaceSummary, Notice, PathResolution,
+    Reply, Response, SessionSummary,
 };
 
 #[cfg(feature = "client")]
-pub use client::{Answer, Client, ClientError, Closer};
+pub use client::{Answer, Client, ClientError, Closer, Subscription};

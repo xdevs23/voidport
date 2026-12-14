@@ -1,6 +1,18 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
+
+use crate::event::Retry;
+use crate::tail::{Ended, WatchError};
 
 pub(crate) const RING: usize = 2000;
+
+#[derive(Clone, Debug, Default)]
+pub enum Watch {
+    #[default]
+    Watching,
+    Retrying(Retry<WatchError>),
+    Stopped(Arc<Ended>),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Level {
@@ -59,13 +71,14 @@ pub struct LogLine {
     pub(crate) level: Level,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct Logs {
     lines: VecDeque<LogLine>,
     offset: usize,
     level: Option<Level>,
     pub source: Option<String>,
     pub trouble: Option<String>,
+    pub watch: Watch,
 }
 
 impl Logs {
@@ -97,6 +110,7 @@ impl Logs {
         self.lines.clear();
         self.offset = 0;
         self.trouble = None;
+        self.watch = Watch::Watching;
         self.source = Some(source);
     }
 

@@ -1,21 +1,38 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
 mod dialog;
 mod input;
 
-use voidport_control::Reply;
+use std::path::PathBuf;
 
-use crate::event::{Correlation, Effect, Event, Failure, Fetch};
-use crate::model::{Connection, Model, Reconciled, Screen, ServerFacts, Status, View};
+use voidport_control::{ControlError, ErrorCode, Reply};
+
+use crate::event::{Correlation, Effect, Event, Failure, Fetch, Part};
+use crate::model::{Changes, Connection, Model, Reconciled, Screen, ServerFacts, Status, View};
 use crate::tail::LogRead;
 
 pub fn update(model: &mut Model, event: Event) -> Vec<Effect> {
+    let mut effects = step(model, event);
+    effects.extend(reconcile(model));
+    if model.status == Status::Refreshing && !model.fetches.in_flight() {
+        model.status = Status::Empty;
+    }
+    effects
+}
+
+fn step(model: &mut Model, event: Event) -> Vec<Effect> {
     match event {
         Event::Key(key) => input::key(model, key),
         Event::Resize { width, height } => {
             model.size = (width, height);
             Vec::new()
         }
-        Event::Tick => refresh(model),
+        Event::Refresh => {
+            model.fetches.stale_all();
+            Vec::new()
+        }
         Event::Fetched { fetch, result } => {
+            model.fetches.answered(&fetch);
             fetched(model, &fetch, result);
             Vec::new()
         }
@@ -23,25 +40,57 @@ pub fn update(model: &mut Model, event: Event) -> Vec<Effect> {
             tailed(model, read);
             Vec::new()
         }
+        Event::LogChanged => model
+            .following
+            .clone()
+            .map(|path| Effect::ReadLog { path })
+            .into_iter()
+            .collect(),
         Event::Answered {
             correlation,
             result,
         } => answered(model, correlation, result),
-        Event::Connected => connected(model),
-        Event::Disconnected { reason, attempt } => {
-            model.status = Status::failure(format!("connection lost: {reason}"));
-            model.connection = Connection::Lost { reason, attempt };
+        Event::Connected => {
+            connected(model);
             Vec::new()
         }
-        Event::ServerStopped { reason } => {
+        Event::Disconnected(outage) => {
+            model.connection = Connection::Lost(outage);
+            model.fetches.clear();
+            Vec::new()
+        }
+        Event::WaitRetrying { part, retry } => {
+            match part {
+                Part::Answering => model.connection = Connection::Retrying(retry),
+                Part::Following => model.changes = Changes::Retrying(retry),
+            }
+            Vec::new()
+        }
+        Event::WaitStopped { part, cause } => {
+            match part {
+                Part::Answering => model.connection = Connection::Stopped(cause),
+                Part::Following => model.changes = Changes::Stopped(cause),
+            }
+            Vec::new()
+        }
+        Event::Following => {
+            model.changes = Changes::Following;
+            model.fetches.stale_all();
+            Vec::new()
+        }
+        Event::NotFollowing { cause, ended } => {
+            model.changes = Changes::NotFollowing { cause, ended };
+            Vec::new()
+        }
+        Event::ServerStopped => {
             model.finished = true;
-            model.status = match &reason {
-                Some(reason) => Status::failure(format!("the server stopped: {reason}")),
-                None => Status::info("the server stopped"),
-            };
             Vec::new()
         }
-        Event::Stop => quit(model),
+        Event::LogWatch(watch) => {
+            model.logs.watch = watch;
+            Vec::new()
+        }
+        Event::Stop | Event::InputEnded | Event::InputFailed(_) => quit(model),
     }
 }
 
@@ -66,57 +115,19 @@ pub(crate) fn views(model: &Model, screen: Screen) -> Vec<Fetch> {
     }
 }
 
-fn tail(model: &Model) -> Vec<Effect> {
-    if model.screen != Screen::Logs {
-        return Vec::new();
-    }
-    model
-        .log_file()
-        .map(|path| {
-            vec![Effect::ReadLog {
-                path: std::path::PathBuf::from(path),
-            }]
-        })
-        .unwrap_or_default()
-}
-
-fn tailed(model: &mut Model, read: LogRead) {
-    let path = read.path.display().to_string();
-    if model.logs.source.as_deref() != Some(path.as_str()) {
-        model.logs.restart(path);
-    }
-    model.logs.trouble = read.trouble;
-    model.logs.append(read.lines);
-}
-
-fn every_view(model: &Model) -> Vec<Fetch> {
-    let mut fetches = vec![Fetch::ServerInfo, Fetch::Namespaces, Fetch::Sessions];
-    if let Some(name) = model.selected_namespace() {
-        fetches.push(Fetch::Namespace(name));
-    }
-    fetches
-}
-
-pub(crate) fn refresh(model: &mut Model) -> Vec<Effect> {
-    let mut effects = fetch_all(model, views(model, model.screen));
-    effects.extend(tail(model));
-    effects
-}
-
-fn refresh_both(model: &mut Model, origin: Screen) -> Vec<Effect> {
-    let mut fetches = views(model, origin);
-    for fetch in views(model, model.screen) {
-        if !fetches.contains(&fetch) {
-            fetches.push(fetch);
-        }
-    }
-    let mut effects = fetch_all(model, fetches);
-    effects.extend(tail(model));
-    effects
-}
-
-fn fetch_all(model: &mut Model, fetches: Vec<Fetch>) -> Vec<Effect> {
-    for fetch in &fetches {
+fn reconcile(model: &mut Model) -> Vec<Effect> {
+    let selected = model.selected_namespace();
+    model.fetches.retain(|fetch| match fetch {
+        Fetch::Namespace(name) => Some(name) == selected.as_ref(),
+        Fetch::ServerInfo | Fetch::Namespaces | Fetch::Sessions => true,
+    });
+    let needed = if model.connection.is_connected() {
+        views(model, model.screen)
+    } else {
+        Vec::new()
+    };
+    let started = model.fetches.start(&needed);
+    for fetch in &started {
         match fetch {
             Fetch::ServerInfo => model.server.requested(),
             Fetch::Namespaces => model.namespaces.requested(),
@@ -124,7 +135,47 @@ fn fetch_all(model: &mut Model, fetches: Vec<Fetch>) -> Vec<Effect> {
             Fetch::Sessions => model.sessions.requested(),
         }
     }
-    fetches.into_iter().map(Effect::Fetch).collect()
+    let mut effects: Vec<Effect> = started.into_iter().map(Effect::Fetch).collect();
+    effects.extend(follow_log(model));
+    effects
+}
+
+fn follow_log(model: &mut Model) -> Option<Effect> {
+    let wanted = (model.screen == Screen::Logs)
+        .then(|| model.log_file().map(PathBuf::from))
+        .flatten();
+    if wanted == model.following {
+        return None;
+    }
+    model.following.clone_from(&wanted);
+    Some(if let Some(path) = wanted {
+        let text = path.display().to_string();
+        if model.logs.source.as_deref() != Some(text.as_str()) {
+            model.logs.restart(text);
+        }
+        Effect::FollowLog { path }
+    } else {
+        model.logs.source = None;
+        Effect::StopFollowingLog
+    })
+}
+
+fn tailed(model: &mut Model, read: LogRead) {
+    let path = read.path.display().to_string();
+    if model.logs.source.as_deref() != Some(path.as_str()) {
+        model.logs.restart(path);
+    }
+    if let Some(error) = read.trouble.as_deref()
+        && model.logs.trouble != read.trouble
+    {
+        tracing::warn!(
+            path = %read.path.display(),
+            error,
+            "failed to read server log file"
+        );
+    }
+    model.logs.trouble = read.trouble;
+    model.logs.append(read.lines);
 }
 
 fn fetched(model: &mut Model, fetch: &Fetch, result: Result<Reply, Failure>) {
@@ -162,7 +213,7 @@ fn fetched(model: &mut Model, fetch: &Fetch, result: Result<Reply, Failure>) {
             model.namespaces = View::Ready(namespaces);
             let keys = model.namespace_keys();
             if let Reconciled::Dropped(gone) = model.namespace_selection.reconcile(&keys) {
-                model.status = Status::info(format!("namespace \"{gone}\" is gone"));
+                model.status = Status::info(format!("namespace \"{gone}\" was removed"));
                 model.namespace.invalidate();
             }
         }
@@ -171,7 +222,7 @@ fn fetched(model: &mut Model, fetch: &Fetch, result: Result<Reply, Failure>) {
                 model.adopt_namespace(namespace);
                 let keys = model.rule_keys();
                 if let Reconciled::Dropped(gone) = model.rule_selection.reconcile(&keys) {
-                    model.status = Status::info(format!("rule {gone} is gone"));
+                    model.status = Status::info(format!("rule {gone} was removed"));
                 }
             }
         }
@@ -185,12 +236,20 @@ fn fetched(model: &mut Model, fetch: &Fetch, result: Result<Reply, Failure>) {
         (fetch, reply) => fail(
             model,
             fetch,
-            &Failure::Unexpected(format!("the server answered {reply:?} to {fetch:?}")),
+            &Failure::Mismatched {
+                fetch: fetch.clone(),
+                reply: Box::new(reply),
+            },
         ),
     }
 }
 
 fn fail(model: &mut Model, fetch: &Fetch, failure: &Failure) {
+    tracing::warn!(
+        view = ?fetch,
+        error = ?failure,
+        "failed to load view from voidportd"
+    );
     let message = failure.to_string();
     match fetch {
         Fetch::ServerInfo => model.server = View::Failed(message),
@@ -211,31 +270,46 @@ fn answered(
     if pending.correlation != correlation {
         return Vec::new();
     }
-    let pending = model.pending.take().expect("just checked");
+    let Some(pending) = model.pending.take() else {
+        return Vec::new();
+    };
     match result {
         Ok(_) => {
-            model.status = Status::success(format!("{} — done", pending.description));
+            model.status = Status::success(format!("{}: applied", pending.description));
             if pending.origin == Screen::Modes {
                 model.modes.applied();
             }
-            refresh_both(model, pending.origin)
+            model.fetches.stale_all();
+            Vec::new()
         }
         Err(failure) => {
-            model.status = Status::failure(format!("{}: {failure}", pending.description));
+            tracing::warn!(
+                request = %pending.description,
+                error = %failure,
+                "control request failed"
+            );
+            model.status = Status::failure(match failure {
+                Failure::Rejected(ControlError {
+                    code: ErrorCode::UnknownOperation,
+                    ..
+                }) => format!(
+                    "{} failed: operation not supported by server (version mismatch)",
+                    pending.description
+                ),
+                failure => format!("{} failed: {failure}", pending.description),
+            });
             Vec::new()
         }
     }
 }
 
-fn connected(model: &mut Model) -> Vec<Effect> {
+fn connected(model: &mut Model) {
     model.connection = Connection::Connected;
-    model.status = Status::info("connected");
     model.server.invalidate();
     model.namespaces.invalidate();
     model.namespace.invalidate();
     model.sessions.invalidate();
-    let fetches = every_view(model);
-    fetch_all(model, fetches)
+    model.fetches.clear();
 }
 
 #[cfg(test)]

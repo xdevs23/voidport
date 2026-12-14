@@ -1,17 +1,24 @@
+use std::sync::Arc;
+
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use voidport_control::client::ClientError;
 use voidport_control::{
-    AuthMode, HostDirectIo, IdMapping, IdSentinel, ListenerInfo, NamespaceName, NamespaceSpec,
-    NamespaceSummary, OwnershipMode, OwnershipSpec, PermissionMode, Rule, SessionSummary,
-    ShareMode, UnmappedPolicy,
+    AuthMode, ControlError, ErrorCode, HostDirectIo, IdMapping, IdSentinel, ListenerInfo,
+    NamespaceName, NamespaceSpec, NamespaceSummary, OwnershipMode, OwnershipSpec, PermissionMode,
+    Rule, SessionSummary, ShareMode, UnmappedPolicy,
 };
+use voidport_inotify::{WaitError, WaitStep};
+use voidport_tui::event::{Retry, Shortage};
 use voidport_tui::model::form::{Form, FormError};
+use voidport_tui::model::logs::Watch;
 use voidport_tui::model::view::View;
 use voidport_tui::model::{
-    Confirm, Connection, Dialog, LaunchNotes, MIN_HEIGHT, MIN_WIDTH, Mode, Model, Screen,
-    ServerFacts, Status,
+    Changes, Confirm, Connection, Dialog, LaunchNotes, MIN_HEIGHT, MIN_WIDTH, Mode, Model, Outage,
+    Screen, ServerFacts, Status,
 };
 use voidport_tui::render;
+use voidport_tui::tail::{Ended, WatchError, WatchStep};
 
 fn frame(model: &Model, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("a test backend");
@@ -41,8 +48,15 @@ fn name(raw: &str) -> NamespaceName {
     NamespaceName::new(raw).expect("valid namespace name")
 }
 
+const INTERFACE_LOG: &str = "/var/lib/voidport/tui.log";
+
 fn model() -> Model {
-    let mut model = Model::new(Mode::Attach, "/run/voidport/control.sock", None);
+    let mut model = Model::new(
+        Mode::Attach,
+        "/run/voidport/control.sock",
+        INTERFACE_LOG,
+        None,
+    );
     model.connection = Connection::Connected;
     model.version = Some("0.1.0".to_owned());
     model.size = (110, 30);
@@ -154,6 +168,7 @@ fn the_overview_shows_a_seeded_launchs_mount_commands_and_auth_note() {
     let mut model = Model::new(
         Mode::Serving,
         "/srv/voidport/control.sock",
+        INTERFACE_LOG,
         Some(LaunchNotes {
             namespace: "share".to_owned(),
             mounts: vec![
@@ -214,11 +229,15 @@ fn an_empty_or_unread_list_says_which_it_is() {
 
     model.namespaces = View::Failed("the socket died".to_owned());
     let rendered = drawn(&model);
-    assert!(rendered.contains("cannot read this view"), "{rendered}");
+    assert!(
+        rendered.contains("failed to load view from voidportd"),
+        "{rendered}"
+    );
     assert!(rendered.contains("the socket died"), "{rendered}");
+    assert!(rendered.contains(INTERFACE_LOG), "{rendered}");
 
     model.namespaces = View::Loading;
-    assert!(drawn(&model).contains("reading…"));
+    assert!(drawn(&model).contains("loading…"));
 }
 
 #[test]
@@ -335,7 +354,7 @@ fn the_logs_screen_shows_the_tail_it_holds_and_names_the_file() {
     let rendered = drawn(&model);
     assert!(rendered.contains("Logs"), "{rendered}");
     assert!(
-        rendered.contains("tailing /srv/voidport/voidportd.log"),
+        rendered.contains("watching /srv/voidport/voidportd.log"),
         "{rendered}"
     );
     assert!(rendered.contains("following"), "{rendered}");
@@ -348,7 +367,7 @@ fn the_logs_screen_shows_the_tail_it_holds_and_names_the_file() {
     ]);
     model.logs.scroll(1);
     let rendered = drawn(&model);
-    assert!(rendered.contains("1 lines back (f: follow)"), "{rendered}");
+    assert!(rendered.contains("1 lines up, f: follow"), "{rendered}");
     assert!(!rendered.contains("and then this"), "{rendered}");
 }
 
@@ -360,11 +379,9 @@ fn a_log_file_that_cannot_be_read_is_named_not_worked_around() {
     model.logs.trouble = Some("No such file or directory (os error 2)".to_owned());
 
     let rendered = drawn(&model);
-    assert!(
-        rendered.contains("cannot read /srv/voidport/voidportd.log"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("failed to read log file"), "{rendered}");
     assert!(rendered.contains("os error 2"), "{rendered}");
+    assert!(rendered.contains(INTERFACE_LOG), "{rendered}");
 }
 
 #[test]
@@ -377,7 +394,10 @@ fn a_server_that_names_no_log_file_says_so() {
     model.server = View::Ready(facts);
 
     let rendered = drawn(&model);
-    assert!(rendered.contains("names no log file"), "{rendered}");
+    assert!(
+        rendered.contains("no server log file configured"),
+        "{rendered}"
+    );
     assert!(rendered.contains("stderr"), "{rendered}");
 }
 
@@ -504,19 +524,132 @@ fn the_status_line_carries_the_socket_the_version_and_the_last_outcome() {
     assert!(rendered.contains("no namespace"), "{rendered}");
 }
 
+fn unwrapped(rendered: &str) -> String {
+    rendered
+        .lines()
+        .map(|line| line.trim_matches('│').trim())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[test]
 fn a_lost_connection_banners_above_the_body() {
     let mut model = model();
-    model.connection = Connection::Lost {
-        reason: "the socket died".to_owned(),
-        attempt: 3,
+    model.connection = Connection::Lost(Outage {
+        cause: Arc::new(ClientError::Connect {
+            socket: "/run/voidport/control.sock".into(),
+            source: std::io::Error::other("the socket died"),
+        }),
+        failed: 3,
+        widest: true,
+        unwatched: true,
+    });
+    let rendered = drawn(&model);
+    let text = unwrapped(&rendered);
+    assert!(text.contains("disconnected from voidportd"), "{rendered}");
+    assert!(text.contains("3 reconnect attempts failed"), "{rendered}");
+    assert!(text.contains("socket directory watch failed"), "{rendered}");
+    assert!(text.contains("the socket died"), "{rendered}");
+    assert!(text.contains(INTERFACE_LOG), "{rendered}");
+}
+
+#[test]
+fn reconnect_and_changes_and_log_watch_failure_states_banner_with_recovery_hints() {
+    let wait_error = Arc::new(WaitError {
+        path: "/run/voidport/control.sock".into(),
+        step: WaitStep::Poll,
+        source: rustix::io::Errno::NOMEM,
+    });
+
+    let mut model = model();
+    model.connection = Connection::Retrying(Retry {
+        cause: Arc::clone(&wait_error),
+        shortage: Shortage::Memory,
+        tries: 2,
+        widest: true,
+    });
+    let rendered = drawn(&model);
+    let text = unwrapped(&rendered);
+    assert!(text.contains("socket wait failed 2 times"), "{rendered}");
+    assert!(text.contains("free memory"), "{rendered}");
+    assert!(text.contains(INTERFACE_LOG), "{rendered}");
+
+    model.connection = Connection::Stopped(Arc::clone(&wait_error));
+    let rendered = drawn(&model);
+    let text = unwrapped(&rendered);
+    assert!(text.contains("reconnecting stopped"), "{rendered}");
+    assert!(text.contains("press r to reconnect"), "{rendered}");
+    assert!(text.contains(INTERFACE_LOG), "{rendered}");
+
+    model.connection = Connection::Connected;
+    model.changes = Changes::NotFollowing {
+        cause: Arc::new(ClientError::SubscribeRefused(ControlError {
+            code: ErrorCode::UnknownOperation,
+            message: "unknown".to_owned(),
+        })),
+        ended: false,
     };
     let rendered = drawn(&model);
+    let text = unwrapped(&rendered);
+    assert!(text.contains("live updates unavailable"), "{rendered}");
     assert!(
-        rendered.contains("disconnected: the socket died"),
+        text.contains("does not support change subscriptions"),
         "{rendered}"
     );
-    assert!(rendered.contains("attempt 3"), "{rendered}");
+    assert!(text.contains(INTERFACE_LOG), "{rendered}");
+
+    model.changes = Changes::Following;
+    with_server(&mut model);
+    model.screen = Screen::Logs;
+    model.logs.watch = Watch::Retrying(Retry {
+        cause: Arc::new(WatchError::File {
+            path: "/srv/voidport/voidportd.log".into(),
+            step: WatchStep::AddWatch,
+            source: rustix::io::Errno::NOSPC,
+        }),
+        shortage: Shortage::Watches,
+        tries: 1,
+        widest: false,
+    });
+    let rendered = drawn(&model);
+    let text = unwrapped(&rendered);
+    assert!(text.contains("log watch failed once"), "{rendered}");
+    assert!(text.contains("max_user_watches"), "{rendered}");
+
+    model.logs.watch = Watch::Stopped(Arc::new(Ended::Failed(WatchError::File {
+        path: "/srv/voidport/voidportd.log".into(),
+        step: WatchStep::CreateWatch,
+        source: rustix::io::Errno::ACCESS,
+    })));
+    let rendered = drawn(&model);
+    let text = unwrapped(&rendered);
+    assert!(text.contains("log watch stopped"), "{rendered}");
+    assert!(
+        text.contains("press r to restart the log watch"),
+        "{rendered}"
+    );
+    assert!(text.contains(INTERFACE_LOG), "{rendered}");
+}
+
+#[test]
+fn wrapped_banner_and_status_exceeding_height_shows_too_small_with_needed_height() {
+    let mut model = model();
+    model.size = (MIN_WIDTH, MIN_HEIGHT);
+    model.connection = Connection::Lost(Outage {
+        cause: Arc::new(ClientError::Connect {
+            socket: "/run/voidport/control.sock".into(),
+            source: std::io::Error::other(
+                "a very long error message repeated to force wrapping across several rows "
+                    .repeat(18),
+            ),
+        }),
+        failed: 5,
+        widest: true,
+        unwatched: true,
+    });
+    let rendered = frame(&model, MIN_WIDTH, MIN_HEIGHT);
+    assert!(rendered.contains("terminal too small"), "{rendered}");
+    assert!(!rendered.contains("Overview"), "{rendered}");
 }
 
 #[test]

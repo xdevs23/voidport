@@ -10,12 +10,10 @@ use voidport_actor::{
     Actor, ActorContext, Control, PressureLevel, Reply, try_reserve_map, try_vec_with_capacity,
 };
 use voidport_coherence::CoherenceHandle;
-use voidport_control::{NamespaceName, SessionSummary};
+use voidport_control::SessionSummary;
 use voidport_locks::{LockHandle, SessionId};
 use voidport_proto::ops::handshake::{Mutability, RemovedNames};
-use voidport_rules::NamespacePath;
-use voidport_state::{Namespace, ShareSubscription};
-use voidport_transport::Peer;
+use voidport_state::{ControlChanges, Namespace, ShareSubscription};
 use voidport_transport::subscribe::{NotificationQueue, namespace_removed_frame};
 
 use super::conn::{ConnectionSlot, NoticeAck, NoticePump, convert_share_set};
@@ -31,10 +29,7 @@ use crate::data::{ResultTraceExt as _, put_map, shrink_map_if_sparse, shrink_set
 use crate::reclaim::ReleaseSignal;
 
 pub(super) struct SessionActor {
-    id: u64,
-    peer: Peer,
-    name: NamespaceName,
-    subpath: NamespacePath,
+    summary: SessionSummary,
     current_ns: Option<Arc<Namespace>>,
     ns_tx: watch::Sender<Arc<Namespace>>,
     tombstoned_tx: watch::Sender<bool>,
@@ -54,6 +49,7 @@ pub(super) struct SessionActor {
     pub(super) pending_cancels: HashSet<(u64, u64)>,
     budget: DescriptorBudget,
     releases: ReleaseSignal,
+    changes: ControlChanges,
     pub(super) notices: NoticePump,
     ack_rx: Option<mpsc::UnboundedReceiver<NoticeAck>>,
 }
@@ -72,12 +68,20 @@ impl SessionActor {
         nodes.insert_root(init.root).map_err(|_| Errno::NOMEM)?;
         let (mut read_writer, read_view) = SessionReadWriter::new();
         read_writer.insert_root(root_snap, root_indexed)?;
+        let summary = SessionSummary {
+            id: init.id,
+            namespace: init.name,
+            subpath: init.subpath.to_string(),
+            transport: init.peer.transport().as_str().to_owned(),
+            peer: init.peer.address().to_owned(),
+            connections: 0,
+            nodes: nodes.len(),
+            handles: read_writer.handle_count(),
+            subscribed: false,
+        };
         Ok((
             Self {
-                id: init.id,
-                peer: init.peer,
-                name: init.name,
-                subpath: init.subpath,
+                summary,
                 current_ns: Some(init.namespace),
                 ns_tx,
                 tombstoned_tx,
@@ -97,11 +101,41 @@ impl SessionActor {
                 pending_cancels: HashSet::new(),
                 budget: init.budget,
                 releases: init.releases,
+                changes: init.changes,
                 notices,
                 ack_rx: Some(ack_rx),
             },
             read_view,
         ))
+    }
+
+    fn notify_if_viewed_changed(&mut self) {
+        let SessionSummary {
+            id: _,
+            namespace: _,
+            subpath: _,
+            transport: _,
+            peer: _,
+            connections,
+            nodes,
+            handles,
+            subscribed,
+        } = &mut self.summary;
+        let next_connections = self.open_conns;
+        let next_nodes = self.nodes.len();
+        let next_handles = self.read_writer.handle_count();
+        let next_subscribed = self.subscriber_conn.is_some();
+        let changed = *connections != next_connections
+            || *nodes != next_nodes
+            || *handles != next_handles
+            || *subscribed != next_subscribed;
+        if changed {
+            *connections = next_connections;
+            *nodes = next_nodes;
+            *handles = next_handles;
+            *subscribed = next_subscribed;
+            self.changes.changed();
+        }
     }
 
     pub(super) fn active_queue(&self) -> Option<NotificationQueue> {
@@ -145,6 +179,7 @@ impl SessionActor {
             },
         );
         self.open_conns += 1;
+        self.notify_if_viewed_changed();
         Ok(AttachedConnection {
             connection_id: cid,
             queue,
@@ -165,6 +200,7 @@ impl SessionActor {
         {
             slot.queue.unsubscribe_now();
         }
+        self.notify_if_viewed_changed();
     }
 
     fn intern_item(
@@ -233,12 +269,14 @@ impl SessionActor {
                     if shrank {
                         self.releases.notify();
                     }
+                    self.notify_if_viewed_changed();
                     return Err(err);
                 }
             }
         }
         self.read_writer.publish();
         self.budget.drop_pins(to_drop);
+        self.notify_if_viewed_changed();
         Ok(snaps)
     }
 
@@ -294,6 +332,7 @@ impl SessionActor {
         if session_ended {
             self.ended = true;
         }
+        self.notify_if_viewed_changed();
         reply.send(session_ended);
     }
 
@@ -319,6 +358,7 @@ impl SessionActor {
         };
         self.subscriber_conn = Some(connection_id);
         self.subscribe_ready = false;
+        self.notify_if_viewed_changed();
         let initial = convert_share_set(&subscription.current());
         let self_weak = ctx.weak_self();
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
@@ -386,6 +426,7 @@ impl SessionActor {
                 slot.queue.finish(namespace_removed_frame().ok());
             }
         }
+        self.notify_if_viewed_changed();
     }
 
     fn close_all_immutable(&mut self) {
@@ -421,7 +462,7 @@ impl SessionActor {
         self.in_flight_cancels.shrink_to_fit();
         self.pending_cancels.clear();
         self.pending_cancels.shrink_to_fit();
-        let (sid, budget, releases) = (self.id, self.budget.clone(), self.releases.clone());
+        let (sid, budget, releases) = (self.summary.id, self.budget.clone(), self.releases.clone());
         ctx.spawn(async move {
             if let Some(locks) = locks {
                 locks
@@ -465,6 +506,7 @@ impl SessionActor {
     fn insert_handle(&mut self, handle: OpenHandle) -> Result<u64, Errno> {
         let id = self.handle_ids.take();
         self.read_writer.insert_handle(id, handle)?;
+        self.notify_if_viewed_changed();
         Ok(id)
     }
 
@@ -472,6 +514,7 @@ impl SessionActor {
         let removed = self.read_writer.remove_handle(id);
         if let Some(h) = &removed {
             h.release_handle().release();
+            self.notify_if_viewed_changed();
         }
         removed
     }
@@ -490,6 +533,7 @@ impl SessionActor {
             }
             self.read_writer.publish();
             self.notices.forget_parent(id);
+            self.notify_if_viewed_changed();
         }
         drop(ticket);
         if let Some(reply) = reply {
@@ -506,18 +550,9 @@ impl SessionActor {
         }
     }
 
-    fn summary(&self) -> SessionSummary {
-        SessionSummary {
-            id: self.id,
-            namespace: self.name.clone(),
-            subpath: self.subpath.to_string(),
-            transport: self.peer.transport().as_str().to_owned(),
-            peer: self.peer.address().to_owned(),
-            connections: self.open_conns,
-            nodes: self.nodes.len(),
-            handles: self.read_writer.handle_count(),
-            subscribed: self.subscriber_conn.is_some(),
-        }
+    fn summary(&mut self) -> SessionSummary {
+        self.notify_if_viewed_changed();
+        self.summary.clone()
     }
 
     fn on_rebind(&mut self, moves: &[crate::data::node::NodeMove], reply: oneshot::Sender<()>) {
@@ -553,6 +588,7 @@ impl SessionActor {
                 let budget = self.budget.clone();
                 let res = self.intern_item(item, |p| budget.drop_pin(p));
                 self.read_writer.publish();
+                self.notify_if_viewed_changed();
                 r.send(res);
             }
             SessionMsg::InternBatch(items, r) => r.send(self.intern_batch(items)),
@@ -641,9 +677,9 @@ mod tests {
 
     use voidport_actor::{IoPool, ManualPressure, MemoryCoordinator};
     use voidport_host::HostAttr;
-    use voidport_rules::{EffectiveMode, Resolution};
+    use voidport_rules::{EffectiveMode, NamespacePath, Resolution};
     use voidport_state::{Environment, StateDocument, build_namespace};
-    use voidport_transport::Transport;
+    use voidport_transport::{Peer, Transport};
 
     use super::super::{DirHandleData, FileHandleData, SessionHandle};
     use super::*;
@@ -720,6 +756,7 @@ mod tests {
                 ids: env.ids,
                 budget: env.budget.clone(),
                 releases: env.releases.clone(),
+                changes: ControlChanges::default(),
             },
             &env.memory,
         )
@@ -889,6 +926,7 @@ mod tests {
                 ids: IdSpace::seeded()?,
                 budget,
                 releases,
+                changes: ControlChanges::default(),
             },
             ns_tx,
             tomb_tx,

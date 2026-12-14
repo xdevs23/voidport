@@ -12,13 +12,14 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, anyhow};
 use clap::Parser as _;
 use rustix::process::{Signal, set_parent_process_death_signal};
+use tokio::signal::unix::{Signal as UnixSignal, SignalKind, signal};
 use tokio::sync::Notify;
 use voidport_actor::{MemoryCoordinator, PsiPressureSource};
 use voidport_control::{NamespaceName, ShareMode, find_control_socket};
 use voidport_spawn::{Program, Stream, channel};
 use voidportd::daemon::{self, Daemon, DaemonConfig};
 use voidportd::error::render;
-use voidportd::holder::{self, Ended, HolderError, Launch, PairError, Serving};
+use voidportd::holder::{self, Ended, HolderError, Launch, PairError, Serving, StopRequests};
 use voidportd::launch::LaunchSummary;
 use voidportd::seed::Seed;
 use voidportd::seed::shared_path::SharedPath;
@@ -46,8 +47,8 @@ fn main() -> ExitCode {
 
 #[tokio::main]
 async fn run(plan: Plan) -> ExitCode {
-    let terminated = match terminated() {
-        Ok(terminated) => terminated,
+    let mut termination = match Termination::listen() {
+        Ok(termination) => termination,
         Err(error) => {
             eprintln!("voidportd: {error}");
             return ExitCode::FAILURE;
@@ -66,7 +67,13 @@ async fn run(plan: Plan) -> ExitCode {
                 eprintln!("voidportd: {error:#}");
                 return ExitCode::FAILURE;
             }
-            match tui::attach(socket, terminated).await {
+            let interface_log = logging.file().to_path_buf();
+            match tui::attach(socket, interface_log, async move {
+                let signal_name = termination.next().await;
+                tracing::debug!(signal = signal_name, "stopping attached TUI");
+            })
+            .await
+            {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("voidportd: {}", render(&error));
@@ -74,7 +81,7 @@ async fn run(plan: Plan) -> ExitCode {
                 }
             }
         }
-        Plan::Hold { config, present } => hold(config, present, terminated).await,
+        Plan::Hold { config, present } => hold(config, present, termination).await,
         Plan::Serve {
             config,
             control_socket,
@@ -86,7 +93,7 @@ async fn run(plan: Plan) -> ExitCode {
                     ExitCode::FAILURE
                 }
             };
-            drop(terminated);
+            drop(termination);
             code
         }
         Plan::Worker { state_file } => {
@@ -97,7 +104,7 @@ async fn run(plan: Plan) -> ExitCode {
                     ExitCode::FAILURE
                 }
             };
-            drop(terminated);
+            drop(termination);
             code
         }
     }
@@ -113,7 +120,7 @@ async fn run_worker_process(state_file: PathBuf) -> Result<()> {
 async fn hold(
     config: DaemonConfig,
     present: Option<Logging>,
-    terminated: impl Future<Output = ()>,
+    termination: Termination,
 ) -> ExitCode {
     let serving_log = match present.as_ref().map(Logging::redirect_serving).transpose() {
         Ok(serving_log) => serving_log,
@@ -140,30 +147,24 @@ async fn hold(
     let summary = config.seed.as_ref().map(|seed| held.launch_summary(seed));
     let stop = Arc::new(Notify::new());
     let mut announced = None;
-    let ended = holder::hold(
-        &mut held,
-        &launch,
-        async {
-            tokio::select! {
-                () = terminated => {}
-                () = stop.notified() => {}
-            }
-        },
-        || {
-            tracing::info!(
-                state_file = %config.state_file.display(),
-                control_socket = %control_socket.display(),
-                namespaces = document.namespaces.len(),
-                "voidportd started"
-            );
-            announced = Some(announce(
-                present.is_some(),
-                summary.as_ref(),
-                &control_socket,
-                &stop,
-            ));
-        },
-    )
+    let mut requests = Requests {
+        termination,
+        asked: &stop,
+    };
+    let ended = holder::hold(&mut held, &launch, &mut requests, || {
+        tracing::info!(
+            state_file = %config.state_file.display(),
+            control_socket = %control_socket.display(),
+            namespaces = document.namespaces.len(),
+            "voidportd started"
+        );
+        announced = Some(announce(
+            present.as_ref(),
+            summary.as_ref(),
+            &control_socket,
+            &stop,
+        ));
+    })
     .await;
     drop(held);
     if !stopped_as_asked(ended, announced, present.as_ref()).await {
@@ -180,7 +181,7 @@ enum Announced {
 }
 
 fn announce(
-    presented: bool,
+    present: Option<&Logging>,
     summary: Option<&LaunchSummary>,
     control_socket: &Path,
     stop: &Arc<Notify>,
@@ -194,9 +195,10 @@ fn announce(
         stop.notify_one();
         return Announced::Unreported;
     }
-    if presented {
+    if let Some(logging) = present {
         return Announced::Presenting(tui::present_serving(
             control_socket.to_path_buf(),
+            logging.file().to_path_buf(),
             summary.map(tui::notes),
             Arc::clone(stop),
         ));
@@ -227,12 +229,10 @@ async fn stopped_as_asked(
                 && let Some(logging) = present
             {
                 eprintln!("voidportd: {}", holder::END_BEFORE_READY);
-                if let Some(log_file) = logging.file() {
-                    eprintln!(
-                        "voidportd: The cause is in the log file {}. Fix it, then start voidportd again.",
-                        log_file.display()
-                    );
-                }
+                eprintln!(
+                    "voidportd: inspect {} for the cause, fix it, then restart voidportd.",
+                    logging.file().display()
+                );
             }
             ended == Ended::Stopped
         }
@@ -307,9 +307,13 @@ fn plan(args: Args) -> Result<Plan> {
         command,
     } = args;
     if tui && state.is_none() && command.is_none() {
+        let log_file = match log_file {
+            Some(path) => path,
+            None => default_interface_log()?,
+        };
         return Ok(Plan::Attach {
             socket: control_socket,
-            logging: Logging::choose(log_file, None),
+            logging: Logging::new(log_file),
         });
     }
     let mut config = match command {
@@ -349,9 +353,9 @@ fn plan(args: Args) -> Result<Plan> {
     if let Some(path) = control_socket {
         config = config.with_control_socket(path);
     }
-    let present = tui.then(|| Logging::choose(log_file, Some(&config.state_file)));
-    if let Some(Logging::File(path)) = &present {
-        config = config.with_log_file(path.clone());
+    let present = tui.then(|| Logging::beside_state(log_file, &config.state_file));
+    if let Some(logging) = &present {
+        config = config.with_log_file(logging.file().to_path_buf());
     }
     Ok(Plan::Hold { config, present })
 }
@@ -388,31 +392,65 @@ fn seed(share: ShareArgs) -> Result<Seed> {
 }
 
 fn default_state_file() -> Result<PathBuf> {
-    let directory = voidport_control::user_state_directory().context(
-        "neither XDG_STATE_HOME nor HOME is set: pass --state PATH to say where the \
-         state file should live",
+    let directory = create_user_state_directory(
+        "neither XDG_STATE_HOME nor HOME is set: pass --state PATH to choose the state file location",
     )?;
-    std::fs::create_dir_all(&directory)
-        .with_context(|| format!("cannot create {}", directory.display()))?;
     let state_file = directory.join("state.toml");
     tracing::info!(state_file = %state_file.display(), "sharing into the default state file");
     Ok(state_file)
 }
 
-fn terminated() -> io::Result<impl Future<Output = ()> + Send + 'static> {
-    use tokio::signal::unix::{SignalKind, signal};
+fn default_interface_log() -> Result<PathBuf> {
+    let directory = create_user_state_directory(
+        "neither XDG_STATE_HOME nor HOME is set: pass --log-file PATH to choose the TUI log location",
+    )?;
+    Ok(directory.join(tui::INTERFACE_LOG_FILE))
+}
 
-    let mut interrupt =
-        signal(SignalKind::interrupt()).map_err(|error| cannot_listen("SIGINT", &error))?;
-    let mut terminate =
-        signal(SignalKind::terminate()).map_err(|error| cannot_listen("SIGTERM", &error))?;
-    Ok(async move {
-        let signal = tokio::select! {
-            _ = interrupt.recv() => "SIGINT",
-            _ = terminate.recv() => "SIGTERM",
+fn create_user_state_directory(unset: &'static str) -> Result<PathBuf> {
+    let directory = voidport_control::user_state_directory().context(unset)?;
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("cannot create {}", directory.display()))?;
+    Ok(directory)
+}
+
+struct Termination {
+    interrupt: UnixSignal,
+    terminate: UnixSignal,
+}
+
+impl Termination {
+    fn listen() -> io::Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())
+                .map_err(|error| cannot_listen("SIGINT", &error))?,
+            terminate: signal(SignalKind::terminate())
+                .map_err(|error| cannot_listen("SIGTERM", &error))?,
+        })
+    }
+
+    async fn next(&mut self) -> &'static str {
+        let signal_name = tokio::select! {
+            _ = self.interrupt.recv() => "SIGINT",
+            _ = self.terminate.recv() => "SIGTERM",
         };
-        tracing::info!(signal, "shutting down");
-    })
+        tracing::info!(signal = signal_name, "shutting down");
+        signal_name
+    }
+}
+
+struct Requests<'a> {
+    termination: Termination,
+    asked: &'a Notify,
+}
+
+impl StopRequests for Requests<'_> {
+    async fn requested(&mut self) -> Option<&'static str> {
+        tokio::select! {
+            signal_name = self.termination.next() => Some(signal_name),
+            () = self.asked.notified() => None,
+        }
+    }
 }
 
 fn cannot_listen(signal: &str, error: &io::Error) -> io::Error {
@@ -429,13 +467,15 @@ mod tests {
 
         use rustix::process::{getpid, kill_process};
 
-        let terminated = terminated().expect("SIGINT and SIGTERM can be listened for");
-        tokio::pin!(terminated);
+        let mut termination =
+            Termination::listen().expect("SIGINT and SIGTERM can be listened for");
+        let next = termination.next();
+        tokio::pin!(next);
         let pending =
-            std::future::poll_fn(|cx| Poll::Ready(terminated.as_mut().poll(cx).is_pending())).await;
+            std::future::poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx).is_pending())).await;
         assert!(pending, "the shutdown future resolved without a signal");
         kill_process(getpid(), Signal::INT).expect("a process can signal itself");
-        terminated.await;
+        assert_eq!(next.await, "SIGINT");
     }
 
     #[test]

@@ -274,7 +274,7 @@ impl Pool {
                         Err(Dialed::Ended) => return Err(Ended),
                         Err(Dialed::Failed(failure, reason)) => (failure, reason),
                     };
-                    let (now, seed) = (self.now(), super::seed());
+                    let (now, seed) = (self.now(), voidport_session::backoff::entropy_seed());
                     let mut core = self.lock();
                     let ping = match core.dial_failed(&mut taker.taking, failure, now, seed) {
                         Ok(DialFailed::TakeAgain) => None,
