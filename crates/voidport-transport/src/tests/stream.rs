@@ -6,7 +6,7 @@ use std::io::{self, IoSlice, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::task::{Context, Poll};
 
@@ -80,6 +80,7 @@ impl RequestHandler for StreamTestHandler {
         let outcome = match encode_hello_reply(request_id, conn_id) {
             Ok(reply_bytes) => HelloOutcome::Accepted(Box::new(HelloAccepted {
                 connection_id: conn_id,
+                session_id: conn_id,
                 reply_bytes,
                 notifications: None,
                 close: None,
@@ -570,6 +571,7 @@ impl RequestHandler for HelloGateHandler {
         match encode_hello_reply(request_id, 42) {
             Ok(reply_bytes) => HelloOutcome::Accepted(Box::new(HelloAccepted {
                 connection_id: 42,
+                session_id: 42,
                 reply_bytes,
                 notifications: None,
                 close: None,
@@ -1237,6 +1239,7 @@ impl RequestHandler for CollectedWriteHandler {
         let outcome = match encode_hello_reply(request_id, 1) {
             Ok(reply_bytes) => HelloOutcome::Accepted(Box::new(HelloAccepted {
                 connection_id: 1,
+                session_id: 1,
                 reply_bytes,
                 notifications: None,
                 close: None,
@@ -1464,5 +1467,287 @@ async fn waiting_gate_applies_backpressure_above_send_buffer_budget() -> TestRes
 
     drop(writer);
     task.await?;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StreamFairKeyEvent {
+    Frame(u64, voidport_actor::FairKey),
+    Read(u64, voidport_actor::FairKey),
+    Write(u64, voidport_actor::FairKey),
+    StoreWriteReply(u64, voidport_actor::FairKey),
+    Disconnect(u64, voidport_actor::FairKey),
+}
+
+struct FairKeyStreamHandler {
+    base_conn: u64,
+    next_index: AtomicUsize,
+    sessions: Vec<u64>,
+    file_fd: crate::callback::SharedFd,
+    transfer: Transfer,
+    events_tx: mpsc::UnboundedSender<StreamFairKeyEvent>,
+}
+
+impl RequestHandler for FairKeyStreamHandler {
+    fn on_hello(
+        &self,
+        _peer: &Peer,
+        request_id: u64,
+        _frame_bytes: Vec<u8>,
+        _dax: Option<DaxShmemBackend>,
+    ) -> impl Future<Output = HelloOutcome> + Send {
+        let idx = self.next_index.fetch_add(1, Ordering::Relaxed);
+        let conn = self.base_conn + idx as u64;
+        let session_id = self.sessions.get(idx).copied().unwrap_or(conn);
+        std::future::ready(match encode_hello_reply(request_id, conn) {
+            Ok(reply_bytes) => HelloOutcome::Accepted(Box::new(HelloAccepted {
+                connection_id: conn,
+                session_id,
+                reply_bytes,
+                notifications: None,
+                close: None,
+            })),
+            Err(_) => HelloOutcome::Refused(Errno::IO),
+        })
+    }
+
+    fn on_frame(
+        &self,
+        connection_id: u64,
+        request_id: u64,
+        _opcode: Opcode,
+        _frame_bytes: Vec<u8>,
+    ) -> impl Future<Output = FrameOutcome> + Send {
+        assert!(
+            self.events_tx
+                .send(StreamFairKeyEvent::Frame(
+                    connection_id,
+                    voidport_actor::current_fair_key()
+                ))
+                .is_ok()
+        );
+        std::future::ready(
+            match FixedFrame::response(
+                request_id,
+                &RecalledResponse {
+                    reserved: U32::ZERO,
+                },
+            ) {
+                Ok(frame) => FrameOutcome::Fixed(frame),
+                Err(_) => FrameOutcome::Error(Errno::IO),
+            },
+        )
+    }
+
+    fn on_prepare_read(
+        &self,
+        connection_id: u64,
+        _request_id: u64,
+        request: ReadRequest,
+    ) -> impl Future<Output = ReadPlan> + Send {
+        assert!(
+            self.events_tx
+                .send(StreamFairKeyEvent::Read(
+                    connection_id,
+                    voidport_actor::current_fair_key()
+                ))
+                .is_ok()
+        );
+        std::future::ready(match FileOffset::try_from(request.offset.get()) {
+            Ok(offset) => ReadPlan::Ready {
+                fd: Arc::clone(&self.file_fd),
+                transfer: self.transfer,
+                offset,
+                size: u64::from(request.size.get()),
+                flags: request.flags.get(),
+                stop_ahead: None,
+            },
+            Err(errno) => ReadPlan::Error(errno),
+        })
+    }
+
+    fn on_prepare_write(
+        &self,
+        connection_id: u64,
+        _request_id: u64,
+        _node_id: u64,
+        request: WriteRequest,
+    ) -> impl Future<Output = WritePlan> + Send {
+        assert!(
+            self.events_tx
+                .send(StreamFairKeyEvent::Write(
+                    connection_id,
+                    voidport_actor::current_fair_key()
+                ))
+                .is_ok()
+        );
+        std::future::ready(match FileOffset::try_from(request.offset.get()) {
+            Ok(offset) => WritePlan::Collected {
+                target: WriteTarget::new(Arc::clone(&self.file_fd)),
+                transfer: self.transfer,
+                flags: ReadWriteFlags::empty(),
+                offset,
+            },
+            Err(errno) => WritePlan::Error(errno),
+        })
+    }
+
+    fn on_store_write_reply(
+        &self,
+        connection_id: u64,
+        _request_id: u64,
+        _reply_bytes: Vec<u8>,
+    ) -> impl Future<Output = ()> + Send {
+        assert!(
+            self.events_tx
+                .send(StreamFairKeyEvent::StoreWriteReply(
+                    connection_id,
+                    voidport_actor::current_fair_key()
+                ))
+                .is_ok()
+        );
+        std::future::ready(())
+    }
+
+    fn on_disconnect(&self, connection_id: u64) -> impl Future<Output = ()> + Send {
+        assert!(
+            self.events_tx
+                .send(StreamFairKeyEvent::Disconnect(
+                    connection_id,
+                    voidport_actor::current_fair_key()
+                ))
+                .is_ok()
+        );
+        std::future::ready(())
+    }
+}
+
+async fn expect_stream_read(stream: &mut UnixStream, expected: &[u8]) -> TestResult {
+    let _reply = read_next_frame(stream).await?;
+    let mut len_word = [0u8; voidport_proto::piece::PIECE_LEN_LEN];
+    let _len_read = stream.read_exact(&mut len_word).await?;
+    assert_eq!(u32::from_le_bytes(len_word) as usize, expected.len());
+    let mut data = vec![0u8; expected.len()];
+    let _data_read = stream.read_exact(&mut data).await?;
+    assert_eq!(data, expected);
+    let expected_closing = voidport_proto::piece::Closing::done(false).encode();
+    let mut closing = vec![0u8; expected_closing.len()];
+    let _closing_read = stream.read_exact(&mut closing).await?;
+    assert_eq!(closing, expected_closing);
+    Ok(())
+}
+
+async fn open_fair_key_stream(
+    name: &str,
+    handler: Arc<FairKeyStreamHandler>,
+    host_io: &HostIo,
+    draining: &watch::Receiver<bool>,
+) -> Result<
+    (UnixStream, tokio::task::JoinHandle<io::Result<()>>),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let (srv, mut client) = UnixStream::pair()?;
+    let task = tokio::spawn(serve_stream(
+        srv,
+        Peer::new(Transport::Unix, name),
+        handler,
+        StreamConfig {
+            host_io: host_io.clone(),
+            memory: None,
+            draining: draining.clone(),
+        },
+    ));
+    client.write_all(&encode_hello_request(1, b"ns")?).await?;
+    let _hello = read_next_frame(&mut client).await?;
+    Ok((client, task))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_connection_ops_carry_session_fair_keys() -> TestResult {
+    use voidport_actor::FairKey;
+
+    let io_pool = IoPool::new()?;
+    let host_io = HostIo::new(io_pool.clone());
+    let (_drain_tx, draining) = watch::channel(false);
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let mut file = tempfile::tempfile()?;
+    file.write_all(b"stream data")?;
+    let transfer = Transfer::of(file.as_fd(), false)?;
+    let handler = Arc::new(FairKeyStreamHandler {
+        base_conn: 20,
+        next_index: AtomicUsize::new(0),
+        sessions: vec![100, 100, 200],
+        file_fd: Arc::new(OwnedFd::from(file)),
+        transfer,
+        events_tx,
+    });
+
+    let (mut c1, task1) =
+        open_fair_key_stream("unix-1", Arc::clone(&handler), &host_io, &draining).await?;
+    let (mut c2, task2) =
+        open_fair_key_stream("unix-2", Arc::clone(&handler), &host_io, &draining).await?;
+    let (mut c3, task3) = open_fair_key_stream("unix-3", handler, &host_io, &draining).await?;
+
+    let session_100 = FairKey::Session(100);
+    let session_200 = FairKey::Session(200);
+    assert_ne!(session_100, FairKey::Global);
+    assert_ne!(session_200, FairKey::Global);
+    assert_ne!(session_100, session_200);
+
+    c1.write_all(&encode_recalled_request(2, 1)?).await?;
+    let _recalled1 = read_next_frame(&mut c1).await?;
+    assert_eq!(
+        events_rx.recv().await,
+        Some(StreamFairKeyEvent::Frame(20, session_100))
+    );
+
+    c2.write_all(&encode_recalled_request(2, 1)?).await?;
+    let _recalled2 = read_next_frame(&mut c2).await?;
+    assert_eq!(
+        events_rx.recv().await,
+        Some(StreamFairKeyEvent::Frame(21, session_100))
+    );
+
+    c2.write_all(&encode_read_request(3, 0, 6, 0)?).await?;
+    expect_stream_read(&mut c2, b"stream").await?;
+    assert_eq!(
+        events_rx.recv().await,
+        Some(StreamFairKeyEvent::Read(21, session_100))
+    );
+
+    c3.write_all(&encode_read_request(2, 0, 6, 0)?).await?;
+    expect_stream_read(&mut c3, b"stream").await?;
+    assert_eq!(
+        events_rx.recv().await,
+        Some(StreamFairKeyEvent::Read(22, session_200))
+    );
+
+    c1.write_all(&encode_write_request(3, 1, 0, 4)?).await?;
+    c1.write_all(b"abcd").await?;
+    let _write1 = read_next_frame(&mut c1).await?;
+    assert_eq!(
+        events_rx.recv().await,
+        Some(StreamFairKeyEvent::Write(20, session_100))
+    );
+    assert_eq!(
+        events_rx.recv().await,
+        Some(StreamFairKeyEvent::StoreWriteReply(20, session_100))
+    );
+
+    for (client, task, conn, key) in [
+        (c1, task1, 20, session_100),
+        (c2, task2, 21, session_100),
+        (c3, task3, 22, session_200),
+    ] {
+        drop(client);
+        task.await??;
+        assert_eq!(
+            events_rx.recv().await,
+            Some(StreamFairKeyEvent::Disconnect(conn, key))
+        );
+    }
+
+    host_io.shutdown().await;
+    io_pool.close().await;
     Ok(())
 }

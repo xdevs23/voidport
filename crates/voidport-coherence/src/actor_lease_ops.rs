@@ -43,7 +43,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if let Some(e) = self.lease_mut(k) {
             e.closing_for_give_way = true;
         }
-        self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);
+        self.release_host_fd(k.0, fd, ReleaseOp::CloseOnly, None, None, ctx);
     }
 
     pub(crate) fn handle_close_handle(
@@ -350,7 +350,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 self.set_post_teardown_state(k, Some(fd), lease.access, false);
             } else {
                 self.retain_fd_if_active(k, active, lease.access, &fd);
-                self.release_host_fd(fd, ReleaseOp::CloseOnly, None, evict_id, ctx);
+                self.release_host_fd(k.0, fd, ReleaseOp::CloseOnly, None, evict_id, ctx);
                 released = true;
             }
         } else if will_wait {
@@ -393,12 +393,12 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         match prev_state {
             Ls::Opening { prev, .. } => {
                 if let Some(fd) = prev.into_fd() {
-                    self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);
+                    self.release_host_fd(k.0, fd, ReleaseOp::CloseOnly, None, None, ctx);
                 }
             }
             Ls::Open { fd: Some(fd), .. } | Ls::Waiting { fd: Some(fd), .. } => {
                 fd.arm_give_way();
-                self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);
+                self.release_host_fd(k.0, fd, ReleaseOp::CloseOnly, None, None, ctx);
             }
             Ls::Acquiring {
                 fd,
@@ -428,7 +428,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                         }
                     } else {
                         fd.arm_give_way();
-                        self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);
+                        self.release_host_fd(k.0, fd, ReleaseOp::CloseOnly, None, None, ctx);
                     }
                 }
             }
@@ -536,7 +536,14 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         } else {
             ReleaseOp::GiveUpLease
         };
-        self.release_host_fd(fd, op, Some(ReleaseNotify::LeaseGiveUp(k)), evict_id, ctx);
+        self.release_host_fd(
+            k.0,
+            fd,
+            op,
+            Some(ReleaseNotify::LeaseGiveUp(k)),
+            evict_id,
+            ctx,
+        );
         true
     }
 }

@@ -6,6 +6,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use voidport_actor::{FairKey, with_fair_key};
 use voidport_control::{Listener, ListenerInfo, SessionSummary};
 use voidport_linux_limits::LIMITS;
 use voidport_proto::PROTOCOL_VERSION;
@@ -26,6 +27,7 @@ use voidport_transport::{
 use super::DataPlane;
 use crate::data::ResultTraceExt as _;
 use crate::data::ops::{self, OpCtx};
+use crate::data::sessions::ConnectionRoute;
 use crate::mesh::{HandoffStreamArgs, MeshBridge, count_open_fds, should_spill_local};
 
 impl DataPlane {
@@ -80,11 +82,31 @@ impl DataPlane {
             }
         }
     }
-    fn op_ctx<'a>(
-        &'a self,
-        route: &'a crate::data::sessions::ConnectionRoute,
-        request_id: u64,
-    ) -> OpCtx<'a> {
+    fn session_fair_key(&self, connection_id: u64) -> FairKey {
+        self.sessions
+            .route(connection_id)
+            .map_or(FairKey::Global, |route| {
+                FairKey::Session(route.session.id())
+            })
+    }
+
+    pub(super) async fn with_session_route<T, F, Fut>(
+        &self,
+        connection_id: u64,
+        missing: T,
+        f: F,
+    ) -> T
+    where
+        F: FnOnce(ConnectionRoute) -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let Some(route) = self.sessions.route(connection_id) else {
+            return missing;
+        };
+        with_fair_key(FairKey::Session(route.session.id()), f(route)).await
+    }
+
+    fn op_ctx<'a>(&'a self, route: &'a ConnectionRoute, request_id: u64) -> OpCtx<'a> {
         OpCtx {
             plane: self,
             session: &route.session,
@@ -241,10 +263,14 @@ impl RequestHandler for DataPlane {
         opcode: Opcode,
         frame_bytes: Vec<u8>,
     ) -> FrameOutcome {
-        let Some(route) = self.sessions.route(connection_id) else {
-            return FrameOutcome::Error(Errno::NODEV);
-        };
-        ops::dispatch(&self.op_ctx(&route, request_id), opcode, frame_bytes).await
+        self.with_session_route(
+            connection_id,
+            FrameOutcome::Error(Errno::NODEV),
+            |route| async move {
+                ops::dispatch(&self.op_ctx(&route, request_id), opcode, frame_bytes).await
+            },
+        )
+        .await
     }
 
     async fn on_prepare_read(
@@ -253,13 +279,17 @@ impl RequestHandler for DataPlane {
         request_id: u64,
         request: ReadRequest,
     ) -> ReadPlan {
-        let Some(route) = self.sessions.route(connection_id) else {
-            return ReadPlan::Error(Errno::NODEV);
-        };
-        route
-            .session
-            .record_read(route.session_conn_id, request_id, false);
-        ops::io::prepare_read(&self.op_ctx(&route, request_id), request).await
+        self.with_session_route(
+            connection_id,
+            ReadPlan::Error(Errno::NODEV),
+            |route| async move {
+                route
+                    .session
+                    .record_read(route.session_conn_id, request_id, false);
+                ops::io::prepare_read(&self.op_ctx(&route, request_id), request).await
+            },
+        )
+        .await
     }
 
     async fn on_prepare_write(
@@ -269,13 +299,17 @@ impl RequestHandler for DataPlane {
         _node_id: u64,
         request: WriteRequest,
     ) -> WritePlan {
-        let Some(route) = self.sessions.route(connection_id) else {
-            return WritePlan::Error(Errno::NODEV);
-        };
-        route
-            .session
-            .record_read(route.session_conn_id, request_id, true);
-        ops::io::prepare_write(&self.op_ctx(&route, request_id), request).await
+        self.with_session_route(
+            connection_id,
+            WritePlan::Error(Errno::NODEV),
+            |route| async move {
+                route
+                    .session
+                    .record_read(route.session_conn_id, request_id, true);
+                ops::io::prepare_write(&self.op_ctx(&route, request_id), request).await
+            },
+        )
+        .await
     }
 
     fn on_store_write_reply(
@@ -316,13 +350,21 @@ impl RequestHandler for DataPlane {
     }
 
     async fn on_unmap_dax(&self, connection_id: u64) {
-        self.release_dax_channel(connection_id).await;
+        with_fair_key(
+            self.session_fair_key(connection_id),
+            self.release_dax_channel(connection_id),
+        )
+        .await;
     }
 
     async fn on_disconnect(&self, connection_id: u64) {
-        self.sessions.disconnect(connection_id).await;
-        self.release_dax_channel(connection_id).await;
-        self.accept_gate.notify_released();
+        let key = self.session_fair_key(connection_id);
+        with_fair_key(key, async move {
+            self.sessions.disconnect(connection_id).await;
+            self.release_dax_channel(connection_id).await;
+            self.accept_gate.notify_released();
+        })
+        .await;
     }
 
     async fn on_pre_drain(&self) {

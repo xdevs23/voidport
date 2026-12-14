@@ -208,16 +208,14 @@ fn spawn_collected_write<W: Socket, H: RequestHandler>(
         offset,
     } = write;
     let task_ctx = ctx.clone();
-    let guard = ctx.handlers.enter();
     let payload_bytes: usize = pieces.iter().map(PieceBuffer::len).sum();
     let payload_guard = ctx.waiting_gate.enter_payload(payload_bytes);
-    drop(tasks.spawn(async move {
+    ctx.spawn_handler_task(tasks, async move {
         let prepared = match target {
             CollectedTarget::Ready(target) => {
                 if *task_ctx.stopped.borrow() {
                     task_ctx.retire(request_id);
                     drop(payload_guard);
-                    drop(guard);
                     return;
                 }
                 Ok(target)
@@ -229,7 +227,6 @@ fn spawn_collected_write<W: Socket, H: RequestHandler>(
                     _ = stopped.wait_for(|flag| *flag) => {
                         task_ctx.retire(request_id);
                         drop(payload_guard);
-                        drop(guard);
                         return;
                     }
                     res = ready => res,
@@ -277,7 +274,6 @@ fn spawn_collected_write<W: Socket, H: RequestHandler>(
         let Ok(frame) = encode_write_reply(request_id, outcome) else {
             task_ctx.retire(request_id);
             task_ctx.stop();
-            drop(guard);
             return;
         };
         task_ctx
@@ -285,8 +281,7 @@ fn spawn_collected_write<W: Socket, H: RequestHandler>(
             .on_store_write_reply(task_ctx.connection_id, request_id, frame.to_vec())
             .await;
         task_ctx.answer_bytes(request_id, &frame).await;
-        drop(guard);
-    }));
+    });
 }
 
 async fn drain_and_refuse<R, W, H>(
@@ -518,8 +513,7 @@ fn spawn_write_answer<W: Socket, H: RequestHandler>(
     already_stored: Option<FixedFrame>,
 ) {
     let task_ctx = ctx.clone();
-    let guard = ctx.handlers.enter();
-    drop(tasks.spawn(async move {
+    ctx.spawn_handler_task(tasks, async move {
         let reply = if let Some(frame) = already_stored {
             frame
         } else {
@@ -535,8 +529,7 @@ fn spawn_write_answer<W: Socket, H: RequestHandler>(
             frame
         };
         task_ctx.answer_bytes(request_id, &reply).await;
-        drop(guard);
-    }));
+    });
 }
 
 fn encode_write_reply(

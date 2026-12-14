@@ -258,6 +258,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         let pinned = req.pinned;
         self.run_in_pool(
             ctx,
+            k.0.fair_key(),
             move || {
                 let owned = open_without_waiting(pinned.as_fd(), OFlags::RDONLY)
                     .map_err(LeaseError::Unavailable)?;
@@ -296,7 +297,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         else {
             if let Ok(Ok(done)) = result {
                 let fd = self.wrap_fd(done.fd, false, k, ctx);
-                self.release_host_fd(fd, ReleaseOp::Undelegate, None, None, ctx);
+                self.release_host_fd(k.0, fd, ReleaseOp::Undelegate, None, None, ctx);
             }
             return self.advance_stop(ctx);
         };
@@ -340,6 +341,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             e.undelegating += 1;
         }
         self.release_host_fd(
+            k.0,
             fd,
             ReleaseOp::Undelegate,
             Some(ReleaseNotify::Delegation(k)),

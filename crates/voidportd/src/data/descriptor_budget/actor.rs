@@ -9,8 +9,8 @@ use rustix::io::Errno;
 use tokio::sync::futures::OwnedNotified;
 use tokio::sync::{Notify, watch};
 use voidport_actor::{
-    Actor, ActorContext, Control, IoPool, PressureLevel, Reply, try_reserve_map, try_reserve_vec,
-    try_vec_with_capacity,
+    Actor, ActorContext, Control, FairKey, IoPool, PressureLevel, Reply, try_reserve_map,
+    try_reserve_vec, try_vec_with_capacity, with_fair_key,
 };
 use voidport_coherence::CoherenceHandle;
 use voidport_host::open::{ImmutableFingerprint, ReopenPolicy, out_of_descriptors};
@@ -101,6 +101,7 @@ struct ReopenSpec {
     host_paths: Vec<HostBacking>,
     identity: NodeIdentity,
     policy: ReopenPolicy,
+    fair_key: FairKey,
 }
 
 struct InFlightReopen {
@@ -458,6 +459,7 @@ impl DescriptorBudgetActor {
         &mut self,
         pin: PinId,
         namespace: Arc<Namespace>,
+        fair_key: FairKey,
         waiter: DescriptorWaiter,
         ctx: &mut ActorContext<BudgetMsg>,
     ) {
@@ -499,6 +501,7 @@ impl DescriptorBudgetActor {
             policy: slot
                 .immutable_fingerprint
                 .map_or(ReopenPolicy::Strict, ReopenPolicy::ImmutableRebind),
+            fair_key,
         });
         drop(self.in_flight.insert(
             pin,
@@ -522,7 +525,8 @@ impl DescriptorBudgetActor {
             Arc::clone(&self.fd_released),
             ctx.weak_self(),
         );
-        ctx.spawn(async move {
+        let fair_key = spec.fair_key;
+        ctx.spawn(with_fair_key(fair_key, async move {
             if let Err(fallback_errno) = prepare_reopen_start(start, &io_pool, &fd_released).await {
                 if let Some(handle) = weak_self.upgrade() {
                     handle
@@ -568,7 +572,7 @@ impl DescriptorBudgetActor {
                     })
                     .or_trace("descriptor budget stopped before ReopenFinished");
             }
-        });
+        }));
     }
 
     fn handle_descriptor_for_graft(
@@ -576,6 +580,7 @@ impl DescriptorBudgetActor {
         pin: PinId,
         graft: &HostTarget,
         namespace: Arc<Namespace>,
+        fair_key: FairKey,
         reply: GraftDescriptorReply,
         ctx: &mut ActorContext<BudgetMsg>,
     ) {
@@ -588,6 +593,7 @@ impl DescriptorBudgetActor {
         self.dispatch_descriptor(
             pin,
             namespace,
+            fair_key,
             DescriptorWaiter::ForGraft { host_path, reply },
             ctx,
         );
@@ -835,11 +841,11 @@ impl Actor for DescriptorBudgetActor {
         match msg {
             BudgetMsg::InstallWithFd(spec, reply) => self.handle_install_with_fd(spec, reply, ctx),
             BudgetMsg::InstallBatch(specs, reply) => self.handle_install_batch(specs, reply, ctx),
-            BudgetMsg::Descriptor(pin, ns, reply) => {
-                self.dispatch_descriptor(pin, ns, DescriptorWaiter::Fd(reply), ctx);
+            BudgetMsg::Descriptor(pin, ns, fair_key, reply) => {
+                self.dispatch_descriptor(pin, ns, fair_key, DescriptorWaiter::Fd(reply), ctx);
             }
-            BudgetMsg::DescriptorForGraft(pin, graft, ns, reply) => {
-                self.handle_descriptor_for_graft(pin, &graft, ns, reply, ctx);
+            BudgetMsg::DescriptorForGraft(pin, graft, ns, fair_key, reply) => {
+                self.handle_descriptor_for_graft(pin, &graft, ns, fair_key, reply, ctx);
             }
             BudgetMsg::ReopenFinished {
                 pin,
@@ -914,7 +920,7 @@ mod tests {
     use rustix::io::Errno;
     use tokio::sync::{Notify, watch};
     use voidport_actor::{
-        ActorError, ActorHandle, IoPool, ManualPressure, MemoryCoordinator, PressureLevel,
+        ActorError, ActorHandle, FairKey, IoPool, ManualPressure, MemoryCoordinator, PressureLevel,
         spawn_actor_with_memory,
     };
     use voidport_coherence::{
@@ -990,7 +996,7 @@ mod tests {
         let handle = handle.clone();
         let mut fut = Box::pin(async move {
             handle
-                .ask(|reply| BudgetMsg::Descriptor(pin, ns, reply))
+                .ask(|reply| BudgetMsg::Descriptor(pin, ns, FairKey::Global, reply))
                 .await
         });
         let waker = Waker::noop();
@@ -1375,6 +1381,7 @@ mod tests {
             host_paths: vec![spec.host_path.clone()],
             identity: spec.identity,
             policy: ReopenPolicy::Strict,
+            fair_key: FairKey::Global,
         });
         let (target_pin, target_fd) = actor.insert_pin_slot(spec);
         drop(target_fd);
@@ -1464,7 +1471,9 @@ mod tests {
 
         let reopened_fd = fixture
             .handle
-            .ask(|reply| BudgetMsg::Descriptor(fixture.target_pin, Arc::clone(&ns), reply))
+            .ask(|reply| {
+                BudgetMsg::Descriptor(fixture.target_pin, Arc::clone(&ns), FairKey::Global, reply)
+            })
             .await??;
         assert!(
             fixture
@@ -1547,7 +1556,14 @@ mod tests {
         assert_eq!(
             fixture
                 .handle
-                .ask(|reply| BudgetMsg::Descriptor(fixture.target_pin, Arc::clone(&ns), reply))
+                .ask(|reply| {
+                    BudgetMsg::Descriptor(
+                        fixture.target_pin,
+                        Arc::clone(&ns),
+                        FairKey::Global,
+                        reply,
+                    )
+                })
                 .await?
                 .err(),
             Some(Errno::STALE)
@@ -1849,6 +1865,7 @@ mod tests {
             host_paths: vec![target_spec.host_path.clone()],
             identity: target_spec.identity,
             policy: ReopenPolicy::Strict,
+            fair_key: FairKey::Global,
         });
         let (target_pin, target_fd) = actor.insert_pin_slot(target_spec);
         drop(target_fd);

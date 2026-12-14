@@ -78,6 +78,7 @@ impl RequestHandler for VirtioTestHandler {
                 assert!(self.connected_tx.send(conn).is_ok());
                 HelloOutcome::Accepted(Box::new(HelloAccepted {
                     connection_id: conn,
+                    session_id: conn,
                     reply_bytes,
                     notifications: None,
                     close: None,
@@ -522,6 +523,7 @@ impl RequestHandler for UnmapOnTeardownHandler {
                 assert!(self.connected_tx.send(conn).is_ok());
                 HelloOutcome::Accepted(Box::new(HelloAccepted {
                     connection_id: conn,
+                    session_id: conn,
                     reply_bytes,
                     notifications: None,
                     close: None,
@@ -823,6 +825,7 @@ impl RequestHandler for MapOnFrameHandler {
                 assert!(self.connected_tx.send(conn).is_ok());
                 HelloOutcome::Accepted(Box::new(HelloAccepted {
                     connection_id: conn,
+                    session_id: conn,
                     reply_bytes,
                     notifications: None,
                     close: None,
@@ -1149,6 +1152,7 @@ impl RequestHandler for DirectDispatchHandler {
                 assert!(self.connected_tx.send(conn).is_ok());
                 HelloOutcome::Accepted(Box::new(HelloAccepted {
                     connection_id: conn,
+                    session_id: conn,
                     reply_bytes,
                     notifications: None,
                     close: None,
@@ -1386,6 +1390,314 @@ async fn virtio_frame_after_close_in_batch_preserves_order_via_slow_pending() ->
         0
     );
     assert!(frames_rx.try_recv().is_err());
+
+    channels_runner.stop().await?;
+    dax_runner.stop().await?;
+    io_pool.close().await;
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FairKeyEvent {
+    Hello(u64, voidport_actor::FairKey),
+    Frame(u64, voidport_actor::FairKey),
+    Read(u64, voidport_actor::FairKey),
+    Write(u64, voidport_actor::FairKey),
+    StoreWriteReply(u64, voidport_actor::FairKey),
+    UnmapDax(u64, voidport_actor::FairKey),
+    Disconnect(u64, voidport_actor::FairKey),
+}
+
+struct FairKeyVirtioHandler {
+    base_conn: u64,
+    next_index: AtomicUsize,
+    sessions: Vec<u64>,
+    file_fd: crate::callback::SharedFd,
+    transfer: crate::wire::Transfer,
+    events_tx: mpsc::UnboundedSender<FairKeyEvent>,
+}
+
+impl RequestHandler for FairKeyVirtioHandler {
+    fn on_hello(
+        &self,
+        _peer: &Peer,
+        request_id: u64,
+        _frame_bytes: Vec<u8>,
+        _dax: Option<DaxShmemBackend>,
+    ) -> impl Future<Output = HelloOutcome> + Send {
+        let idx = self.next_index.fetch_add(1, Ordering::Relaxed);
+        let conn = self.base_conn + idx as u64;
+        let session_id = self.sessions.get(idx).copied().unwrap_or(conn);
+        assert!(
+            self.events_tx
+                .send(FairKeyEvent::Hello(
+                    conn,
+                    voidport_actor::current_fair_key(),
+                ))
+                .is_ok()
+        );
+        std::future::ready(match encode_hello_reply(request_id, conn) {
+            Ok(reply_bytes) => HelloOutcome::Accepted(Box::new(HelloAccepted {
+                connection_id: conn,
+                session_id,
+                reply_bytes,
+                notifications: None,
+                close: None,
+            })),
+            Err(_) => HelloOutcome::Refused(Errno::IO),
+        })
+    }
+
+    fn on_frame(
+        &self,
+        connection_id: u64,
+        _request_id: u64,
+        _opcode: Opcode,
+        _frame_bytes: Vec<u8>,
+    ) -> impl Future<Output = FrameOutcome> + Send {
+        assert!(
+            self.events_tx
+                .send(FairKeyEvent::Frame(
+                    connection_id,
+                    voidport_actor::current_fair_key(),
+                ))
+                .is_ok()
+        );
+        std::future::ready(FrameOutcome::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_read(
+        &self,
+        connection_id: u64,
+        _request_id: u64,
+        request: ReadRequest,
+    ) -> impl Future<Output = ReadPlan> + Send {
+        assert!(
+            self.events_tx
+                .send(FairKeyEvent::Read(
+                    connection_id,
+                    voidport_actor::current_fair_key(),
+                ))
+                .is_ok()
+        );
+        std::future::ready(
+            match crate::wire::FileOffset::try_from(request.offset.get()) {
+                Ok(offset) => ReadPlan::Ready {
+                    fd: Arc::clone(&self.file_fd),
+                    transfer: self.transfer,
+                    offset,
+                    size: u64::from(request.size.get()),
+                    flags: request.flags.get(),
+                    stop_ahead: None,
+                },
+                Err(errno) => ReadPlan::Error(errno),
+            },
+        )
+    }
+
+    fn on_prepare_write(
+        &self,
+        connection_id: u64,
+        _request_id: u64,
+        _node_id: u64,
+        request: WriteRequest,
+    ) -> impl Future<Output = WritePlan> + Send {
+        assert!(
+            self.events_tx
+                .send(FairKeyEvent::Write(
+                    connection_id,
+                    voidport_actor::current_fair_key(),
+                ))
+                .is_ok()
+        );
+        std::future::ready(
+            match crate::wire::FileOffset::try_from(request.offset.get()) {
+                Ok(offset) => WritePlan::Streamed {
+                    target: crate::callback::WriteTarget::new(Arc::clone(&self.file_fd)),
+                    transfer: self.transfer,
+                    flags: rustix::io::ReadWriteFlags::empty(),
+                    offset,
+                },
+                Err(errno) => WritePlan::Error(errno),
+            },
+        )
+    }
+
+    fn on_store_write_reply(
+        &self,
+        connection_id: u64,
+        _request_id: u64,
+        _reply_bytes: Vec<u8>,
+    ) -> impl Future<Output = ()> + Send {
+        assert!(
+            self.events_tx
+                .send(FairKeyEvent::StoreWriteReply(
+                    connection_id,
+                    voidport_actor::current_fair_key(),
+                ))
+                .is_ok()
+        );
+        std::future::ready(())
+    }
+
+    fn on_unmap_dax(&self, connection_id: u64) -> impl Future<Output = ()> + Send {
+        assert!(
+            self.events_tx
+                .send(FairKeyEvent::UnmapDax(
+                    connection_id,
+                    voidport_actor::current_fair_key(),
+                ))
+                .is_ok()
+        );
+        std::future::ready(())
+    }
+
+    fn on_disconnect(&self, connection_id: u64) -> impl Future<Output = ()> + Send {
+        assert!(
+            self.events_tx
+                .send(FairKeyEvent::Disconnect(
+                    connection_id,
+                    voidport_actor::current_fair_key(),
+                ))
+                .is_ok()
+        );
+        std::future::ready(())
+    }
+}
+
+async fn serve_frame_and_wait_reply(
+    channels: &ChannelsHandle,
+    channel: ChannelNumber,
+    frame: &[u8],
+) -> TestResult {
+    let (chain, mut fin, _mw) = build_frame_chain(channel, frame)?;
+    channels.serve(chain);
+    assert!(fin.recv().await.ok_or("virtio reply missing")?.written > 0);
+    Ok(())
+}
+
+async fn open_fair_key_channel(
+    channels: &ChannelsHandle,
+    events_rx: &mut mpsc::UnboundedReceiver<FairKeyEvent>,
+    channel: ChannelNumber,
+    namespace: &[u8],
+    expected_conn: u64,
+) -> TestResult {
+    serve_frame_and_wait_reply(channels, channel, &encode_hello_request(1, namespace)?).await?;
+    assert_eq!(
+        events_rx.recv().await,
+        Some(FairKeyEvent::Hello(
+            expected_conn,
+            voidport_actor::FairKey::Channel(channel.0),
+        ))
+    );
+    Ok(())
+}
+
+async fn close_fair_key_channel(
+    channels: &ChannelsHandle,
+    events_rx: &mut mpsc::UnboundedReceiver<FairKeyEvent>,
+    channel: ChannelNumber,
+    expected_conn: u64,
+    expected_key: voidport_actor::FairKey,
+) -> TestResult {
+    let close = build_control_chain(channel, ChainKind::Close)?;
+    channels.serve(close.chain);
+    assert_eq!(
+        events_rx.recv().await,
+        Some(FairKeyEvent::UnmapDax(expected_conn, expected_key))
+    );
+    assert_eq!(
+        events_rx.recv().await,
+        Some(FairKeyEvent::Disconnect(expected_conn, expected_key))
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn virtio_channel_ops_carry_channel_and_session_fair_keys() -> TestResult {
+    use std::os::fd::AsFd as _;
+    use voidport_actor::FairKey;
+
+    let io_pool = IoPool::new()?;
+    let (_drain_tx, draining) = watch::channel(false);
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let mut file = tempfile::tempfile()?;
+    file.write_all(b"hello world")?;
+    let transfer = crate::wire::Transfer::of(file.as_fd(), false)?;
+    let (dax, dax_runner) = DaxShmemBackend::spawn(io_pool.clone());
+    let handler = Arc::new(FairKeyVirtioHandler {
+        base_conn: 10,
+        next_index: AtomicUsize::new(0),
+        sessions: vec![1, 1, 2],
+        file_fd: Arc::new(OwnedFd::from(file)),
+        transfer,
+        events_tx,
+    });
+    let (channels, channels_runner) = ChannelsHandle::spawn(
+        handler,
+        Peer::new(Transport::VhostUser, "vhost-user"),
+        io_pool.clone(),
+        dax,
+        draining,
+    );
+
+    open_fair_key_channel(&channels, &mut events_rx, ChannelNumber(1), b"ns1", 10).await?;
+    open_fair_key_channel(&channels, &mut events_rx, ChannelNumber(2), b"ns1", 11).await?;
+    open_fair_key_channel(&channels, &mut events_rx, ChannelNumber(3), b"ns2", 12).await?;
+
+    let session_1 = FairKey::Session(1);
+    let session_2 = FairKey::Session(2);
+    assert_ne!(session_1, FairKey::Global);
+    assert_ne!(session_2, FairKey::Global);
+    assert_ne!(session_1, session_2);
+    assert_ne!(FairKey::Channel(1), session_1);
+
+    for (channel, conn) in [(ChannelNumber(1), 10), (ChannelNumber(2), 11)] {
+        serve_frame_and_wait_reply(&channels, channel, &encode_recalled_request(2, 1)?).await?;
+        assert_eq!(
+            events_rx.recv().await,
+            Some(FairKeyEvent::Frame(conn, session_1))
+        );
+    }
+
+    for (channel, req_id, conn, key) in [
+        (ChannelNumber(2), 3, 11, session_1),
+        (ChannelNumber(3), 2, 12, session_2),
+    ] {
+        serve_frame_and_wait_reply(
+            &channels,
+            channel,
+            &super::encode_read_request(req_id, 0, 5, 0)?,
+        )
+        .await?;
+        assert_eq!(events_rx.recv().await, Some(FairKeyEvent::Read(conn, key)));
+    }
+
+    let mut write_bytes = super::encode_write_request(3, 1, 0, 4)?;
+    write_bytes.extend_from_slice(b"test");
+    serve_frame_and_wait_reply(&channels, ChannelNumber(1), &write_bytes).await?;
+    assert_eq!(
+        events_rx.recv().await,
+        Some(FairKeyEvent::Write(10, session_1))
+    );
+    assert_eq!(
+        events_rx.recv().await,
+        Some(FairKeyEvent::StoreWriteReply(10, session_1))
+    );
+
+    close_fair_key_channel(&channels, &mut events_rx, ChannelNumber(1), 10, session_1).await?;
+    close_fair_key_channel(&channels, &mut events_rx, ChannelNumber(3), 12, session_2).await?;
+
+    channels.reset().await;
+    assert_eq!(
+        events_rx.recv().await,
+        Some(FairKeyEvent::UnmapDax(11, session_1))
+    );
+    assert_eq!(
+        events_rx.recv().await,
+        Some(FairKeyEvent::Disconnect(11, session_1))
+    );
 
     channels_runner.stop().await?;
     dax_runner.stop().await?;

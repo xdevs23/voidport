@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tokio::sync::{Notify, watch};
 use voidport_actor::{
-    Actor, ActorContext, ActorHandle, ActorRunner, Control, IoPool, Reply, WeakActorHandle,
-    spawn_actor, try_reserve_vec,
+    Actor, ActorContext, ActorHandle, ActorRunner, Control, FairKey, IoPool, Reply,
+    WeakActorHandle, spawn_actor, try_reserve_vec, with_fair_key,
 };
 use voidport_proto::chain::{ChainHead, ChainKind, ChannelNumber};
 use voidport_proto::opcode::Opcode;
@@ -27,6 +27,7 @@ use crate::stream::ReadHello;
 pub(super) struct OpenChannel {
     pub(super) id: u64,
     pub(super) connection_id: u64,
+    pub(super) session_id: u64,
     pub(super) listens: ListensHandle,
     pub(super) stop_tx: Arc<watch::Sender<bool>>,
     pub(super) stopped: watch::Receiver<bool>,
@@ -34,6 +35,10 @@ pub(super) struct OpenChannel {
 }
 
 impl OpenChannel {
+    pub(super) const fn fair_key(&self) -> FairKey {
+        FairKey::Session(self.session_id)
+    }
+
     pub(super) fn trigger_stop(&self) {
         self.stop_tx.send_modify(|flag| *flag = true);
     }
@@ -295,7 +300,10 @@ impl<H: RequestHandler> ChannelsActor<H> {
                     dax: self.dax.clone(),
                     draining: self.draining.clone(),
                 };
-                ctx.spawn(open_channel(args));
+                ctx.spawn(with_fair_key(
+                    FairKey::Channel(channel.0),
+                    open_channel(args),
+                ));
             }
         }
     }

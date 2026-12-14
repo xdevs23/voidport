@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UnixStream, tcp, unix};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use voidport_actor::{MemoryHandle, try_vec_with_capacity};
+use voidport_actor::{FairKey, MemoryHandle, try_vec_with_capacity, with_fair_key};
 use voidport_host::HostIo;
 use voidport_linux_limits::LIMITS;
 use voidport_proto::error::FramingError;
@@ -140,6 +140,7 @@ pub struct StreamConfig {
 
 pub(crate) struct StreamCtx<W, H> {
     pub(crate) connection_id: u64,
+    pub(crate) session_id: u64,
     pub(crate) handler: Arc<H>,
     pub(crate) writer: WriterHandle<W>,
     pub(crate) waiting_gate: Arc<WaitingGate>,
@@ -156,6 +157,7 @@ impl<W, H> Clone for StreamCtx<W, H> {
     fn clone(&self) -> Self {
         Self {
             connection_id: self.connection_id,
+            session_id: self.session_id,
             handler: Arc::clone(&self.handler),
             writer: self.writer.clone(),
             waiting_gate: Arc::clone(&self.waiting_gate),
@@ -171,6 +173,23 @@ impl<W, H> Clone for StreamCtx<W, H> {
 }
 
 impl<W: Socket, H: RequestHandler> StreamCtx<W, H> {
+    pub(crate) const fn fair_key(&self) -> FairKey {
+        FairKey::Session(self.session_id)
+    }
+
+    pub(crate) fn spawn_handler_task(
+        &self,
+        tasks: &mut JoinSet<()>,
+        fut: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let fair_key = self.fair_key();
+        let guard = self.handlers.enter();
+        drop(tasks.spawn(with_fair_key(fair_key, async move {
+            fut.await;
+            drop(guard);
+        })));
+    }
+
     pub(crate) fn stop(&self) {
         self.stop_tx.send_modify(|flag| *flag = true);
     }
@@ -284,59 +303,65 @@ pub async fn serve_stream_after_hello<S: DataStream, H: RequestHandler>(
     };
 
     let connection_id = accepted.connection_id;
-    let write_res = match writer.write_all(&accepted.reply_bytes).await {
-        Ok(()) => writer.flush().await,
-        Err(err) => Err(err),
-    };
-    if let Err(err) = write_res {
-        handler.on_connection_closing(connection_id).await;
-        handler.on_disconnect(connection_id).await;
-        return Err(err);
-    }
-
-    let (stop_tx, stopped) = watch::channel(false);
-    let stop_tx = Arc::new(stop_tx);
-    let (writer_handle, waiting_gate, writer_task) = WriterHandle::spawn(writer, stopped.clone());
-    let (retire_tx, retire_rx) = mpsc::unbounded_channel();
-    let handlers = Arc::new(ActiveHandlers::default());
-
-    let ctx = StreamCtx {
-        connection_id,
-        handler: Arc::clone(&handler),
-        writer: writer_handle.clone(),
-        waiting_gate: Arc::clone(&waiting_gate),
-        handlers: Arc::clone(&handlers),
-        retire_tx,
-        host_io: config.host_io,
-        memory: config.memory,
-        stop_tx,
-        stopped: stopped.clone(),
-        draining: config.draining.clone(),
-    };
-
-    let mut tasks = JoinSet::new();
-    spawn_stream_monitors(&ctx, accepted.close, accepted.notifications, &mut tasks);
-
-    let read_result = read_loop(&ctx, &waiting_gate, &mut reader, retire_rx, &mut tasks).await;
-
-    if *config.draining.borrow() {
-        handlers.wait_idle().await;
-    }
-    ctx.stop();
-    handler.on_connection_closing(connection_id).await;
-    while let Some(res) = tasks.join_next().await {
-        if let Err(err) = res {
-            tracing::error!(error = %err, "stream task failed during shutdown");
+    let session_id = accepted.session_id;
+    with_fair_key(FairKey::Session(session_id), async move {
+        let write_res = match writer.write_all(&accepted.reply_bytes).await {
+            Ok(()) => writer.flush().await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = write_res {
+            handler.on_connection_closing(connection_id).await;
+            handler.on_disconnect(connection_id).await;
+            return Err(err);
         }
-    }
-    drop(ctx);
-    drop(writer_handle);
-    if let Err(err) = writer_task.await {
-        tracing::error!(error = %err, "stream writer task panicked on shutdown");
-    }
 
-    handler.on_disconnect(connection_id).await;
-    read_result
+        let (stop_tx, stopped) = watch::channel(false);
+        let stop_tx = Arc::new(stop_tx);
+        let (writer_handle, waiting_gate, writer_task) =
+            WriterHandle::spawn(writer, stopped.clone());
+        let (retire_tx, retire_rx) = mpsc::unbounded_channel();
+        let handlers = Arc::new(ActiveHandlers::default());
+
+        let ctx = StreamCtx {
+            connection_id,
+            session_id,
+            handler: Arc::clone(&handler),
+            writer: writer_handle.clone(),
+            waiting_gate: Arc::clone(&waiting_gate),
+            handlers: Arc::clone(&handlers),
+            retire_tx,
+            host_io: config.host_io,
+            memory: config.memory,
+            stop_tx,
+            stopped: stopped.clone(),
+            draining: config.draining.clone(),
+        };
+
+        let mut tasks = JoinSet::new();
+        spawn_stream_monitors(&ctx, accepted.close, accepted.notifications, &mut tasks);
+
+        let read_result = read_loop(&ctx, &waiting_gate, &mut reader, retire_rx, &mut tasks).await;
+
+        if *config.draining.borrow() {
+            handlers.wait_idle().await;
+        }
+        ctx.stop();
+        handler.on_connection_closing(connection_id).await;
+        while let Some(res) = tasks.join_next().await {
+            if let Err(err) = res {
+                tracing::error!(error = %err, "stream task failed during shutdown");
+            }
+        }
+        drop(ctx);
+        drop(writer_handle);
+        if let Err(err) = writer_task.await {
+            tracing::error!(error = %err, "stream writer task panicked on shutdown");
+        }
+
+        handler.on_disconnect(connection_id).await;
+        read_result
+    })
+    .await
 }
 
 fn spawn_stream_monitors<W: Socket, H: RequestHandler>(
@@ -365,7 +390,8 @@ fn spawn_stream_monitors<W: Socket, H: RequestHandler>(
     }
     if let Some((queue, provider)) = notifications {
         let notify_ctx = ctx.clone();
-        drop(tasks.spawn(async move {
+        let fair_key = notify_ctx.fair_key();
+        drop(tasks.spawn(with_fair_key(fair_key, async move {
             let sink = StreamNoticeSink {
                 writer: notify_ctx.writer.clone(),
                 stopped: notify_ctx.stopped.clone(),
@@ -384,7 +410,7 @@ fn spawn_stream_monitors<W: Socket, H: RequestHandler>(
                 tracing::debug!(error = %err, "closing stream after notification error");
                 notify_ctx.stop();
             }
-        }));
+        })));
     }
 }
 
@@ -480,11 +506,9 @@ where
                 .map_err(framing_io)?
                 .body();
             let task_ctx = ctx.clone();
-            let guard = ctx.handlers.enter();
-            drop(tasks.spawn(async move {
+            ctx.spawn_handler_task(tasks, async move {
                 read::handle_read(task_ctx, request_id, req).await;
-                drop(guard);
-            }));
+            });
         }
         Opcode::Cancel => {
             let target = frame
@@ -494,30 +518,25 @@ where
                 .request_id
                 .get();
             let task_ctx = ctx.clone();
-            let guard = ctx.handlers.enter();
-            drop(tasks.spawn(async move {
+            ctx.spawn_handler_task(tasks, async move {
                 task_ctx
                     .handler
                     .on_cancel(task_ctx.connection_id, target)
                     .await;
-                drop(guard);
-            }));
+            });
         }
         Opcode::Ping => {
             let _validated = frame.request::<PingRequest>().map_err(framing_io)?;
             let reply =
                 FixedFrame::response(request_id, &PingResponse::new()).map_err(framing_io)?;
             let task_ctx = ctx.clone();
-            let guard = ctx.handlers.enter();
-            drop(tasks.spawn(async move {
+            ctx.spawn_handler_task(tasks, async move {
                 task_ctx.answer_bytes(request_id, &reply).await;
-                drop(guard);
-            }));
+            });
         }
         _ => {
             let task_ctx = ctx.clone();
-            let guard = ctx.handlers.enter();
-            drop(tasks.spawn(async move {
+            ctx.spawn_handler_task(tasks, async move {
                 let outcome = task_ctx
                     .handler
                     .on_frame(task_ctx.connection_id, request_id, opcode, bytes)
@@ -534,8 +553,7 @@ where
                     FrameOutcome::Silent => task_ctx.retire(request_id),
                     FrameOutcome::Error(errno) => task_ctx.refuse(request_id, opcode, errno).await,
                 }
-                drop(guard);
-            }));
+            });
         }
     }
     Ok(true)

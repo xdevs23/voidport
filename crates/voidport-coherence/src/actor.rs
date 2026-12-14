@@ -9,8 +9,8 @@ use std::sync::Arc;
 use rustix::process::Pid;
 use tokio::sync::{Notify, mpsc, oneshot};
 use voidport_actor::{
-    Actor, ActorHandle, Control, IoPool, IoPoolError, PressureLevel, Reply, try_push_vec,
-    try_reserve_deque,
+    Actor, ActorHandle, Control, FairKey, IoPool, IoPoolError, PressureLevel, Reply, try_push_vec,
+    try_reserve_deque, with_fair_key,
 };
 use voidport_host::LeaseKind;
 
@@ -223,14 +223,21 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         )
     }
 
-    pub(crate) fn run_in_pool<R, F, IntoMsg>(&self, ctx: &mut Ctx, job: F, into_msg: IntoMsg)
-    where
+    pub(crate) fn run_in_pool<R, F, IntoMsg>(
+        &self,
+        ctx: &mut Ctx,
+        fair_key: FairKey,
+        job: F,
+        into_msg: IntoMsg,
+    ) where
         R: Send + 'static,
         F: FnOnce() -> R + Send + 'static,
         IntoMsg: FnOnce(Result<R, IoPoolError>) -> M + Send + 'static,
     {
         let (pool, weak) = (self.pool.clone(), ctx.weak_self());
-        ctx.spawn(async move { send_to(&weak, into_msg(pool.spawn(job).await)) });
+        ctx.spawn(with_fair_key(fair_key, async move {
+            send_to(&weak, into_msg(pool.spawn(job).await));
+        }));
     }
 
     pub(crate) fn dispatch(&mut self, msg: M, ctx: &mut Ctx) {

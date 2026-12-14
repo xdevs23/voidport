@@ -62,6 +62,7 @@ impl Default for HelloLimits {
 
 pub struct HelloAccepted {
     pub connection_id: u64,
+    pub session_id: u64,
     pub reply_bytes: Vec<u8>,
     pub notifications: Option<(NotificationQueue, Arc<dyn NoticeProvider>)>,
     pub close: Option<watch::Receiver<bool>>,

@@ -3,13 +3,18 @@
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc as std_mpsc};
+use std::time::Duration;
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use tempfile::TempDir;
-use tokio::sync::{mpsc, watch};
-use voidport_actor::{ActorHandle, ActorRunner, IoPool, spawn_actor};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::timeout;
+use voidport_actor::{
+    ActorHandle, ActorRunner, FairKey, HealthSnapshot, IoPool, ManualHealth, PressureLevel,
+    spawn_actor, with_fair_key,
+};
 use voidport_host::{Breaks, HostIdentity, LeaseKind, open_without_waiting};
 use voidport_proto::ops::recall::Grants;
 
@@ -464,4 +469,186 @@ async fn bulk_recall_all_for_stop_flushes_lingering_and_open_fds_cleanly() {
             "host lease released after stop",
         ));
     }
+}
+
+fn single_worker_io_pool() -> (IoPool, ManualHealth) {
+    let single_worker_health = HealthSnapshot {
+        online_cpus: 1,
+        cpu_pressure: PressureLevel::Normal,
+        memory_pressure: PressureLevel::Critical,
+        io_pressure: PressureLevel::Normal,
+        runnable_tasks: Some(1),
+        system_threads: Some(64),
+        process_threads: Some(4),
+        task_headroom: Some(100),
+    };
+    let (health, manual) = ManualHealth::new(single_worker_health);
+    (
+        must(IoPool::with_health(health), "single-worker io pool"),
+        manual,
+    )
+}
+
+async fn park_single_worker_with_backlog(
+    io_pool: &IoPool,
+    key: FairKey,
+    backlog: usize,
+    wait: Duration,
+) -> (
+    std_mpsc::Sender<()>,
+    oneshot::Receiver<()>,
+    Vec<std_mpsc::Sender<()>>,
+) {
+    let (running_entered_tx, running_entered_rx) = oneshot::channel();
+    let (running_release_tx, running_release_rx) = std_mpsc::channel::<()>();
+    must(
+        with_fair_key(key, async {
+            io_pool.submit_detached(move || {
+                assert_eq!(running_entered_tx.send(()), Ok(()));
+                assert_eq!(running_release_rx.recv(), Ok(()));
+            })
+        })
+        .await,
+        "submit blocking worker job",
+    );
+    must(
+        must(timeout(wait, running_entered_rx).await, "worker entered"),
+        "worker entered recv",
+    );
+    assert_eq!(io_pool.worker_count(), 1);
+
+    let (first_entered_tx, first_entered_rx) = oneshot::channel();
+    let mut first_tx = Some(first_entered_tx);
+    let mut backlog_gates = Vec::with_capacity(backlog);
+    with_fair_key(key, async {
+        for _ in 0..backlog {
+            let (gate_tx, gate_rx) = std_mpsc::channel::<()>();
+            backlog_gates.push(gate_tx);
+            let entered = first_tx.take();
+            must(
+                io_pool.submit_detached(move || {
+                    if let Some(tx) = entered {
+                        assert_eq!(tx.send(()), Ok(()));
+                    }
+                    assert_eq!(gate_rx.recv(), Ok(()));
+                }),
+                "submit backlog job",
+            );
+        }
+    })
+    .await;
+    (running_release_tx, first_entered_rx, backlog_gates)
+}
+
+#[tokio::test]
+async fn session_coherence_io_pool_jobs_run_under_session_fair_key() {
+    const BACKLOG: usize = 4;
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    let dir = must(TempDir::new(), "tempdir on ext4");
+    let (noisy_pinned, noisy_id) = create_ext4_file(dir.path(), "fair_noisy.bin", 4096);
+    let (quiet_pinned, quiet_id) = create_ext4_file(dir.path(), "fair_quiet.bin", 4096);
+    let (io_pool, manual) = single_worker_io_pool();
+    let (handle, runner) = start_single_shard_with_pool(io_pool.clone());
+
+    let (noisy, quiet) = (SessionId(710), SessionId(711));
+    subscribe_with_window(&handle, noisy, default_window()).await;
+    subscribe_with_window(&handle, quiet, default_window()).await;
+
+    let (running_release_tx, first_backlog_entered_rx, backlog_gates) =
+        park_single_worker_with_backlog(&io_pool, FairKey::Session(noisy.0), BACKLOG, WAIT_TIMEOUT)
+            .await;
+
+    let noisy_handle = handle.clone();
+    let mut open_noisy = tokio::spawn(async move {
+        noisy_handle
+            .open_file(open_req(
+                noisy,
+                noisy_id,
+                1,
+                Coverage::Immutable,
+                &noisy_pinned,
+                OFlags::RDONLY,
+            ))
+            .await
+    });
+    let quiet_handle = handle.clone();
+    let open_quiet = tokio::spawn(async move {
+        quiet_handle
+            .open_file(open_req(
+                quiet,
+                quiet_id,
+                2,
+                Coverage::Immutable,
+                &quiet_pinned,
+                OFlags::RDONLY,
+            ))
+            .await
+    });
+
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let stats = must(
+        must(timeout(WAIT_TIMEOUT, handle.stats()).await, "stats barrier"),
+        "stats ok",
+    );
+    assert_eq!(stats.active_leases, 0);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    must(running_release_tx.send(()), "release blocking worker job");
+
+    let quiet_opened = must(
+        must(
+            must(
+                timeout(WAIT_TIMEOUT, open_quiet).await,
+                "quiet session open cuts ahead of noisy session backlog",
+            ),
+            "quiet task join",
+        ),
+        "quiet open ok",
+    );
+    assert_eq!(quiet_opened.pages, Pages::Kept);
+
+    must(
+        must(
+            timeout(WAIT_TIMEOUT, first_backlog_entered_rx).await,
+            "first noisy backlog job entered",
+        ),
+        "first backlog recv",
+    );
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !open_noisy.is_finished(),
+        "noisy session open must wait behind its own FairKey::Session backlog"
+    );
+
+    for gate in backlog_gates {
+        must(gate.send(()), "release noisy backlog job");
+    }
+    let noisy_opened = must(
+        must(
+            must(
+                timeout(WAIT_TIMEOUT, &mut open_noisy).await,
+                "noisy session open finishes after backlog drains",
+            ),
+            "noisy task join",
+        ),
+        "noisy open ok",
+    );
+    assert_eq!(noisy_opened.pages, Pages::Kept);
+
+    must(
+        must(timeout(WAIT_TIMEOUT, runner.stop()).await, "stop runner"),
+        "runner stop ok",
+    );
+    drop(manual);
+    must(
+        timeout(WAIT_TIMEOUT, io_pool.close()).await,
+        "close io pool",
+    );
 }

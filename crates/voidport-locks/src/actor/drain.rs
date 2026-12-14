@@ -22,6 +22,7 @@ pub(super) struct DrainBarrier {
 }
 
 pub(super) struct DrainingFile<I> {
+    pub(super) session: SessionId,
     pub(super) barrier_id: u64,
     pub(super) in_flight_ops: u8,
     pub(super) record_sleepers: Vec<RecordSleeper<I>>,
@@ -87,6 +88,7 @@ impl<B: HostLockBackend> LockActor<B> {
 
     pub(super) fn begin_drain_entry(
         &mut self,
+        session: SessionId,
         mut entry: FileEntry<B::Interrupt>,
         barrier_id: u64,
         ctx: &mut ActorContext<LockMsg>,
@@ -110,6 +112,7 @@ impl<B: HostLockBackend> LockActor<B> {
             &mut self.draining,
             drain_id,
             DrainingFile {
+                session,
                 barrier_id,
                 in_flight_ops,
                 record_sleepers,
@@ -132,10 +135,12 @@ impl<B: HostLockBackend> LockActor<B> {
         }
         if !df.final_unlock_started && (!df.record_fds.is_empty() || !df.flock_fds.is_empty()) {
             df.final_unlock_started = true;
+            let session = df.session;
             let rec_fds = std::mem::take(&mut df.record_fds);
             let fl_fds = std::mem::take(&mut df.flock_fds);
             let mut svc = self.runtime.services(ctx);
             svc.spawn_op(
+                session,
                 move |b| {
                     for fd in &rec_fds {
                         unlock_record_on_host(b, fd, LockRange::whole_file());

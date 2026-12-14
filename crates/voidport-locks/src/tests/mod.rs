@@ -7,14 +7,17 @@ mod mock;
 
 use std::error::Error as _;
 use std::fs::OpenOptions;
+use std::future::Future;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use tempfile::NamedTempFile;
-use voidport_actor::{HealthSnapshot, IoPool, ManualHealth, PressureLevel};
+use voidport_actor::{FairKey, HealthSnapshot, IoPool, ManualHealth, PressureLevel, with_fair_key};
 
 use crate::{
     FileKey, FlockMode, FlockRequest, HandleId, HandleRelease, HostLockBackend, HostLockFd,
@@ -651,4 +654,170 @@ async fn intra_session_record_lock_cycle_returns_edeadlk() {
     );
     must(must(owner1_wait.await));
     must(runner.stop().await);
+}
+
+async fn block_single_worker(pool: &IoPool, key: FairKey) -> std::sync::mpsc::Sender<()> {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    must(
+        with_fair_key(key, async {
+            pool.submit_detached(move || {
+                assert!(entered_tx.send(()).is_ok());
+                assert_eq!(release_rx.recv(), Ok(()));
+            })
+        })
+        .await,
+    );
+    must(must(tokio::time::timeout(WAIT_TIMEOUT, entered_rx).await));
+    assert_eq!(pool.worker_count(), 1);
+    release_tx
+}
+
+async fn enqueue_gated_backlog(
+    pool: &IoPool,
+    key: FairKey,
+    count: usize,
+) -> (Arc<AtomicUsize>, Vec<std::sync::mpsc::Sender<()>>) {
+    let done = Arc::new(AtomicUsize::new(0));
+    let mut gates = Vec::with_capacity(count);
+    with_fair_key(key, async {
+        for _ in 0..count {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            gates.push(tx);
+            let done_clone = Arc::clone(&done);
+            must(pool.submit_detached(move || {
+                assert_eq!(rx.recv(), Ok(()));
+                let prev = done_clone.fetch_add(1, Ordering::AcqRel);
+                assert!(prev < count);
+            }));
+        }
+    })
+    .await;
+    (done, gates)
+}
+
+async fn queue_lock_into_op_pool<F>(locks: &LockHandle, mut fut: std::pin::Pin<&mut F>)
+where
+    F: Future<Output = Result<(), LockError>>,
+{
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+    let sync_session = SessionId(99);
+    let sync_file = FileKey::new(9, 9);
+    must(must(
+        tokio::time::timeout(WAIT_TIMEOUT, locks.join_file(sync_session, sync_file)).await,
+    ));
+    must(must(
+        tokio::time::timeout(WAIT_TIMEOUT, locks.leave_file(sync_session, sync_file)).await,
+    ));
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn session_lock_ops_run_under_session_fair_key() {
+    const BACKLOG: usize = 8;
+
+    let single_worker = HealthSnapshot {
+        online_cpus: 1,
+        cpu_pressure: PressureLevel::Elevated,
+        memory_pressure: PressureLevel::Normal,
+        io_pressure: PressureLevel::Normal,
+        runnable_tasks: Some(1),
+        system_threads: Some(64),
+        process_threads: Some(4),
+        task_headroom: Some(100),
+    };
+    let (health, manual) = ManualHealth::new(single_worker);
+    let op_pool = must(IoPool::with_health(health.clone()));
+    let (backend, events) = MockHostBackend::new();
+    drop(events);
+    let (locks, runner) = must(spawn_lock_actor_with_op_pool_and_health(
+        backend.clone(),
+        op_pool.clone(),
+        health,
+    ));
+
+    let (session_a, session_b) = (SessionId(11), SessionId(22));
+    let (file_a, file_b) = (FileKey::new(1, 901), FileKey::new(1, 902));
+    let fd_a = backend.open_fd(MockFileId(901), true);
+    let fd_b = backend.open_fd(MockFileId(902), true);
+    let release = HandleRelease::new();
+    must(locks.join_file(session_a, file_a).await);
+    must(locks.join_file(session_b, file_b).await);
+
+    let release_global = block_single_worker(&op_pool, FairKey::Global).await;
+    let (global_done, global_gates) =
+        enqueue_gated_backlog(&op_pool, FairKey::Global, BACKLOG).await;
+    let mut lock_a = std::pin::pin!(locks.lock_record(rec_req(
+        (session_a, file_a),
+        OwnerId(1),
+        LockKind::Write,
+        LockRange::new(0, 9),
+        WaitMode::Try,
+        fd_a.clone(),
+        release.observer(),
+    )));
+    queue_lock_into_op_pool(&locks, lock_a.as_mut()).await;
+    assert!(release_global.send(()).is_ok());
+    must(must(tokio::time::timeout(WAIT_TIMEOUT, lock_a).await));
+    assert_eq!(global_done.load(Ordering::Acquire), 0);
+    for gate in global_gates {
+        assert!(gate.send(()).is_ok());
+    }
+    must(tokio::time::timeout(WAIT_TIMEOUT, op_pool.wait_epoch_drained()).await);
+    assert_eq!(global_done.load(Ordering::Acquire), BACKLOG);
+
+    let release_a = block_single_worker(&op_pool, FairKey::Session(session_a.0)).await;
+    let (a_done, a_gates) =
+        enqueue_gated_backlog(&op_pool, FairKey::Session(session_a.0), BACKLOG).await;
+    let mut lock_b = std::pin::pin!(locks.lock_record(rec_req(
+        (session_b, file_b),
+        OwnerId(1),
+        LockKind::Write,
+        LockRange::new(0, 9),
+        WaitMode::Try,
+        fd_b,
+        release.observer(),
+    )));
+    queue_lock_into_op_pool(&locks, lock_b.as_mut()).await;
+    assert!(release_a.send(()).is_ok());
+    must(must(tokio::time::timeout(WAIT_TIMEOUT, lock_b).await));
+    assert_eq!(a_done.load(Ordering::Acquire), 0);
+    for gate in a_gates {
+        assert!(gate.send(()).is_ok());
+    }
+    must(tokio::time::timeout(WAIT_TIMEOUT, op_pool.wait_epoch_drained()).await);
+    assert_eq!(a_done.load(Ordering::Acquire), BACKLOG);
+
+    let release_same = block_single_worker(&op_pool, FairKey::Session(session_a.0)).await;
+    let same_done = Arc::new(AtomicUsize::new(0));
+    with_fair_key(FairKey::Session(session_a.0), async {
+        for _ in 0..BACKLOG {
+            let done_clone = Arc::clone(&same_done);
+            must(op_pool.submit_detached(move || {
+                let prev = done_clone.fetch_add(1, Ordering::AcqRel);
+                assert!(prev < BACKLOG);
+            }));
+        }
+    })
+    .await;
+    let mut lock_a_same = std::pin::pin!(locks.lock_record(rec_req(
+        (session_a, file_a),
+        OwnerId(1),
+        LockKind::Write,
+        LockRange::new(10, 19),
+        WaitMode::Try,
+        fd_a,
+        release.observer(),
+    )));
+    queue_lock_into_op_pool(&locks, lock_a_same.as_mut()).await;
+    assert!(release_same.send(()).is_ok());
+    must(must(tokio::time::timeout(WAIT_TIMEOUT, lock_a_same).await));
+    assert_eq!(same_done.load(Ordering::Acquire), BACKLOG);
+
+    must(must(
+        tokio::time::timeout(WAIT_TIMEOUT, runner.stop()).await,
+    ));
+    drop(manual);
+    op_pool.close().await;
 }

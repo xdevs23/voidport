@@ -92,6 +92,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         self.drain_parked_io(k, ctx);
         self.run_in_pool(
             ctx,
+            k.0.fair_key(),
             move || {
                 let raw = fd.borrow().ok_or(LeaseError::Unavailable(Errno::BADF))?;
                 voidport_host::lease::take(raw, kind, signal_tid)?;
@@ -194,6 +195,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if self.is_stopping() {
             self.leases.unregister_fd(registered_fd);
             self.release_host_fd(
+                k.0,
                 fd,
                 ReleaseOp::GiveUpLease,
                 Some(ReleaseNotify::LeaseGiveUp(k)),
@@ -213,6 +215,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if degraded {
             self.leases.unregister_fd(registered_fd);
             self.release_host_fd(
+                k.0,
                 Arc::clone(&fd),
                 ReleaseOp::GiveUpLease,
                 Some(ReleaseNotify::LeaseGiveUp(k)),
@@ -224,6 +227,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if let Err(oom) = self.recalls.track(k.0, TrackedItem::Lease(k.1)) {
             self.leases.unregister_fd(registered_fd);
             self.release_host_fd(
+                k.0,
                 Arc::clone(&fd),
                 ReleaseOp::GiveUpLease,
                 Some(ReleaseNotify::LeaseGiveUp(k)),
@@ -546,6 +550,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
         self.run_in_pool(
             ctx,
+            k.0.fair_key(),
             move || {
                 let raw = fd.borrow().ok_or(Errno::BADF)?;
                 voidport_host::set_direct(raw, target)?;

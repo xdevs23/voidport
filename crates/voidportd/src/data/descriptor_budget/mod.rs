@@ -10,7 +10,8 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use tokio::sync::{Notify, watch};
 use voidport_actor::{
-    ActorHandle, ActorRunner, IoPool, MemoryHandle, Reply, spawn_actor_with_memory,
+    ActorHandle, ActorRunner, FairKey, IoPool, MemoryHandle, Reply, current_fair_key,
+    spawn_actor_with_memory,
 };
 use voidport_coherence::CoherenceHandle;
 use voidport_host::open::{
@@ -63,8 +64,14 @@ impl DescriptorWaiter {
 pub(super) enum BudgetMsg {
     InstallWithFd(PinSpec, Reply<Result<(PinId, Arc<OwnedFd>), Errno>>),
     InstallBatch(Vec<PinSpec>, Reply<Result<Vec<PinId>, Errno>>),
-    Descriptor(PinId, Arc<Namespace>, DescriptorReply),
-    DescriptorForGraft(PinId, HostTarget, Arc<Namespace>, GraftDescriptorReply),
+    Descriptor(PinId, Arc<Namespace>, FairKey, DescriptorReply),
+    DescriptorForGraft(
+        PinId,
+        HostTarget,
+        Arc<Namespace>,
+        FairKey,
+        GraftDescriptorReply,
+    ),
     ReopenFinished {
         pin: PinId,
         result: Result<ReopenResult, Errno>,
@@ -243,8 +250,9 @@ impl DescriptorBudget {
         pin: PinId,
         namespace: Arc<Namespace>,
     ) -> Result<Arc<OwnedFd>, Errno> {
+        let fair_key = current_fair_key();
         self.inner
-            .ask(|r| BudgetMsg::Descriptor(pin, namespace, r))
+            .ask(|r| BudgetMsg::Descriptor(pin, namespace, fair_key, r))
             .await
             .map_err(|_| Errno::NODEV)?
     }
@@ -255,8 +263,9 @@ impl DescriptorBudget {
         graft: HostTarget,
         namespace: Arc<Namespace>,
     ) -> Result<Option<(Arc<OwnedFd>, HostBacking)>, Errno> {
+        let fair_key = current_fair_key();
         self.inner
-            .ask(|r| BudgetMsg::DescriptorForGraft(pin, graft, namespace, r))
+            .ask(|r| BudgetMsg::DescriptorForGraft(pin, graft, namespace, fair_key, r))
             .await
             .map_err(|_| Errno::NODEV)?
     }

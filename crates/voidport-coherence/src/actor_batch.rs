@@ -4,7 +4,9 @@ use std::num::NonZeroUsize;
 use std::os::fd::RawFd;
 use std::sync::Arc;
 
-use voidport_actor::{IoPool, WeakActorHandle, try_reserve_vec, try_vec_with_capacity};
+use voidport_actor::{
+    FairKey, IoPool, WeakActorHandle, try_reserve_vec, try_vec_with_capacity, with_fair_key,
+};
 use voidport_host::LeaseKind;
 
 use crate::actor::{CoherenceActor, ReleaseNotify, ReleaseOp};
@@ -12,7 +14,7 @@ use crate::delegation::{DelegationState, DelegationStore};
 use crate::lease::{BreakTarget, FileEntry, LeaseState};
 use crate::msg::{CoherenceMsg, Ctx, send_to};
 use crate::store::{DeferredFd, IdentityStore, SharedFd};
-use crate::types::{DaxWindowBackend, NoticeSink};
+use crate::types::{DaxWindowBackend, NoticeSink, SessionId};
 
 fn batch_parallelism_for_shards(cpus: usize, shard_count: NonZeroUsize) -> usize {
     cpus.max(1).div_ceil(shard_count.get())
@@ -37,6 +39,7 @@ fn take_chunk_from_back<T>(items: &mut Vec<T>, chunk_size: usize) -> Vec<T> {
 }
 
 pub(crate) struct PendingHostRelease {
+    session: SessionId,
     fd: Option<SharedFd>,
     op: ReleaseOp,
     notify: Option<ReleaseNotify>,
@@ -47,7 +50,28 @@ pub(crate) struct PendingHostRelease {
 #[derive(Default)]
 pub(crate) struct BulkReleaseBatch {
     depth: usize,
+    force_global: bool,
     pending: Vec<PendingHostRelease>,
+}
+
+fn batch_fair_key(items: &[PendingHostRelease], force_global: bool) -> FairKey {
+    if force_global {
+        return FairKey::Global;
+    }
+    let Some(first) = items.first() else {
+        return FairKey::Global;
+    };
+    if items.iter().all(|item| item.session == first.session) {
+        first.session.fair_key()
+    } else {
+        FairKey::Global
+    }
+}
+
+const fn break_target_session(target: BreakTarget) -> SessionId {
+    match target {
+        BreakTarget::Lease(k) | BreakTarget::Delegation(k) => k.0,
+    }
 }
 
 fn execute_host_release(fd: SharedFd, op: ReleaseOp) -> bool {
@@ -114,7 +138,12 @@ fn run_break_check(shared: Option<&SharedFd>, lease_kind: Option<LeaseKind>) -> 
         .unwrap_or(true)
 }
 
-fn dispatch_single_break_check(pool: &IoPool, item: BreakCheckItem, ctx: &mut Ctx) {
+fn dispatch_single_break_check(
+    pool: &IoPool,
+    fair_key: FairKey,
+    item: BreakCheckItem,
+    ctx: &mut Ctx,
+) {
     let BreakCheckItem {
         target,
         fd,
@@ -123,13 +152,13 @@ fn dispatch_single_break_check(pool: &IoPool, item: BreakCheckItem, ctx: &mut Ct
         ..
     } = item;
     let (pool, weak) = (pool.clone(), ctx.weak_self());
-    ctx.spawn(async move {
+    ctx.spawn(with_fair_key(fair_key, async move {
         let broken = pool
             .spawn(move || run_break_check(shared.as_ref(), lease_kind))
             .await
             .unwrap_or(true);
         send_to(&weak, CoherenceMsg::BreakChecked(target, fd, broken));
-    });
+    }));
 }
 
 struct BreakCheckChunkGuard {
@@ -161,10 +190,15 @@ impl Drop for BreakCheckChunkGuard {
     }
 }
 
-fn dispatch_break_check_chunk(pool: &IoPool, chunk: Vec<BreakCheckItem>, ctx: &mut Ctx) {
+fn dispatch_break_check_chunk(
+    pool: &IoPool,
+    fair_key: FairKey,
+    chunk: Vec<BreakCheckItem>,
+    ctx: &mut Ctx,
+) {
     let (pool, weak) = (pool.clone(), ctx.weak_self());
     let mut guard = BreakCheckChunkGuard { items: chunk, weak };
-    ctx.spawn(async move {
+    ctx.spawn(with_fair_key(fair_key, async move {
         if let Err(err) = pool
             .spawn(move || {
                 for item in &mut guard.items {
@@ -176,7 +210,7 @@ fn dispatch_break_check_chunk(pool: &IoPool, chunk: Vec<BreakCheckItem>, ctx: &m
         {
             tracing::debug!(error = %err, "batched break check job did not complete in pool");
         }
-    });
+    }));
 }
 
 struct HostReleaseChunkGuard {
@@ -212,8 +246,9 @@ struct BulkReleaseGuard<'a, N: NoticeSink, D: DaxWindowBackend> {
 }
 
 impl<'a, N: NoticeSink, D: DaxWindowBackend> BulkReleaseGuard<'a, N, D> {
-    fn enter(actor: &'a mut CoherenceActor<N, D>, ctx: &'a mut Ctx) -> Self {
+    fn enter(actor: &'a mut CoherenceActor<N, D>, ctx: &'a mut Ctx, force_global: bool) -> Self {
         actor.bulk_releases.depth += 1;
+        actor.bulk_releases.force_global |= force_global;
         Self { actor, ctx }
     }
 }
@@ -233,12 +268,22 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         ctx: &mut Ctx,
         f: impl FnOnce(&mut Self, &mut Ctx) -> R,
     ) -> R {
-        let guard = BulkReleaseGuard::enter(self, ctx);
+        let guard = BulkReleaseGuard::enter(self, ctx, false);
+        f(guard.actor, guard.ctx)
+    }
+
+    pub(crate) fn with_global_bulk_releases<R>(
+        &mut self,
+        ctx: &mut Ctx,
+        f: impl FnOnce(&mut Self, &mut Ctx) -> R,
+    ) -> R {
+        let guard = BulkReleaseGuard::enter(self, ctx, true);
         f(guard.actor, guard.ctx)
     }
 
     pub(crate) fn release_host_fd(
         &mut self,
+        session: SessionId,
         fd: SharedFd,
         op: ReleaseOp,
         notify: Option<ReleaseNotify>,
@@ -252,6 +297,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             e.give_ups_in_flight += 1;
         }
         let item = PendingHostRelease {
+            session,
             fd: Some(fd),
             op,
             notify,
@@ -264,29 +310,41 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             self.bulk_releases.pending.push(item);
             return;
         }
-        self.dispatch_single_host_release(item, ctx);
+        let fair_key = if self.bulk_releases.force_global {
+            FairKey::Global
+        } else {
+            session.fair_key()
+        };
+        self.dispatch_single_host_release(item, fair_key, ctx);
     }
 
     fn flush_bulk_releases(&mut self, ctx: &mut Ctx) {
+        let force_global = std::mem::take(&mut self.bulk_releases.force_global);
         let mut pending = std::mem::take(&mut self.bulk_releases.pending);
         if pending.is_empty() {
             return;
         }
+        let fair_key = batch_fair_key(&pending, force_global);
         let max_batches = batch_parallelism(self.shard_count);
         let chunk_size = pending.len().div_ceil(max_batches);
         while !pending.is_empty() {
             let mut chunk = take_chunk_from_back(&mut pending, chunk_size);
             if chunk.len() == 1 {
                 if let Some(item) = chunk.pop() {
-                    self.dispatch_single_host_release(item, ctx);
+                    self.dispatch_single_host_release(item, fair_key, ctx);
                 }
             } else {
-                self.dispatch_host_release_chunk(chunk, ctx);
+                self.dispatch_host_release_chunk(chunk, fair_key, ctx);
             }
         }
     }
 
-    fn dispatch_single_host_release(&self, item: PendingHostRelease, ctx: &mut Ctx) {
+    fn dispatch_single_host_release(
+        &self,
+        item: PendingHostRelease,
+        fair_key: FairKey,
+        ctx: &mut Ctx,
+    ) {
         let PendingHostRelease {
             fd,
             op,
@@ -296,15 +354,21 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         } = item;
         self.run_in_pool(
             ctx,
+            fair_key,
             move || fd.is_some_and(|shared| execute_host_release(shared, op)),
             move |res| CoherenceMsg::HostReleaseDone(notify, res.unwrap_or(false), evict_id),
         );
     }
 
-    fn dispatch_host_release_chunk(&self, chunk: Vec<PendingHostRelease>, ctx: &mut Ctx) {
+    fn dispatch_host_release_chunk(
+        &self,
+        chunk: Vec<PendingHostRelease>,
+        fair_key: FairKey,
+        ctx: &mut Ctx,
+    ) {
         let (pool, weak) = (self.pool.clone(), ctx.weak_self());
         let mut guard = HostReleaseChunkGuard { items: chunk, weak };
-        ctx.spawn(async move {
+        ctx.spawn(with_fair_key(fair_key, async move {
             if let Err(err) = pool
                 .spawn(move || {
                     for item in &mut guard.items {
@@ -317,7 +381,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             {
                 tracing::debug!(error = %err, "batched host release job did not complete in pool");
             }
-        });
+        }));
     }
 
     fn finish_one_host_release(
@@ -394,7 +458,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             if try_reserve_vec(&mut checks, 1).is_ok() {
                 checks.push(item);
             } else {
-                dispatch_single_break_check(&self.pool, item, ctx);
+                dispatch_single_break_check(&self.pool, FairKey::Global, item, ctx);
             }
         }
         if checks.is_empty() {
@@ -406,10 +470,10 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             let mut chunk = take_chunk_from_back(&mut checks, chunk_size);
             if chunk.len() == 1 {
                 if let Some(item) = chunk.pop() {
-                    dispatch_single_break_check(&self.pool, item, ctx);
+                    dispatch_single_break_check(&self.pool, FairKey::Global, item, ctx);
                 }
             } else {
-                dispatch_break_check_chunk(&self.pool, chunk, ctx);
+                dispatch_break_check_chunk(&self.pool, FairKey::Global, chunk, ctx);
             }
         }
     }
@@ -419,7 +483,12 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         else {
             return;
         };
-        dispatch_single_break_check(&self.pool, item, ctx);
+        dispatch_single_break_check(
+            &self.pool,
+            break_target_session(target).fair_key(),
+            item,
+            ctx,
+        );
     }
 
     pub(crate) fn handle_break_checks_batch(
@@ -449,10 +518,10 @@ mod tests {
     use rustix::fs::OFlags;
     use tempfile::TempDir;
     use tokio::sync::{mpsc, oneshot, watch};
-    use voidport_actor::{Actor, Control, IoPool, spawn_actor};
+    use voidport_actor::{Actor, Control, FairKey, IoPool, spawn_actor};
     use voidport_host::open_without_waiting;
 
-    use super::batch_parallelism_for_shards;
+    use super::{PendingHostRelease, batch_fair_key, batch_parallelism_for_shards};
     use crate::actor::{CoherenceActor, ReleaseOp, ShardWiring};
     use crate::dax::host_page_size;
     use crate::msg::{CoherenceMsg, Ctx};
@@ -473,6 +542,31 @@ mod tests {
         assert_eq!(batch_parallelism_for_shards(0, nz(1)), 1);
     }
 
+    #[test]
+    fn batch_fair_key_scopes_single_session_and_falls_back_to_global() {
+        let item = |session| PendingHostRelease {
+            session,
+            fd: None,
+            op: ReleaseOp::CloseOnly,
+            notify: None,
+            evict_id: None,
+            closed: false,
+        };
+        assert_eq!(batch_fair_key(&[], false), FairKey::Global);
+        assert_eq!(
+            batch_fair_key(&[item(SessionId(7)), item(SessionId(7))], false),
+            FairKey::Session(7)
+        );
+        assert_eq!(
+            batch_fair_key(&[item(SessionId(7)), item(SessionId(8))], false),
+            FairKey::Global
+        );
+        assert_eq!(
+            batch_fair_key(&[item(SessionId(7)), item(SessionId(7))], true),
+            FairKey::Global
+        );
+    }
+
     struct PanicDuringBulkReleaseActor {
         inner: CoherenceActor<Arc<TestSink>, TestDaxBackend>,
         pinned: Option<(std::os::fd::OwnedFd, voidport_host::HostIdentity)>,
@@ -491,7 +585,14 @@ mod tests {
                 let shared = self.inner.wrap_fd(fd, false, (SessionId(1), identity), ctx);
                 let panicked = catch_unwind(AssertUnwindSafe(|| {
                     self.inner.with_bulk_releases(ctx, |actor, ctx| {
-                        actor.release_host_fd(shared, ReleaseOp::CloseOnly, None, None, ctx);
+                        actor.release_host_fd(
+                            SessionId(1),
+                            shared,
+                            ReleaseOp::CloseOnly,
+                            None,
+                            None,
+                            ctx,
+                        );
                         panic!("simulated failure inside with_bulk_releases");
                     });
                 }))

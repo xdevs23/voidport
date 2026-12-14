@@ -277,6 +277,7 @@ impl<I: LockInterrupt> RecordState<I> {
 
     pub(crate) fn drop_owner_on_oom<B: HostLockBackend<Interrupt = I>>(
         &mut self,
+        session: SessionId,
         owner: OwnerId,
         svc: &mut LockServices<'_, B>,
     ) {
@@ -286,7 +287,7 @@ impl<I: LockInterrupt> RecordState<I> {
         {
             self.preempt_all_sleepers();
             if let Some(fd) = self.fd.take() {
-                svc.spawn_fire_and_forget(move |b| {
+                svc.spawn_fire_and_forget(session, move |b| {
                     unlock_record_on_host(b, &fd, LockRange::whole_file());
                 });
             }
@@ -388,7 +389,7 @@ impl<I: LockInterrupt> RecordState<I> {
             interrupt: Arc::clone(&interrupt),
             cancel_reason: None,
         });
-        svc.spawn_host_record_wait(wait_id, fd, kind, range, interrupt);
+        svc.spawn_host_record_wait(session, wait_id, fd, kind, range, interrupt);
     }
 
     pub(super) fn park_waiter<B: HostLockBackend<Interrupt = I>>(

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use rustix::fs::OFlags;
 use rustix::io::{Errno, ReadWriteFlags};
+use voidport_actor::{FairKey, with_fair_key};
 use voidport_backend::{StorageBackend, StorageError};
 use voidport_coherence::{CoherenceError, DirectMode, IoGuard};
 use voidport_host::{FileOffset, HostIo, errno_of_storage};
@@ -223,7 +224,8 @@ fn defer_write_fd(ctx: &OpCtx<'_>, file: &FileHandleData, strip_priv: bool) -> D
     );
     let (target, mut cancel_rx, _) = CancelTarget::new(None);
     session.register_cancel(session_conn_id, request_id, target);
-    Box::pin(async move {
+    let fair_key = FairKey::Session(session.id());
+    Box::pin(with_fair_key(fair_key, async move {
         let cancel_guard = CancelGuard {
             session: session.clone(),
             conn_id: session_conn_id,
@@ -241,7 +243,7 @@ fn defer_write_fd(ctx: &OpCtx<'_>, file: &FileHandleData, strip_priv: bool) -> D
         let on_written =
             prepare_write_metadata(&host_io, &backend, &session, strip_priv, &fd).await?;
         Ok(WriteTarget { fd, on_written })
-    })
+    }))
 }
 
 async fn prepare_write_inner(ctx: &OpCtx<'_>, req: WriteRequest) -> Result<WritePlan, Errno> {

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use rustix::fs::{OFlags, fcntl_getfl};
 use rustix::io::Errno;
 use tokio::sync::oneshot;
-use voidport_actor::{ActorError, IoPool, Reply, try_reserve_deque, try_reserve_map};
+use voidport_actor::{
+    ActorError, IoPool, Reply, try_reserve_deque, try_reserve_map, with_fair_key,
+};
 use voidport_host::{HostAttr, HostIdentity, LeaseKind};
 use voidport_proto::ops::dax::WindowAccess;
 
@@ -242,7 +244,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             req.access == WindowAccess::ReadWrite,
             req.handle_cached,
         );
-        ctx.spawn(async move {
+        ctx.spawn(with_fair_key(key.0.fair_key(), async move {
             let reserved = reserve_rx
                 .await
                 .map_err(|_| CoherenceError::Actor(ActorError::Stopped))
@@ -283,7 +285,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     orphan_guard,
                 }),
             );
-        });
+        }));
     }
 
     fn validate_and_authorize_map(&self, req: &DaxMapRequest) -> Result<MapAuth, CoherenceError> {
@@ -430,7 +432,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             done.key,
             done.coord_reserved,
         );
-        ctx.spawn(async move {
+        ctx.spawn(with_fair_key(key.0.fair_key(), async move {
             if let Err(e) = backend.unmap_region(slot.0, slot.1, len).await {
                 tracing::debug!(error = %e, "orphan DAX unmap failed");
             }
@@ -442,7 +444,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 tracing::trace!(%err, "coherence coordinator stopped before orphan unmap removal");
             }
             send_to(&weak, CoherenceMsg::OrphanUnmapDone(key));
-        });
+        }));
         Err(err)
     }
 
@@ -495,7 +497,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 ctx.weak_self(),
                 self.dax.coord.clone(),
             );
-            ctx.spawn(async move {
+            ctx.spawn(with_fair_key(item.key.0.fair_key(), async move {
                 let res = backend
                     .unmap_region(item.slot.0, item.slot.1, item.len)
                     .await;
@@ -519,7 +521,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                         res,
                     ),
                 );
-            });
+            }));
         }
     }
 
@@ -587,6 +589,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 .unwrap_or_default()
             {
                 self.release_host_fd(
+                    key.0,
                     fd,
                     ReleaseOp::GiveUpLease,
                     Some(ReleaseNotify::LeaseGiveUp(key)),

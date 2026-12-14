@@ -6,7 +6,9 @@ use std::sync::atomic::AtomicUsize;
 use rustix::io::Errno;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use voidport_actor::{ActorRunner, IoPool, WeakActorHandle, try_vec_with_capacity};
+use voidport_actor::{
+    ActorRunner, FairKey, IoPool, WeakActorHandle, try_vec_with_capacity, with_fair_key,
+};
 use voidport_linux_limits::LIMITS;
 use voidport_proto::chain::{CHAIN_HEAD_LEN, ChannelNumber};
 use voidport_proto::fixed::FixedFrame;
@@ -39,100 +41,107 @@ pub(super) async fn run_open_channel<H: RequestHandler>(
     accepted: HelloAccepted,
     draining: watch::Receiver<bool>,
 ) {
-    let (stop_tx, stopped) = watch::channel(false);
-    let stop_tx = Arc::new(stop_tx);
-    let (listens, listens_runner) = ListensHandle::spawn();
-    let (gone_tx, gone_rx) = watch::channel(false);
-    let in_flight = InFlightTasks::new();
-    let open = OpenSlot {
-        channel: Arc::new(OpenChannel {
-            id: hello_id,
-            connection_id: accepted.connection_id,
-            listens: listens.clone(),
-            stop_tx: Arc::clone(&stop_tx),
-            stopped: stopped.clone(),
-            gone: gone_rx,
-        }),
-        in_flight: in_flight.clone(),
-        slow_pending: Arc::new(AtomicUsize::new(0)),
-    };
+    let fair_key = FairKey::Session(accepted.session_id);
+    with_fair_key(fair_key, async move {
+        let (stop_tx, stopped) = watch::channel(false);
+        let stop_tx = Arc::new(stop_tx);
+        let (listens, listens_runner) = ListensHandle::spawn();
+        let (gone_tx, gone_rx) = watch::channel(false);
+        let in_flight = InFlightTasks::new();
+        let open = OpenSlot {
+            channel: Arc::new(OpenChannel {
+                id: hello_id,
+                connection_id: accepted.connection_id,
+                session_id: accepted.session_id,
+                listens: listens.clone(),
+                stop_tx: Arc::clone(&stop_tx),
+                stopped: stopped.clone(),
+                gone: gone_rx,
+            }),
+            in_flight: in_flight.clone(),
+            slow_pending: Arc::new(AtomicUsize::new(0)),
+        };
 
-    let installed = match weak_actor.upgrade() {
-        Some(actor) => actor
-            .ask(|r| ChannelsMsg::CompleteOpen(channel, hello_id, open, r))
-            .await
-            .unwrap_or(false),
-        None => false,
-    };
-    if !installed {
+        let installed = match weak_actor.upgrade() {
+            Some(actor) => actor
+                .ask(|r| ChannelsMsg::CompleteOpen(channel, hello_id, open, r))
+                .await
+                .unwrap_or(false),
+            None => false,
+        };
+        if !installed {
+            teardown_channel(
+                &handler,
+                accepted.connection_id,
+                &listens,
+                listens_runner,
+                None,
+                &in_flight,
+            )
+            .await;
+            gone_tx.send_modify(|done| *done = true);
+            return;
+        }
+
+        let notify_task = accepted.notifications.map(|(queue, provider)| {
+            spawn_notify_task(
+                fair_key,
+                queue,
+                provider,
+                listens.clone(),
+                Arc::clone(&stop_tx),
+                stopped.clone(),
+                draining,
+            )
+        });
+
+        if answer_framed(&framed, &accepted.reply_bytes).is_err() {
+            stop_tx.send_modify(|flag| *flag = true);
+        }
+        drop(framed);
+
+        let mut watch_stopped = stopped;
+        if let Some(mut close_rx) = accepted.close {
+            tokio::select! {
+                biased;
+                res = watch_stopped.wait_for(|flag| *flag) => {
+                    if res.is_err() {
+                        tracing::trace!("channel stop watch dropped");
+                    }
+                }
+                res = close_rx.wait_for(|flag| *flag) => {
+                    if res.is_ok() {
+                        stop_tx.send_modify(|flag| *flag = true);
+                    }
+                }
+            }
+        } else if watch_stopped.wait_for(|flag| *flag).await.is_err() {
+            tracing::trace!("channel stop watch dropped");
+        }
+        if let Some(actor) = weak_actor.upgrade()
+            && actor
+                .ask(|r| ChannelsMsg::RemoveOpen(channel, hello_id, r))
+                .await
+                .is_err()
+        {
+            tracing::trace!("channels actor already stopped before RemoveOpen");
+        }
         teardown_channel(
             &handler,
             accepted.connection_id,
             &listens,
             listens_runner,
-            None,
+            notify_task,
             &in_flight,
         )
         .await;
         gone_tx.send_modify(|done| *done = true);
-        return;
-    }
-
-    let notify_task = accepted.notifications.map(|(queue, provider)| {
-        spawn_notify_task(
-            queue,
-            provider,
-            listens.clone(),
-            Arc::clone(&stop_tx),
-            stopped.clone(),
-            draining,
-        )
-    });
-
-    if answer_framed(&framed, &accepted.reply_bytes).is_err() {
-        stop_tx.send_modify(|flag| *flag = true);
-    }
-    drop(framed);
-
-    let mut watch_stopped = stopped;
-    if let Some(mut close_rx) = accepted.close {
-        tokio::select! {
-            biased;
-            res = watch_stopped.wait_for(|flag| *flag) => {
-                if res.is_err() {
-                    tracing::trace!("channel stop watch dropped");
-                }
-            }
-            res = close_rx.wait_for(|flag| *flag) => {
-                if res.is_ok() {
-                    stop_tx.send_modify(|flag| *flag = true);
-                }
-            }
-        }
-    } else if watch_stopped.wait_for(|flag| *flag).await.is_err() {
-        tracing::trace!("channel stop watch dropped");
-    }
-    if let Some(actor) = weak_actor.upgrade()
-        && actor
-            .ask(|r| ChannelsMsg::RemoveOpen(channel, hello_id, r))
-            .await
-            .is_err()
-    {
-        tracing::trace!("channels actor already stopped before RemoveOpen");
-    }
-    teardown_channel(
-        &handler,
-        accepted.connection_id,
-        &listens,
-        listens_runner,
-        notify_task,
-        &in_flight,
-    )
+    })
     .await;
-    gone_tx.send_modify(|done| *done = true);
 }
 
 fn spawn_notify_task(
+    fair_key: FairKey,
     queue: NotificationQueue,
     provider: Arc<dyn NoticeProvider>,
     listens: ListensHandle,
@@ -140,7 +149,7 @@ fn spawn_notify_task(
     stopped: watch::Receiver<bool>,
     draining: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    tokio::spawn(with_fair_key(fair_key, async move {
         let res = pump_notifications(&queue, &listens, provider.as_ref(), stopped, draining).await;
         if let Err(err) = res
             && !matches!(err, NoticeError::Stopping)
@@ -148,7 +157,7 @@ fn spawn_notify_task(
             tracing::debug!(error = %err, "poisoning virtio channel after notification error");
             stop_tx.send_modify(|flag| *flag = true);
         }
-    })
+    }))
 }
 
 async fn teardown_channel<H: RequestHandler>(
@@ -210,11 +219,16 @@ struct FrameDispatch<'a, H> {
 }
 
 impl<H: RequestHandler> FrameDispatch<'_, H> {
-    fn spawn(guard: InFlightGuard, fut: impl std::future::Future<Output = ()> + Send + 'static) {
-        drop(tokio::spawn(async move {
+    fn spawn(
+        &self,
+        guard: InFlightGuard,
+        fut: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let fair_key = self.slot.channel.fair_key();
+        drop(tokio::spawn(with_fair_key(fair_key, async move {
             fut.await;
             drop(guard);
-        }));
+        })));
     }
 
     fn spawn_other(
@@ -226,7 +240,7 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
         bytes: Vec<u8>,
     ) {
         let (open, handler) = (Arc::clone(&self.slot.channel), Arc::clone(self.handler));
-        Self::spawn(guard, async move {
+        self.spawn(guard, async move {
             let ok = match handler
                 .on_frame(open.connection_id, id, opcode, bytes)
                 .await
@@ -325,14 +339,14 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
                     payload_start: CHAIN_HEAD_LEN + slice.len(),
                 };
                 let (open, handler, io_pool) = ctx();
-                Self::spawn(guard, async move {
+                self.spawn(guard, async move {
                     serve_chain_write(&open, &handler, &io_pool, write).await;
                 });
             }
             Opcode::Read => {
                 let req = *frame.request::<ReadRequest>().ok()?.body();
                 let (open, handler, io_pool) = ctx();
-                Self::spawn(guard, async move {
+                self.spawn(guard, async move {
                     serve_chain_read(&open, &handler, &io_pool, framed, id, req).await;
                 });
             }
@@ -354,7 +368,7 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
                     .request_id
                     .get();
                 let (conn, handler) = (self.slot.channel.connection_id, Arc::clone(self.handler));
-                Self::spawn(guard, async move {
+                self.spawn(guard, async move {
                     handler.on_cancel(conn, target).await;
                     drop(framed);
                 });

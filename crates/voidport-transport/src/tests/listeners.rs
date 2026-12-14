@@ -156,6 +156,7 @@ impl RequestHandler for PreDrainHandler {
                 assert!(self.hello_seen_tx.send(42).is_ok());
                 HelloOutcome::Accepted(Box::new(HelloAccepted {
                     connection_id: 42,
+                    session_id: 42,
                     reply_bytes,
                     notifications: None,
                     close: None,

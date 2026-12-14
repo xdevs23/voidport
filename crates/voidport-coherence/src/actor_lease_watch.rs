@@ -119,6 +119,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
         self.run_in_pool(
             ctx,
+            k.0.fair_key(),
             move || open_nonblocking(pinned.as_fd(), acc).map(|(fd, _)| fd),
             move |result| CoherenceMsg::ReopenIoFinished(k, op, access, result),
         );
@@ -208,6 +209,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         self.break_opens_in_flight += 1;
         self.run_in_pool(
             ctx,
+            k.0.fair_key(),
             move || open_blocking(pinned.as_fd(), access),
             move |res| {
                 let outcome = match res {
@@ -843,7 +845,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                         std::mem::replace(&mut e.state, Ls::Closed)
                 {
                     e.retained_fd = None;
-                    self.release_host_fd(fd, ReleaseOp::CloseOnly, None, evict_id, ctx);
+                    self.release_host_fd(k.0, fd, ReleaseOp::CloseOnly, None, evict_id, ctx);
                     self.leases.prune(k);
                     return (true, false);
                 }

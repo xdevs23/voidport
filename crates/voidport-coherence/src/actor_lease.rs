@@ -241,6 +241,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         let set_fd_direct = fd.is_some();
         self.run_in_pool(
             ctx,
+            key.0.fair_key(),
             move || match fd {
                 Some(fd) => {
                     let raw = fd.borrow().ok_or(Errno::BADF)?;
@@ -368,6 +369,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
         self.run_in_pool(
             ctx,
+            key.0.fair_key(),
             move || {
                 let (fd, access) = match preopened {
                     Some(pair) => pair,
@@ -497,7 +499,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                         e.state = Ls::Open { fd, access };
                     }
                 } else if let Some(fd) = fd {
-                    self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);
+                    self.release_host_fd(k.0, fd, ReleaseOp::CloseOnly, None, None, ctx);
                 }
             }
             OpeningPrev::Waiting {
@@ -509,7 +511,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 if handles == 0 {
                     self.drop_waiting_watch(k);
                     if let Some(fd) = fd {
-                        self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);
+                        self.release_host_fd(k.0, fd, ReleaseOp::CloseOnly, None, None, ctx);
                     }
                 } else if cached > 0 || has_pf {
                     drain = fd.is_some() || failed.is_some();

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod handler;
+#[cfg(test)]
+mod tests;
 
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
@@ -167,6 +169,7 @@ impl DataPlane {
                         }
                         HelloOutcome::Accepted(Box::new(HelloAccepted {
                             connection_id: global_cid,
+                            session_id: session.id(),
                             reply_bytes,
                             notifications: Some((attached.queue, attached.provider)),
                             close: Some(attached.close),

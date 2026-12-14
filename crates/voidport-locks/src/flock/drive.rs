@@ -37,6 +37,7 @@ impl<I: LockInterrupt> FlockState<I> {
                     let restore_mode = same_fd.then(|| self.strongest()).flatten();
                     self.in_flight = Some(InFlightFlockOp::GiveBack { action });
                     svc.spawn_op(
+                        fctx.session,
                         move |b| {
                             match restore_mode {
                                 Some(mode) => {
@@ -175,6 +176,7 @@ impl<I: LockInterrupt> FlockState<I> {
             had_prior,
         });
         svc.spawn_op(
+            fctx.session,
             move |b| FlockOpResult::Set(b.flock_set(&fd_work, mode)),
             move |res| LockMsg::FlockOpFinished(fctx, res),
         );
@@ -215,6 +217,7 @@ impl<I: LockInterrupt> FlockState<I> {
         if let Some(fd) = self.fd.clone() {
             self.in_flight = Some(InFlightFlockOp::Unlock { handle, reply });
             svc.spawn_op(
+                fctx.session,
                 move |b| {
                     unlock_flock_on_host(b, &fd);
                     FlockOpResult::Unlock

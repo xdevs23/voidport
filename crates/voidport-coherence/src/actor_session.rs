@@ -59,7 +59,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     pub(crate) fn handle_breaks_lost(&mut self, ctx: &mut Ctx) {
         self.bridge = BridgePhase::Lost;
         self.drain_startup(ctx);
-        self.with_bulk_releases(ctx, |actor, ctx| {
+        self.with_global_bulk_releases(ctx, |actor, ctx| {
             actor.release_all_pending_watch_give_ups(false, ctx);
             actor
                 .leases
@@ -480,7 +480,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             self.stop = StopPhase::Draining;
             self.recalls.fail_all_on_stop();
             self.dax.fail_all_on_stop();
-            self.with_bulk_releases(ctx, |actor, ctx| {
+            self.with_global_bulk_releases(ctx, |actor, ctx| {
                 for (_, batch) in std::mem::take(&mut actor.lingering) {
                     actor.flush_linger_batch(batch, ctx);
                 }

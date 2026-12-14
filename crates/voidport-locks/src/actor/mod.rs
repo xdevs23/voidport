@@ -276,7 +276,7 @@ impl<B: HostLockBackend> LockActor<B> {
                 let barrier_id = self.open_barrier(keys.len(), reply);
                 for key in keys {
                     if let Some(entry) = self.remove_file(&key) {
-                        self.begin_drain_entry(entry, barrier_id, ctx);
+                        self.begin_drain_entry(session, entry, barrier_id, ctx);
                     }
                 }
             }
@@ -306,7 +306,7 @@ impl<B: HostLockBackend> LockActor<B> {
             && (!removed.records.is_idle() || !removed.flocks.is_idle())
         {
             let barrier_id = self.open_barrier(1, reply);
-            self.begin_drain_entry(removed, barrier_id, ctx);
+            self.begin_drain_entry(session, removed, barrier_id, ctx);
         } else {
             reply.send(Ok(()));
         }
@@ -361,9 +361,9 @@ impl<B: HostLockBackend> LockActor<B> {
         if let Err(oom) = reserve {
             self.update_file((session, file), |entry, runtime| {
                 let mut svc = runtime.services(ctx);
-                entry.flocks.drop_handle_on_oom(handle, &mut svc);
+                entry.flocks.drop_handle_on_oom(session, handle, &mut svc);
                 if let Some(owner) = need_record {
-                    entry.records.drop_owner_on_oom(owner, &mut svc);
+                    entry.records.drop_owner_on_oom(session, owner, &mut svc);
                 }
             });
             return reply.send(Err(LockError::Oom(oom)));

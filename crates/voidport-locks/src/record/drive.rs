@@ -83,6 +83,7 @@ impl<I: LockInterrupt> RecordState<I> {
                     let target = self.fd.clone().unwrap_or(probe_fd);
                     self.in_flight = Some(InFlightRecordOp::Test { reply });
                     svc.spawn_op(
+                        fctx.session,
                         move |b| b.ofd_get(&target, kind, range),
                         move |res| LockMsg::RecordOpFinished(fctx, res.map(RecordOpResult::Test)),
                     );
@@ -181,6 +182,7 @@ impl<I: LockInterrupt> RecordState<I> {
                 reply,
             });
             svc.spawn_op(
+                fctx.session,
                 move |b| {
                     for range in unlock_ranges {
                         b.ofd_set(&fd, LockKind::Unlock, range)?;
@@ -229,6 +231,7 @@ impl<I: LockInterrupt> RecordState<I> {
         if let Some(fd) = self.fd.clone() {
             self.in_flight = Some(InFlightRecordOp::ReleaseOwner { owner, reply });
             svc.spawn_op(
+                fctx.session,
                 move |b| {
                     for range in unlock_ranges {
                         unlock_record_on_host(b, &fd, range);
@@ -337,6 +340,7 @@ impl<I: LockInterrupt> RecordState<I> {
             target_fd,
         });
         svc.spawn_op(
+            fctx.session,
             move |b| {
                 let mut upgraded_fd = None;
                 if let Some(FdUpgrade { old_fd, union }) = upgrade {
@@ -392,6 +396,7 @@ impl<I: LockInterrupt> RecordState<I> {
         }
         self.in_flight = Some(InFlightRecordOp::GiveBack { action });
         svc.spawn_op(
+            fctx.session,
             move |b| {
                 for (kind, span) in ops {
                     if let Err(errno) = b.ofd_set(&grant_fd, kind, span) {

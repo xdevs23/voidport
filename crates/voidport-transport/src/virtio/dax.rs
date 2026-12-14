@@ -13,7 +13,8 @@ use tokio::sync::watch;
 use vhost::vhost_user::message::{VhostUserMMap, VhostUserMMapFlags};
 use vhost::vhost_user::{Backend, VhostUserFrontendReqHandler as _, VhostUserProtocolFeatures};
 use voidport_actor::{
-    Actor, ActorContext, ActorHandle, ActorRunner, Control, IoPool, Reply, spawn_actor,
+    Actor, ActorContext, ActorHandle, ActorRunner, Control, FairKey, IoPool, Reply,
+    current_fair_key, spawn_actor, with_fair_key,
 };
 use voidport_vhost::device::FS_CACHE_SHMID;
 
@@ -24,6 +25,7 @@ struct MapArgs {
     file_offset: u64,
     writable: bool,
     fd_read_only: bool,
+    fair_key: FairKey,
     reply: Reply<io::Result<()>>,
 }
 
@@ -48,6 +50,7 @@ enum DaxMsg {
     UnmapRegion {
         shm_offset: u64,
         len: u64,
+        fair_key: FairKey,
         reply: Reply<io::Result<()>>,
     },
     MarkReadOnlyUnsupported {
@@ -147,6 +150,7 @@ impl Actor for DaxBackendActor {
             DaxMsg::UnmapRegion {
                 shm_offset,
                 len,
+                fair_key,
                 reply,
             } => {
                 if self.resetting {
@@ -160,7 +164,7 @@ impl Actor for DaxBackendActor {
                 let mut reset = self.watch_reset();
                 let io_reset = reset.clone();
                 let io_pool = self.io_pool.clone();
-                ctx.spawn(async move {
+                ctx.spawn(with_fair_key(fair_key, async move {
                     let request = unmap_request(shm_offset, len);
                     let mut rpc = std::pin::pin!(io_pool.spawn(move || {
                         if !io_reset.is_current() {
@@ -180,7 +184,7 @@ impl Actor for DaxBackendActor {
                         res = &mut rpc => res.unwrap_or_else(|_| Err(io::Error::from(Errno::IO))),
                     };
                     reply.send(res);
-                });
+                }));
             }
         }
         std::future::ready(Control::Continue)
@@ -231,8 +235,9 @@ impl DaxBackendActor {
         let weak_self = ctx.weak_self();
         let fd = args.fd;
         let fd_read_only = args.fd_read_only;
+        let fair_key = args.fair_key;
         let reply = args.reply;
-        ctx.spawn(async move {
+        ctx.spawn(with_fair_key(fair_key, async move {
             let mut rpc = std::pin::pin!(io_pool.spawn(move || {
                 if !io_reset.is_current() {
                     return (Err(io::Error::from(Errno::NODEV)), false);
@@ -263,7 +268,7 @@ impl DaxBackendActor {
                 tracing::trace!("dax backend actor stopped before marking read-only unsupported");
             }
             reply.send(outcome.0);
-        });
+        }));
     }
 }
 
@@ -359,6 +364,7 @@ impl DaxShmemBackend {
         writable: bool,
         fd_read_only: bool,
     ) -> io::Result<()> {
+        let fair_key = current_fair_key();
         self.handle
             .ask(|reply| {
                 DaxMsg::MapRegion(MapArgs {
@@ -368,6 +374,7 @@ impl DaxShmemBackend {
                     file_offset,
                     writable,
                     fd_read_only,
+                    fair_key,
                     reply,
                 })
             })
@@ -376,10 +383,12 @@ impl DaxShmemBackend {
     }
 
     pub async fn unmap_region(&self, shm_offset: u64, len: u64) -> io::Result<()> {
+        let fair_key = current_fair_key();
         self.handle
             .ask(|reply| DaxMsg::UnmapRegion {
                 shm_offset,
                 len,
+                fair_key,
                 reply,
             })
             .await

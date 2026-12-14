@@ -177,6 +177,7 @@ impl<I: LockInterrupt> FlockState<I> {
 
     pub(crate) fn drop_handle_on_oom<B: HostLockBackend<Interrupt = I>>(
         &mut self,
+        session: SessionId,
         handle: HandleId,
         svc: &mut LockServices<'_, B>,
     ) {
@@ -186,7 +187,7 @@ impl<I: LockInterrupt> FlockState<I> {
         {
             self.preempt_all_sleepers();
             if let Some(fd) = self.fd.take() {
-                svc.spawn_fire_and_forget(move |b| unlock_flock_on_host(b, &fd));
+                svc.spawn_fire_and_forget(session, move |b| unlock_flock_on_host(b, &fd));
             }
         }
     }
@@ -300,7 +301,7 @@ impl<I: LockInterrupt> FlockState<I> {
             interrupt: Arc::clone(&interrupt),
             cancel_reason: None,
         });
-        svc.spawn_host_flock_wait(wait_id, fd, mode, interrupt);
+        svc.spawn_host_flock_wait(session, wait_id, fd, mode, interrupt);
     }
 
     pub(super) fn park_waiter<B: HostLockBackend<Interrupt = I>>(

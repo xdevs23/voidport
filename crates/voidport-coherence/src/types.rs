@@ -12,7 +12,7 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use thiserror::Error;
 use tokio::sync::Notify;
-use voidport_actor::{ActorError, IoPoolError, OomError, WeakActorHandle};
+use voidport_actor::{ActorError, FairKey, IoPoolError, OomError, WeakActorHandle};
 use voidport_host::{HostIdentity, LeaseKind, Transfer};
 use voidport_proto::ops::dax::WindowAccess;
 use voidport_proto::ops::recall::Grants;
@@ -22,6 +22,12 @@ use crate::store::SharedFd;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SessionId(pub u64);
+
+impl SessionId {
+    pub(crate) const fn fair_key(self) -> FairKey {
+        FairKey::Session(self.0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ChannelId(pub u64);

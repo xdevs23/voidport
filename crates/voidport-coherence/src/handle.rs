@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use voidport_actor::{
     ActorError, ActorHandle, ActorJoinError, ActorRunner, IoPool, MemoryHandle, Reply,
-    WeakActorHandle, spawn_actor, spawn_actor_with_memory,
+    WeakActorHandle, spawn_actor, spawn_actor_with_memory, with_fair_key,
 };
 use voidport_host::{HostIdentity, LeaseKind};
 use voidport_proto::ops::recall::Grants;
@@ -296,7 +296,7 @@ impl CoherenceHandle {
                 return Err(CoherenceError::Stopping);
             }
             let reader = Arc::clone(&self.break_time_reader);
-            match self.io_pool.spawn(move || reader()).await {
+            match with_fair_key(session.fair_key(), self.io_pool.spawn(move || reader())).await {
                 Ok(Ok(dur)) => break Window::of(dur),
                 Ok(Err(err)) if err.raw_os_error() == Some(Errno::MFILE.raw_os_error()) => {
                     let evicted = self.evict_idle_counts(1).await?;

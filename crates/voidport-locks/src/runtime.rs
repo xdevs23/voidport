@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 use tokio::sync::oneshot;
-use voidport_actor::{ActorContext, IoPool, IoPoolError, OomError, Reply, try_reserve_map};
+use voidport_actor::{
+    ActorContext, FairKey, IoPool, IoPoolError, OomError, Reply, try_reserve_map, with_fair_key,
+};
 
 use crate::actor::LockMsg;
 use crate::release::Released;
@@ -160,7 +162,7 @@ impl<B: HostLockBackend> LockServices<'_, B> {
         remove_entry(self.wait_locations, &wait_id);
     }
 
-    pub(crate) fn spawn_op<F, R, M>(&mut self, work: F, build_msg: M)
+    pub(crate) fn spawn_op<F, R, M>(&mut self, session: SessionId, work: F, build_msg: M)
     where
         F: FnOnce(&B) -> R + Send + 'static,
         R: Send + 'static,
@@ -169,31 +171,39 @@ impl<B: HostLockBackend> LockServices<'_, B> {
         let pool = self.op_pool.clone();
         let backend = Arc::clone(self.backend);
         let weak_self = self.ctx.weak_self();
-        self.ctx.spawn(async move {
-            let outcome = pool.spawn(move || work(backend.as_ref())).await;
-            if let Some(actor) = weak_self.upgrade()
-                && actor.send(build_msg(outcome)).is_err()
-            {
-                tracing::trace!("actor stopped before host op result delivered");
-            }
-        });
+        self.ctx
+            .spawn(with_fair_key(FairKey::Session(session.0), async move {
+                let outcome = pool.spawn(move || work(backend.as_ref())).await;
+                if let Some(actor) = weak_self.upgrade()
+                    && actor.send(build_msg(outcome)).is_err()
+                {
+                    tracing::trace!("actor stopped before host op result delivered");
+                }
+            }));
     }
 
-    pub(crate) fn spawn_fire_and_forget<F>(&mut self, work: F)
+    pub(crate) fn spawn_fire_and_forget<F>(&mut self, session: SessionId, work: F)
     where
         F: FnOnce(&B) + Send + 'static,
     {
         let pool = self.op_pool.clone();
         let backend = Arc::clone(self.backend);
-        self.ctx.spawn(async move {
-            if let Err(err) = pool.spawn(move || work(backend.as_ref())).await {
-                tracing::warn!(%err, "failed to run OOM fallback host unlock");
-            }
-        });
+        self.ctx
+            .spawn(with_fair_key(FairKey::Session(session.0), async move {
+                if let Err(err) = pool.spawn(move || work(backend.as_ref())).await {
+                    tracing::warn!(%err, "failed to run OOM fallback host unlock");
+                }
+            }));
     }
 
-    fn spawn_host_wait<W, M, U>(&mut self, fd: HostLockFd, wait: W, build_msg: M, on_undelivered: U)
-    where
+    fn spawn_host_wait<W, M, U>(
+        &mut self,
+        session: SessionId,
+        fd: HostLockFd,
+        wait: W,
+        build_msg: M,
+        on_undelivered: U,
+    ) where
         W: FnOnce(&B, &HostLockFd) -> Result<(), Errno> + Send + 'static,
         M: FnOnce(HostLockFd, Result<Result<(), Errno>, IoPoolError>) -> LockMsg + Send + 'static,
         U: FnOnce(&B, &HostLockFd) + Send + 'static,
@@ -204,21 +214,23 @@ impl<B: HostLockBackend> LockServices<'_, B> {
             self.ctx.weak_self(),
         );
         let (fd_work, backend_work) = (fd.clone(), Arc::clone(&backend));
-        self.ctx.spawn(async move {
-            let result = pool
-                .spawn(move || wait(backend_work.as_ref(), &fd_work))
-                .await;
-            let delivered = weak_self
-                .upgrade()
-                .is_some_and(|actor| actor.send(build_msg(fd.clone(), result)).is_ok());
-            if !delivered && matches!(result, Ok(Ok(()))) {
-                on_undelivered(backend.as_ref(), &fd);
-            }
-        });
+        self.ctx
+            .spawn(with_fair_key(FairKey::Session(session.0), async move {
+                let result = pool
+                    .spawn(move || wait(backend_work.as_ref(), &fd_work))
+                    .await;
+                let delivered = weak_self
+                    .upgrade()
+                    .is_some_and(|actor| actor.send(build_msg(fd.clone(), result)).is_ok());
+                if !delivered && matches!(result, Ok(Ok(()))) {
+                    on_undelivered(backend.as_ref(), &fd);
+                }
+            }));
     }
 
     pub(crate) fn spawn_host_record_wait(
         &mut self,
+        session: SessionId,
         wait_id: u64,
         fd: HostLockFd,
         kind: LockKind,
@@ -226,6 +238,7 @@ impl<B: HostLockBackend> LockServices<'_, B> {
         interrupt: Arc<B::Interrupt>,
     ) {
         self.spawn_host_wait(
+            session,
             fd,
             move |b, fd| b.ofd_set_waiting(fd, kind, range, interrupt.as_ref()),
             move |fd, result| LockMsg::HostRecordWaitFinished(wait_id, fd, result),
@@ -235,12 +248,14 @@ impl<B: HostLockBackend> LockServices<'_, B> {
 
     pub(crate) fn spawn_host_flock_wait(
         &mut self,
+        session: SessionId,
         wait_id: u64,
         fd: HostLockFd,
         mode: FlockMode,
         interrupt: Arc<B::Interrupt>,
     ) {
         self.spawn_host_wait(
+            session,
             fd,
             move |b, fd| b.flock_set_waiting(fd, mode, interrupt.as_ref()),
             move |fd, result| LockMsg::HostFlockWaitFinished(wait_id, fd, result),
