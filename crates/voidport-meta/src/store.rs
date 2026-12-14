@@ -4,8 +4,8 @@ use std::fmt;
 use std::ops::BitOr;
 
 use crate::error::MetadataError;
-use crate::metadata::StoredMetadata;
-use crate::object::{FileFingerprint, MetadataTarget, ObjectId};
+use crate::metadata::{StoredMetadata, validate_xattr_name};
+use crate::object::{FileFingerprint, FileKind, MetadataTarget, ObjectId};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MetadataCapabilities(u8);
@@ -60,9 +60,23 @@ impl MetadataCapabilities {
     }
 
     #[must_use]
+    pub const fn supports_file_kind(self, kind: FileKind) -> bool {
+        kind.is_regular_or_dir() || self.supports_non_regular_files()
+    }
+
+    #[must_use]
     pub const fn is_noop(self) -> bool {
         !self.supports_writes()
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XattrSetMode {
+    #[default]
+    Upsert,
+    Create,
+    Replace,
+    CreateAndReplace,
 }
 
 impl BitOr for MetadataCapabilities {
@@ -100,7 +114,9 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
     fn update(
         &self,
         target: &MetadataTarget<'_>,
-        apply: &mut dyn FnMut(Option<StoredMetadata>) -> Option<StoredMetadata>,
+        apply: &mut dyn FnMut(
+            Option<StoredMetadata>,
+        ) -> Result<Option<StoredMetadata>, MetadataError>,
     ) -> Result<Option<StoredMetadata>, MetadataError>;
 
     fn rekey(
@@ -120,23 +136,42 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
             .and_then(|mut meta| meta.xattrs.remove(name)))
     }
 
+    fn set_xattr_with_mode(
+        &self,
+        target: &MetadataTarget<'_>,
+        name: &[u8],
+        value: &[u8],
+        mode: XattrSetMode,
+    ) -> Result<(), MetadataError> {
+        validate_xattr_name(name)?;
+        self.update(target, &mut |current| {
+            let mut meta = current.unwrap_or_default();
+            let exists = meta.xattrs.contains_key(name);
+            match mode {
+                XattrSetMode::Create if exists => return Err(MetadataError::AlreadyExists),
+                XattrSetMode::Replace if !exists => return Err(MetadataError::NotFound),
+                XattrSetMode::CreateAndReplace => {
+                    return Err(if exists {
+                        MetadataError::AlreadyExists
+                    } else {
+                        MetadataError::NotFound
+                    });
+                }
+                XattrSetMode::Upsert | XattrSetMode::Create | XattrSetMode::Replace => {}
+            }
+            drop(meta.xattrs.insert(name.to_vec(), value.to_vec()));
+            Ok(Some(meta))
+        })
+        .map(|_| ())
+    }
+
     fn set_xattr(
         &self,
         target: &MetadataTarget<'_>,
         name: &[u8],
         value: &[u8],
     ) -> Result<(), MetadataError> {
-        if name.is_empty() {
-            return Err(MetadataError::InvalidValue {
-                detail: "xattr name must not be empty",
-            });
-        }
-        self.update(target, &mut |current| {
-            let mut meta = current.unwrap_or_default();
-            drop(meta.xattrs.insert(name.to_vec(), value.to_vec()));
-            Some(meta)
-        })
-        .map(|_| ())
+        self.set_xattr_with_mode(target, name, value, XattrSetMode::Upsert)
     }
 
     fn remove_xattr(
@@ -144,16 +179,18 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
         target: &MetadataTarget<'_>,
         name: &[u8],
     ) -> Result<bool, MetadataError> {
-        if name.is_empty() {
+        if validate_xattr_name(name).is_err() {
             return Ok(false);
         }
         let mut removed = false;
         self.update(target, &mut |current| {
-            let mut meta = current?;
+            let Some(mut meta) = current else {
+                return Ok(None);
+            };
             if meta.xattrs.remove(name).is_some() {
                 removed = true;
             }
-            (!meta.is_empty()).then_some(meta)
+            Ok((!meta.is_empty()).then_some(meta))
         })
         .map(|_| removed)
     }
@@ -203,9 +240,11 @@ impl MetadataStore for NullMetadataStore {
     fn update(
         &self,
         _target: &MetadataTarget<'_>,
-        apply: &mut dyn FnMut(Option<StoredMetadata>) -> Option<StoredMetadata>,
+        apply: &mut dyn FnMut(
+            Option<StoredMetadata>,
+        ) -> Result<Option<StoredMetadata>, MetadataError>,
     ) -> Result<Option<StoredMetadata>, MetadataError> {
-        match apply(None) {
+        match apply(None)? {
             Some(meta) if !meta.is_empty() => {
                 meta.validate()?;
                 Err(MetadataError::Unsupported)
@@ -221,6 +260,17 @@ impl MetadataStore for NullMetadataStore {
         _apply: &mut dyn FnMut(StoredMetadata) -> Option<StoredMetadata>,
     ) -> Result<Option<StoredMetadata>, MetadataError> {
         Ok(None)
+    }
+
+    fn set_xattr_with_mode(
+        &self,
+        _target: &MetadataTarget<'_>,
+        name: &[u8],
+        _value: &[u8],
+        _mode: XattrSetMode,
+    ) -> Result<(), MetadataError> {
+        validate_xattr_name(name)?;
+        Err(MetadataError::Unsupported)
     }
 
     fn scrub_orphans(
@@ -259,9 +309,9 @@ mod tests {
         assert_eq!(store.list_xattrs(&target)?, Vec::<Vec<u8>>::new());
         assert!(!store.remove_xattr(&target, b"trusted.a")?);
         store.put(&target, &StoredMetadata::default())?;
-        assert_eq!(store.update(&target, &mut |_| None)?, None);
+        assert_eq!(store.update(&target, &mut |_| Ok(None))?, None);
         assert_eq!(
-            store.update(&target, &mut |_| Some(StoredMetadata::default()))?,
+            store.update(&target, &mut |_| Ok(Some(StoredMetadata::default())))?,
             None
         );
         store.remove(&target)?;
@@ -277,13 +327,37 @@ mod tests {
             Err(MetadataError::Unsupported)
         ));
         assert!(matches!(
-            store.update(&target, &mut |_| Some(non_empty.clone())),
+            store.update(&target, &mut |_| Ok(Some(non_empty.clone()))),
             Err(MetadataError::Unsupported)
         ));
         assert!(matches!(
             store.set_xattr(&target, b"trusted.a", b"1"),
             Err(MetadataError::Unsupported)
         ));
+        assert!(matches!(
+            store.set_xattr_with_mode(&target, b"trusted.a", b"1", XattrSetMode::Create),
+            Err(MetadataError::Unsupported)
+        ));
+        assert!(matches!(
+            store.set_xattr_with_mode(&target, b"trusted.a", b"1", XattrSetMode::Replace),
+            Err(MetadataError::Unsupported)
+        ));
+        assert!(matches!(
+            store.set_xattr_with_mode(&target, b"trusted.a", b"1", XattrSetMode::CreateAndReplace),
+            Err(MetadataError::Unsupported)
+        ));
+        assert!(matches!(
+            store.set_xattr_with_mode(&target, b"", b"1", XattrSetMode::Upsert),
+            Err(MetadataError::InvalidValue { .. })
+        ));
+        let reg_only = MetadataCapabilities::WRITES;
+        assert!(reg_only.supports_file_kind(FileKind::Regular));
+        assert!(reg_only.supports_file_kind(FileKind::Directory));
+        assert!(!reg_only.supports_file_kind(FileKind::Symlink));
+        assert!(!reg_only.supports_file_kind(FileKind::Other));
+        let all_kinds = reg_only | MetadataCapabilities::NON_REGULAR_FILES;
+        assert!(all_kinds.supports_file_kind(FileKind::Symlink));
+        assert!(all_kinds.supports_file_kind(FileKind::Other));
         Ok(())
     }
 }

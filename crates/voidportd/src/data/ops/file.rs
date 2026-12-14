@@ -26,7 +26,7 @@ use super::node::{ParentDir, admit_pinned, entry_of};
 use super::{OpCtx, name_of};
 use crate::data::ResultTraceExt as _;
 use crate::data::descriptor_budget::PinId;
-use crate::data::metadata;
+use crate::data::metadata::{self, PrivilegeStrip};
 use crate::data::session::{DirHandleData, FileHandleData, OpenHandle, SessionHandle};
 
 static NEXT_LOCK_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -272,7 +272,10 @@ async fn truncate_opened_regular(
                     &ns,
                     fd,
                     previous,
-                    Some((StripReason::OpenTrunc, before_mode)),
+                    PrivilegeStrip::All {
+                        reason: StripReason::OpenTrunc,
+                        mode_before: before_mode,
+                    },
                 )?;
             }
             Ok::<(), Errno>(())
@@ -422,7 +425,7 @@ pub async fn create(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
                         Some((FileKind::Regular, mode)),
                     )?
                 } else {
-                    metadata::read_for_fd(&ns, pinned.as_fd(), &attr)?
+                    metadata::read_for_fd(&ns, pinned.as_fd(), &attr, false)?
                 };
                 let transfer = Transfer::of(pinned.as_fd(), flags.contains(OFlags::DIRECT)).ok();
                 Ok((pinned, created, attr, stored, transfer))

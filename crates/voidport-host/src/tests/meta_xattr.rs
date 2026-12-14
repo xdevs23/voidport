@@ -105,7 +105,7 @@ fn owner_floor_needs_virtual_mode_and_presentation() -> TestResult {
     assert!(needs_virtual_mode(&attr));
 
     let presented = attr
-        .present(10, &owner, Privileged::Masked, virtual_mode)
+        .present(10, &owner, Privileged::Masked, virtual_mode, None)
         .into_attr()
         .ok_or("expected visible attr")?;
     assert_eq!(presented.mode.get() & 0o777, 0o555);
@@ -113,7 +113,7 @@ fn owner_floor_needs_virtual_mode_and_presentation() -> TestResult {
     fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700))?;
     let after_chmod = HostAttr::of(pinned.as_fd())?;
     let presented_after_chmod = after_chmod
-        .present(10, &owner, Privileged::Masked, virtual_mode)
+        .present(10, &owner, Privileged::Masked, virtual_mode, None)
         .into_attr()
         .ok_or("expected visible attr after chmod")?;
     assert_eq!(presented_after_chmod.mode.get() & 0o777, 0o700);

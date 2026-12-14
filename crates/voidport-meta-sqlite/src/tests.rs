@@ -593,9 +593,13 @@ fn update_rolls_back_on_invalid_metadata() -> Result<(), Box<dyn Error>> {
     let err = store.update(&obj, &mut |current| {
         let mut next = current.unwrap_or_default();
         next.virtual_mode = Some(0o4755);
-        Some(next)
+        Ok(Some(next))
     });
     assert!(matches!(err, Err(MetadataError::InvalidValue { .. })));
+    assert_eq!(store.get(&obj)?, Some(full_metadata()));
+
+    let aborted = store.update(&obj, &mut |_| Err(MetadataError::AlreadyExists));
+    assert!(matches!(aborted, Err(MetadataError::AlreadyExists)));
     assert_eq!(store.get(&obj)?, Some(full_metadata()));
     Ok(())
 }
@@ -625,7 +629,7 @@ fn atomic_update_loses_zero_updates_under_concurrent_threads() -> Result<(), Box
                 let updated = store.update(&shared, &mut |current| {
                     let mut meta = current.unwrap_or_default();
                     drop(meta.xattrs.insert(key.clone(), val.clone()));
-                    Some(meta)
+                    Ok(Some(meta))
                 })?;
                 assert!(updated.is_some());
             }
@@ -684,7 +688,7 @@ fn two_independent_stores_on_same_db_race_concurrently_without_busy_errors()
                 drop(store.update(&shared, &mut |current| {
                     let mut meta = current.unwrap_or_default();
                     drop(meta.xattrs.insert(key.clone(), val.clone()));
-                    Some(meta)
+                    Ok(Some(meta))
                 })?);
                 assert_eq!(store.get_xattr(&shared, &key)?, Some(val));
                 store.put(
@@ -863,9 +867,11 @@ fn rekey_preserves_concurrent_chmod_clear_and_never_resurrects_privileged_bits()
     store.put(&cleared_before, &initial)?;
 
     let cleared = store.update(&cleared_before, &mut |cur| {
-        let mut meta = cur?;
+        let Some(mut meta) = cur else {
+            return Ok(None);
+        };
         meta.privileged_bits = PrivilegedBits::NONE;
-        (!meta.is_empty()).then_some(meta)
+        Ok((!meta.is_empty()).then_some(meta))
     })?;
     assert_eq!(
         cleared,
@@ -892,7 +898,7 @@ fn rekey_preserves_concurrent_chmod_clear_and_never_resurrects_privileged_bits()
             ..StoredMetadata::default()
         },
     )?;
-    assert_eq!(store.update(&deleted_before, &mut |_| None)?, None);
+    assert_eq!(store.update(&deleted_before, &mut |_| Ok(None))?, None);
     assert_eq!(store.rekey(&deleted_after, fp_before, &mut Some)?, None);
     assert_eq!(store.get(&deleted_after)?, None);
 
@@ -954,5 +960,112 @@ fn rekey_survives_concurrent_writes_in_either_completion_order() -> Result<(), B
         Some(expected_after_strip.clone())
     );
     assert_eq!(store.get(&target(11, f2))?, Some(expected_after_strip));
+    Ok(())
+}
+
+#[test]
+fn set_xattr_with_mode_enforces_create_replace_and_upsert() -> Result<(), Box<dyn Error>> {
+    let scratch = TempDir::new()?;
+    let store = SqliteMetadataStore::open(&db_path(&scratch))?;
+    let obj = target(42, regular());
+
+    assert!(matches!(
+        store.set_xattr_with_mode(&obj, b"user.a", b"v1", XattrSetMode::Replace),
+        Err(MetadataError::NotFound)
+    ));
+    assert!(matches!(
+        store.set_xattr_with_mode(&obj, b"user.a", b"v1", XattrSetMode::CreateAndReplace),
+        Err(MetadataError::NotFound)
+    ));
+    assert_eq!(store.get(&obj)?, None);
+
+    store.set_xattr_with_mode(&obj, b"user.a", b"v1", XattrSetMode::Create)?;
+    assert_eq!(store.get_xattr(&obj, b"user.a")?, Some(b"v1".to_vec()));
+    assert!(matches!(
+        store.set_xattr_with_mode(&obj, b"user.a", b"v2", XattrSetMode::Create),
+        Err(MetadataError::AlreadyExists)
+    ));
+    assert!(matches!(
+        store.set_xattr_with_mode(&obj, b"user.a", b"v2", XattrSetMode::CreateAndReplace),
+        Err(MetadataError::AlreadyExists)
+    ));
+    assert_eq!(store.get_xattr(&obj, b"user.a")?, Some(b"v1".to_vec()));
+    store.set_xattr_with_mode(&obj, b"user.a", b"v2", XattrSetMode::Replace)?;
+    assert_eq!(store.get_xattr(&obj, b"user.a")?, Some(b"v2".to_vec()));
+    store.set_xattr_with_mode(&obj, b"user.a", b"v3", XattrSetMode::Upsert)?;
+    assert_eq!(store.get_xattr(&obj, b"user.a")?, Some(b"v3".to_vec()));
+    Ok(())
+}
+
+#[test]
+fn noop_rekey_succeeds_on_read_only_database_without_write_transaction()
+-> Result<(), Box<dyn Error>> {
+    let scratch = TempDir::new()?;
+    let store = Arc::new(SqliteMetadataStore::open(&db_path(&scratch))?);
+    let birth = Some(ts(1_700_000_000, 5));
+    let f0 = FileFingerprint::new(FileKind::Regular, 10, ts(1_700_000_010, 0), birth);
+    let f1 = FileFingerprint::new(FileKind::Regular, 20, ts(1_700_000_011, 0), birth);
+    let f2 = FileFingerprint::new(FileKind::Regular, 30, ts(1_700_000_012, 0), birth);
+    let f3 = FileFingerprint::new(FileKind::Regular, 40, ts(1_700_000_013, 0), birth);
+    let expected = full_metadata();
+
+    store.put(&target(77, f2), &expected)?;
+
+    let (locked_tx, locked_rx) = mpsc::sync_channel::<()>(0);
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+    let writer_store = Arc::clone(&store);
+    let writer = thread::spawn(move || -> Result<(), Box<dyn Error + Send + Sync>> {
+        writer_store.with_writer(|conn| {
+            let tx = begin(conn, TransactionBehavior::Immediate)?;
+            locked_tx.send(()).map_err(|_| MetadataError::Corrupt {
+                detail: "channel closed",
+            })?;
+            done_rx.recv().map_err(|_| MetadataError::Corrupt {
+                detail: "channel closed",
+            })?;
+            commit(tx)
+        })?;
+        Ok(())
+    });
+
+    locked_rx.recv()?;
+    assert_eq!(
+        store.rekey(&target(77, f2), f2, &mut Some)?,
+        Some(expected.clone())
+    );
+    assert_eq!(
+        store.rekey(&target(77, f1), f0, &mut Some)?,
+        Some(expected.clone())
+    );
+    done_tx.send(())?;
+    writer
+        .join()
+        .unwrap_or_else(|_| panic!("writer thread panicked"))
+        .map_err(|err| err.to_string())?;
+
+    store.with_writer(|conn| {
+        conn.pragma_update(None, "query_only", true)
+            .map_err(failed("enable query_only"))
+    })?;
+    assert_eq!(
+        store.rekey(&target(77, f2), f2, &mut Some)?,
+        Some(expected.clone())
+    );
+    assert_eq!(
+        store.rekey(&target(77, f1), f0, &mut Some)?,
+        Some(expected.clone())
+    );
+    assert!(matches!(
+        store.rekey(&target(77, f3), f2, &mut Some),
+        Err(MetadataError::ReadOnly)
+    ));
+    assert!(matches!(
+        store.rekey(&target(77, f2), f2, &mut |mut meta| {
+            meta.privileged_bits = PrivilegedBits::NONE;
+            Some(meta)
+        }),
+        Err(MetadataError::ReadOnly)
+    ));
+    assert_eq!(store.get(&target(77, f2))?, Some(expected));
     Ok(())
 }

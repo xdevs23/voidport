@@ -35,8 +35,9 @@ pub use direct::{
     pwrite, pwritev2, pwritev2_append, set_direct,
 };
 pub use fs_ops::{
-    AtomicWriteError, chmod_fd, chown_fd, fstatfs, fstatvfs, getrandom_bytes, linkat_fd, mkdirat,
-    mknodat, readlink_fd, renameat_with, symlinkat, unlinkat, utimens_fd, write_and_rename,
+    AtomicWriteError, chmod_fd, chown_fd, fstatfs, fstatvfs, getrandom_bytes,
+    is_immutable_or_append_only, linkat_fd, mkdirat, mknodat, readlink_fd, renameat_with,
+    symlinkat, unlinkat, utimens_fd, write_and_rename,
 };
 pub use io_uring::{HostIo, IntoSharedFd, IoUringReactor, SharedFd, TransferFd};
 pub use lease::{Breaks, LeaseError, LeaseKind};

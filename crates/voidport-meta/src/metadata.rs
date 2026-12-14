@@ -2,8 +2,23 @@
 
 use std::collections::BTreeMap;
 
-use crate::bits::{PrivilegedBits, VIRTUAL_MODE_MASK};
+use crate::bits::{PrivilegedBits, StripReason, VIRTUAL_MODE_MASK};
 use crate::error::MetadataError;
+
+pub const SECURITY_CAPABILITY_XATTR: &[u8] = b"security.capability";
+
+pub fn validate_xattr_name(name: &[u8]) -> Result<(), MetadataError> {
+    if name.is_empty() || name.contains(&0) {
+        return Err(MetadataError::InvalidValue {
+            detail: "xattr name must be non-empty and contain no NUL bytes",
+        });
+    }
+    Ok(())
+}
+
+const fn clears_capabilities(reason: StripReason) -> bool {
+    !matches!(reason, StripReason::Chown { is_dir: true })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VirtualOwner {
@@ -36,12 +51,37 @@ impl StoredMetadata {
                 detail: "virtual mode contains privileged or non-permission bits",
             });
         }
-        if self.xattrs.keys().any(Vec::is_empty) {
-            return Err(MetadataError::InvalidValue {
-                detail: "xattr name must not be empty",
-            });
+        for name in self.xattrs.keys() {
+            validate_xattr_name(name)?;
         }
         Ok(())
+    }
+
+    #[must_use]
+    pub fn has_privileged_to_strip(
+        &self,
+        reason: StripReason,
+        mode: u32,
+        strip_bits: bool,
+    ) -> bool {
+        let bits_would_change =
+            strip_bits && self.privileged_bits.stripped_for(reason, mode) != self.privileged_bits;
+        let cap_would_clear =
+            clears_capabilities(reason) && self.xattrs.contains_key(SECURITY_CAPABILITY_XATTR);
+        bits_would_change || cap_would_clear
+    }
+
+    pub fn strip_privileged(&mut self, reason: StripReason, mode: u32, strip_bits: bool) {
+        if strip_bits {
+            self.privileged_bits = self.privileged_bits.stripped_for(reason, mode);
+        }
+        if clears_capabilities(reason) {
+            drop(self.xattrs.remove(SECURITY_CAPABILITY_XATTR));
+        }
+    }
+
+    pub fn clear_security_capability(&mut self) {
+        drop(self.xattrs.remove(SECURITY_CAPABILITY_XATTR));
     }
 }
 
@@ -96,5 +136,76 @@ mod tests {
             bad_xattr.validate(),
             Err(MetadataError::InvalidValue { .. })
         ));
+
+        let nul_xattr = StoredMetadata {
+            xattrs: BTreeMap::from([(b"trusted.a\0b".to_vec(), b"value".to_vec())]),
+            ..StoredMetadata::default()
+        };
+        assert!(matches!(
+            nul_xattr.validate(),
+            Err(MetadataError::InvalidValue { .. })
+        ));
+    }
+
+    #[test]
+    fn strip_privileged_clears_security_capability_for_write_truncate_and_non_dir_chown() {
+        let base = || StoredMetadata {
+            privileged_bits: PrivilegedBits::of(0o6000),
+            xattrs: BTreeMap::from([
+                (SECURITY_CAPABILITY_XATTR.to_vec(), b"cap-v2".to_vec()),
+                (b"security.selinux".to_vec(), b"label".to_vec()),
+            ]),
+            ..StoredMetadata::default()
+        };
+
+        for reason in [
+            StripReason::Write,
+            StripReason::Truncate,
+            StripReason::OpenTrunc,
+            StripReason::Chown { is_dir: false },
+        ] {
+            let mut meta = base();
+            assert!(meta.has_privileged_to_strip(reason, 0o6755, true));
+            assert!(meta.has_privileged_to_strip(reason, 0o6755, false));
+            meta.strip_privileged(reason, 0o6755, true);
+            assert!(meta.privileged_bits.is_empty(), "{reason:?}");
+            assert!(!meta.xattrs.contains_key(SECURITY_CAPABILITY_XATTR));
+            assert!(!meta.has_privileged_to_strip(reason, 0o6755, true));
+            assert_eq!(
+                meta.xattrs.get(b"security.selinux".as_slice()),
+                Some(&b"label".to_vec())
+            );
+
+            let mut keep_bits = base();
+            keep_bits.strip_privileged(reason, 0o6755, false);
+            assert_eq!(keep_bits.privileged_bits, PrivilegedBits::of(0o6000));
+            assert!(!keep_bits.xattrs.contains_key(SECURITY_CAPABILITY_XATTR));
+            assert!(!keep_bits.has_privileged_to_strip(reason, 0o6755, false));
+        }
+
+        let mut dir_meta = base();
+        assert!(!dir_meta.has_privileged_to_strip(
+            StripReason::Chown { is_dir: true },
+            0o6755,
+            true
+        ));
+        assert!(!dir_meta.has_privileged_to_strip(
+            StripReason::Chown { is_dir: true },
+            0o6755,
+            false,
+        ));
+        dir_meta.strip_privileged(StripReason::Chown { is_dir: true }, 0o6755, true);
+        assert_eq!(dir_meta.privileged_bits, PrivilegedBits::of(0o6000));
+        assert!(dir_meta.xattrs.contains_key(SECURITY_CAPABILITY_XATTR));
+
+        let mut caps_only = base();
+        caps_only.clear_security_capability();
+        assert_eq!(caps_only.privileged_bits, PrivilegedBits::of(0o6000));
+        assert!(!caps_only.xattrs.contains_key(SECURITY_CAPABILITY_XATTR));
+        assert!(
+            caps_only
+                .xattrs
+                .contains_key(b"security.selinux".as_slice())
+        );
     }
 }

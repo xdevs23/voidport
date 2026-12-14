@@ -13,8 +13,8 @@ pub use bits::{
     StripReason, VIRTUAL_MODE_MASK, decode_legacy_mode, host_mode,
 };
 pub use error::MetadataError;
-pub use metadata::{StoredMetadata, VirtualOwner};
+pub use metadata::{SECURITY_CAPABILITY_XATTR, StoredMetadata, VirtualOwner, validate_xattr_name};
 pub use object::{
     FileFingerprint, FileKind, MetadataTarget, NSEC_PER_SEC, ObjectId, Timestamp, XattrIo,
 };
-pub use store::{LiveStatus, MetadataCapabilities, MetadataStore, NullMetadataStore};
+pub use store::{LiveStatus, MetadataCapabilities, MetadataStore, NullMetadataStore, XattrSetMode};

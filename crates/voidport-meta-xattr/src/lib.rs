@@ -92,10 +92,6 @@ impl XattrMetadataStore {
     }
 }
 
-fn supports_user_xattr_kind(kind: FileKind) -> bool {
-    matches!(kind, FileKind::Regular | FileKind::Directory)
-}
-
 fn read_optional_xattr(
     io: &dyn XattrIo,
     kind: FileKind,
@@ -104,7 +100,7 @@ fn read_optional_xattr(
     match io.get_xattr(name) {
         Ok(value) => Ok(value),
         Err(MetadataError::Unsupported) => Ok(None),
-        Err(MetadataError::PermissionDenied) if !supports_user_xattr_kind(kind) => Ok(None),
+        Err(MetadataError::PermissionDenied) if !kind.is_regular_or_dir() => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -116,7 +112,7 @@ fn remove_optional_xattr(
 ) -> Result<(), MetadataError> {
     match io.remove_xattr(name) {
         Ok(()) | Err(MetadataError::Unsupported) => Ok(()),
-        Err(MetadataError::PermissionDenied) if !supports_user_xattr_kind(kind) => Ok(()),
+        Err(MetadataError::PermissionDenied) if !kind.is_regular_or_dir() => Ok(()),
         Err(err) => Err(err),
     }
 }
@@ -217,7 +213,9 @@ impl MetadataStore for XattrMetadataStore {
     fn update(
         &self,
         target: &MetadataTarget<'_>,
-        apply: &mut dyn FnMut(Option<StoredMetadata>) -> Option<StoredMetadata>,
+        apply: &mut dyn FnMut(
+            Option<StoredMetadata>,
+        ) -> Result<Option<StoredMetadata>, MetadataError>,
     ) -> Result<Option<StoredMetadata>, MetadataError> {
         let io = target.xattr_io.ok_or(MetadataError::Unsupported)?;
         self.with_object_lock(target.id, || {
@@ -226,7 +224,7 @@ impl MetadataStore for XattrMetadataStore {
                 ReadOutcome::Matching(meta) => (Some(meta), true, false),
                 ReadOutcome::Stale(_) => (None, false, true),
             };
-            match apply(current) {
+            match apply(current)? {
                 Some(meta) if !meta.is_empty() => {
                     meta.validate()?;
                     write_record(io, target.fingerprint, &meta)?;
@@ -252,19 +250,19 @@ impl MetadataStore for XattrMetadataStore {
     ) -> Result<Option<StoredMetadata>, MetadataError> {
         let io = target.xattr_io.ok_or(MetadataError::Unsupported)?;
         self.with_object_lock(target.id, || {
-            let (next_fingerprint, current) = if let Some(raw) =
+            let (stored_fingerprint, next_fingerprint, original) = if let Some(raw) =
                 read_optional_xattr(io, target.fingerprint.kind(), META_XATTR_NAME)?
             {
                 let StoredRecord {
-                    fingerprint: stored_fingerprint,
+                    fingerprint: stored_fp,
                     metadata,
                 } = codec::decode(&raw)?;
                 let Some(next_fp) =
-                    stored_fingerprint.rekey_target(&previous_fingerprint, &target.fingerprint)
+                    stored_fp.rekey_target(&previous_fingerprint, &target.fingerprint)
                 else {
                     return Ok(None);
                 };
-                (next_fp, metadata)
+                (Some(stored_fp), next_fp, metadata)
             } else if let Some(raw) =
                 read_optional_xattr(io, target.fingerprint.kind(), LEGACY_MODE_XATTR_NAME)?
             {
@@ -272,6 +270,7 @@ impl MetadataStore for XattrMetadataStore {
                     return Ok(None);
                 };
                 (
+                    None,
                     target.fingerprint,
                     StoredMetadata {
                         virtual_mode: Some(mode),
@@ -281,8 +280,11 @@ impl MetadataStore for XattrMetadataStore {
             } else {
                 return Ok(None);
             };
-            match apply(current) {
+            match apply(original.clone()) {
                 Some(meta) if !meta.is_empty() => {
+                    if stored_fingerprint == Some(next_fingerprint) && meta == original {
+                        return Ok(Some(meta));
+                    }
                     meta.validate()?;
                     write_record(io, next_fingerprint, &meta)?;
                     Ok(Some(meta))
@@ -417,7 +419,7 @@ mod tests {
             Err(MetadataError::Unsupported)
         ));
         assert!(matches!(
-            store.update(&target, &mut |cur| cur),
+            store.update(&target, &mut Ok),
             Err(MetadataError::Unsupported)
         ));
         assert_eq!(store.scrub_orphans(&|_, _| LiveStatus::Missing)?, 0);
@@ -479,9 +481,15 @@ mod tests {
         let updated = store.update(&target, &mut |current| {
             let mut next = current.unwrap_or_default();
             next.virtual_mode = Some(0o1640);
-            Some(next)
+            Ok(Some(next))
         })?;
         assert_eq!(updated.as_ref().and_then(|m| m.virtual_mode), Some(0o1640));
+        assert_eq!(store.get(&target)?, updated);
+
+        assert!(matches!(
+            store.update(&target, &mut |_| Err(MetadataError::AlreadyExists)),
+            Err(MetadataError::AlreadyExists)
+        ));
         assert_eq!(store.get(&target)?, updated);
 
         assert_eq!(
@@ -791,7 +799,7 @@ mod tests {
                         let updated = store.update(&target, &mut |current| {
                             let mut meta = current.unwrap_or_default();
                             drop(meta.xattrs.insert(key.clone(), val.clone()));
-                            Some(meta)
+                            Ok(Some(meta))
                         })?;
                         assert!(updated.is_some());
                     }
@@ -941,9 +949,11 @@ mod tests {
         let cleared = store.update(
             &MetadataTarget::with_xattr_io(id, fp_before, &io),
             &mut |cur| {
-                let mut meta = cur?;
+                let Some(mut meta) = cur else {
+                    return Ok(None);
+                };
                 meta.privileged_bits = PrivilegedBits::NONE;
-                (!meta.is_empty()).then_some(meta)
+                Ok((!meta.is_empty()).then_some(meta))
             },
         )?;
         assert_eq!(
@@ -1057,6 +1067,78 @@ mod tests {
                 Some(expected_after_strip.clone())
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn noop_rekey_skips_xattr_rewrite() -> Result<(), Box<dyn std::error::Error>> {
+        struct ReadOnlyXattrIo<'a> {
+            inner: FdXattrIo<'a>,
+        }
+
+        impl XattrIo for ReadOnlyXattrIo<'_> {
+            fn get_xattr(&self, name: &CStr) -> Result<Option<Vec<u8>>, MetadataError> {
+                self.inner.get_xattr(name)
+            }
+
+            fn set_xattr(&self, _name: &CStr, _value: &[u8]) -> Result<(), MetadataError> {
+                Err(MetadataError::ReadOnly)
+            }
+
+            fn remove_xattr(&self, _name: &CStr) -> Result<(), MetadataError> {
+                Err(MetadataError::ReadOnly)
+            }
+        }
+
+        let dir = TempDir::new()?;
+        let path = dir.path().join("noop-rekey");
+        fs::write(&path, b"data")?;
+
+        let fd = pin(&path)?;
+        let io = FdXattrIo::new(fd.as_fd());
+        let (id, _) = identify(&path)?;
+        let birth = Some(Timestamp::new(1_700_000_000, 0).ok_or("valid timestamp")?);
+        let f0 = FileFingerprint::new(
+            FileKind::Regular,
+            10,
+            Timestamp::new(1_700_000_010, 0).ok_or("valid timestamp")?,
+            birth,
+        );
+        let f1 = FileFingerprint::new(
+            FileKind::Regular,
+            20,
+            Timestamp::new(1_700_000_011, 0).ok_or("valid timestamp")?,
+            birth,
+        );
+        let f2 = FileFingerprint::new(
+            FileKind::Regular,
+            30,
+            Timestamp::new(1_700_000_012, 0).ok_or("valid timestamp")?,
+            birth,
+        );
+        let f3 = FileFingerprint::new(
+            FileKind::Regular,
+            40,
+            Timestamp::new(1_700_000_013, 0).ok_or("valid timestamp")?,
+            birth,
+        );
+        let expected = full_metadata();
+        let store = XattrMetadataStore::new();
+        store.put(&MetadataTarget::with_xattr_io(id, f2, &io), &expected)?;
+
+        let ro = ReadOnlyXattrIo { inner: io };
+        assert_eq!(
+            store.rekey(&MetadataTarget::with_xattr_io(id, f2, &ro), f2, &mut Some)?,
+            Some(expected.clone())
+        );
+        assert_eq!(
+            store.rekey(&MetadataTarget::with_xattr_io(id, f1, &ro), f0, &mut Some)?,
+            Some(expected)
+        );
+        assert!(matches!(
+            store.rekey(&MetadataTarget::with_xattr_io(id, f3, &ro), f2, &mut Some),
+            Err(MetadataError::ReadOnly)
+        ));
         Ok(())
     }
 }

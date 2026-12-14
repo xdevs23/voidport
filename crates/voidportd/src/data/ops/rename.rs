@@ -280,7 +280,7 @@ pub async fn link(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Er
                 let duped = dup(tfd.as_fd())?;
                 linkat_fd(tfd.as_fd(), dfd.as_fd(), nm.as_bytes())?;
                 let attr = HostAttr::of(duped.as_fd())?;
-                let stored = metadata::read_for_fd(&ns, duped.as_fd(), &attr)?;
+                let stored = metadata::read_for_fd(&ns, duped.as_fd(), &attr, false)?;
                 Ok((duped, attr, stored))
             }
         })

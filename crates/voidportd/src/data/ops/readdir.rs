@@ -282,14 +282,14 @@ async fn pin_missing_entries(
         return Ok(false);
     }
     let mut to_pin = try_vec_with_capacity(missing).map_err(|_| Errno::NOMEM)?;
-    let mut names = try_vec_with_capacity(missing).map_err(|_| Errno::NOMEM)?;
+    let mut entries = try_vec_with_capacity(missing).map_err(|_| Errno::NOMEM)?;
     for i in 0..prepared.len() {
         if nodes[i].is_none() && prepared[i].entry.fd.is_none() {
             to_pin.push(i);
-            names.push(prepared[i].entry.name.clone());
+            entries.push((prepared[i].entry.name.clone(), prepared[i].entry.mode));
         }
     }
-    let opened = pin_cold_entries(view.ctx, view.namespace, parent_fd, names).await?;
+    let opened = pin_cold_entries(view.ctx, view.namespace, parent_fd, entries).await?;
     let mut extra_close = Vec::new();
     let truncated = opened.len() < to_pin.len();
     if truncated {

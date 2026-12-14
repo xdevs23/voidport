@@ -26,7 +26,7 @@ use zerocopy::byteorder::little_endian::U32;
 use super::lock::reopen_pin;
 use super::{OpCtx, expect_request};
 use crate::data::ResultTraceExt as _;
-use crate::data::metadata;
+use crate::data::metadata::{self, PrivilegeStrip};
 use crate::data::session::{CancelTarget, FileHandleData, OpenHandle, SessionHandle};
 
 pub async fn recalled(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
@@ -128,7 +128,7 @@ async fn prepare_write_metadata(
             let raw = fd_before.borrow_fd().ok_or(Errno::BADF)?;
             let attr = HostAttr::of(raw)?;
             let before_fp = fingerprint_of(&attr)?;
-            if strip_priv && ns_before.privileged_bits() {
+            if strip_priv {
                 drop(metadata::strip_privileged_in_place(
                     &ns_before,
                     raw,
@@ -141,15 +141,19 @@ async fn prepare_write_metadata(
         })
         .await
         .map_err(|_| Errno::IO)??;
-    let strip_after = strip_priv && namespace.privileged_bits();
     Ok(Some(Box::new(move |raw| {
-        let strip = strip_after
-            .then(|| {
-                HostAttr::of(raw)
-                    .ok()
-                    .map(|attr| (StripReason::Write, attr.host_mode()))
-            })
-            .flatten();
+        let strip = if strip_priv {
+            HostAttr::of(raw)
+                .ok()
+                .map_or(PrivilegeStrip::CapabilitiesOnly, |attr| {
+                    PrivilegeStrip::All {
+                        reason: StripReason::Write,
+                        mode_before: attr.host_mode(),
+                    }
+                })
+        } else {
+            PrivilegeStrip::CapabilitiesOnly
+        };
         if let Err(errno) = metadata::rekey_after_mutation(&namespace, raw, before_fp, strip) {
             tracing::debug!(?errno, "failed to refresh metadata fingerprint after write");
         }

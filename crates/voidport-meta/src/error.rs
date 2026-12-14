@@ -14,6 +14,10 @@ pub enum MetadataError {
     ReadOnly,
     #[error("metadata operation denied")]
     PermissionDenied,
+    #[error("metadata entry already exists")]
+    AlreadyExists,
+    #[error("metadata entry not found")]
+    NotFound,
     #[error("metadata storage has no space left")]
     NoSpace,
     #[error("metadata value exceeds storage size limit")]

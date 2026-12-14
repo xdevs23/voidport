@@ -317,6 +317,8 @@ pub fn errno_of_metadata_error(error: &MetadataError) -> Errno {
         MetadataError::Busy => Errno::BUSY,
         MetadataError::ReadOnly => Errno::ROFS,
         MetadataError::PermissionDenied => Errno::PERM,
+        MetadataError::AlreadyExists => Errno::EXIST,
+        MetadataError::NotFound => Errno::NODATA,
         MetadataError::NoSpace => Errno::NOSPC,
         MetadataError::ValueTooLarge => Errno::TOOBIG,
         MetadataError::InvalidValue { .. } | MetadataError::InvalidPath { .. } => Errno::INVAL,

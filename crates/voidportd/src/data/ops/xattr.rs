@@ -6,10 +6,6 @@ use std::sync::Arc;
 use rustix::fs::XattrFlags;
 use rustix::io::Errno;
 use voidport_actor::try_vec_with_capacity;
-use voidport_host::xattr::{
-    get_xattr_checked, list_xattr_checked, remove_xattr_checked, set_xattr_checked,
-    size_xattr_checked,
-};
 use voidport_linux_limits::LIMITS;
 use voidport_proto::frame::Frame;
 use voidport_proto::length::wire_len;
@@ -18,10 +14,12 @@ use voidport_proto::ops::xattr::{
     RemovexattrResponse, SetxattrRequest, SetxattrResponse, XattrNameHeader, XattrNameWriter,
     setxattr_flags,
 };
+use voidport_state::Namespace;
 use voidport_transport::FrameOutcome;
 use zerocopy::byteorder::little_endian::U32;
 
 use super::OpCtx;
+use crate::data::metadata::xattr as meta_xattr;
 
 pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
     let req = frame
@@ -42,7 +40,7 @@ pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
             .plane
             .host_io
             .pool()
-            .spawn(move || size_xattr_checked(fd.as_fd(), namespace.xattr(), &name))
+            .spawn(move || meta_xattr::size_xattr(&namespace, fd.as_fd(), &name))
             .await
             .map_err(|_| Errno::IO)??;
         let len = u32::try_from(len).map_err(|_| Errno::OVERFLOW)?;
@@ -58,18 +56,7 @@ pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
         .plane
         .host_io
         .pool()
-        .spawn(move || {
-            let actual = size_xattr_checked(fd.as_fd(), namespace.xattr(), &name)?;
-            if actual > want {
-                return Err(Errno::RANGE);
-            }
-            let alloc = actual.min(cap);
-            let mut buf = try_vec_with_capacity::<u8>(alloc).map_err(|_| Errno::NOMEM)?;
-            buf.resize(alloc, 0);
-            let read = get_xattr_checked(fd.as_fd(), namespace.xattr(), &name, &mut buf)?;
-            buf.truncate(read);
-            Ok::<Vec<u8>, Errno>(buf)
-        })
+        .spawn(move || meta_xattr::get_xattr(&namespace, fd.as_fd(), &name, want, cap))
         .await
         .map_err(|_| Errno::IO)??;
     let read_len = u32::try_from(value.len()).map_err(|_| Errno::OVERFLOW)?;
@@ -85,9 +72,7 @@ pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
 async fn mutate_xattr(
     ctx: &OpCtx<'_>,
     node_id: u64,
-    run: impl FnOnce(std::os::fd::BorrowedFd<'_>, &voidport_rules::XattrRules) -> Result<(), Errno>
-    + Send
-    + 'static,
+    run: impl FnOnce(std::os::fd::BorrowedFd<'_>, &Namespace) -> Result<(), Errno> + Send + 'static,
 ) -> Result<(), Errno> {
     let node = ctx.session.node(node_id).await?;
     node.require_writable()?;
@@ -111,7 +96,7 @@ async fn mutate_xattr(
     ctx.plane
         .host_io
         .pool()
-        .spawn(move || run(fd.as_fd(), namespace.xattr()))
+        .spawn(move || run(fd.as_fd(), &namespace))
         .await
         .map_err(|_| Errno::IO)??;
     if let Some(guard) = own_change {
@@ -129,8 +114,8 @@ pub async fn setxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
         req.value().to_vec(),
         xattr_flags(req.body().flags.get()),
     );
-    mutate_xattr(ctx, req.head().node_id.get(), move |fd, rules| {
-        set_xattr_checked(fd, rules, &name, &value, flags)
+    mutate_xattr(ctx, req.head().node_id.get(), move |fd, ns| {
+        meta_xattr::set_xattr(ns, fd, &name, &value, flags)
     })
     .await?;
     ctx.reply(&SetxattrResponse {})
@@ -141,8 +126,8 @@ pub async fn removexattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutc
         .request::<RemovexattrRequest>()
         .map_err(|_| Errno::INVAL)?;
     let name = req.name().to_vec();
-    mutate_xattr(ctx, req.head().node_id.get(), move |fd, rules| {
-        remove_xattr_checked(fd, rules, &name)
+    mutate_xattr(ctx, req.head().node_id.get(), move |fd, ns| {
+        meta_xattr::remove_xattr(ns, fd, &name)
     })
     .await?;
     ctx.reply(&RemovexattrResponse {})
@@ -164,7 +149,7 @@ pub async fn listxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcom
         .plane
         .host_io
         .pool()
-        .spawn(move || list_xattr_checked(fd.as_fd(), namespace.xattr()))
+        .spawn(move || meta_xattr::list_xattr(&namespace, fd.as_fd()))
         .await
         .map_err(|_| Errno::IO)??;
 

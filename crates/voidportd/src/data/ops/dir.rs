@@ -39,31 +39,19 @@ pub fn finish_created_attrs(
     requested_mode: Option<(FileKind, u32)>,
 ) -> Result<Option<StoredMetadata>, Errno> {
     let host_ids = namespace.ownership().reverse_for_create(caller);
-    let chowned = found.owner() != host_ids
-        && match chown_fd(fd, Some(host_ids.uid), Some(host_ids.gid)) {
-            Ok(()) => true,
-            Err(Errno::PERM) => false,
+    let mut virtual_owner = None;
+    if found.owner() != host_ids {
+        match chown_fd(fd, Some(host_ids.uid), Some(host_ids.gid)) {
+            Ok(()) => *found = HostAttr::of(fd)?,
+            Err(Errno::PERM) => {
+                virtual_owner = metadata::created_virtual_owner(namespace, fd, found, host_ids);
+            }
             Err(err) => {
                 tracing::debug!(%err, "apply_create_ownership chown failed");
-                false
             }
-        };
-    if chowned {
-        *found = HostAttr::of(fd)?;
+        }
     }
-    let Some((kind, mode)) = requested_mode else {
-        metadata::remove_for_fd(namespace, fd, found);
-        return Ok(None);
-    };
-    let (actual, needed_vmode) = host_mode_with_owner_floor(kind, mode);
-    if needed_vmode.is_some() || (found.host_mode() & MODE_PERM_MASK) != actual {
-        let (updated_attr, stored) =
-            metadata::apply_mode_and_metadata(namespace, fd, kind, mode, true)?;
-        *found = updated_attr;
-        Ok(stored)
-    } else {
-        metadata::record_created_metadata(namespace, fd, found, mode)
-    }
+    metadata::record_created_metadata(namespace, fd, found, requested_mode, virtual_owner)
 }
 
 pub struct WriteSite {
@@ -365,7 +353,7 @@ impl CreateSpec {
                 self.requested_mode,
             )?
         } else {
-            metadata::read_for_fd(&self.ns, fd.as_fd(), &attr)?
+            metadata::read_for_fd(&self.ns, fd.as_fd(), &attr, false)?
         };
         Ok((fd, attr, stored))
     }

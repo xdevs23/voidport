@@ -17,7 +17,7 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use voidport_meta::{
     FileFingerprint, LiveStatus, MetadataCapabilities, MetadataError, MetadataStore,
-    MetadataTarget, ObjectId, StoredMetadata,
+    MetadataTarget, ObjectId, StoredMetadata, XattrSetMode, validate_xattr_name,
 };
 use voidport_session::backoff::Pauses;
 
@@ -59,6 +59,12 @@ enum Lookup<T> {
     Absent,
     Matching(T),
     Stale(FileFingerprint),
+}
+
+enum RekeyProbe {
+    AbsentOrStale,
+    SameFingerprint(StoredMetadata),
+    ChangedFingerprint,
 }
 
 fn configure_busy_handler(connection: &mut Connection) -> Result<(), MetadataError> {
@@ -295,7 +301,9 @@ impl MetadataStore for SqliteMetadataStore {
     fn update(
         &self,
         target: &MetadataTarget<'_>,
-        apply: &mut dyn FnMut(Option<StoredMetadata>) -> Option<StoredMetadata>,
+        apply: &mut dyn FnMut(
+            Option<StoredMetadata>,
+        ) -> Result<Option<StoredMetadata>, MetadataError>,
     ) -> Result<Option<StoredMetadata>, MetadataError> {
         self.with_writer(|connection| {
             let transaction = begin(connection, TransactionBehavior::Immediate)?;
@@ -316,7 +324,7 @@ impl MetadataStore for SqliteMetadataStore {
                     (Some(meta), xattrs, true)
                 }
             };
-            let result = match apply(current) {
+            let result = match apply(current)? {
                 Some(meta) if !meta.is_empty() => {
                     meta.validate()?;
                     rows::upsert_object(&transaction, target.id, target.fingerprint, &meta)?;
@@ -341,19 +349,41 @@ impl MetadataStore for SqliteMetadataStore {
         previous_fingerprint: FileFingerprint,
         apply: &mut dyn FnMut(StoredMetadata) -> Option<StoredMetadata>,
     ) -> Result<Option<StoredMetadata>, MetadataError> {
-        let maybe_matches = self.with_reader(|connection| {
+        let probe = self.with_reader(|connection| {
             let reading = begin(connection, TransactionBehavior::Deferred)?;
-            let matches = rows::read_object(&reading, target.id)?.is_some_and(|stored| {
-                stored
+            let outcome = match rows::read_object(&reading, target.id)? {
+                None => RekeyProbe::AbsentOrStale,
+                Some(stored) => match stored
                     .fingerprint
                     .rekey_target(&previous_fingerprint, &target.fingerprint)
-                    .is_some()
-            });
+                {
+                    None => RekeyProbe::AbsentOrStale,
+                    Some(next_fingerprint) if next_fingerprint == stored.fingerprint => {
+                        let xattrs = rows::read_xattrs(&reading, target.id)?;
+                        RekeyProbe::SameFingerprint(StoredMetadata {
+                            privileged_bits: stored.privileged_bits,
+                            virtual_mode: stored.virtual_mode,
+                            virtual_owner: stored.virtual_owner,
+                            xattrs,
+                        })
+                    }
+                    Some(_) => RekeyProbe::ChangedFingerprint,
+                },
+            };
             commit(reading)?;
-            Ok(matches)
+            Ok(outcome)
         })?;
-        if !maybe_matches {
-            return Ok(None);
+        match probe {
+            RekeyProbe::AbsentOrStale => return Ok(None),
+            RekeyProbe::SameFingerprint(original) => {
+                if let Some(updated) = apply(original.clone())
+                    && !updated.is_empty()
+                    && updated == original
+                {
+                    return Ok(Some(updated));
+                }
+            }
+            RekeyProbe::ChangedFingerprint => {}
         }
         self.with_writer(|connection| {
             let transaction = begin(connection, TransactionBehavior::Immediate)?;
@@ -369,17 +399,19 @@ impl MetadataStore for SqliteMetadataStore {
                 return Ok(None);
             };
             let before_xattrs = rows::read_xattrs(&transaction, target.id)?;
-            let current = StoredMetadata {
+            let original = StoredMetadata {
                 privileged_bits: stored.privileged_bits,
                 virtual_mode: stored.virtual_mode,
                 virtual_owner: stored.virtual_owner,
                 xattrs: before_xattrs.clone(),
             };
-            let result = match apply(current) {
+            let result = match apply(original.clone()) {
                 Some(meta) if !meta.is_empty() => {
-                    meta.validate()?;
-                    rows::upsert_object(&transaction, target.id, next_fingerprint, &meta)?;
-                    rows::sync_xattrs(&transaction, target.id, &before_xattrs, &meta.xattrs)?;
+                    if next_fingerprint != stored.fingerprint || meta != original {
+                        meta.validate()?;
+                        rows::upsert_object(&transaction, target.id, next_fingerprint, &meta)?;
+                        rows::sync_xattrs(&transaction, target.id, &before_xattrs, &meta.xattrs)?;
+                    }
                     Some(meta)
                 }
                 Some(_) | None => {
@@ -397,7 +429,7 @@ impl MetadataStore for SqliteMetadataStore {
         target: &MetadataTarget<'_>,
         name: &[u8],
     ) -> Result<Option<Vec<u8>>, MetadataError> {
-        if name.is_empty() {
+        if validate_xattr_name(name).is_err() {
             return Ok(None);
         }
         let found = self.with_reader(|connection| {
@@ -422,38 +454,53 @@ impl MetadataStore for SqliteMetadataStore {
         }
     }
 
-    fn set_xattr(
+    fn set_xattr_with_mode(
         &self,
         target: &MetadataTarget<'_>,
         name: &[u8],
         value: &[u8],
+        mode: XattrSetMode,
     ) -> Result<(), MetadataError> {
-        if name.is_empty() {
-            return Err(MetadataError::InvalidValue {
-                detail: "xattr name must not be empty",
-            });
-        }
+        validate_xattr_name(name)?;
         self.with_writer(|connection| {
             let transaction = begin(connection, TransactionBehavior::Immediate)?;
-            match lookup_object(&transaction, target)? {
-                Lookup::Absent => {
-                    rows::upsert_object(
-                        &transaction,
-                        target.id,
-                        target.fingerprint,
-                        &StoredMetadata::default(),
-                    )?;
-                }
+            let has_matching = match lookup_object(&transaction, target)? {
+                Lookup::Absent => false,
                 Lookup::Stale(_) => {
                     rows::delete_object(&transaction, target.id)?;
-                    rows::upsert_object(
-                        &transaction,
-                        target.id,
-                        target.fingerprint,
-                        &StoredMetadata::default(),
-                    )?;
+                    false
                 }
-                Lookup::Matching(_) => {}
+                Lookup::Matching(_) => true,
+            };
+            match mode {
+                XattrSetMode::Upsert => {}
+                XattrSetMode::Create => {
+                    if has_matching && rows::read_xattr(&transaction, target.id, name)?.is_some() {
+                        return Err(MetadataError::AlreadyExists);
+                    }
+                }
+                XattrSetMode::Replace => {
+                    if !has_matching || rows::read_xattr(&transaction, target.id, name)?.is_none() {
+                        return Err(MetadataError::NotFound);
+                    }
+                }
+                XattrSetMode::CreateAndReplace => {
+                    return if has_matching
+                        && rows::read_xattr(&transaction, target.id, name)?.is_some()
+                    {
+                        Err(MetadataError::AlreadyExists)
+                    } else {
+                        Err(MetadataError::NotFound)
+                    };
+                }
+            }
+            if !has_matching {
+                rows::upsert_object(
+                    &transaction,
+                    target.id,
+                    target.fingerprint,
+                    &StoredMetadata::default(),
+                )?;
             }
             rows::upsert_xattr(&transaction, target.id, name, value)?;
             commit(transaction)
@@ -465,7 +512,7 @@ impl MetadataStore for SqliteMetadataStore {
         target: &MetadataTarget<'_>,
         name: &[u8],
     ) -> Result<bool, MetadataError> {
-        if name.is_empty() {
+        if validate_xattr_name(name).is_err() {
             return Ok(false);
         }
         self.with_writer(|connection| {

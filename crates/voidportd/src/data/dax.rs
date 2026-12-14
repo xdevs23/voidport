@@ -264,7 +264,12 @@ impl DaxRouter {
         let outcome = self
             .io_pool
             .spawn(move || {
-                metadata::rekey_and_read_fingerprint(&namespace, fd.as_fd(), fingerprint, None)
+                metadata::rekey_and_read_fingerprint(
+                    &namespace,
+                    fd.as_fd(),
+                    fingerprint,
+                    metadata::PrivilegeStrip::None,
+                )
             })
             .await;
         match outcome {

@@ -184,9 +184,17 @@ fn scan_chunk_entry(
     ) {
         return Ok(None);
     }
+    let is_immutable = mode.is_immutable();
     let stored = match &fd {
-        Some(fd) => metadata::read_for_fd(ns, fd.as_fd(), &attr)?,
-        None => metadata::read_for_child(ns, parent_fd.as_fd(), &name, &attr, child_xattr)?,
+        Some(fd) => metadata::read_for_fd(ns, fd.as_fd(), &attr, is_immutable)?,
+        None => metadata::read_for_child(
+            ns,
+            parent_fd.as_fd(),
+            &name,
+            &attr,
+            child_xattr,
+            is_immutable,
+        )?,
     };
     let host_path = match (use_parent, parent_host_path) {
         (true, Some(hp)) => hp.child(&name),
@@ -226,7 +234,8 @@ fn verify_unpinned_entries(
             ) {
                 continue;
             }
-            let stored = metadata::read_for_fd(ns, fd.as_fd(), &attr)?;
+            let stored =
+                metadata::read_for_fd(ns, fd.as_fd(), &attr, entries[read].mode.is_immutable())?;
             entries[read].attr = attr;
             entries[read].stored = stored;
         }
@@ -242,14 +251,14 @@ fn verify_unpinned_entries(
 fn pin_cold_batch(
     ns: &Namespace,
     pfd: &OwnedFd,
-    names: &[Name],
+    entries: &[(Name, EffectiveMode)],
     partial: bool,
 ) -> Result<Vec<Option<PinnedCold>>, Errno> {
-    let mut out = try_vec_with_capacity(names.len()).map_err(|_| Errno::NOMEM)?;
-    for name in names {
+    let mut out = try_vec_with_capacity(entries.len()).map_err(|_| Errno::NOMEM)?;
+    for (name, mode) in entries {
         match pin_child(pfd.as_fd(), name).and_then(|fd| {
             let attr = HostAttr::of(fd.as_fd())?;
-            let stored = metadata::read_for_fd(ns, fd.as_fd(), &attr)?;
+            let stored = metadata::read_for_fd(ns, fd.as_fd(), &attr, mode.is_immutable())?;
             Ok((fd, attr, stored))
         }) {
             Ok(p) => out.push(Some(p)),
@@ -265,19 +274,19 @@ pub(super) async fn pin_cold_entries(
     ctx: &OpCtx<'_>,
     namespace: &Arc<Namespace>,
     parent_fd: &Arc<OwnedFd>,
-    names: Vec<Name>,
+    entries: Vec<(Name, EffectiveMode)>,
 ) -> Result<Vec<Option<PinnedCold>>, Errno> {
-    let names = Arc::new(names);
+    let entries = Arc::new(entries);
     match ctx
         .plane
         .budget
         .open_making_room(|| {
-            let (ns, pfd, names) = (
+            let (ns, pfd, entries) = (
                 Arc::clone(namespace),
                 Arc::clone(parent_fd),
-                Arc::clone(&names),
+                Arc::clone(&entries),
             );
-            move || pin_cold_batch(&ns, &pfd, &names, false)
+            move || pin_cold_batch(&ns, &pfd, &entries, false)
         })
         .await
     {
@@ -287,7 +296,7 @@ pub(super) async fn pin_cold_entries(
             ctx.plane
                 .host_io
                 .pool()
-                .spawn(move || pin_cold_batch(&ns, &pfd, &names, true))
+                .spawn(move || pin_cold_batch(&ns, &pfd, &entries, true))
                 .await
                 .map_err(|_| Errno::IO)?
         }

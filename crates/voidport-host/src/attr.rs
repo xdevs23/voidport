@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use rustix::fs::{AtFlags, CWD, FileType, Statx, StatxFlags, makedev, statx};
 use rustix::io::Errno;
-use voidport_meta::{MODE_PERM_MASK, Privileged, host_mode};
+use voidport_meta::{MODE_PERM_MASK, Privileged, VirtualOwner, host_mode};
 use voidport_proto::attr::{Attr, Timespec, file_type};
 use voidport_rules::{GuestIds, HostIds, Name, OwnerPresentation, Ownership};
 use zerocopy::byteorder::little_endian::{U32, U64};
@@ -361,9 +361,14 @@ impl HostAttr {
         ownership: &Ownership,
         privileged: Privileged,
         virtual_mode: Option<u32>,
+        virtual_owner: Option<VirtualOwner>,
     ) -> PresentOutcome {
-        let OwnerPresentation::Visible(guest) = ownership.forward(self.owner()) else {
+        let OwnerPresentation::Visible(host_guest) = ownership.forward(self.owner()) else {
             return PresentOutcome::HiddenOwner;
+        };
+        let guest = match virtual_owner {
+            Some(owner) if !ownership.is_static() => GuestIds::new(owner.uid, owner.gid),
+            _ => host_guest,
         };
         let device = makedev(self.stat.stx_rdev_major, self.stat.stx_rdev_minor);
         let Ok(device) = u32::try_from(device) else {

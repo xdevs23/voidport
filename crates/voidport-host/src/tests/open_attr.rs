@@ -225,11 +225,40 @@ fn attr_statx_birth_validation_and_typed_presentation_outcomes() -> TestResult {
     let owner = passthrough()?;
 
     let presented = host
-        .present(7, &owner, Privileged::Masked, None)
+        .present(7, &owner, Privileged::Masked, None, None)
         .into_attr()
         .ok_or("expected visible attr")?;
     assert_eq!(presented.mode.get() & 0o777, 0o644);
     assert_eq!(host.kind().dirent_type(host.host_mode()), file_type::REG);
+
+    let virtual_owner = voidport_meta::VirtualOwner {
+        uid: 1234,
+        gid: 5678,
+    };
+    let virtual_presented = host
+        .present(7, &owner, Privileged::Masked, None, Some(virtual_owner))
+        .into_attr()
+        .ok_or("expected visible virtual owner attr")?;
+    assert_eq!(virtual_presented.uid.get(), 1234);
+    assert_eq!(virtual_presented.gid.get(), 5678);
+
+    let static_owner = Ownership::new(
+        OwnershipMode::Static { uid: 42, gid: 43 },
+        ServerIdentity::new(1000, 100),
+        SquashIds::new(65534, 65534),
+    )?;
+    let static_presented = host
+        .present(
+            7,
+            &static_owner,
+            Privileged::Masked,
+            None,
+            Some(virtual_owner),
+        )
+        .into_attr()
+        .ok_or("expected visible static owner attr")?;
+    assert_eq!(static_presented.uid.get(), 42);
+    assert_eq!(static_presented.gid.get(), 43);
 
     let mut bad_stat = *host.raw();
     bad_stat.stx_mask |= StatxFlags::BTIME.bits();
@@ -243,7 +272,7 @@ fn attr_statx_birth_validation_and_typed_presentation_outcomes() -> TestResult {
     wide_rdev.stx_rdev_major = 1 << 12;
     let wide_attr = HostAttr::from_statx(wide_rdev)?;
     assert_eq!(
-        wide_attr.present(1, &owner, Privileged::Masked, None),
+        wide_attr.present(1, &owner, Privileged::Masked, None, None),
         PresentOutcome::DeviceNumberTooWide
     );
 
@@ -257,7 +286,7 @@ fn attr_statx_birth_validation_and_typed_presentation_outcomes() -> TestResult {
         SquashIds::new(65534, 65534),
     )?;
     assert_eq!(
-        host.present(1, &hiding, Privileged::Masked, None),
+        host.present(1, &hiding, Privileged::Masked, None, Some(virtual_owner)),
         PresentOutcome::HiddenOwner
     );
 

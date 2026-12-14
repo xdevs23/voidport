@@ -243,9 +243,8 @@ async fn try_warm_host_child(
     if !expected.matches(&host_attr.node_identity()) {
         return Ok(None);
     }
-    let stored = if !admit.namespace.metadata().is_noop()
-        && (admit.namespace.privileged_bits() || voidport_host::needs_virtual_mode(&host_attr))
-    {
+    let is_immutable = mode.is_immutable();
+    let stored = if metadata::needs_attr_metadata(admit.namespace, &host_attr, is_immutable) {
         let (ns, efd, attr_copy) = (
             Arc::clone(admit.namespace),
             Arc::clone(&existing_fd),
@@ -254,7 +253,7 @@ async fn try_warm_host_child(
         plane
             .host_io
             .pool()
-            .spawn(move || metadata::read_for_fd(&ns, efd.as_fd(), &attr_copy))
+            .spawn(move || metadata::read_for_fd(&ns, efd.as_fd(), &attr_copy, is_immutable))
             .await
             .map_err(|_| Errno::IO)??
     } else {
@@ -301,6 +300,7 @@ async fn admit_host_child(
         backing.clone(),
         parent_fd.clone(),
     );
+    let is_immutable = mode.is_immutable();
     let (fd, host_attr, stored) = admit
         .op
         .plane
@@ -320,7 +320,7 @@ async fn admit_host_child(
                     pin_relative(graft, bk.relative())?
                 };
                 let attr = HostAttr::of(fd.as_fd())?;
-                let stored = metadata::read_for_fd(&ns, fd.as_fd(), &attr)?;
+                let stored = metadata::read_for_fd(&ns, fd.as_fd(), &attr, is_immutable)?;
                 Ok((fd, attr, stored))
             }
         })

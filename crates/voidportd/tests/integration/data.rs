@@ -1721,32 +1721,23 @@ fn assert_acl_write_is_refused(
     );
 }
 
-fn assert_allowed_write_carries_the_host_answer(
+fn assert_allowed_security_write_spills_without_touching_host(
     client: &mut support::wire::WireClient,
     file: support::wire::Entry,
     host: &std::path::Path,
 ) {
-    let directly = rustix::fs::setxattr(
-        host,
-        "security.voidport",
-        b"label",
-        rustix::fs::XattrFlags::empty(),
-    );
-    if directly.is_ok() {
-        rustix::fs::removexattr(host, "security.voidport").expect("removable");
-    }
-    let through = client.setxattr(file.node_id, "security.voidport", b"label");
+    client
+        .setxattr(file.node_id, "security.voidport", b"label")
+        .expect("allowed security xattr spills into metadata store");
+    let (_, value) = client
+        .getxattr(file.node_id, "security.voidport", 64)
+        .expect("and it reads back");
+    assert_eq!(value, b"label");
     assert_eq!(
-        through.err(),
-        directly.err().map(|errno| -errno.raw_os_error()),
-        "an allowed write carries the host's own answer, whatever this posture is"
+        rustix::fs::getxattr(host, "security.voidport", &mut [0u8; 16][..]).err(),
+        Some(rustix::io::Errno::NODATA),
+        "security xattr bypasses host syscalls"
     );
-    if through.is_ok() {
-        let (_, value) = client
-            .getxattr(file.node_id, "security.voidport", 64)
-            .expect("and it reads back");
-        assert_eq!(value, b"label");
-    }
 }
 
 #[test]
@@ -1825,7 +1816,7 @@ fn xattr_rules_govern_reads_and_writes_by_specificity() {
     }
 
     assert_acl_write_is_refused(&mut client, file, &host);
-    assert_allowed_write_carries_the_host_answer(&mut client, file, &host);
+    assert_allowed_security_write_spills_without_touching_host(&mut client, file, &host);
 
     let mut readonly = fixture.server.mount("attrs", "/readonly");
     let same = readonly.lookup(ROOT, "data.bin").expect("resolves");
@@ -2148,7 +2139,7 @@ fn statfs_distinguishes_host_backed_from_synthesized_nodes() {
 }
 
 #[test]
-fn setattr_truncates_chmods_and_refuses_an_unexpressible_chown() {
+fn setattr_truncates_chmods_and_spills_an_unexpressible_chown() {
     let fixture = Fixture::start("setattr");
     let mut client = fixture.server.mount("plain", "/tree");
     let file = client.lookup(ROOT, "data.bin").expect("resolves");
@@ -2169,15 +2160,20 @@ fn setattr_truncates_chmods_and_refuses_an_unexpressible_chown() {
 
     let mut request = setattr_request(setattr_valid::UID);
     request.uid = U32::new(0);
-    let result = client.setattr(file.node_id, request);
-    if rustix::process::getuid().is_root() {
-        assert!(result.is_ok());
-    } else {
-        assert!(
-            result.is_err(),
-            "an unprivileged chown must not report success"
-        );
-    }
+    let attr = client
+        .setattr(file.node_id, request)
+        .expect("chown succeeds natively or via metadata spill");
+    assert_eq!(attr.uid.get(), 0);
+
+    let mut mapped = fixture.server.mount("project", "/project");
+    let mapped_file = mapped.lookup(ROOT, "file.txt").expect("resolves");
+    let mut unmapped_chown = setattr_request(setattr_valid::UID);
+    unmapped_chown.uid = U32::new(9999);
+    assert_eq!(
+        mapped.setattr(mapped_file.node_id, unmapped_chown),
+        Err(status::PERM),
+        "unmapped guest uid chown is refused with EPERM"
+    );
 }
 
 #[test]

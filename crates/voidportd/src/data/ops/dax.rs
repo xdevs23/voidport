@@ -47,15 +47,13 @@ async fn prepare_rw_mapping(
         .spawn(move || {
             let attr = HostAttr::of(fd_prep.as_fd())?;
             let fp = fingerprint_of(&attr)?;
-            if ns_prep.privileged_bits() {
-                drop(metadata::strip_privileged_in_place(
-                    &ns_prep,
-                    fd_prep.as_fd(),
-                    &attr,
-                    StripReason::Write,
-                    attr.host_mode(),
-                )?);
-            }
+            drop(metadata::strip_privileged_in_place(
+                &ns_prep,
+                fd_prep.as_fd(),
+                &attr,
+                StripReason::Write,
+                attr.host_mode(),
+            )?);
             Ok::<_, Errno>(fp)
         })
         .await

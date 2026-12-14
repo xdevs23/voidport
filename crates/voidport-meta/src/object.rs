@@ -33,6 +33,11 @@ impl FileKind {
     pub const fn is_directory(self) -> bool {
         matches!(self, Self::Directory)
     }
+
+    #[must_use]
+    pub const fn is_regular_or_dir(self) -> bool {
+        matches!(self, Self::Regular | Self::Directory)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -240,10 +245,15 @@ mod tests {
     }
 
     #[test]
-    fn file_kind_is_directory() {
+    fn file_kind_predicates() {
         assert!(FileKind::Directory.is_directory());
+        assert!(FileKind::Directory.is_regular_or_dir());
+        assert!(FileKind::Regular.is_regular_or_dir());
         for kind in [FileKind::Symlink, FileKind::Regular, FileKind::Other] {
             assert!(!kind.is_directory(), "{kind:?}");
+        }
+        for kind in [FileKind::Symlink, FileKind::Other] {
+            assert!(!kind.is_regular_or_dir(), "{kind:?}");
         }
     }
 

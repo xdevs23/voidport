@@ -79,11 +79,13 @@ pub mod status {
     pub const BADF: i32 = -9;
     pub const AGAIN: i32 = -11;
     pub const ACCESS: i32 = -13;
+    pub const EXIST: i32 = -17;
     pub const NOTDIR: i32 = -20;
     pub const INVAL: i32 = -22;
     pub const NFILE: i32 = -23;
     pub const MFILE: i32 = -24;
     pub const ROFS: i32 = -30;
+    pub const RANGE: i32 = -34;
     pub const NOSYS: i32 = -38;
     pub const LOOP: i32 = -40;
     pub const NODATA: i32 = -61;
@@ -838,8 +840,18 @@ impl WireClient {
     }
 
     pub fn setxattr(&mut self, node: u64, name: &str, value: &[u8]) -> Result<(), i32> {
+        self.setxattr_with_flags(node, name, value, 0)
+    }
+
+    pub fn setxattr_with_flags(
+        &mut self,
+        node: u64,
+        name: &str,
+        value: &[u8],
+        flags: u32,
+    ) -> Result<(), i32> {
         let body = SetxattrRequest {
-            flags: U32::ZERO,
+            flags: U32::new(flags),
             name_len: wire_len(name.len()),
             value_len: wire_len(value.len()),
             reserved: U32::ZERO,

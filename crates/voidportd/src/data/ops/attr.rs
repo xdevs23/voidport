@@ -10,7 +10,7 @@ use voidport_coherence::{
     OpenFileRequest,
 };
 use voidport_host::{
-    FileKind, FileOffset, HostAttr, NodeIdentity, chown_fd, ftruncate, synthesized_attr, utimens_fd,
+    FileKind, FileOffset, HostAttr, NodeIdentity, ftruncate, synthesized_attr, utimens_fd,
 };
 use voidport_meta::StripReason;
 use voidport_proto::attr::Attr;
@@ -28,7 +28,7 @@ use zerocopy::byteorder::little_endian::U32;
 use super::OpCtx;
 use super::node::session_can_deliver;
 use crate::data::ResultTraceExt as _;
-use crate::data::metadata;
+use crate::data::metadata::{self, PrivilegeStrip, RequestedOwner};
 use crate::data::node::NodeSnapshot;
 
 pub async fn forget(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<(), Errno> {
@@ -44,6 +44,7 @@ async fn stat_and_present(
     fd: Arc<OwnedFd>,
     ino: u64,
     namespace: &Arc<Namespace>,
+    is_immutable: bool,
 ) -> Result<Attr, Errno> {
     let ns = Arc::clone(namespace);
     let (host, stored) = ctx
@@ -52,7 +53,7 @@ async fn stat_and_present(
         .pool()
         .spawn(move || {
             let host = HostAttr::of(fd.as_fd())?;
-            let stored = metadata::read_for_fd(&ns, fd.as_fd(), &host)?;
+            let stored = metadata::read_for_fd(&ns, fd.as_fd(), &host, is_immutable)?;
             Ok::<_, Errno>((host, stored))
         })
         .await
@@ -99,21 +100,22 @@ async fn stat_host_with_grants(
     namespace: Arc<Namespace>,
 ) -> Result<(Attr, Grants), Errno> {
     if !matches!(node.kind, FileKind::Regular | FileKind::Directory) {
+        let is_immutable = node.mode.is_some_and(EffectiveMode::is_immutable);
         return Ok((
-            stat_and_present(ctx, fd, node.ino, &namespace).await?,
+            stat_and_present(ctx, fd, node.ino, &namespace, is_immutable).await?,
             Grants::NONE,
         ));
     }
     if node.mode.is_some_and(EffectiveMode::is_immutable) {
         let (attr, grants) = tokio::join!(
-            stat_and_present(ctx, Arc::clone(&fd), node.ino, &namespace),
+            stat_and_present(ctx, Arc::clone(&fd), node.ino, &namespace, true),
             acquire_attr_grant(ctx, node, fd, Coverage::Immutable, &namespace),
         );
         return Ok((attr?, grants));
     }
     let grants =
         acquire_attr_grant(ctx, node, Arc::clone(&fd), Coverage::HostLease, &namespace).await;
-    let attr = stat_and_present(ctx, fd, node.ino, &namespace).await?;
+    let attr = stat_and_present(ctx, fd, node.ino, &namespace, false).await?;
     Ok((attr, grants))
 }
 
@@ -163,8 +165,6 @@ pub async fn getattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
         reserved: U32::ZERO,
     })
 }
-
-type ChownIds = (Option<u32>, Option<u32>);
 
 struct SetattrTarget<'a> {
     namespace: &'a Arc<Namespace>,
@@ -299,7 +299,10 @@ async fn apply_truncate(
                             &ns,
                             fd,
                             previous,
-                            Some((StripReason::Truncate, before_mode)),
+                            PrivilegeStrip::All {
+                                reason: StripReason::Truncate,
+                                mode_before: before_mode,
+                            },
                         )?;
                     }
                     Ok::<(), Errno>(())
@@ -340,8 +343,7 @@ async fn apply_mode(
         .host_io
         .pool()
         .spawn(move || {
-            metadata::apply_mode_and_metadata(&ns, fd_mode.as_fd(), kind, delivered, false)
-                .map(|_| ())
+            metadata::apply_mode_and_metadata(&ns, fd_mode.as_fd(), kind, delivered).map(|_| ())
         })
         .await
         .map_err(|_| Errno::IO)??;
@@ -351,7 +353,7 @@ async fn apply_mode(
 async fn apply_chown(
     ctx: &OpCtx<'_>,
     target: &SetattrTarget<'_>,
-    (uid, gid): ChownIds,
+    owner: RequestedOwner,
 ) -> Result<(), Errno> {
     let (ns, fd_chown, is_dir) = (
         Arc::clone(target.namespace),
@@ -361,19 +363,7 @@ async fn apply_chown(
     ctx.plane
         .host_io
         .pool()
-        .spawn(move || {
-            let before_mode = HostAttr::of(fd_chown.as_fd())?.host_mode();
-            chown_fd(fd_chown.as_fd(), uid, gid)?;
-            let after_attr = HostAttr::of(fd_chown.as_fd())?;
-            metadata::strip_privileged_in_place(
-                &ns,
-                fd_chown.as_fd(),
-                &after_attr,
-                StripReason::Chown { is_dir },
-                before_mode,
-            )
-            .map(|_| ())
-        })
+        .spawn(move || metadata::apply_chown_and_metadata(&ns, fd_chown.as_fd(), owner, is_dir))
         .await
         .map_err(|_| Errno::IO)??;
     Ok(())
@@ -420,7 +410,12 @@ async fn apply_times(
             let before_fp = metadata::fingerprint_before_mutation(&ns, &before_attr)?;
             utimens_fd(fd_time.as_fd(), &times)?;
             if let Some(previous) = before_fp {
-                metadata::rekey_after_mutation(&ns, fd_time.as_fd(), previous, None)?;
+                metadata::rekey_after_mutation(
+                    &ns,
+                    fd_time.as_fd(),
+                    previous,
+                    PrivilegeStrip::None,
+                )?;
             }
             Ok::<(), Errno>(())
         })
@@ -434,20 +429,27 @@ fn parse_owner(
     valid: u32,
     user_id: u32,
     group_id: u32,
-) -> Result<Option<ChownIds>, Errno> {
+) -> Result<Option<RequestedOwner>, Errno> {
     if valid & (setattr_valid::UID | setattr_valid::GID) == 0 {
         return Ok(None);
     }
     let ownership = namespace.ownership();
-    let uid = (valid & setattr_valid::UID != 0)
-        .then(|| ownership.reverse_uid_for_chown(user_id))
+    let guest_user = (valid & setattr_valid::UID != 0).then_some(user_id);
+    let guest_group = (valid & setattr_valid::GID != 0).then_some(group_id);
+    let host_user = guest_user
+        .map(|uid| ownership.reverse_uid_for_chown(uid))
         .transpose()
         .map_err(|_| Errno::PERM)?;
-    let gid = (valid & setattr_valid::GID != 0)
-        .then(|| ownership.reverse_gid_for_chown(group_id))
+    let host_group = guest_group
+        .map(|gid| ownership.reverse_gid_for_chown(gid))
         .transpose()
         .map_err(|_| Errno::PERM)?;
-    Ok(Some((uid, gid)))
+    Ok(Some(RequestedOwner {
+        host_uid: host_user,
+        host_gid: host_group,
+        guest_uid: guest_user,
+        guest_gid: guest_group,
+    }))
 }
 
 pub async fn setattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
@@ -502,7 +504,7 @@ pub async fn setattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
         apply_chown(ctx, &target, ids).await?;
     }
     apply_times(ctx, &namespace, &fd, valid, body).await?;
-    let attr = stat_and_present(ctx, fd, node.ino, &namespace).await?;
+    let attr = stat_and_present(ctx, fd, node.ino, &namespace, false).await?;
     let reply = ctx.reply(&SetattrResponse { attr })?;
     own_change.commit();
     Ok(reply)

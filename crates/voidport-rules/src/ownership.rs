@@ -178,6 +178,11 @@ impl Ownership {
     }
 
     #[must_use]
+    pub fn is_static(&self) -> bool {
+        matches!(self.mode, OwnershipMode::Static { .. })
+    }
+
+    #[must_use]
     pub fn forward(&self, host: HostIds) -> OwnerPresentation {
         match &self.mode {
             OwnershipMode::Passthrough => {

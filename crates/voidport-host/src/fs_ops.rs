@@ -2,12 +2,13 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{
-    self as rfs, AtFlags, CWD, Dev, FileType, Mode, RenameFlags, StatFs, StatVfs, Timestamps,
+    self as rfs, AtFlags, CWD, Dev, FileType, IFlags, Mode, OFlags, RenameFlags, StatFs, StatVfs,
+    StatxAttributes, Timestamps,
 };
 use rustix::io::Errno;
 use rustix::path::Arg;
@@ -15,8 +16,13 @@ use rustix::process::{Gid, Uid};
 use rustix::rand::GetRandomFlags;
 use voidport_actor::try_vec_with_capacity;
 
-use crate::open::proc_path;
+use crate::attr::{FileKind, HostAttr};
+use crate::open::{proc_path, reopen};
 use crate::{retry_eintr, retry_eintr_io};
+
+const IMMUTABLE_OR_APPEND_STATX: StatxAttributes =
+    StatxAttributes::IMMUTABLE.union(StatxAttributes::APPEND);
+const IMMUTABLE_OR_APPEND_FLAGS: IFlags = IFlags::IMMUTABLE.union(IFlags::APPEND);
 
 #[derive(Debug, thiserror::Error)]
 pub enum AtomicWriteError {
@@ -83,6 +89,34 @@ pub fn chown_fd(fd: BorrowedFd<'_>, uid: Option<u32>, gid: Option<u32>) -> Resul
     let p = proc_path(fd);
     let (uid, gid) = (uid.map(Uid::from_raw), gid.map(Gid::from_raw));
     retry_eintr(|| rfs::chownat(CWD, p.as_str(), uid, gid, AtFlags::empty()))
+}
+
+fn get_fs_flags(fd: BorrowedFd<'_>) -> Result<IFlags, Errno> {
+    retry_eintr(|| rfs::ioctl_getflags(fd))
+}
+
+#[must_use]
+pub fn is_immutable_or_append_only(fd: BorrowedFd<'_>) -> bool {
+    let Ok(attr) = HostAttr::of(fd) else {
+        return false;
+    };
+    let stat = attr.raw();
+    if (stat.stx_attributes & stat.stx_attributes_mask).intersects(IMMUTABLE_OR_APPEND_STATX) {
+        return true;
+    }
+    if stat.stx_attributes_mask.contains(IMMUTABLE_OR_APPEND_STATX) {
+        return false;
+    }
+    if !matches!(attr.kind(), FileKind::Regular | FileKind::Directory) {
+        return false;
+    }
+    let flags = match get_fs_flags(fd) {
+        Ok(flags) => Ok(flags),
+        Err(Errno::BADF) => reopen(fd, OFlags::RDONLY | OFlags::NONBLOCK)
+            .and_then(|opened| get_fs_flags(opened.as_fd())),
+        Err(err) => Err(err),
+    };
+    flags.is_ok_and(|bits| bits.intersects(IMMUTABLE_OR_APPEND_FLAGS))
 }
 
 pub fn chmod_fd(fd: BorrowedFd<'_>, mode: Mode) -> Result<(), Errno> {

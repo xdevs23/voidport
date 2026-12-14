@@ -11,8 +11,9 @@ use tempfile::TempDir;
 use super::TestResult;
 use crate::attr::HostAttr;
 use crate::fs_ops::{
-    AtomicWriteError, chmod_fd, chown_fd, fstatfs, fstatvfs, getrandom_bytes, linkat_fd, mkdirat,
-    mknodat, readlink_fd, renameat_with, symlinkat, unlinkat, utimens_fd, write_and_rename,
+    AtomicWriteError, chmod_fd, chown_fd, fstatfs, fstatvfs, getrandom_bytes,
+    is_immutable_or_append_only, linkat_fd, mkdirat, mknodat, readlink_fd, renameat_with,
+    symlinkat, unlinkat, utimens_fd, write_and_rename,
 };
 use crate::open::PIN_FLAGS;
 use crate::reclaim::trim_heap;
@@ -48,6 +49,9 @@ fn fs_ops_mutations_stat_random_and_reclaim() -> TestResult {
 
     let owner = HostAttr::of(file_fd.as_fd())?.owner();
     chown_fd(file_fd.as_fd(), Some(owner.uid), Some(owner.gid))?;
+    assert!(!is_immutable_or_append_only(file_fd.as_fd()));
+    assert!(!is_immutable_or_append_only(dir_fd.as_fd()));
+    assert!(!is_immutable_or_append_only(sym_fd.as_fd()));
 
     let stamp = Timespec {
         tv_sec: 1_700_000_123,
