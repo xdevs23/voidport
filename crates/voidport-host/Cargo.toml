@@ -15,6 +15,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 voidport-actor = { workspace = true }
+voidport-backend = { workspace = true }
 voidport-linux-limits = { workspace = true }
 voidport-meta = { workspace = true }
 voidport-proto = { workspace = true }

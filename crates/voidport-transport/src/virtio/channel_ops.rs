@@ -545,7 +545,7 @@ async fn serve_chain_write<H: RequestHandler>(
             if matches!(outcome, Ok(Ok(written)) if written > 0)
                 && let Some(commit) = target.on_written
             {
-                commit(raw);
+                commit();
             }
             outcome
         })

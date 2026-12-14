@@ -6,9 +6,11 @@ use std::sync::Arc;
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_actor::{try_push_vec, try_vec_with_capacity};
+use voidport_backend::{BackendAttr, BackendObject, StorageBackend};
+use voidport_backend_posix::{PosixObject, PosixOwnedObject};
 use voidport_host::dir::{DirReadError, RawDirEntry, read_dir_chunk, seek_dir};
+use voidport_host::errno_of_storage;
 use voidport_host::open::{out_of_descriptors, pin_child, pin_relative, reopen};
-use voidport_host::{ChildXattrProbe, HostAttr};
 use voidport_linux_limits::LIMITS;
 use voidport_meta::StoredMetadata;
 use voidport_proto::frame::FrameWriter;
@@ -16,8 +18,8 @@ use voidport_proto::length::wire_len;
 use voidport_proto::ops::dir::{DirCursor, DirEntryHeader, EntryType, ReaddirplusResponse};
 use voidport_proto::piece;
 use voidport_rules::{
-    DirContext, EffectiveMode, HostBacking, Name, NamespacePath, OwnerPresentation, Resolution,
-    RuleChildId,
+    DirContext, EffectiveMode, HostBacking, HostIds, Name, NamespacePath, OwnerPresentation,
+    Resolution, RuleChildId,
 };
 use voidport_state::Namespace;
 use zerocopy::byteorder::little_endian::U64;
@@ -130,11 +132,11 @@ pub(super) struct ScannedHostEntry {
     pub(super) host_path: HostBacking,
     pub(super) mode: EffectiveMode,
     pub(super) fd: Option<OwnedFd>,
-    pub(super) attr: HostAttr,
+    pub(super) attr: BackendAttr,
     pub(super) stored: Option<StoredMetadata>,
 }
 
-pub(super) type PinnedCold = (OwnedFd, HostAttr, Option<StoredMetadata>);
+pub(super) type PinnedCold = (OwnedFd, BackendAttr, Option<StoredMetadata>);
 
 pub(super) struct ScanOutcome {
     pub(super) entries: Vec<ScannedHostEntry>,
@@ -148,10 +150,10 @@ pub(super) fn entry_wire_len(name: &Name) -> usize {
 
 fn scan_chunk_entry(
     ns: &Namespace,
+    backend: &dyn StorageBackend,
     parent_ctx: &DirContext,
-    parent_fd: &OwnedFd,
+    parent_obj: &dyn BackendObject,
     parent_host_path: Option<&HostBacking>,
-    child_xattr: ChildXattrProbe,
     raw: RawDirEntry<'_>,
 ) -> Result<Option<ScannedHostEntry>, Errno> {
     let Ok(name) = Name::new(raw.name) else {
@@ -165,36 +167,47 @@ fn scan_chunk_entry(
     };
     let use_parent = is_direct_child_backing(parent_ctx, &backing, &name);
     let stat_res = if use_parent {
-        HostAttr::of_child(parent_fd.as_fd(), &name).map(|a| (None, a))
+        backend
+            .stat_child(parent_obj, name.as_bytes())
+            .map(|a| (None, a))
+            .map_err(errno_of_storage)
     } else {
         let Some(graft) = ns.grafts().graft_of(&backing) else {
             return Ok(None);
         };
-        pin_relative(graft, backing.relative())
-            .and_then(|fd| HostAttr::of(fd.as_fd()).map(|a| (Some(fd), a)))
+        pin_relative(graft, backing.relative()).and_then(|fd| {
+            let obj = PosixOwnedObject::new(fd);
+            let attr = backend.stat(&obj).map_err(errno_of_storage)?;
+            Ok((Some(obj), attr))
+        })
     };
-    let (fd, attr) = match stat_res {
+    let (pinned, attr) = match stat_res {
         Ok(pair) => pair,
         Err(Errno::NOENT) => return Ok(None),
         Err(err) => return Err(err),
     };
     if !matches!(
-        ns.ownership().forward(attr.owner()),
+        ns.ownership().forward(HostIds::new(attr.uid, attr.gid)),
         OwnerPresentation::Visible(_)
     ) {
         return Ok(None);
     }
     let is_immutable = mode.is_immutable();
-    let stored = match &fd {
-        Some(fd) => metadata::read_for_fd(ns, fd.as_fd(), &attr, is_immutable)?,
-        None => metadata::read_for_child(
+    let (fd, stored) = if let Some(obj) = pinned {
+        let stored = metadata::read_for_object(ns, backend, &obj, &attr, is_immutable)
+            .map_err(errno_of_storage)?;
+        (Some(obj.into_fd()), stored)
+    } else {
+        let stored = metadata::read_for_child(
             ns,
-            parent_fd.as_fd(),
-            &name,
+            backend,
+            parent_obj,
+            name.as_bytes(),
             &attr,
-            child_xattr,
             is_immutable,
-        )?,
+        )
+        .map_err(errno_of_storage)?;
+        (None, stored)
     };
     let host_path = match (use_parent, parent_host_path) {
         (true, Some(hp)) => hp.child(&name),
@@ -215,6 +228,7 @@ fn scan_chunk_entry(
 
 fn verify_unpinned_entries(
     ns: &Namespace,
+    backend: &dyn StorageBackend,
     parent_fd: &OwnedFd,
     entries: &mut Vec<ScannedHostEntry>,
     dir_changed: bool,
@@ -222,20 +236,26 @@ fn verify_unpinned_entries(
     let mut write = 0;
     for read in 0..entries.len() {
         if entries[read].fd.is_none() && (dir_changed || entries[read].stored.is_some()) {
-            let fd = match pin_child(parent_fd.as_fd(), &entries[read].name) {
-                Ok(fd) => fd,
+            let obj = match pin_child(parent_fd.as_fd(), &entries[read].name) {
+                Ok(fd) => PosixOwnedObject::new(fd),
                 Err(Errno::NOENT) => continue,
                 Err(err) => return Err(err),
             };
-            let attr = HostAttr::of(fd.as_fd())?;
+            let attr = backend.stat(&obj).map_err(errno_of_storage)?;
             if !matches!(
-                ns.ownership().forward(attr.owner()),
+                ns.ownership().forward(HostIds::new(attr.uid, attr.gid)),
                 OwnerPresentation::Visible(_)
             ) {
                 continue;
             }
-            let stored =
-                metadata::read_for_fd(ns, fd.as_fd(), &attr, entries[read].mode.is_immutable())?;
+            let stored = metadata::read_for_object(
+                ns,
+                backend,
+                &obj,
+                &attr,
+                entries[read].mode.is_immutable(),
+            )
+            .map_err(errno_of_storage)?;
             entries[read].attr = attr;
             entries[read].stored = stored;
         }
@@ -250,6 +270,7 @@ fn verify_unpinned_entries(
 
 fn pin_cold_batch(
     ns: &Namespace,
+    backend: &dyn StorageBackend,
     pfd: &OwnedFd,
     entries: &[(Name, EffectiveMode)],
     partial: bool,
@@ -257,9 +278,11 @@ fn pin_cold_batch(
     let mut out = try_vec_with_capacity(entries.len()).map_err(|_| Errno::NOMEM)?;
     for (name, mode) in entries {
         match pin_child(pfd.as_fd(), name).and_then(|fd| {
-            let attr = HostAttr::of(fd.as_fd())?;
-            let stored = metadata::read_for_fd(ns, fd.as_fd(), &attr, mode.is_immutable())?;
-            Ok((fd, attr, stored))
+            let obj = PosixOwnedObject::new(fd);
+            let attr = backend.stat(&obj).map_err(errno_of_storage)?;
+            let stored = metadata::read_for_object(ns, backend, &obj, &attr, mode.is_immutable())
+                .map_err(errno_of_storage)?;
+            Ok((obj.into_fd(), attr, stored))
         }) {
             Ok(p) => out.push(Some(p)),
             Err(Errno::NOENT) => out.push(None),
@@ -277,26 +300,32 @@ pub(super) async fn pin_cold_entries(
     entries: Vec<(Name, EffectiveMode)>,
 ) -> Result<Vec<Option<PinnedCold>>, Errno> {
     let entries = Arc::new(entries);
+    let backend_outer = Arc::clone(&ctx.plane.backend);
     match ctx
         .plane
         .budget
         .open_making_room(|| {
-            let (ns, pfd, entries) = (
+            let (ns, backend, pfd, entries) = (
                 Arc::clone(namespace),
+                Arc::clone(&backend_outer),
                 Arc::clone(parent_fd),
                 Arc::clone(&entries),
             );
-            move || pin_cold_batch(&ns, &pfd, &entries, false)
+            move || pin_cold_batch(&ns, backend.as_ref(), &pfd, &entries, false)
         })
         .await
     {
         Ok(res) => Ok(res),
         Err(err) if out_of_descriptors(err) => {
-            let (ns, pfd) = (Arc::clone(namespace), Arc::clone(parent_fd));
+            let (ns, backend, pfd) = (
+                Arc::clone(namespace),
+                Arc::clone(&ctx.plane.backend),
+                Arc::clone(parent_fd),
+            );
             ctx.plane
                 .host_io
                 .pool()
-                .spawn(move || pin_cold_batch(&ns, &pfd, &entries, true))
+                .spawn(move || pin_cold_batch(&ns, backend.as_ref(), &pfd, &entries, true))
                 .await
                 .map_err(|_| Errno::IO)?
         }
@@ -306,61 +335,119 @@ pub(super) async fn pin_cold_entries(
 
 struct BlockingScanArgs {
     namespace: Arc<Namespace>,
+    backend: Arc<dyn StorageBackend>,
     parent_ctx: DirContext,
     parent_host_path: Option<HostBacking>,
     parent_fd: Arc<OwnedFd>,
     list_fd: Option<Arc<OwnedFd>>,
-    child_xattr: ChildXattrProbe,
     start_offset: u64,
     budget_bytes: usize,
     fd_released: Arc<tokio::sync::Notify>,
 }
 
+enum OpenedScanDir {
+    Ready {
+        dir_fd: Arc<OwnedFd>,
+        opened: Option<Arc<OwnedFd>>,
+        freshly_opened: bool,
+    },
+    UnlinkedEmpty,
+}
+
+fn open_scan_dir(
+    backend: &dyn StorageBackend,
+    parent_fd: &OwnedFd,
+    parent_obj: &dyn BackendObject,
+    list_fd: Option<Arc<OwnedFd>>,
+) -> Result<OpenedScanDir, Errno> {
+    if let Some(dir_fd) = list_fd {
+        return Ok(OpenedScanDir::Ready {
+            dir_fd,
+            opened: None,
+            freshly_opened: false,
+        });
+    }
+    match reopen(parent_fd.as_fd(), OFlags::RDONLY | OFlags::DIRECTORY) {
+        Ok(fd) => {
+            let fd = Arc::new(fd);
+            Ok(OpenedScanDir::Ready {
+                dir_fd: Arc::clone(&fd),
+                opened: Some(fd),
+                freshly_opened: true,
+            })
+        }
+        Err(Errno::NOENT) if backend.stat(parent_obj).is_ok_and(|a| a.has_no_name()) => {
+            Ok(OpenedScanDir::UnlinkedEmpty)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn verify_scanned_batch(
+    ns: &Namespace,
+    backend: &dyn StorageBackend,
+    parent_fd: &OwnedFd,
+    parent_obj: &dyn BackendObject,
+    parent_before: &BackendAttr,
+    entries: &mut Vec<ScannedHostEntry>,
+) -> Result<(), Errno> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let parent_after = backend.stat(parent_obj).map_err(errno_of_storage)?;
+    let dir_changed = parent_before.ctime() != parent_after.ctime()
+        || parent_before.mtime() != parent_after.mtime()
+        || parent_before.size() != parent_after.size();
+    if dir_changed || entries.iter().any(|e| e.fd.is_none() && e.stored.is_some()) {
+        verify_unpinned_entries(ns, backend, parent_fd, entries, dir_changed)?;
+    }
+    Ok(())
+}
+
 fn scan_host_batch_blocking(args: BlockingScanArgs) -> Result<ScanOutcome, Errno> {
     let BlockingScanArgs {
         namespace: ns,
+        backend,
         parent_ctx,
         parent_host_path,
         parent_fd,
         list_fd,
-        child_xattr,
         start_offset,
         budget_bytes,
         fd_released,
     } = args;
-    let mut opened = None;
-    let (dir_fd, freshly_opened) = match list_fd.as_deref() {
-        Some(fd) => (fd, false),
-        None => match reopen(parent_fd.as_fd(), OFlags::RDONLY | OFlags::DIRECTORY) {
-            Ok(fd) => (&*opened.insert(fd), true),
-            Err(Errno::NOENT) if HostAttr::of(parent_fd.as_fd()).is_ok_and(|a| a.has_no_name()) => {
-                return Ok(ScanOutcome {
-                    entries: Vec::new(),
-                    exhausted: true,
-                    opened_list_fd: None,
-                });
-            }
-            Err(err) => return Err(err),
-        },
+    let parent_obj = PosixObject::new(Arc::clone(&parent_fd));
+    let OpenedScanDir::Ready {
+        dir_fd,
+        mut opened,
+        freshly_opened,
+    } = open_scan_dir(backend.as_ref(), &parent_fd, &parent_obj, list_fd)?
+    else {
+        return Ok(ScanOutcome {
+            entries: Vec::new(),
+            exhausted: true,
+            opened_list_fd: None,
+        });
     };
     if (!freshly_opened || start_offset != 0)
         && seek_dir(dir_fd.as_fd(), start_offset.cast_signed())? < 0
     {
         return Err(Errno::IO);
     }
-    let parent_before = HostAttr::of(parent_fd.as_fd())?;
+    let dir_obj = PosixObject::new(Arc::clone(&dir_fd));
+    let parent_before = backend.stat(&parent_obj).map_err(errno_of_storage)?;
     let (mut raw_buf, mut entries, mut used, mut exhausted) =
         (Vec::new(), Vec::new(), 0usize, false);
     'scan: loop {
         let chunk = match read_dir_chunk(dir_fd.as_fd(), &mut raw_buf) {
             Ok(chunk) => chunk,
             Err(DirReadError::Errno(Errno::NOENT))
-                if HostAttr::of(dir_fd.as_fd()).is_ok_and(|a| a.has_no_name()) =>
+                if backend.stat(&dir_obj).is_ok_and(|a| a.has_no_name()) =>
             {
                 exhausted = true;
                 break;
             }
-            Err(DirReadError::Errno(e)) => return Err(e),
+            Err(DirReadError::Errno(err)) => return Err(err),
             Err(DirReadError::Oom(_)) => return Err(Errno::NOMEM),
             Err(DirReadError::MalformedRecord) => return Err(Errno::IO),
         };
@@ -371,10 +458,10 @@ fn scan_host_batch_blocking(args: BlockingScanArgs) -> Result<ScanOutcome, Errno
         for raw in chunk {
             let entry = match scan_chunk_entry(
                 &ns,
+                backend.as_ref(),
                 &parent_ctx,
-                &parent_fd,
+                &parent_obj,
                 parent_host_path.as_ref(),
-                child_xattr,
                 raw,
             ) {
                 Ok(Some(entry)) => entry,
@@ -393,15 +480,15 @@ fn scan_host_batch_blocking(args: BlockingScanArgs) -> Result<ScanOutcome, Errno
             try_push_vec(&mut entries, entry).map_err(|_| Errno::NOMEM)?;
         }
     }
-    if !entries.is_empty() {
-        let parent_after = HostAttr::of(parent_fd.as_fd())?;
-        let dir_changed = parent_before.ctime() != parent_after.ctime()
-            || parent_before.mtime() != parent_after.mtime()
-            || parent_before.size() != parent_after.size();
-        if dir_changed || entries.iter().any(|e| e.fd.is_none() && e.stored.is_some()) {
-            verify_unpinned_entries(&ns, &parent_fd, &mut entries, dir_changed)?;
-        }
-    }
+    verify_scanned_batch(
+        &ns,
+        backend.as_ref(),
+        &parent_fd,
+        &parent_obj,
+        &parent_before,
+        &mut entries,
+    )?;
+    drop((dir_obj, dir_fd));
     let opened_list_fd = if exhausted {
         if let Some(fd) = opened.take() {
             drop(fd);
@@ -409,7 +496,7 @@ fn scan_host_batch_blocking(args: BlockingScanArgs) -> Result<ScanOutcome, Errno
         }
         None
     } else {
-        opened.map(Arc::new)
+        opened
     };
     Ok(ScanOutcome {
         entries,
@@ -427,18 +514,18 @@ pub(super) async fn scan_host_batch(
     start_offset: u64,
     budget_bytes: usize,
 ) -> Result<ScanOutcome, Errno> {
-    let child_xattr = ctx.plane.child_xattr;
     let fd_released = ctx.plane.accept_gate.released();
+    let backend = Arc::clone(&ctx.plane.backend);
     ctx.plane
         .budget
         .open_making_room(|| {
             let args = BlockingScanArgs {
                 namespace: Arc::clone(namespace),
+                backend: Arc::clone(&backend),
                 parent_ctx: parent.context.clone(),
                 parent_host_path: parent.host_path.clone(),
                 parent_fd: Arc::clone(parent_fd),
                 list_fd: list_fd.cloned(),
-                child_xattr,
                 start_offset,
                 budget_bytes,
                 fd_released: Arc::clone(&fd_released),

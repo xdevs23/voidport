@@ -5,11 +5,12 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, fcntl_getfl, fcntl_setfl, open, openat,
-    openat2, readlinkat, unlinkat,
+    AtFlags, CWD, Mode, OFlags, ResolveFlags, fcntl_getfl, fcntl_setfl, open, openat, openat2,
+    unlinkat,
 };
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
 use voidport_actor::try_vec_with_capacity;
+use voidport_backend::BackendAttr;
 use voidport_meta::{MODE_PERM_MASK, host_mode};
 use voidport_rules::{
     EffectiveMode, HostBacking, HostTarget, Name, NamespacePath, Resolution, RuleTable,
@@ -72,17 +73,9 @@ impl Grafts {
         Ok(Self { pinned, volumes })
     }
 
-    pub fn volume_id_of(&self, device: u64, fd: BorrowedFd<'_>) -> Result<u64, Errno> {
-        self.volumes.of(device, fd)
-    }
-
-    pub fn volume_id_of_child(
-        &self,
-        device: u64,
-        parent_fd: BorrowedFd<'_>,
-        name: &Name,
-    ) -> Result<u64, Errno> {
-        self.volumes.of_child(device, parent_fd, name)
+    #[must_use]
+    pub fn cached_volume_id(&self, device: u64) -> Option<u64> {
+        self.volumes.get(device)
     }
 
     #[must_use]
@@ -292,48 +285,6 @@ fn cleanup_created(parent: BorrowedFd<'_>, name: &Name, created: BorrowedFd<'_>)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MadeEntry<'a> {
-    Directory,
-    Fifo,
-    Socket,
-    Symlink(&'a [u8]),
-}
-
-impl MadeEntry<'_> {
-    pub fn matches(
-        self,
-        pinned: BorrowedFd<'_>,
-        found: &HostAttr,
-        made_by: u32,
-    ) -> Result<bool, Errno> {
-        let new_links = match self {
-            Self::Directory => 1..=2,
-            Self::Fifo | Self::Socket | Self::Symlink(_) => 1..=1,
-        };
-        let made_here = FileType::from_raw_mode(found.host_mode()) == self.file_type()
-            && found.owner().uid == made_by
-            && new_links.contains(&found.link_count());
-        match self {
-            Self::Symlink(target) if made_here => {
-                let actual = retry_eintr(|| readlinkat(pinned, "", Vec::new()))?;
-                Ok(actual.as_bytes() == target)
-            }
-            _ => Ok(made_here),
-        }
-    }
-
-    #[must_use]
-    pub const fn file_type(self) -> FileType {
-        match self {
-            Self::Directory => FileType::Directory,
-            Self::Fifo => FileType::Fifo,
-            Self::Socket => FileType::Socket,
-            Self::Symlink(_) => FileType::Symlink,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImmutableFingerprint {
     pub size: u64,
     pub perm_mode: u32,
@@ -345,17 +296,20 @@ pub struct ImmutableFingerprint {
 
 impl ImmutableFingerprint {
     #[must_use]
-    pub fn from_attr(attr: &HostAttr) -> Self {
-        let owner = attr.owner();
-        let (sec, nsec) = attr.mtime();
+    pub fn from_backend_attr(attr: &BackendAttr) -> Self {
         Self {
             size: attr.size(),
-            perm_mode: attr.host_mode() & MODE_PERM_MASK,
-            uid: owner.uid,
-            gid: owner.gid,
-            mtime_sec: sec,
-            mtime_nsec: nsec,
+            perm_mode: attr.mode() & MODE_PERM_MASK,
+            uid: attr.uid,
+            gid: attr.gid,
+            mtime_sec: attr.mtime().sec(),
+            mtime_nsec: attr.mtime().nsec(),
         }
+    }
+
+    #[must_use]
+    pub fn from_attr(attr: &HostAttr) -> Self {
+        Self::from_backend_attr(&attr.to_backend_attr())
     }
 }
 

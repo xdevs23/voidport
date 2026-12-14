@@ -95,20 +95,17 @@ fn get_fs_flags(fd: BorrowedFd<'_>) -> Result<IFlags, Errno> {
     retry_eintr(|| rfs::ioctl_getflags(fd))
 }
 
-#[must_use]
-pub fn is_immutable_or_append_only(fd: BorrowedFd<'_>) -> bool {
-    let Ok(attr) = HostAttr::of(fd) else {
-        return false;
-    };
+pub fn is_immutable_or_append_only(fd: BorrowedFd<'_>) -> Result<bool, Errno> {
+    let attr = HostAttr::of(fd)?;
     let stat = attr.raw();
     if (stat.stx_attributes & stat.stx_attributes_mask).intersects(IMMUTABLE_OR_APPEND_STATX) {
-        return true;
+        return Ok(true);
     }
     if stat.stx_attributes_mask.contains(IMMUTABLE_OR_APPEND_STATX) {
-        return false;
+        return Ok(false);
     }
     if !matches!(attr.kind(), FileKind::Regular | FileKind::Directory) {
-        return false;
+        return Ok(false);
     }
     let flags = match get_fs_flags(fd) {
         Ok(flags) => Ok(flags),
@@ -116,7 +113,11 @@ pub fn is_immutable_or_append_only(fd: BorrowedFd<'_>) -> bool {
             .and_then(|opened| get_fs_flags(opened.as_fd())),
         Err(err) => Err(err),
     };
-    flags.is_ok_and(|bits| bits.intersects(IMMUTABLE_OR_APPEND_FLAGS))
+    match flags {
+        Ok(bits) => Ok(bits.intersects(IMMUTABLE_OR_APPEND_FLAGS)),
+        Err(Errno::NOTTY | Errno::OPNOTSUPP | Errno::INVAL) => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 pub fn chmod_fd(fd: BorrowedFd<'_>, mode: Mode) -> Result<(), Errno> {

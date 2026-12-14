@@ -3,11 +3,11 @@
 #![forbid(unsafe_code)]
 
 pub use voidport_host::{
-    Birth, ChildXattrIo, Closed, Closes, DirChunk, DirReadError, FdXattrIo, FileKind, FileOffset,
-    GraftError, Grafts, HostAttr, HostIdentity, IdentityMatch, IfExists, ImmutableFingerprint,
-    MadeEntry, NodeIdentity, Opened, PresentOutcome, RawDirEntry, ReopenPolicy, ReopenedBacking,
-    SynthesizedTimes, Transfer, TransferError, VolumeIds, WatchId, attr, closes, dir, direct,
-    metadata, open, synthesized_attr, xattr,
+    Birth, Closed, Closes, DirChunk, DirReadError, FdXattrIo, FileKind, FileOffset, GraftError,
+    Grafts, HostAttr, HostIdentity, IdentityMatch, IfExists, ImmutableFingerprint, NodeIdentity,
+    Opened, PresentOutcome, RawDirEntry, ReopenPolicy, ReopenedBacking, SynthesizedTimes, Transfer,
+    TransferError, VolumeIds, WatchId, attr, closes, dir, direct, metadata, open, synthesized_attr,
+    xattr,
 };
 
 pub mod lease {

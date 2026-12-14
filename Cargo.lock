@@ -2909,6 +2909,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "voidport-backend"
+version = "2.0.0-beta20"
+dependencies = [
+ "bitflags 2.13.1",
+ "thiserror 2.0.20",
+ "voidport-meta",
+]
+
+[[package]]
+name = "voidport-backend-posix"
+version = "2.0.0-beta20"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "voidport-actor",
+ "voidport-backend",
+ "voidport-host",
+ "voidport-meta",
+ "voidport-rules",
+]
+
+[[package]]
 name = "voidport-bench"
 version = "2.0.0-beta20"
 dependencies = [
@@ -2995,6 +3017,7 @@ dependencies = [
  "tokio",
  "tracing",
  "voidport-actor",
+ "voidport-backend",
  "voidport-linux-limits",
  "voidport-meta",
  "voidport-proto",
@@ -3429,6 +3452,8 @@ dependencies = [
  "vm-memory",
  "vmm-sys-util",
  "voidport-actor",
+ "voidport-backend",
+ "voidport-backend-posix",
  "voidport-coherence",
  "voidport-control",
  "voidport-host",

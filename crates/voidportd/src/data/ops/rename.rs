@@ -3,11 +3,12 @@
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 
-use rustix::fs::RenameFlags;
 use rustix::io::Errno;
 use voidport_actor::try_push_vec;
+use voidport_backend::{BackendObject, RenameFlags, StorageError};
+use voidport_backend_posix::{PosixObject, PosixOwnedObject};
 use voidport_host::open::dup;
-use voidport_host::{HostAttr, HostIdentity, NodeIdentity, linkat_fd, renameat_with};
+use voidport_host::{HostIdentity, NodeIdentity, errno_of_storage};
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::dir::{
     LinkRequest, LinkResponse, RenameRequest, RenameResponse, rename_flags,
@@ -62,7 +63,7 @@ fn record_moved_side(
 }
 
 struct RenameOutcome {
-    victim: Option<(OwnedFd, NodeIdentity)>,
+    victim: Option<(Arc<OwnedFd>, NodeIdentity)>,
     no_name: bool,
     moved_verified: Option<NodeIdentity>,
     exchanged_verified: Option<NodeIdentity>,
@@ -82,13 +83,15 @@ async fn run_rename_on_host(
 ) -> Result<RenameAttempt, Errno> {
     let exchange = flags.contains(RenameFlags::EXCHANGE);
     let ns_target = Arc::clone(&target.namespace);
+    let backend_outer = Arc::clone(&ctx.plane.backend);
     let (s_dir, s_nm) = (Arc::clone(&source.dir_fd), source.name.clone());
     let (t_dir, t_nm) = (Arc::clone(&target.dir_fd), target.name.clone());
     ctx.plane
         .budget
         .open_making_room(|| {
-            let (ns, s_dir, s_nm, t_dir, t_nm, guarded) = (
+            let (ns, backend, s_dir, s_nm, t_dir, t_nm, guarded) = (
                 Arc::clone(&ns_target),
+                Arc::clone(&backend_outer),
                 Arc::clone(&s_dir),
                 s_nm.clone(),
                 Arc::clone(&t_dir),
@@ -96,16 +99,20 @@ async fn run_rename_on_host(
                 Arc::clone(&guarded),
             );
             move || {
-                let stat_id = |dir: &OwnedFd, nm: &Name| match HostAttr::of_child(dir.as_fd(), nm) {
-                    Ok(a) => Ok(Some(a.node_identity())),
-                    Err(Errno::NOENT) => Ok(None),
-                    Err(err) => Err(err),
+                let s_obj = PosixObject::new(Arc::clone(&s_dir));
+                let t_obj = PosixObject::new(Arc::clone(&t_dir));
+                let stat_id = |dir_obj: &dyn BackendObject, nm: &Name| match backend
+                    .stat_child(dir_obj, nm.as_bytes())
+                {
+                    Ok(a) => Ok(Some(NodeIdentity::from_backend_attr(&a))),
+                    Err(StorageError::NOENT) => Ok(None),
+                    Err(err) => Err(errno_of_storage(err)),
                 };
-                let moved_id = stat_id(&s_dir, &s_nm)?;
+                let moved_id = stat_id(&s_obj, &s_nm)?;
                 let (victim, exchanged_id) = if exchange {
-                    (None, stat_id(&t_dir, &t_nm)?)
+                    (None, stat_id(&t_obj, &t_nm)?)
                 } else {
-                    (pin_child_opt(t_dir.as_fd(), &t_nm)?, None)
+                    (pin_child_opt(backend.as_ref(), t_dir.as_fd(), &t_nm)?, None)
                 };
                 let missing_moved = moved_id
                     .map(|id| id.host_identity())
@@ -122,36 +129,43 @@ async fn run_rename_on_host(
                     && victim
                         .as_ref()
                         .is_some_and(|(_, vid)| moved_id == Some(*vid));
-                renameat_with(
-                    s_dir.as_fd(),
-                    s_nm.as_bytes(),
-                    t_dir.as_fd(),
-                    t_nm.as_bytes(),
-                    flags,
-                )?;
+                backend
+                    .rename(&s_obj, s_nm.as_bytes(), &t_obj, t_nm.as_bytes(), flags)
+                    .map_err(errno_of_storage)?;
                 if same_target {
                     return Ok(RenameAttempt::Done(None));
                 }
                 let no_name = match &victim {
-                    Some((fd, _)) => match HostAttr::of(fd.as_fd()) {
-                        Ok(attr) if attr.has_no_name() => {
-                            metadata::remove_for_fd(&ns, fd.as_fd(), &attr);
-                            true
+                    Some((fd, _)) => {
+                        let victim_obj = PosixObject::new(Arc::clone(fd));
+                        match backend.stat(&victim_obj) {
+                            Ok(attr) if attr.has_no_name() => {
+                                metadata::remove_for_object(
+                                    &ns,
+                                    backend.as_ref(),
+                                    &victim_obj,
+                                    &attr,
+                                );
+                                true
+                            }
+                            _ => false,
                         }
-                        _ => false,
-                    },
+                    }
                     None => false,
                 };
-                let check = |dir: &OwnedFd, nm: &Name, expected: Option<NodeIdentity>| {
-                    let expected = expected?;
-                    let actual = HostAttr::of_child(dir.as_fd(), nm).ok()?.node_identity();
-                    expected.matches(&actual).then_some(actual)
-                };
+                let check =
+                    |dir_obj: &dyn BackendObject, nm: &Name, expected: Option<NodeIdentity>| {
+                        let expected = expected?;
+                        let actual = NodeIdentity::from_backend_attr(
+                            &backend.stat_child(dir_obj, nm.as_bytes()).ok()?,
+                        );
+                        expected.matches(&actual).then_some(actual)
+                    };
                 Ok(RenameAttempt::Done(Some(RenameOutcome {
                     victim,
                     no_name,
-                    moved_verified: check(&t_dir, &t_nm, moved_id),
-                    exchanged_verified: check(&s_dir, &s_nm, exchanged_id),
+                    moved_verified: check(&t_obj, &t_nm, moved_id),
+                    exchanged_verified: check(&s_obj, &s_nm, exchanged_id),
                 })))
             }
         })
@@ -218,12 +232,7 @@ pub async fn rename(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
     };
 
     if let Some(outcome) = outcome {
-        finish_removed(
-            ctx,
-            &sites.target,
-            outcome.victim.map(|(fd, id)| (Arc::new(fd), id)),
-            outcome.no_name,
-        );
+        finish_removed(ctx, &sites.target, outcome.victim, outcome.no_name);
         let (mut node_moves, mut host_swaps) = (Vec::new(), Vec::new());
         for (verified, from, to) in [
             (outcome.moved_verified, &sites.source, &sites.target),
@@ -260,8 +269,9 @@ pub async fn link(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Er
     let identity = target.identity.as_ref().map(NodeIdentity::host_identity);
     let target_change = acquire_own_change(ctx, identity).await?;
 
-    let (ns_link, tfd, dfd, nm) = (
+    let (ns_link, backend_link, tfd, dfd, nm) = (
         Arc::clone(&site.namespace),
+        Arc::clone(&ctx.plane.backend),
         Arc::clone(&target_fd),
         Arc::clone(&site.dir_fd),
         site.name.clone(),
@@ -270,23 +280,30 @@ pub async fn link(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Er
         .plane
         .budget
         .open_making_room(|| {
-            let (ns, tfd, dfd, nm) = (
+            let (ns, backend, tfd, dfd, nm) = (
                 Arc::clone(&ns_link),
+                Arc::clone(&backend_link),
                 Arc::clone(&tfd),
                 Arc::clone(&dfd),
                 nm.clone(),
             );
             move || {
-                let duped = dup(tfd.as_fd())?;
-                linkat_fd(tfd.as_fd(), dfd.as_fd(), nm.as_bytes())?;
-                let attr = HostAttr::of(duped.as_fd())?;
-                let stored = metadata::read_for_fd(&ns, duped.as_fd(), &attr, false)?;
-                Ok((duped, attr, stored))
+                let duped_obj = PosixOwnedObject::new(dup(tfd.as_fd())?);
+                let target_obj = PosixObject::new(Arc::clone(&tfd));
+                let dir_obj = PosixObject::new(Arc::clone(&dfd));
+                backend
+                    .link(&target_obj, &dir_obj, nm.as_bytes())
+                    .map_err(errno_of_storage)?;
+                let attr = backend.stat(&duped_obj).map_err(errno_of_storage)?;
+                let stored =
+                    metadata::read_for_object(&ns, backend.as_ref(), &duped_obj, &attr, false)
+                        .map_err(errno_of_storage)?;
+                Ok((duped_obj.into_fd(), attr, stored))
             }
         })
         .await?;
 
-    let host_id = attr.host_identity();
+    let host_id = NodeIdentity::from_backend_attr(&attr).host_identity();
     ctx.plane
         .sessions
         .rebind_all(vec![NodeMove {

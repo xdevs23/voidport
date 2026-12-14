@@ -8,6 +8,8 @@ autotests = false
 
 [dependencies]
 voidport-actor = { workspace = true }
+voidport-backend = { workspace = true }
+voidport-backend-posix = { workspace = true }
 voidport-coherence = { workspace = true }
 voidport-control = { workspace = true, features = ["client"] }
 voidport-host = { workspace = true }

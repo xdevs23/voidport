@@ -2,15 +2,15 @@
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::sync::Arc;
 
-use rustix::fs::{Dir, Mode, OFlags, openat};
-use voidport_host::open::reopen;
-use voidport_host::{HostAttr, fingerprint_of, object_id_of};
+use voidport_backend::{BackendObject, StorageBackend};
+use voidport_backend_posix::PosixObject;
+use voidport_host::open::dup;
 use voidport_meta::{FileFingerprint, LiveStatus, ObjectId};
-use voidport_rules::Name;
 use voidport_state::{Namespace, ResolvedMetadataBackend};
 
+use super::{resolve_child_volume_id, resolve_volume_id};
 use crate::data::put_map;
 
 struct WalkSnapshot {
@@ -18,24 +18,10 @@ struct WalkSnapshot {
     complete: bool,
 }
 
-fn record_live(
-    attr: &HostAttr,
-    volume_id: u64,
-    live: &mut HashMap<ObjectId, FileFingerprint>,
-    complete: &mut bool,
-) {
-    match fingerprint_of(attr) {
-        Ok(fp) => put_map(live, object_id_of(attr, volume_id), fp),
-        Err(_) => {
-            *complete = false;
-        }
-    }
-}
-
-fn walk_namespace_roots(ns: &Namespace) -> WalkSnapshot {
+fn walk_namespace_roots(ns: &Namespace, backend: &dyn StorageBackend) -> WalkSnapshot {
     let mut live = HashMap::new();
-    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
-    let mut stack: Vec<OwnedFd> = Vec::new();
+    let mut visited_dirs: HashSet<ObjectId> = HashSet::new();
+    let mut stack: Vec<Arc<dyn BackendObject>> = Vec::new();
     let mut complete = true;
 
     for target in ns.rules().graft_targets() {
@@ -43,59 +29,48 @@ fn walk_namespace_roots(ns: &Namespace) -> WalkSnapshot {
             complete = false;
             continue;
         };
-        let Ok(root_attr) = HostAttr::of(graft_fd) else {
+        let Ok(root_fd) = dup(graft_fd) else {
             complete = false;
             continue;
         };
-        let root_id = root_attr.host_identity();
-        match ns.grafts().volume_id_of(root_id.device, graft_fd) {
-            Ok(volume_id) => record_live(&root_attr, volume_id, &mut live, &mut complete),
-            Err(_) => complete = false,
-        }
-        if root_attr.kind().is_directory() && visited_dirs.insert((root_id.device, root_id.inode)) {
-            match reopen(graft_fd, OFlags::RDONLY | OFlags::DIRECTORY) {
-                Ok(dir_fd) => stack.push(dir_fd),
-                Err(_) => complete = false,
+        let root_obj: Arc<dyn BackendObject> = Arc::new(PosixObject::new(Arc::new(root_fd)));
+        let Ok(root_attr) = backend.stat(root_obj.as_ref()) else {
+            complete = false;
+            continue;
+        };
+        match resolve_volume_id(ns, backend, root_obj.as_ref(), root_attr.device()) {
+            Ok(vol) => {
+                let id = root_attr.object_id(vol);
+                put_map(&mut live, id, root_attr.fingerprint());
+                if root_attr.kind().is_directory() && visited_dirs.insert(id) {
+                    stack.push(root_obj);
+                }
             }
+            Err(_) => complete = false,
         }
     }
 
-    while let Some(dir_fd) = stack.pop() {
-        let Ok(dir) = Dir::read_from(dir_fd.as_fd()) else {
+    while let Some(dir_obj) = stack.pop() {
+        let Ok(children) = backend.list_dir_children(dir_obj.as_ref()) else {
             complete = false;
             continue;
         };
-        for entry_res in dir {
-            let Ok(entry) = entry_res else {
+        for child in children {
+            let Ok(vol) = resolve_child_volume_id(
+                ns,
+                backend,
+                dir_obj.as_ref(),
+                &child.name,
+                child.attr.device(),
+            ) else {
                 complete = false;
                 continue;
             };
-            let raw_name = entry.file_name().to_bytes();
-            if raw_name == b"." || raw_name == b".." {
-                continue;
-            }
-            let Ok(name) = Name::new(raw_name) else {
-                complete = false;
-                continue;
-            };
-            let Ok(child_attr) = HostAttr::of_child(dir_fd.as_fd(), &name) else {
-                complete = false;
-                continue;
-            };
-            let child_id = child_attr.host_identity();
-            match ns
-                .grafts()
-                .volume_id_of_child(child_id.device, dir_fd.as_fd(), &name)
-            {
-                Ok(volume_id) => record_live(&child_attr, volume_id, &mut live, &mut complete),
-                Err(_) => complete = false,
-            }
-            if child_attr.kind().is_directory()
-                && visited_dirs.insert((child_id.device, child_id.inode))
-            {
-                let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                match openat(dir_fd.as_fd(), name.as_bytes(), flags, Mode::empty()) {
-                    Ok(sub_fd) => stack.push(sub_fd),
+            let id = child.attr.object_id(vol);
+            put_map(&mut live, id, child.attr.fingerprint());
+            if child.attr.kind().is_directory() && visited_dirs.insert(id) {
+                match backend.open_child_dir(dir_obj.as_ref(), &child.name) {
+                    Ok(sub_obj) => stack.push(sub_obj),
                     Err(_) => complete = false,
                 }
             }
@@ -105,7 +80,7 @@ fn walk_namespace_roots(ns: &Namespace) -> WalkSnapshot {
     WalkSnapshot { live, complete }
 }
 
-pub fn scrub_namespace_orphans(ns: &Namespace) {
+pub fn scrub_namespace_orphans(ns: &Namespace, backend: &dyn StorageBackend) {
     if ns.metadata().is_noop() {
         return;
     }
@@ -117,7 +92,7 @@ pub fn scrub_namespace_orphans(ns: &Namespace) {
     }
     let snapshot = OnceCell::<WalkSnapshot>::new();
     match ns.metadata().scrub_orphans(&|id, fingerprint| {
-        let walked = snapshot.get_or_init(|| walk_namespace_roots(ns));
+        let walked = snapshot.get_or_init(|| walk_namespace_roots(ns, backend));
         match walked.live.get(&id) {
             Some(live_fp) if live_fp.matches(fingerprint) => LiveStatus::Live,
             None if walked.complete => LiveStatus::Missing,

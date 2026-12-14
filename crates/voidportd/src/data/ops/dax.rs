@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::io::Errno;
 use voidport_coherence::{CoherenceError, DaxMapRequest};
-use voidport_host::{HostAttr, HostIdentity, fingerprint_of};
+use voidport_host::{HostIdentity, errno_of_storage};
 use voidport_locks::LockKind;
 use voidport_meta::StripReason;
 use voidport_proto::frame::Frame;
@@ -18,6 +18,7 @@ use super::OpCtx;
 use crate::data::dax::RwDaxMapping;
 use crate::data::descriptor_budget::PinId;
 use crate::data::metadata;
+use crate::data::plane::DataPlane;
 
 async fn prepare_rw_mapping(
     ctx: &OpCtx<'_>,
@@ -38,30 +39,36 @@ async fn prepare_rw_mapping(
                 .await?
         }
     };
+    let backend = Arc::clone(&ctx.plane.backend);
+    let obj = DataPlane::backend_object(meta_fd);
     let ns_prep = Arc::clone(&namespace);
-    let fd_prep = Arc::clone(&meta_fd);
+    let backend_prep = Arc::clone(&backend);
+    let obj_prep = Arc::clone(&obj);
     let fingerprint = ctx
         .plane
         .host_io
         .pool()
         .spawn(move || {
-            let attr = HostAttr::of(fd_prep.as_fd())?;
-            let fp = fingerprint_of(&attr)?;
+            let attr = backend_prep.stat(obj_prep.as_ref())?;
+            let fp = attr.fingerprint();
             drop(metadata::strip_privileged_in_place(
                 &ns_prep,
-                fd_prep.as_fd(),
+                backend_prep.as_ref(),
+                obj_prep.as_ref(),
                 &attr,
                 StripReason::Write,
-                attr.host_mode(),
+                attr.mode(),
             )?);
-            Ok::<_, Errno>(fp)
+            Ok::<_, voidport_backend::StorageError>(fp)
         })
         .await
-        .map_err(|_| Errno::IO)??;
+        .map_err(|_| Errno::IO)?
+        .map_err(errno_of_storage)?;
     Ok(Some(RwDaxMapping {
         host_id,
         namespace,
-        fd: meta_fd,
+        backend,
+        obj,
         fingerprint,
     }))
 }

@@ -4,14 +4,16 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::OFlags;
+use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
+use voidport_backend::StorageError;
+use voidport_backend_posix::{PosixObject, PosixOwnedObject};
 use voidport_coherence::{CoherenceError, Coverage, DirectMode, OpenFileRequest, Pages};
 use voidport_control::HostDirectIo;
 use voidport_host::open::{IfExists, Opened, create_or_pin, reopen};
-use voidport_host::{FileKind, FileOffset, HostAttr, NodeIdentity, Transfer, ftruncate};
+use voidport_host::{FileKind, NodeIdentity, Transfer, errno_of_storage};
 use voidport_locks::{HandleRelease, LockAccess, LockError};
-use voidport_meta::StripReason;
+use voidport_meta::{FileKind as MetaFileKind, StripReason};
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, OpenRequest, OpenResponse, open_flags,
@@ -22,6 +24,7 @@ use voidport_transport::FrameOutcome;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::dir::{finish_created_attrs, host_create_permissions, permissions, resolve_write_site};
+use super::io::LeaseFd;
 use super::node::{ParentDir, admit_pinned, entry_of};
 use super::{OpCtx, name_of};
 use crate::data::ResultTraceExt as _;
@@ -257,20 +260,23 @@ async fn truncate_opened_regular(
         .map_err(CoherenceError::to_errno)?;
     let cut = ctx.plane.begin_cut(host_id, 0).await?;
     let ns = Arc::clone(namespace);
+    let backend = Arc::clone(&ctx.plane.backend);
+    let shared: voidport_host::SharedFd = Arc::new(LeaseFd(guard));
+    let obj = PosixObject::new(shared);
     let result = ctx
         .plane
         .host_io
         .pool()
         .spawn(move || {
-            let fd = guard.as_fd().ok_or(Errno::BADF)?;
-            let before_attr = HostAttr::of(fd)?;
-            let before_mode = before_attr.host_mode();
-            let before_fp = metadata::fingerprint_before_mutation(&ns, &before_attr)?;
-            ftruncate(fd, FileOffset::ZERO)?;
+            let before_attr = backend.stat(&obj)?;
+            let before_mode = before_attr.mode();
+            let before_fp = metadata::fingerprint_before_mutation(&ns, &before_attr);
+            backend.truncate(&obj, 0)?;
             if let Some(previous) = before_fp {
                 metadata::rekey_after_mutation(
                     &ns,
-                    fd,
+                    backend.as_ref(),
+                    &obj,
                     previous,
                     PrivilegeStrip::All {
                         reason: StripReason::OpenTrunc,
@@ -278,10 +284,11 @@ async fn truncate_opened_regular(
                     },
                 )?;
             }
-            Ok::<(), Errno>(())
+            Ok::<(), StorageError>(())
         })
         .await
-        .map_err(|_| Errno::IO)?;
+        .map_err(|_| Errno::IO)?
+        .map_err(errno_of_storage);
     drop(cut);
     result
 }
@@ -387,6 +394,57 @@ async fn finish_create_open(
     .await
 }
 
+struct CreateBackingArgs<'a> {
+    dir_fd: &'a Arc<OwnedFd>,
+    name: &'a voidport_rules::Name,
+    ns: &'a Namespace,
+    backend: &'a dyn voidport_backend::StorageBackend,
+    host_perm: Mode,
+    if_exists: IfExists,
+    caller: GuestIds,
+    mode: u32,
+    direct: bool,
+}
+
+type CreatedBacking = (
+    OwnedFd,
+    Option<OwnedFd>,
+    voidport_backend::BackendAttr,
+    Option<voidport_meta::StoredMetadata>,
+    Option<Transfer>,
+);
+
+fn create_or_pin_with_metadata(args: &CreateBackingArgs<'_>) -> Result<CreatedBacking, Errno> {
+    let Opened { pinned, created } = create_or_pin(
+        args.dir_fd.as_fd(),
+        args.name,
+        args.host_perm,
+        args.if_exists,
+    )?;
+    let pinned_obj = PosixOwnedObject::new(pinned);
+    let mut attr = args.backend.stat(&pinned_obj).map_err(errno_of_storage)?;
+    let (created_out, stored) = if let Some(fd) = created {
+        let created_obj = PosixOwnedObject::new(fd);
+        let stored = finish_created_attrs(
+            args.ns,
+            args.backend,
+            &created_obj,
+            &mut attr,
+            args.caller,
+            Some((MetaFileKind::Regular, args.mode)),
+        )
+        .map_err(errno_of_storage)?;
+        (Some(created_obj.into_fd()), stored)
+    } else {
+        let stored = metadata::read_for_object(args.ns, args.backend, &pinned_obj, &attr, false)
+            .map_err(errno_of_storage)?;
+        (None, stored)
+    };
+    let owned_pinned = pinned_obj.into_fd();
+    let transfer = Transfer::of(owned_pinned.as_fd(), args.direct).ok();
+    Ok((owned_pinned, created_out, attr, stored, transfer))
+}
+
 pub async fn create(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
     let req = frame.request::<CreateRequest>().map_err(|_| Errno::INVAL)?;
     let name = name_of(req.name())?;
@@ -394,41 +452,44 @@ pub async fn create(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
     let body = req.body();
     let flags = sanitize_open_flags(body.flags.get(), site.namespace.direct_io());
     let mode = permissions(body.mode.get(), body.umask.get());
-    metadata::check_privileged_writable(&site.namespace, FileKind::Regular, mode, true)?;
+    metadata::check_privileged_writable(&site.namespace, MetaFileKind::Regular, mode, true)
+        .map_err(errno_of_storage)?;
     let if_exists = if OFlags::from_bits_truncate(body.flags.get()).contains(OFlags::EXCL) {
         IfExists::Refuse
     } else {
         IfExists::Open
     };
     let caller = GuestIds::new(req.head().uid.get(), req.head().gid.get());
-    let host_perm = host_create_permissions(FileKind::Regular, mode);
-    let (dir_fd, nm, ns_create) = (
+    let host_perm = Mode::from_bits_truncate(host_create_permissions(MetaFileKind::Regular, mode));
+    let direct = flags.contains(OFlags::DIRECT);
+    let (dir_fd, nm, ns_create, backend_create) = (
         Arc::clone(&site.dir_fd),
         site.name.clone(),
         Arc::clone(&site.namespace),
+        Arc::clone(&ctx.plane.backend),
     );
     let (pinned_fd, created_fd, attr, stored, transfer) = ctx
         .plane
         .budget
         .open_making_room(|| {
-            let (dfd, nm, ns) = (Arc::clone(&dir_fd), nm.clone(), Arc::clone(&ns_create));
+            let (dfd, nm, ns, backend) = (
+                Arc::clone(&dir_fd),
+                nm.clone(),
+                Arc::clone(&ns_create),
+                Arc::clone(&backend_create),
+            );
             move || {
-                let Opened { pinned, created } =
-                    create_or_pin(dfd.as_fd(), &nm, host_perm, if_exists)?;
-                let mut attr = HostAttr::of(pinned.as_fd())?;
-                let stored = if let Some(fd) = &created {
-                    finish_created_attrs(
-                        &ns,
-                        fd.as_fd(),
-                        &mut attr,
-                        caller,
-                        Some((FileKind::Regular, mode)),
-                    )?
-                } else {
-                    metadata::read_for_fd(&ns, pinned.as_fd(), &attr, false)?
-                };
-                let transfer = Transfer::of(pinned.as_fd(), flags.contains(OFlags::DIRECT)).ok();
-                Ok((pinned, created, attr, stored, transfer))
+                create_or_pin_with_metadata(&CreateBackingArgs {
+                    dir_fd: &dfd,
+                    name: &nm,
+                    ns: &ns,
+                    backend: backend.as_ref(),
+                    host_perm,
+                    if_exists,
+                    caller,
+                    mode,
+                    direct,
+                })
             }
         })
         .await?;

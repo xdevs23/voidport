@@ -24,7 +24,7 @@ use rustix::io::Errno;
 
 pub use attr::{
     Birth, FileKind, HostAttr, HostIdentity, IdentityMatch, NodeIdentity, PresentOutcome,
-    SynthesizedTimes, synthesized_attr,
+    SynthesizedTimes, present_backend_attr, synthesized_attr,
 };
 pub use closes::{Closed, Closes, WatchId};
 pub use dir::{
@@ -43,24 +43,20 @@ pub use io_uring::{HostIo, IntoSharedFd, IoUringReactor, SharedFd, TransferFd};
 pub use lease::{Breaks, LeaseError, LeaseKind};
 pub use lock::{Conflict, FlockMode, Interrupt, LockKind, LockRange};
 pub use metadata::{
-    ChildXattrIo, FdXattrIo, VolumeIds, errno_of_metadata_error, fingerprint_of,
-    host_mode_with_owner_floor, needs_virtual_mode, object_id_of,
+    FdXattrIo, VolumeIds, errno_of_storage, host_mode_with_owner_floor, needs_virtual_mode,
+    resolve_child_volume_id, resolve_volume_id, storage_of_errno,
 };
 pub use open::{
-    CONTAINMENT, GraftError, Grafts, IfExists, ImmutableFingerprint, MadeEntry, Opened, PIN_FLAGS,
+    CONTAINMENT, GraftError, Grafts, IfExists, ImmutableFingerprint, Opened, PIN_FLAGS,
     ReopenPolicy, ReopenedBacking, create_or_pin, dup, open_without_waiting, out_of_descriptors,
     pin_child, pin_relative, pin_relative_no_symlinks, proc_path, reopen, reopen_backing,
     reopen_backing_without_waiting,
 };
 pub use reclaim::trim_heap;
-pub use xattr::{
-    ChildXattrProbe, POSIX_ACL_ACCESS, POSIX_ACL_DEFAULT, USER_VOIDPORT_META, USER_VOIDPORT_MODE,
-    USER_VOIDPORT_PREFIX, filter_guest_xattr_list, get_xattr_checked, is_internal_xattr,
-    is_posix_acl, list_xattr_checked, remove_xattr_checked, set_xattr_checked, size_xattr_checked,
-};
+pub use xattr::ChildXattrProbe;
 
 #[inline]
-pub(crate) fn retry_eintr<T>(mut op: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
+pub fn retry_eintr<T>(mut op: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
     loop {
         match op() {
             Err(Errno::INTR) => {}

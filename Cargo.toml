@@ -13,6 +13,8 @@ members = [
     "crates/voidport-meta",
     "crates/voidport-meta-xattr",
     "crates/voidport-meta-sqlite",
+    "crates/voidport-backend",
+    "crates/voidport-backend-posix",
     "crates/voidport-host",
     "crates/voidport-state",
     "crates/voidport-locks",
@@ -78,6 +80,8 @@ voidport-actor = { path = "crates/voidport-actor" }
 voidport-meta = { path = "crates/voidport-meta" }
 voidport-meta-xattr = { path = "crates/voidport-meta-xattr" }
 voidport-meta-sqlite = { path = "crates/voidport-meta-sqlite" }
+voidport-backend = { path = "crates/voidport-backend" }
+voidport-backend-posix = { path = "crates/voidport-backend-posix" }
 voidport-host = { path = "crates/voidport-host" }
 voidport-state = { path = "crates/voidport-state" }
 voidport-locks = { path = "crates/voidport-locks" }

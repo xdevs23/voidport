@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::future::Future;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -99,7 +99,7 @@ pub enum ReadPlan {
     Error(Errno),
 }
 
-pub type WriteCommit = Box<dyn FnOnce(BorrowedFd<'_>) + Send>;
+pub type WriteCommit = Box<dyn FnOnce() + Send>;
 
 pub struct WriteTarget {
     pub fd: SharedFd,

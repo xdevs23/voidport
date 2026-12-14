@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use rustix::fs::OFlags;
 use rustix::io::{Errno, ReadWriteFlags};
+use voidport_backend::{StorageBackend, StorageError};
 use voidport_coherence::{CoherenceError, DirectMode, IoGuard};
-use voidport_host::{FileOffset, HostAttr, HostIo, fingerprint_of};
+use voidport_host::{FileOffset, HostIo, errno_of_storage};
 use voidport_locks::LockKind;
 use voidport_meta::StripReason;
 use voidport_proto::frame::Frame;
@@ -27,6 +28,7 @@ use super::lock::reopen_pin;
 use super::{OpCtx, expect_request};
 use crate::data::ResultTraceExt as _;
 use crate::data::metadata::{self, PrivilegeStrip};
+use crate::data::plane::DataPlane;
 use crate::data::session::{CancelTarget, FileHandleData, OpenHandle, SessionHandle};
 
 pub async fn recalled(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
@@ -112,6 +114,7 @@ pub async fn prepare_write(ctx: &OpCtx<'_>, req: WriteRequest) -> WritePlan {
 
 async fn prepare_write_metadata(
     host_io: &HostIo,
+    backend: &Arc<dyn StorageBackend>,
     session: &SessionHandle,
     strip_priv: bool,
     fd: &SharedFd,
@@ -120,48 +123,58 @@ async fn prepare_write_metadata(
     if namespace.metadata().is_noop() {
         return Ok(None);
     }
+    let obj = DataPlane::backend_object(Arc::clone(fd));
     let ns_before = Arc::clone(&namespace);
-    let fd_before = Arc::clone(fd);
+    let backend_before = Arc::clone(backend);
+    let obj_before = Arc::clone(&obj);
     let before_fp = host_io
         .pool()
         .spawn(move || {
-            let raw = fd_before.borrow_fd().ok_or(Errno::BADF)?;
-            let attr = HostAttr::of(raw)?;
-            let before_fp = fingerprint_of(&attr)?;
+            let attr = backend_before.stat(obj_before.as_ref())?;
+            let before_fp = attr.fingerprint();
             if strip_priv {
                 drop(metadata::strip_privileged_in_place(
                     &ns_before,
-                    raw,
+                    backend_before.as_ref(),
+                    obj_before.as_ref(),
                     &attr,
                     StripReason::Write,
-                    attr.host_mode(),
+                    attr.mode(),
                 )?);
             }
-            Ok::<_, Errno>(before_fp)
+            Ok::<_, StorageError>(before_fp)
         })
         .await
-        .map_err(|_| Errno::IO)??;
-    Ok(Some(Box::new(move |raw| {
-        let strip = if strip_priv {
-            HostAttr::of(raw)
-                .ok()
-                .map_or(PrivilegeStrip::CapabilitiesOnly, |attr| {
-                    PrivilegeStrip::All {
+        .map_err(|_| Errno::IO)?
+        .map_err(errno_of_storage)?;
+    let backend_after = Arc::clone(backend);
+    Ok(Some(Box::new(move || {
+        let strip =
+            if strip_priv {
+                backend_after.stat(obj.as_ref()).ok().map_or(
+                    PrivilegeStrip::CapabilitiesOnly,
+                    |attr| PrivilegeStrip::All {
                         reason: StripReason::Write,
-                        mode_before: attr.host_mode(),
-                    }
-                })
-        } else {
-            PrivilegeStrip::CapabilitiesOnly
-        };
-        if let Err(errno) = metadata::rekey_after_mutation(&namespace, raw, before_fp, strip) {
-            tracing::debug!(?errno, "failed to refresh metadata fingerprint after write");
+                        mode_before: attr.mode(),
+                    },
+                )
+            } else {
+                PrivilegeStrip::CapabilitiesOnly
+            };
+        if let Err(err) = metadata::rekey_after_mutation(
+            &namespace,
+            backend_after.as_ref(),
+            obj.as_ref(),
+            before_fp,
+            strip,
+        ) {
+            tracing::debug!(?err, "failed to refresh metadata fingerprint after write");
         }
     })))
 }
 
 #[derive(Debug)]
-struct LeaseFd(IoGuard);
+pub(super) struct LeaseFd(pub(super) IoGuard);
 
 impl TransferFd for LeaseFd {
     fn borrow_fd(&self) -> Option<BorrowedFd<'_>> {
@@ -200,6 +213,7 @@ fn write_rw_flags(open: OFlags) -> ReadWriteFlags {
 fn defer_write_fd(ctx: &OpCtx<'_>, file: &FileHandleData, strip_priv: bool) -> DeferredWrite {
     let coherence = ctx.plane.coherence.clone();
     let host_io = ctx.plane.host_io.clone();
+    let backend = Arc::clone(&ctx.plane.backend);
     let session = ctx.session.clone();
     let (session_conn_id, request_id) = (ctx.session_conn_id, ctx.request_id);
     let (identity, cached, direct) = (
@@ -224,7 +238,8 @@ fn defer_write_fd(ctx: &OpCtx<'_>, file: &FileHandleData, strip_priv: bool) -> D
         };
         drop(cancel_guard);
         let fd: SharedFd = Arc::new(LeaseFd(guard));
-        let on_written = prepare_write_metadata(&host_io, &session, strip_priv, &fd).await?;
+        let on_written =
+            prepare_write_metadata(&host_io, &backend, &session, strip_priv, &fd).await?;
         Ok(WriteTarget { fd, on_written })
     })
 }
@@ -251,8 +266,14 @@ async fn prepare_write_inner(ctx: &OpCtx<'_>, req: WriteRequest) -> Result<Write
         });
     };
 
-    let on_written =
-        prepare_write_metadata(&ctx.plane.host_io, ctx.session, strip_priv, &fd).await?;
+    let on_written = prepare_write_metadata(
+        &ctx.plane.host_io,
+        &ctx.plane.backend,
+        ctx.session,
+        strip_priv,
+        &fd,
+    )
+    .await?;
     let target = WriteTarget { fd, on_written };
     if rw_flags.contains(ReadWriteFlags::APPEND) {
         Ok(WritePlan::Collected {

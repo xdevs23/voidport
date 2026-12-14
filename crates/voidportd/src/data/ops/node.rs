@@ -4,11 +4,13 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use voidport_backend::BackendAttr;
+use voidport_backend_posix::{PosixObject, PosixOwnedObject};
 use voidport_coherence::{
     AttrGrantPolicy, Coverage, DelegationGrant, Delivery, LookupDelegationRequest,
 };
 use voidport_host::open::{ImmutableFingerprint, pin_child, pin_relative};
-use voidport_host::{FileKind, HostAttr, fstatfs, readlink_fd, synthesized_attr};
+use voidport_host::{FileKind, HostAttr, NodeIdentity, errno_of_storage, synthesized_attr};
 use voidport_meta::StoredMetadata;
 use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::frame::Frame;
@@ -240,27 +242,30 @@ async fn try_warm_host_child(
         return Ok(None);
     };
     let host_attr = HostAttr::of_child_io(&plane.host_io, Arc::clone(parent_fd), name).await?;
-    if !expected.matches(&host_attr.node_identity()) {
+    let identity = host_attr.node_identity();
+    if !expected.matches(&identity) {
         return Ok(None);
     }
+    let backend_attr = host_attr.to_backend_attr();
     let is_immutable = mode.is_immutable();
-    let stored = if metadata::needs_attr_metadata(admit.namespace, &host_attr, is_immutable) {
-        let (ns, efd, attr_copy) = (
-            Arc::clone(admit.namespace),
-            Arc::clone(&existing_fd),
-            host_attr,
-        );
+    let stored = if metadata::needs_attr_metadata(admit.namespace, &backend_attr, is_immutable) {
+        let ns = Arc::clone(admit.namespace);
+        let backend = Arc::clone(&plane.backend);
+        let obj = PosixObject::new(Arc::clone(&existing_fd));
         plane
             .host_io
             .pool()
-            .spawn(move || metadata::read_for_fd(&ns, efd.as_fd(), &attr_copy, is_immutable))
+            .spawn(move || {
+                metadata::read_for_object(&ns, backend.as_ref(), &obj, &backend_attr, is_immutable)
+            })
             .await
-            .map_err(|_| Errno::IO)??
+            .map_err(|_| Errno::IO)?
+            .map_err(errno_of_storage)?
     } else {
         None
     };
-    let identity = host_attr.node_identity();
-    let attr = metadata::present_attr(&host_attr, warm.ino, admit.namespace, stored.as_ref())?;
+    let attr = metadata::present_attr(&backend_attr, warm.ino, admit.namespace, stored.as_ref())
+        .map_err(errno_of_storage)?;
     let key = NodeKey::of(
         &admit.parent.context.path().child(name),
         identity.host_identity(),
@@ -294,20 +299,22 @@ async fn admit_host_child(
         return Ok(hit);
     }
     let child_path = admit.parent.context.path().child(name);
-    let (ns_open, name_open, backing_open, parent_fd_open) = (
+    let (ns_open, backend_open, name_open, backing_open, parent_fd_open) = (
         Arc::clone(admit.namespace),
+        Arc::clone(&admit.op.plane.backend),
         name.clone(),
         backing.clone(),
         parent_fd.clone(),
     );
     let is_immutable = mode.is_immutable();
-    let (fd, host_attr, stored) = admit
+    let (fd, attr, stored) = admit
         .op
         .plane
         .budget
         .open_making_room(|| {
-            let (ns, nm, bk, pfd) = (
+            let (ns, backend, nm, bk, pfd) = (
                 Arc::clone(&ns_open),
+                Arc::clone(&backend_open),
                 name_open.clone(),
                 backing_open.clone(),
                 parent_fd_open.clone(),
@@ -319,9 +326,12 @@ async fn admit_host_child(
                     let graft = ns.grafts().graft_of(&bk).ok_or(Errno::NOENT)?;
                     pin_relative(graft, bk.relative())?
                 };
-                let attr = HostAttr::of(fd.as_fd())?;
-                let stored = metadata::read_for_fd(&ns, fd.as_fd(), &attr, is_immutable)?;
-                Ok((fd, attr, stored))
+                let obj = PosixOwnedObject::new(fd);
+                let attr = backend.stat(&obj).map_err(errno_of_storage)?;
+                let stored =
+                    metadata::read_for_object(&ns, backend.as_ref(), &obj, &attr, is_immutable)
+                        .map_err(errno_of_storage)?;
+                Ok((obj.into_fd(), attr, stored))
             }
         })
         .await?;
@@ -337,7 +347,7 @@ async fn admit_host_child(
             host_path,
             mode,
             fd,
-            host_attr: &host_attr,
+            attr: &attr,
             stored,
         },
     )
@@ -352,7 +362,7 @@ pub struct PinnedChild<'a> {
     pub host_path: HostBacking,
     pub mode: EffectiveMode,
     pub fd: OwnedFd,
-    pub host_attr: &'a HostAttr,
+    pub attr: &'a BackendAttr,
     pub stored: Option<StoredMetadata>,
 }
 
@@ -371,16 +381,15 @@ async fn admit_pinned_with_fd(
     namespace: &Arc<Namespace>,
     child: PinnedChild<'_>,
 ) -> Result<(Resolved, Option<Arc<OwnedFd>>), Errno> {
-    let identity = child.host_attr.node_identity();
+    let identity = NodeIdentity::from_backend_attr(child.attr);
     let host_id = identity.host_identity();
     let hold = ctx.plane.ino.hold(Numbered::host(host_id)).await?;
     let ino = hold.ino();
-    let attr = match metadata::present_attr(child.host_attr, ino, namespace, child.stored.as_ref())
-    {
+    let attr = match metadata::present_attr(child.attr, ino, namespace, child.stored.as_ref()) {
         Ok(a) => a,
         Err(err) => {
             ctx.plane.defer_close(child.fd);
-            return Err(err);
+            return Err(errno_of_storage(err));
         }
     };
     let given = given_name_for(ctx, child.parent, child.name);
@@ -399,7 +408,7 @@ async fn admit_pinned_with_fd(
         return Ok((resolved, None));
     }
     let immutable_fingerprint = (child.mode.is_immutable() && identity.kind == FileKind::Regular)
-        .then(|| ImmutableFingerprint::from_attr(child.host_attr));
+        .then(|| ImmutableFingerprint::from_backend_attr(child.attr));
     let (pin, installed_fd) = ctx
         .plane
         .budget
@@ -606,13 +615,16 @@ pub async fn readlink(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
         .budget
         .descriptor(pin, ctx.session.namespace())
         .await?;
+    let backend = Arc::clone(&ctx.plane.backend);
+    let obj = PosixObject::new(fd);
     let target = ctx
         .plane
         .host_io
         .pool()
-        .spawn(move || readlink_fd(fd.as_fd()))
+        .spawn(move || backend.readlink(&obj))
         .await
-        .map_err(|_| Errno::IO)??;
+        .map_err(|_| Errno::IO)?
+        .map_err(errno_of_storage)?;
     let target_len = u32::try_from(target.len()).map_err(|_| Errno::OVERFLOW)?;
     ctx.reply_with_payload(
         &ReadlinkResponse {
@@ -633,22 +645,24 @@ pub async fn statfs(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
         .budget
         .descriptor(pin, ctx.session.namespace())
         .await?;
+    let backend = Arc::clone(&ctx.plane.backend);
+    let obj = PosixObject::new(fd);
     let response = ctx
         .plane
         .host_io
         .pool()
         .spawn(move || {
-            let stat = fstatfs(fd.as_fd())?;
+            let stat = backend.statfs(&obj).map_err(errno_of_storage)?;
             let to_u32 = |v| u32::try_from(v).map_err(|_| Errno::OVERFLOW);
             Ok::<StatfsResponse, Errno>(StatfsResponse {
-                blocks: U64::new(stat.f_blocks),
-                bfree: U64::new(stat.f_bfree),
-                bavail: U64::new(stat.f_bavail),
-                files: U64::new(stat.f_files),
-                ffree: U64::new(stat.f_ffree),
-                bsize: U32::new(to_u32(stat.f_bsize)?),
-                namelen: U32::new(to_u32(stat.f_namelen)?),
-                frsize: U32::new(to_u32(stat.f_frsize)?),
+                blocks: U64::new(stat.blocks),
+                bfree: U64::new(stat.bfree),
+                bavail: U64::new(stat.bavail),
+                files: U64::new(stat.files),
+                ffree: U64::new(stat.ffree),
+                bsize: U32::new(to_u32(stat.bsize)?),
+                namelen: U32::new(to_u32(stat.namelen)?),
+                frsize: U32::new(to_u32(stat.frsize)?),
                 reserved: U32::ZERO,
             })
         })

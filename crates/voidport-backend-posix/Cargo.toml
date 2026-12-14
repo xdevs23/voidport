@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "voidport-backend-posix"
+description = "POSIX Linux StorageBackend implementation backed by voidport-host"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+autotests = false
+
+[dependencies]
+rustix = { workspace = true }
+voidport-actor = { workspace = true }
+voidport-backend = { workspace = true }
+voidport-host = { workspace = true }
+voidport-meta = { workspace = true }
+voidport-rules = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

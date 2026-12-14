@@ -49,9 +49,9 @@ fn fs_ops_mutations_stat_random_and_reclaim() -> TestResult {
 
     let owner = HostAttr::of(file_fd.as_fd())?.owner();
     chown_fd(file_fd.as_fd(), Some(owner.uid), Some(owner.gid))?;
-    assert!(!is_immutable_or_append_only(file_fd.as_fd()));
-    assert!(!is_immutable_or_append_only(dir_fd.as_fd()));
-    assert!(!is_immutable_or_append_only(sym_fd.as_fd()));
+    assert!(!is_immutable_or_append_only(file_fd.as_fd())?);
+    assert!(!is_immutable_or_append_only(dir_fd.as_fd())?);
+    assert!(!is_immutable_or_append_only(sym_fd.as_fd())?);
 
     let stamp = Timespec {
         tv_sec: 1_700_000_123,

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use tokio::sync::watch;
 use voidport_actor::{
     Actor, ActorContext, ActorHandle, ActorRunner, Control, IoPool, Reply, spawn_actor,
 };
+use voidport_backend::{BackendObject, StorageBackend};
 use voidport_coherence::{ChannelId, DaxWindowBackend};
 use voidport_host::open::dup;
 use voidport_host::{FileKind, HostIdentity};
@@ -27,7 +28,8 @@ use crate::data::{ResultTraceExt as _, del_map};
 pub struct RwDaxMapping {
     pub host_id: HostIdentity,
     pub namespace: Arc<Namespace>,
-    pub fd: Arc<OwnedFd>,
+    pub backend: Arc<dyn StorageBackend>,
+    pub obj: Arc<dyn BackendObject>,
     pub fingerprint: FileFingerprint,
 }
 
@@ -258,7 +260,8 @@ impl DaxRouter {
         let RwDaxMapping {
             host_id,
             namespace,
-            fd,
+            backend,
+            obj,
             fingerprint,
         } = mapping;
         let outcome = self
@@ -266,7 +269,8 @@ impl DaxRouter {
             .spawn(move || {
                 metadata::rekey_and_read_fingerprint(
                     &namespace,
-                    fd.as_fd(),
+                    backend.as_ref(),
+                    obj.as_ref(),
                     fingerprint,
                     metadata::PrivilegeStrip::None,
                 )

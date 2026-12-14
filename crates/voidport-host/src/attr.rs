@@ -9,13 +9,13 @@ use std::time::SystemTime;
 
 use rustix::fs::{AtFlags, CWD, FileType, Statx, StatxFlags, makedev, statx};
 use rustix::io::Errno;
-use voidport_meta::{MODE_PERM_MASK, Privileged, VirtualOwner, host_mode};
+use voidport_backend::{BackendAttr, ZERO_TIMESTAMP, host_mode_with_owner_floor, mode_bits};
+use voidport_meta::{MODE_PERM_MASK, Privileged, Timestamp, VirtualOwner, host_mode};
 use voidport_proto::attr::{Attr, Timespec, file_type};
 use voidport_rules::{GuestIds, HostIds, Name, OwnerPresentation, Ownership};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::io_uring::{HostIo, IntoSharedFd};
-use crate::metadata::host_mode_with_owner_floor;
 use crate::retry_eintr;
 
 const SYNTHESIZED_NLINK: u32 = 2;
@@ -94,6 +94,17 @@ impl FileKind {
     }
 }
 
+impl From<voidport_meta::FileKind> for FileKind {
+    fn from(kind: voidport_meta::FileKind) -> Self {
+        match kind {
+            voidport_meta::FileKind::Directory => Self::Directory,
+            voidport_meta::FileKind::Symlink => Self::Symlink,
+            voidport_meta::FileKind::Regular => Self::Regular,
+            voidport_meta::FileKind::Other => Self::Other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HostIdentity {
     pub device: u64,
@@ -157,6 +168,16 @@ pub enum IdentityMatch {
 
 impl NodeIdentity {
     #[must_use]
+    pub fn from_backend_attr(attr: &BackendAttr) -> Self {
+        Self {
+            device: attr.device(),
+            inode: attr.inode(),
+            kind: attr.kind().into(),
+            birth: attr.birth().and_then(|b| Birth::new(b.sec(), b.nsec())),
+        }
+    }
+
+    #[must_use]
     pub fn matching(&self, found: &Self) -> IdentityMatch {
         if !self.names(found.host_identity()) {
             return IdentityMatch::Different;
@@ -208,6 +229,9 @@ impl PresentOutcome {
 #[derive(Clone, Copy, Debug)]
 pub struct HostAttr {
     stat: Statx,
+    atime: Timestamp,
+    mtime: Timestamp,
+    ctime: Timestamp,
     birth: Option<Birth>,
 }
 
@@ -261,17 +285,32 @@ impl HostAttr {
 
     pub fn from_statx(stat: Statx) -> Result<Self, Errno> {
         let filled = StatxFlags::from_bits_truncate(stat.stx_mask);
-        if (filled.contains(StatxFlags::ATIME) && stat.stx_atime.tv_nsec >= NSEC_PER_SEC)
-            || (filled.contains(StatxFlags::MTIME) && stat.stx_mtime.tv_nsec >= NSEC_PER_SEC)
-            || (filled.contains(StatxFlags::CTIME) && stat.stx_ctime.tv_nsec >= NSEC_PER_SEC)
-        {
-            return Err(Errno::IO);
-        }
+        let atime = if filled.contains(StatxFlags::ATIME) {
+            Timestamp::new(stat.stx_atime.tv_sec, stat.stx_atime.tv_nsec).ok_or(Errno::IO)?
+        } else {
+            ZERO_TIMESTAMP
+        };
+        let mtime = if filled.contains(StatxFlags::MTIME) {
+            Timestamp::new(stat.stx_mtime.tv_sec, stat.stx_mtime.tv_nsec).ok_or(Errno::IO)?
+        } else {
+            ZERO_TIMESTAMP
+        };
+        let ctime = if filled.contains(StatxFlags::CTIME) {
+            Timestamp::new(stat.stx_ctime.tv_sec, stat.stx_ctime.tv_nsec).ok_or(Errno::IO)?
+        } else {
+            ZERO_TIMESTAMP
+        };
         let birth = filled
             .contains(StatxFlags::BTIME)
             .then(|| Birth::new(stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec).ok_or(Errno::IO))
             .transpose()?;
-        Ok(Self { stat, birth })
+        Ok(Self {
+            stat,
+            atime,
+            mtime,
+            ctime,
+            birth,
+        })
     }
 
     #[must_use]
@@ -355,53 +394,78 @@ impl HostAttr {
     }
 
     #[must_use]
-    pub fn present(
-        &self,
-        ino: u64,
-        ownership: &Ownership,
-        privileged: Privileged,
-        virtual_mode: Option<u32>,
-        virtual_owner: Option<VirtualOwner>,
-    ) -> PresentOutcome {
-        let OwnerPresentation::Visible(host_guest) = ownership.forward(self.owner()) else {
-            return PresentOutcome::HiddenOwner;
-        };
-        let guest = match virtual_owner {
-            Some(owner) if !ownership.is_static() => GuestIds::new(owner.uid, owner.gid),
-            _ => host_guest,
-        };
-        let device = makedev(self.stat.stx_rdev_major, self.stat.stx_rdev_minor);
-        let Ok(device) = u32::try_from(device) else {
-            return PresentOutcome::DeviceNumberTooWide;
-        };
-        let current_mode = self.host_mode();
-        let base_mode = match virtual_mode {
-            Some(vmode) => {
-                let (expected_host, _) = host_mode_with_owner_floor(self.kind(), vmode);
-                let current_host_perm = host_mode(current_mode) & MODE_PERM_MASK;
-                if current_host_perm == expected_host {
-                    (current_mode & libc::S_IFMT) | (vmode & MODE_PERM_MASK)
-                } else {
-                    current_mode
-                }
-            }
-            None => current_mode,
-        };
-        PresentOutcome::Visible(Attr {
-            ino: U64::new(ino),
-            size: U64::new(self.stat.stx_size),
-            blocks: U64::new(self.stat.stx_blocks),
-            atime: Timespec::new(self.stat.stx_atime.tv_sec, self.stat.stx_atime.tv_nsec),
-            mtime: Timespec::new(self.stat.stx_mtime.tv_sec, self.stat.stx_mtime.tv_nsec),
-            ctime: Timespec::new(self.stat.stx_ctime.tv_sec, self.stat.stx_ctime.tv_nsec),
-            mode: U32::new(privileged.apply(base_mode)),
-            nlink: U32::new(self.link_count()),
-            uid: U32::new(guest.uid),
-            gid: U32::new(guest.gid),
-            rdev: U32::new(device),
-            blksize: U32::new(self.stat.stx_blksize),
-        })
+    pub fn to_backend_attr(&self) -> BackendAttr {
+        let host_id = self.host_identity();
+        BackendAttr {
+            device: host_id.device,
+            inode: host_id.inode,
+            kind: host_id.kind.into(),
+            mode: self.host_mode(),
+            nlink: self.link_count(),
+            uid: self.stat.stx_uid,
+            gid: self.stat.stx_gid,
+            rdev: makedev(self.stat.stx_rdev_major, self.stat.stx_rdev_minor),
+            size: self.size(),
+            blocks: self.blocks(),
+            blksize: self.blksize(),
+            atime: self.atime,
+            mtime: self.mtime,
+            ctime: self.ctime,
+            birth: self
+                .birth
+                .and_then(|b| Timestamp::new(b.seconds(), b.nanoseconds())),
+        }
     }
+}
+
+#[must_use]
+pub fn present_backend_attr(
+    attr: &BackendAttr,
+    ino: u64,
+    ownership: &Ownership,
+    privileged: Privileged,
+    virtual_mode: Option<u32>,
+    virtual_owner: Option<VirtualOwner>,
+) -> PresentOutcome {
+    let OwnerPresentation::Visible(host_guest) =
+        ownership.forward(HostIds::new(attr.uid, attr.gid))
+    else {
+        return PresentOutcome::HiddenOwner;
+    };
+    let guest = match virtual_owner {
+        Some(owner) if !ownership.is_static() => GuestIds::new(owner.uid, owner.gid),
+        _ => host_guest,
+    };
+    let Ok(device) = u32::try_from(attr.rdev) else {
+        return PresentOutcome::DeviceNumberTooWide;
+    };
+    let current_mode = attr.mode;
+    let base_mode = match virtual_mode {
+        Some(vmode) => {
+            let (expected_host, _) = host_mode_with_owner_floor(attr.kind, vmode);
+            let current_host_perm = host_mode(current_mode) & MODE_PERM_MASK;
+            if current_host_perm == expected_host {
+                (current_mode & mode_bits::S_IFMT) | (vmode & MODE_PERM_MASK)
+            } else {
+                current_mode
+            }
+        }
+        None => current_mode,
+    };
+    PresentOutcome::Visible(Attr {
+        ino: U64::new(ino),
+        size: U64::new(attr.size),
+        blocks: U64::new(attr.blocks),
+        atime: Timespec::new(attr.atime.sec(), attr.atime.nsec()),
+        mtime: Timespec::new(attr.mtime.sec(), attr.mtime.nsec()),
+        ctime: Timespec::new(attr.ctime.sec(), attr.ctime.nsec()),
+        mode: U32::new(privileged.apply(base_mode)),
+        nlink: U32::new(attr.nlink),
+        uid: U32::new(guest.uid),
+        gid: U32::new(guest.gid),
+        rdev: U32::new(device),
+        blksize: U32::new(attr.blksize),
+    })
 }
 
 #[must_use]

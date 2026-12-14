@@ -9,6 +9,8 @@ use std::sync::Arc;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use voidport_actor::{ActorRunner, IoPool, MemoryCoordinator, MemoryHandle};
+use voidport_backend::StorageBackend;
+use voidport_backend_posix::PosixBackend;
 use voidport_coherence::{
     CoherenceConfig, CoherenceHandle, CoherenceRunner, spawn_coherence_actor_with_pool,
 };
@@ -189,6 +191,7 @@ fn build_mesh_and_plane(inputs: MeshPlaneInputs<'_>) -> BuiltMeshPlane {
     let (listeners_slot, _) = watch::channel(None);
     let (listeners_info_tx, listeners_info_rx) = watch::channel(Vec::new());
     let max_token_len = signer.longest();
+    let backend: Arc<dyn StorageBackend> = Arc::new(PosixBackend::new());
     let plane = Arc::new(DataPlane {
         state: state.clone(),
         sessions: core.sessions.clone(),
@@ -199,10 +202,10 @@ fn build_mesh_and_plane(inputs: MeshPlaneInputs<'_>) -> BuiltMeshPlane {
         budget: core.budget.clone(),
         dax: core.dax.clone(),
         host_io: host_io.clone(),
+        backend,
         signer: Some(signer),
         max_token_len,
         synthesized_times,
-        child_xattr: voidport_host::ChildXattrProbe::detect(),
         accept_gate: accept_gate.clone(),
         releases,
         mesh: MeshBridge::Primary(mesh.clone()),
@@ -248,10 +251,18 @@ impl SpawnedCore {
     }
 }
 
-async fn run_startup_scrub(registry: &voidport_state::Registry, io_pool: &IoPool) {
+async fn run_startup_scrub(
+    registry: &voidport_state::Registry,
+    backend: &Arc<dyn StorageBackend>,
+    io_pool: &IoPool,
+) {
     for ns in registry {
         let ns = Arc::clone(ns);
-        if let Err(err) = io_pool.spawn(move || scrub_namespace_orphans(&ns)).await {
+        let backend = Arc::clone(backend);
+        if let Err(err) = io_pool
+            .spawn(move || scrub_namespace_orphans(&ns, backend.as_ref()))
+            .await
+        {
             tracing::debug!(%err, "I/O pool stopped during startup metadata scrub");
             break;
         }
@@ -318,7 +329,7 @@ impl DaemonActors {
         {
             tracing::warn!("state actor stopped before attaching runtime bridge");
         }
-        run_startup_scrub(&fallback_snapshot.registry, &io_pool).await;
+        run_startup_scrub(&fallback_snapshot.registry, &built.plane.backend, &io_pool).await;
         let data = DataListeners::new(
             listeners,
             ListenerServices {

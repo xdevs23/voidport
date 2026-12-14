@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use rustix::fs::{OFlags, Timespec as HostTimespec, Timestamps, UTIME_NOW, UTIME_OMIT};
+use rustix::fs::OFlags;
 use rustix::io::Errno;
+use voidport_backend::{SetTimestamps, StorageError, TimeUpdate};
+use voidport_backend_posix::PosixObject;
 use voidport_coherence::{
     CoherenceError, Coverage, DelegationGrant, DelegationGrantRequest, DirectMode, IoGuard,
     OpenFileRequest,
 };
 use voidport_host::{
-    FileKind, FileOffset, HostAttr, NodeIdentity, ftruncate, synthesized_attr, utimens_fd,
+    FileKind, FileOffset, NodeIdentity, SharedFd, errno_of_storage, synthesized_attr,
 };
 use voidport_meta::StripReason;
 use voidport_proto::attr::Attr;
@@ -26,6 +28,7 @@ use voidport_transport::FrameOutcome;
 use zerocopy::byteorder::little_endian::U32;
 
 use super::OpCtx;
+use super::io::LeaseFd;
 use super::node::session_can_deliver;
 use crate::data::ResultTraceExt as _;
 use crate::data::metadata::{self, PrivilegeStrip, RequestedOwner};
@@ -47,18 +50,22 @@ async fn stat_and_present(
     is_immutable: bool,
 ) -> Result<Attr, Errno> {
     let ns = Arc::clone(namespace);
-    let (host, stored) = ctx
+    let backend = Arc::clone(&ctx.plane.backend);
+    let obj = PosixObject::new(fd);
+    let (attr, stored) = ctx
         .plane
         .host_io
         .pool()
         .spawn(move || {
-            let host = HostAttr::of(fd.as_fd())?;
-            let stored = metadata::read_for_fd(&ns, fd.as_fd(), &host, is_immutable)?;
-            Ok::<_, Errno>((host, stored))
+            let attr = backend.stat(&obj)?;
+            let stored =
+                metadata::read_for_object(&ns, backend.as_ref(), &obj, &attr, is_immutable)?;
+            Ok::<_, StorageError>((attr, stored))
         })
         .await
-        .map_err(|_| Errno::IO)??;
-    metadata::present_attr(&host, ino, namespace, stored.as_ref())
+        .map_err(|_| Errno::IO)?
+        .map_err(errno_of_storage)?;
+    metadata::present_attr(&attr, ino, namespace, stored.as_ref()).map_err(errno_of_storage)
 }
 
 async fn acquire_attr_grant(
@@ -179,10 +186,10 @@ enum TruncateFd {
 }
 
 impl TruncateFd {
-    fn as_fd(&self) -> Result<BorrowedFd<'_>, Errno> {
+    fn into_shared(self) -> SharedFd {
         match self {
-            Self::Lease(guard) => guard.as_fd().ok_or(Errno::BADF),
-            Self::Owned(fd) => Ok(fd.as_fd()),
+            Self::Lease(guard) => Arc::new(LeaseFd(guard)),
+            Self::Owned(fd) => fd,
         }
     }
 }
@@ -278,6 +285,8 @@ async fn apply_truncate(
 ) -> Result<(), Errno> {
     let (trunc_fd, temp_cached) = open_truncate_fd(ctx, target, valid, handle_id).await?;
     let ns = Arc::clone(target.namespace);
+    let backend = Arc::clone(&ctx.plane.backend);
+    let obj = PosixObject::new(trunc_fd.into_shared());
     let trunc_res = match ctx
         .plane
         .begin_cut(target.identity.host_identity(), new_size.get())
@@ -289,15 +298,15 @@ async fn apply_truncate(
                 .host_io
                 .pool()
                 .spawn(move || {
-                    let fd = trunc_fd.as_fd()?;
-                    let before_attr = HostAttr::of(fd)?;
-                    let before_mode = before_attr.host_mode();
-                    let before_fp = metadata::fingerprint_before_mutation(&ns, &before_attr)?;
-                    ftruncate(fd, new_size)?;
+                    let before_attr = backend.stat(&obj)?;
+                    let before_mode = before_attr.mode();
+                    let before_fp = metadata::fingerprint_before_mutation(&ns, &before_attr);
+                    backend.truncate(&obj, new_size.get())?;
                     if let Some(previous) = before_fp {
                         metadata::rekey_after_mutation(
                             &ns,
-                            fd,
+                            backend.as_ref(),
+                            &obj,
                             previous,
                             PrivilegeStrip::All {
                                 reason: StripReason::Truncate,
@@ -305,11 +314,11 @@ async fn apply_truncate(
                             },
                         )?;
                     }
-                    Ok::<(), Errno>(())
+                    Ok::<(), StorageError>(())
                 })
                 .await
                 .map_err(|_| Errno::IO)
-                .and_then(|res| res);
+                .and_then(|res| res.map_err(errno_of_storage));
             drop(cut);
             res
         }
@@ -334,19 +343,20 @@ async fn apply_mode(
     target: &SetattrTarget<'_>,
     delivered: u32,
 ) -> Result<(), Errno> {
-    let (ns, fd_mode, kind) = (
-        Arc::clone(target.namespace),
-        Arc::clone(target.fd),
-        target.node.kind,
-    );
+    let ns = Arc::clone(target.namespace);
+    let backend = Arc::clone(&ctx.plane.backend);
+    let obj = PosixObject::new(Arc::clone(target.fd));
+    let kind = target.node.kind.into();
     ctx.plane
         .host_io
         .pool()
         .spawn(move || {
-            metadata::apply_mode_and_metadata(&ns, fd_mode.as_fd(), kind, delivered).map(|_| ())
+            metadata::apply_mode_and_metadata(&ns, backend.as_ref(), &obj, kind, delivered)
+                .map(|_| ())
         })
         .await
-        .map_err(|_| Errno::IO)??;
+        .map_err(|_| Errno::IO)?
+        .map_err(errno_of_storage)?;
     Ok(())
 }
 
@@ -355,17 +365,19 @@ async fn apply_chown(
     target: &SetattrTarget<'_>,
     owner: RequestedOwner,
 ) -> Result<(), Errno> {
-    let (ns, fd_chown, is_dir) = (
-        Arc::clone(target.namespace),
-        Arc::clone(target.fd),
-        target.node.is_directory(),
-    );
+    let ns = Arc::clone(target.namespace);
+    let backend = Arc::clone(&ctx.plane.backend);
+    let obj = PosixObject::new(Arc::clone(target.fd));
+    let is_dir = target.node.is_directory();
     ctx.plane
         .host_io
         .pool()
-        .spawn(move || metadata::apply_chown_and_metadata(&ns, fd_chown.as_fd(), owner, is_dir))
+        .spawn(move || {
+            metadata::apply_chown_and_metadata(&ns, backend.as_ref(), &obj, owner, is_dir)
+        })
         .await
-        .map_err(|_| Errno::IO)??;
+        .map_err(|_| Errno::IO)?
+        .map_err(errno_of_storage)?;
     Ok(())
 }
 
@@ -385,15 +397,15 @@ async fn apply_times(
     {
         return Ok(());
     }
-    let times = Timestamps {
-        last_access: timestamp(
+    let times = SetTimestamps {
+        atime: time_update(
             valid,
             setattr_valid::ATIME,
             setattr_valid::ATIME_NOW,
             body.atime.sec.get(),
             body.atime.nsec.get(),
         ),
-        last_modification: timestamp(
+        mtime: time_update(
             valid,
             setattr_valid::MTIME,
             setattr_valid::MTIME_NOW,
@@ -401,26 +413,30 @@ async fn apply_times(
             body.mtime.nsec.get(),
         ),
     };
-    let (ns, fd_time) = (Arc::clone(namespace), Arc::clone(fd));
+    let ns = Arc::clone(namespace);
+    let backend = Arc::clone(&ctx.plane.backend);
+    let obj = PosixObject::new(Arc::clone(fd));
     ctx.plane
         .host_io
         .pool()
         .spawn(move || {
-            let before_attr = HostAttr::of(fd_time.as_fd())?;
-            let before_fp = metadata::fingerprint_before_mutation(&ns, &before_attr)?;
-            utimens_fd(fd_time.as_fd(), &times)?;
+            let before_attr = backend.stat(&obj)?;
+            let before_fp = metadata::fingerprint_before_mutation(&ns, &before_attr);
+            backend.utimens(&obj, times)?;
             if let Some(previous) = before_fp {
                 metadata::rekey_after_mutation(
                     &ns,
-                    fd_time.as_fd(),
+                    backend.as_ref(),
+                    &obj,
                     previous,
                     PrivilegeStrip::None,
                 )?;
             }
-            Ok::<(), Errno>(())
+            Ok::<(), StorageError>(())
         })
         .await
-        .map_err(|_| Errno::IO)??;
+        .map_err(|_| Errno::IO)?
+        .map_err(errno_of_storage)?;
     Ok(())
 }
 
@@ -472,7 +488,8 @@ pub async fn setattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
         .await?;
     let mode = if valid & setattr_valid::MODE != 0 {
         let delivered = body.mode.get();
-        metadata::check_privileged_writable(&namespace, node.kind, delivered, false)?;
+        metadata::check_privileged_writable(&namespace, node.kind.into(), delivered, false)
+            .map_err(errno_of_storage)?;
         Some(delivered)
     } else {
         None
@@ -510,16 +527,12 @@ pub async fn setattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
     Ok(reply)
 }
 
-fn timestamp(valid: u32, explicit: u32, now: u32, sec: i64, nsec: u32) -> HostTimespec {
-    let (seconds, nanos) = if valid & now != 0 {
-        (0, UTIME_NOW)
+const fn time_update(valid: u32, explicit: u32, now: u32, sec: i64, nsec: u32) -> TimeUpdate {
+    if valid & now != 0 {
+        TimeUpdate::Now
     } else if valid & explicit != 0 {
-        (sec, i64::from(nsec))
+        TimeUpdate::Set { sec, nsec }
     } else {
-        (0, UTIME_OMIT)
-    };
-    HostTimespec {
-        tv_sec: seconds,
-        tv_nsec: nanos,
+        TimeUpdate::Omit
     }
 }

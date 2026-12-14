@@ -3,51 +3,30 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, OsString};
 use std::fs;
-use std::io;
 use std::os::fd::{AsFd as _, BorrowedFd};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{XattrFlags, major, minor};
 use rustix::io::Errno;
-use voidport_meta::{
-    FileFingerprint, MODE_PERM_MASK, MetadataError, ObjectId, Timestamp, XattrIo, host_mode,
-};
+use voidport_backend::StorageError;
+pub use voidport_backend::{host_mode_with_owner_floor, needs_virtual_mode};
+use voidport_meta::{MetadataError, XattrIo};
 use voidport_rules::Name;
 
-use crate::attr::{FileKind, HostAttr};
+use crate::attr::FileKind;
 use crate::fs_ops::fstatvfs;
 use crate::open::{pin_child, proc_path};
-use crate::xattr::{self, ChildXattrProbe};
-
-const DIR_OWNER_FLOOR: u32 = libc::S_IRWXU;
-const FILE_OWNER_FLOOR: u32 = libc::S_IRUSR | libc::S_IWUSR;
+use crate::xattr;
 
 #[must_use]
-const fn owner_floor(kind: FileKind) -> u32 {
-    match kind {
-        FileKind::Directory => DIR_OWNER_FLOOR,
-        FileKind::Regular => FILE_OWNER_FLOOR,
-        FileKind::Symlink | FileKind::Other => 0,
-    }
+pub const fn storage_of_errno(errno: Errno) -> StorageError {
+    StorageError::from_raw_errno(errno.raw_os_error())
 }
 
 #[must_use]
-pub const fn host_mode_with_owner_floor(kind: FileKind, guest_mode: u32) -> (u32, Option<u32>) {
-    let base = host_mode(guest_mode) & MODE_PERM_MASK;
-    let floor = owner_floor(kind);
-    let actual = base | floor;
-    if actual == base {
-        (actual, None)
-    } else {
-        (actual, Some(base))
-    }
-}
-
-#[must_use]
-pub fn needs_virtual_mode(attr: &HostAttr) -> bool {
-    let floor = owner_floor(attr.kind());
-    floor != 0 && (attr.host_mode() & floor) == floor
+pub const fn errno_of_storage(error: StorageError) -> Errno {
+    Errno::from_raw_os_error(error.raw_errno())
 }
 
 impl From<FileKind> for voidport_meta::FileKind {
@@ -61,30 +40,15 @@ impl From<FileKind> for voidport_meta::FileKind {
     }
 }
 
-pub fn fingerprint_of(attr: &HostAttr) -> Result<FileFingerprint, Errno> {
-    let kind = voidport_meta::FileKind::from(attr.kind());
-    let birth = attr
-        .birth()
-        .map(|b| Timestamp::new(b.seconds(), b.nanoseconds()).ok_or(Errno::IO))
-        .transpose()?;
-    if kind.is_directory() {
-        let zero = Timestamp::new(0, 0).ok_or(Errno::IO)?;
-        return Ok(FileFingerprint::new(kind, 0, zero, birth));
-    }
-    let (sec, nsec) = attr.mtime();
-    let mtime = Timestamp::new(sec, nsec).ok_or(Errno::IO)?;
-    Ok(FileFingerprint::new(kind, attr.size(), mtime, birth))
-}
-
-#[must_use]
-pub fn object_id_of(attr: &HostAttr, volume_id: u64) -> ObjectId {
-    ObjectId::new(volume_id, attr.host_identity().inode)
-}
-
 #[derive(Debug, Default)]
 pub struct VolumeIds(BTreeMap<u64, u64>);
 
 impl VolumeIds {
+    #[must_use]
+    pub fn get(&self, device: u64) -> Option<u64> {
+        self.0.get(&device).copied()
+    }
+
     pub fn record(
         &mut self,
         device: u64,
@@ -96,26 +60,6 @@ impl VolumeIds {
         }
         let volume = resolve_volume_id(device, fd, fallback_target)?;
         Ok(*self.0.entry(device).or_insert(volume))
-    }
-
-    pub fn of(&self, device: u64, fd: BorrowedFd<'_>) -> Result<u64, Errno> {
-        if let Some(&volume) = self.0.get(&device) {
-            return Ok(volume);
-        }
-        resolve_volume_id(device, fd, None)
-    }
-
-    pub fn of_child(
-        &self,
-        device: u64,
-        parent_fd: BorrowedFd<'_>,
-        name: &Name,
-    ) -> Result<u64, Errno> {
-        if let Some(&volume) = self.0.get(&device) {
-            return Ok(volume);
-        }
-        let pinned = pin_child(parent_fd, name)?;
-        resolve_volume_id(device, pinned.as_fd(), None)
     }
 }
 
@@ -205,7 +149,7 @@ fn mountpoint_for_device(device: u64, fd_path: Option<&Path>) -> Option<PathBuf>
     find_mountpoint_in_mountinfo(&contents, major(device), minor(device), fd_path)
 }
 
-fn resolve_volume_id(
+pub fn resolve_volume_id(
     device: u64,
     fd: BorrowedFd<'_>,
     fallback_target: Option<&Path>,
@@ -226,6 +170,15 @@ fn resolve_volume_id(
         return Ok(stable_volume_hash(path.as_os_str().as_bytes()));
     }
     Ok(device)
+}
+
+pub fn resolve_child_volume_id(
+    device: u64,
+    parent_fd: BorrowedFd<'_>,
+    name: &Name,
+) -> Result<u64, Errno> {
+    let pinned = pin_child(parent_fd, name)?;
+    resolve_volume_id(device, pinned.as_fd(), None)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -259,74 +212,8 @@ impl XattrIo for FdXattrIo<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ChildXattrIo<'a> {
-    parent_fd: BorrowedFd<'a>,
-    child_name: &'a [u8],
-    probe: ChildXattrProbe,
-}
-
-impl<'a> ChildXattrIo<'a> {
-    #[must_use]
-    pub const fn new(
-        parent_fd: BorrowedFd<'a>,
-        child_name: &'a [u8],
-        probe: ChildXattrProbe,
-    ) -> Self {
-        Self {
-            parent_fd,
-            child_name,
-            probe,
-        }
-    }
-}
-
-impl XattrIo for ChildXattrIo<'_> {
-    fn get_xattr(&self, name: &CStr) -> Result<Option<Vec<u8>>, MetadataError> {
-        xattr::get_child_alloc(self.parent_fd, self.child_name, name.to_bytes(), self.probe)
-            .map_err(|err| map_xattr_errno(err, "read child extended attribute"))
-    }
-
-    fn set_xattr(&self, _name: &CStr, _value: &[u8]) -> Result<(), MetadataError> {
-        Err(MetadataError::Unsupported)
-    }
-
-    fn remove_xattr(&self, _name: &CStr) -> Result<(), MetadataError> {
-        Err(MetadataError::Unsupported)
-    }
-}
-
 fn map_xattr_errno(errno: Errno, operation: &'static str) -> MetadataError {
-    match errno {
-        Errno::OPNOTSUPP | Errno::NOSYS => MetadataError::Unsupported,
-        Errno::ROFS => MetadataError::ReadOnly,
-        Errno::ACCESS | Errno::PERM => MetadataError::PermissionDenied,
-        Errno::NOSPC | Errno::DQUOT => MetadataError::NoSpace,
-        Errno::TOOBIG => MetadataError::ValueTooLarge,
-        other => MetadataError::Io {
-            operation,
-            source: io::Error::from_raw_os_error(other.raw_os_error()),
-        },
-    }
-}
-
-#[must_use]
-pub fn errno_of_metadata_error(error: &MetadataError) -> Errno {
-    match error {
-        MetadataError::Unsupported => Errno::OPNOTSUPP,
-        MetadataError::Busy => Errno::BUSY,
-        MetadataError::ReadOnly => Errno::ROFS,
-        MetadataError::PermissionDenied => Errno::PERM,
-        MetadataError::AlreadyExists => Errno::EXIST,
-        MetadataError::NotFound => Errno::NODATA,
-        MetadataError::NoSpace => Errno::NOSPC,
-        MetadataError::ValueTooLarge => Errno::TOOBIG,
-        MetadataError::InvalidValue { .. } | MetadataError::InvalidPath { .. } => Errno::INVAL,
-        MetadataError::Io { source, .. } => source
-            .raw_os_error()
-            .map_or(Errno::IO, Errno::from_raw_os_error),
-        _ => Errno::IO,
-    }
+    storage_of_errno(errno).to_metadata_error(operation)
 }
 
 #[cfg(test)]

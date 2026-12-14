@@ -14,6 +14,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use voidport_actor::{ActorRunner, IoPool, MemoryCoordinator, PsiPressureSource};
+use voidport_backend::StorageBackend;
+use voidport_backend_posix::PosixBackend;
 use voidport_coherence::{
     CoherenceConfig, CoherenceRunner, CutGuard, spawn_coherence_actor_with_pool,
 };
@@ -276,6 +278,7 @@ fn spawn_worker_plane(
         memory_coordinator,
         host_io: host_io.clone(),
     };
+    let backend: Arc<dyn StorageBackend> = Arc::new(PosixBackend::new());
     let plane = Arc::new(DataPlane {
         state,
         sessions,
@@ -287,10 +290,10 @@ fn spawn_worker_plane(
         budget,
         dax,
         host_io: host_io.clone(),
+        backend,
         signer: None,
         max_token_len: init.max_token_len,
         synthesized_times: init.synthesized_times,
-        child_xattr: voidport_host::ChildXattrProbe::detect(),
         releases,
         mesh: MeshBridge::Worker(client.clone()),
         listeners_slot: watch::channel(None).0,

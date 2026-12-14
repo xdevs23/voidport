@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 use voidport_actor::try_vec_with_capacity;
-use voidport_host::FileKind;
 use voidport_host::open::ImmutableFingerprint;
+use voidport_host::{FileKind, NodeIdentity};
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::dir::{EntryType, ReaddirplusRequest};
 use voidport_proto::piece::{self, Closing};
@@ -142,7 +142,9 @@ async fn prepare_host_entries<'a>(
         return Err(Errno::NOMEM);
     };
     for e in &entries {
-        keys.push(Numbered::host(e.attr.host_identity()));
+        keys.push(Numbered::host(
+            NodeIdentity::from_backend_attr(&e.attr).host_identity(),
+        ));
     }
     let holds = view.ctx.plane.ino.hold_batch(keys).await.inspect_err(|_| {
         defer_close_iter(view.ctx, entries.iter_mut().filter_map(|e| e.fd.take()));
@@ -153,7 +155,7 @@ async fn prepare_host_entries<'a>(
     };
     let mut to_close = Vec::new();
     for (entry, hold) in entries.into_iter().zip(holds) {
-        let identity = entry.attr.node_identity();
+        let identity = NodeIdentity::from_backend_attr(&entry.attr);
         let Ok(wire_attr) = metadata::present_attr(
             &entry.attr,
             hold.ino(),
@@ -202,7 +204,7 @@ async fn install_and_intern_missing(
                 push_close_fd(ctx, &mut to_close, fd);
             }
         } else if let Some(fd) = item.entry.fd.take() {
-            let identity = item.entry.attr.node_identity();
+            let identity = NodeIdentity::from_backend_attr(&item.entry.attr);
             pin_specs.push(PinSpec {
                 fd,
                 placement: Placement {
@@ -213,7 +215,7 @@ async fn install_and_intern_missing(
                 identity,
                 immutable_fingerprint: (item.entry.mode.is_immutable()
                     && identity.kind == FileKind::Regular)
-                    .then(|| ImmutableFingerprint::from_attr(&item.entry.attr)),
+                    .then(|| ImmutableFingerprint::from_backend_attr(&item.entry.attr)),
             });
             missing_indices.push(idx);
         }
@@ -243,7 +245,7 @@ async fn install_and_intern_missing(
             ino: hold.ino(),
             backing: NodeBacking::Host {
                 pin,
-                identity: item.entry.attr.node_identity(),
+                identity: NodeIdentity::from_backend_attr(&item.entry.attr),
                 mode: item.entry.mode,
                 _ino_hold: hold,
             },
@@ -311,8 +313,8 @@ async fn pin_missing_entries(
             continue;
         };
         let item = &mut prepared[idx];
-        let identity = item.entry.attr.node_identity();
-        if identity.matches(&attr.node_identity())
+        let identity = NodeIdentity::from_backend_attr(&item.entry.attr);
+        if identity.matches(&NodeIdentity::from_backend_attr(&attr))
             && let Some(ino) = item.hold.as_ref().map(InoHold::ino)
             && let Ok(wire_attr) =
                 metadata::present_attr(&attr, ino, view.namespace, stored.as_ref())
@@ -347,7 +349,7 @@ async fn emit_host_entries(
     for i in &batch.items {
         candidates.push(RevisitCandidate {
             key: i.key.clone(),
-            expected: i.entry.attr.node_identity(),
+            expected: NodeIdentity::from_backend_attr(&i.entry.attr),
             given: i.given.clone(),
             host_path: i.entry.host_path.clone(),
         });

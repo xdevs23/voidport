@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::os::fd::AsFd as _;
 use std::sync::Arc;
 
-use rustix::fs::XattrFlags;
 use rustix::io::Errno;
 use voidport_actor::try_vec_with_capacity;
+use voidport_backend::{BackendObject, StorageBackend, StorageError, XattrFlags};
+use voidport_backend_posix::PosixObject;
+use voidport_host::errno_of_storage;
 use voidport_linux_limits::LIMITS;
 use voidport_proto::frame::Frame;
 use voidport_proto::length::wire_len;
@@ -21,6 +22,17 @@ use zerocopy::byteorder::little_endian::U32;
 use super::OpCtx;
 use crate::data::metadata::xattr as meta_xattr;
 
+const fn xattr_flags_of(raw: u32) -> XattrFlags {
+    let mut bits = 0u32;
+    if raw & setxattr_flags::CREATE != 0 {
+        bits |= XattrFlags::CREATE.bits();
+    }
+    if raw & setxattr_flags::REPLACE != 0 {
+        bits |= XattrFlags::REPLACE.bits();
+    }
+    XattrFlags::from_bits_truncate(bits)
+}
+
 pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
     let req = frame
         .request::<GetxattrRequest>()
@@ -33,6 +45,8 @@ pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
         .budget
         .descriptor(pin, Arc::clone(&namespace))
         .await?;
+    let backend = Arc::clone(&ctx.plane.backend);
+    let obj = PosixObject::new(fd);
     let name = req.name().to_vec();
     let size = req.body().size.get();
     if size == 0 {
@@ -40,9 +54,10 @@ pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
             .plane
             .host_io
             .pool()
-            .spawn(move || meta_xattr::size_xattr(&namespace, fd.as_fd(), &name))
+            .spawn(move || meta_xattr::size_xattr(&namespace, backend.as_ref(), &obj, &name))
             .await
-            .map_err(|_| Errno::IO)??;
+            .map_err(|_| Errno::IO)?
+            .map_err(errno_of_storage)?;
         let len = u32::try_from(len).map_err(|_| Errno::OVERFLOW)?;
         return ctx.reply(&GetxattrResponse {
             size: U32::new(len),
@@ -56,9 +71,10 @@ pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
         .plane
         .host_io
         .pool()
-        .spawn(move || meta_xattr::get_xattr(&namespace, fd.as_fd(), &name, want, cap))
+        .spawn(move || meta_xattr::get_xattr(&namespace, backend.as_ref(), &obj, &name, want, cap))
         .await
-        .map_err(|_| Errno::IO)??;
+        .map_err(|_| Errno::IO)?
+        .map_err(errno_of_storage)?;
     let read_len = u32::try_from(value.len()).map_err(|_| Errno::OVERFLOW)?;
     ctx.reply_with_payload(
         &GetxattrResponse {
@@ -72,7 +88,9 @@ pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
 async fn mutate_xattr(
     ctx: &OpCtx<'_>,
     node_id: u64,
-    run: impl FnOnce(std::os::fd::BorrowedFd<'_>, &Namespace) -> Result<(), Errno> + Send + 'static,
+    run: impl FnOnce(&Namespace, &dyn StorageBackend, &dyn BackendObject) -> Result<(), StorageError>
+    + Send
+    + 'static,
 ) -> Result<(), Errno> {
     let node = ctx.session.node(node_id).await?;
     node.require_writable()?;
@@ -83,6 +101,8 @@ async fn mutate_xattr(
         .budget
         .descriptor(pin, Arc::clone(&namespace))
         .await?;
+    let backend = Arc::clone(&ctx.plane.backend);
+    let obj = PosixObject::new(fd);
     let own_change = match node.identity {
         Some(id) => Some(
             ctx.plane
@@ -96,9 +116,10 @@ async fn mutate_xattr(
     ctx.plane
         .host_io
         .pool()
-        .spawn(move || run(fd.as_fd(), &namespace))
+        .spawn(move || run(&namespace, backend.as_ref(), &obj))
         .await
-        .map_err(|_| Errno::IO)??;
+        .map_err(|_| Errno::IO)?
+        .map_err(errno_of_storage)?;
     if let Some(guard) = own_change {
         guard.commit();
     }
@@ -112,10 +133,10 @@ pub async fn setxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome
     let (name, value, flags) = (
         req.name().to_vec(),
         req.value().to_vec(),
-        xattr_flags(req.body().flags.get()),
+        xattr_flags_of(req.body().flags.get()),
     );
-    mutate_xattr(ctx, req.head().node_id.get(), move |fd, ns| {
-        meta_xattr::set_xattr(ns, fd, &name, &value, flags)
+    mutate_xattr(ctx, req.head().node_id.get(), move |ns, backend, obj| {
+        meta_xattr::set_xattr(ns, backend, obj, &name, &value, flags)
     })
     .await?;
     ctx.reply(&SetxattrResponse {})
@@ -126,8 +147,8 @@ pub async fn removexattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutc
         .request::<RemovexattrRequest>()
         .map_err(|_| Errno::INVAL)?;
     let name = req.name().to_vec();
-    mutate_xattr(ctx, req.head().node_id.get(), move |fd, ns| {
-        meta_xattr::remove_xattr(ns, fd, &name)
+    mutate_xattr(ctx, req.head().node_id.get(), move |ns, backend, obj| {
+        meta_xattr::remove_xattr(ns, backend, obj, &name)
     })
     .await?;
     ctx.reply(&RemovexattrResponse {})
@@ -145,13 +166,16 @@ pub async fn listxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcom
         .budget
         .descriptor(pin, Arc::clone(&namespace))
         .await?;
+    let backend = Arc::clone(&ctx.plane.backend);
+    let obj = PosixObject::new(fd);
     let names = ctx
         .plane
         .host_io
         .pool()
-        .spawn(move || meta_xattr::list_xattr(&namespace, fd.as_fd()))
+        .spawn(move || meta_xattr::list_xattr(&namespace, backend.as_ref(), &obj))
         .await
-        .map_err(|_| Errno::IO)??;
+        .map_err(|_| Errno::IO)?
+        .map_err(errno_of_storage)?;
 
     let mut guest_size: u32 = 0;
     let mut stream_len = 0usize;
@@ -195,15 +219,4 @@ pub async fn listxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcom
         },
         &payload,
     )
-}
-
-fn xattr_flags(raw: u32) -> XattrFlags {
-    let mut flags = XattrFlags::empty();
-    if raw & setxattr_flags::CREATE != 0 {
-        flags |= XattrFlags::CREATE;
-    }
-    if raw & setxattr_flags::REPLACE != 0 {
-        flags |= XattrFlags::REPLACE;
-    }
-    flags
 }

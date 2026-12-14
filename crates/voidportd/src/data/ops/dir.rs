@@ -3,15 +3,15 @@
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
-use rustix::fs::{AtFlags, FileType, Mode};
 use rustix::io::Errno;
-use voidport_coherence::{CoherenceError, OwnChangeGuard, OwnDirWriteGuard};
-use voidport_host::open::{MadeEntry, out_of_descriptors, pin_child};
-use voidport_host::{
-    FileKind, HostAttr, HostIdentity, NodeIdentity, chown_fd, host_mode_with_owner_floor, mkdirat,
-    mknodat, symlinkat, unlinkat,
+use voidport_backend::{
+    BackendAttr, BackendObject, StorageBackend, StorageError, host_mode_with_owner_floor, mode_bits,
 };
-use voidport_meta::{MODE_PERM_MASK, StoredMetadata, host_mode};
+use voidport_backend_posix::{PosixObject, PosixOwnedObject};
+use voidport_coherence::{CoherenceError, OwnChangeGuard, OwnDirWriteGuard};
+use voidport_host::open::{out_of_descriptors, pin_child};
+use voidport_host::{HostIdentity, NodeIdentity, errno_of_storage};
+use voidport_meta::{FileKind, MODE_PERM_MASK, StoredMetadata, host_mode};
 use voidport_proto::attr::EntryOut;
 use voidport_proto::frame::Frame;
 use voidport_proto::message::RequestHead;
@@ -19,7 +19,9 @@ use voidport_proto::ops::dir::{
     MkdirRequest, MkdirResponse, MknodRequest, MknodResponse, RmdirRequest, RmdirResponse,
     SymlinkRequest, SymlinkResponse, UnlinkRequest, UnlinkResponse,
 };
-use voidport_rules::{EffectiveMode, GuestIds, HostBacking, Name, NamespacePath, Resolution};
+use voidport_rules::{
+    EffectiveMode, GuestIds, HostBacking, HostIds, Name, NamespacePath, Resolution,
+};
 use voidport_state::Namespace;
 use voidport_transport::FrameOutcome;
 
@@ -33,25 +35,39 @@ use crate::data::node::NodeSnapshot;
 
 pub fn finish_created_attrs(
     namespace: &Namespace,
-    fd: BorrowedFd<'_>,
-    found: &mut HostAttr,
+    backend: &dyn StorageBackend,
+    obj: &dyn BackendObject,
+    found: &mut BackendAttr,
     caller: GuestIds,
     requested_mode: Option<(FileKind, u32)>,
-) -> Result<Option<StoredMetadata>, Errno> {
+) -> Result<Option<StoredMetadata>, StorageError> {
     let host_ids = namespace.ownership().reverse_for_create(caller);
     let mut virtual_owner = None;
-    if found.owner() != host_ids {
-        match chown_fd(fd, Some(host_ids.uid), Some(host_ids.gid)) {
-            Ok(()) => *found = HostAttr::of(fd)?,
-            Err(Errno::PERM) => {
-                virtual_owner = metadata::created_virtual_owner(namespace, fd, found, host_ids);
+    if HostIds::new(found.uid, found.gid) != host_ids {
+        if backend.capabilities().supports_native_chown() {
+            match backend.chown(obj, Some(host_ids.uid), Some(host_ids.gid)) {
+                Ok(()) => *found = backend.stat(obj)?,
+                Err(err) if err == StorageError::PERM || err.is_not_supported() => {
+                    virtual_owner =
+                        metadata::created_virtual_owner(namespace, backend, obj, found, host_ids)?;
+                }
+                Err(err) => {
+                    tracing::debug!(%err, "apply_create_ownership chown failed");
+                }
             }
-            Err(err) => {
-                tracing::debug!(%err, "apply_create_ownership chown failed");
-            }
+        } else {
+            virtual_owner =
+                metadata::created_virtual_owner(namespace, backend, obj, found, host_ids)?;
         }
     }
-    metadata::record_created_metadata(namespace, fd, found, requested_mode, virtual_owner)
+    metadata::record_created_metadata(
+        namespace,
+        backend,
+        obj,
+        found,
+        requested_mode,
+        virtual_owner,
+    )
 }
 
 pub struct WriteSite {
@@ -89,7 +105,7 @@ impl WriteSite {
     pub fn pinned_child<'a>(
         &'a self,
         fd: OwnedFd,
-        host_attr: &'a HostAttr,
+        attr: &'a BackendAttr,
         stored: Option<StoredMetadata>,
     ) -> PinnedChild<'a> {
         PinnedChild {
@@ -100,7 +116,7 @@ impl WriteSite {
             host_path: self.host_path.clone(),
             mode: self.mode,
             fd,
-            host_attr,
+            attr,
             stored,
         }
     }
@@ -292,25 +308,25 @@ pub const fn permissions(mode: u32, umask: u32) -> u32 {
 }
 
 #[must_use]
-pub fn host_create_permissions(kind: FileKind, mode: u32) -> Mode {
-    let (actual, _) = host_mode_with_owner_floor(kind, mode);
-    Mode::from_bits_truncate(actual)
+pub const fn host_create_permissions(kind: FileKind, mode: u32) -> u32 {
+    host_mode_with_owner_floor(kind, mode).0
 }
 
 #[derive(Clone)]
 enum CreateOp {
     Mkdir(u32),
-    Mknod(FileType, u32),
+    Mknod(u32, u32),
     Symlink(Vec<u8>),
 }
 
 enum CreateAttempt {
-    Done(OwnedFd, Box<HostAttr>, Option<StoredMetadata>),
+    Done(OwnedFd, Box<BackendAttr>, Option<StoredMetadata>),
     NeedsPin,
 }
 
 #[derive(Clone)]
 struct CreateSpec {
+    backend: Arc<dyn StorageBackend>,
     dir_fd: Arc<OwnedFd>,
     name: Name,
     ns: Arc<Namespace>,
@@ -320,42 +336,80 @@ struct CreateSpec {
     requested_mode: Option<(FileKind, u32)>,
 }
 
-impl CreateSpec {
-    fn create_on_host(&self) -> Result<(), Errno> {
-        let (dfd, nm) = (self.dir_fd.as_fd(), self.name.as_bytes());
-        match &self.op {
-            CreateOp::Mkdir(p) => {
-                mkdirat(dfd, nm, host_create_permissions(FileKind::Directory, *p))
+fn matches_created_entry(
+    op: &CreateOp,
+    backend: &dyn StorageBackend,
+    obj: &dyn BackendObject,
+    attr: &BackendAttr,
+    server_uid: u32,
+) -> Result<bool, StorageError> {
+    if attr.uid != server_uid {
+        return Ok(false);
+    }
+    let new_links = match op {
+        CreateOp::Mkdir(_) => 1..=2,
+        CreateOp::Mknod(_, _) | CreateOp::Symlink(_) => 1..=1,
+    };
+    if !new_links.contains(&attr.link_count()) {
+        return Ok(false);
+    }
+    match op {
+        CreateOp::Mkdir(_) => Ok(attr.kind() == FileKind::Directory),
+        CreateOp::Mknod(ftype_bits, _) => Ok((attr.mode() & mode_bits::S_IFMT) == *ftype_bits),
+        CreateOp::Symlink(expected) => {
+            if attr.kind() != FileKind::Symlink {
+                return Ok(false);
             }
-            CreateOp::Mknod(ft, p) => {
-                mknodat(dfd, nm, *ft, Mode::from_bits_truncate(host_mode(*p)), 0)
-            }
-            CreateOp::Symlink(target) => symlinkat(target.as_slice(), dfd, nm),
+            Ok(backend.readlink(obj)?.as_slice() == expected.as_slice())
         }
     }
+}
 
-    fn pin_and_finish(&self) -> Result<(OwnedFd, HostAttr, Option<StoredMetadata>), Errno> {
-        let fd = pin_child(self.dir_fd.as_fd(), &self.name)?;
-        let mut attr = HostAttr::of(fd.as_fd())?;
-        let check = match &self.op {
-            CreateOp::Mkdir(_) => MadeEntry::Directory,
-            CreateOp::Mknod(FileType::Socket, _) => MadeEntry::Socket,
-            CreateOp::Mknod(_, _) => MadeEntry::Fifo,
-            CreateOp::Symlink(target) => MadeEntry::Symlink(target.as_slice()),
+impl CreateSpec {
+    fn create_on_host(&self) -> Result<(), Errno> {
+        let dir_obj = PosixObject::new(Arc::clone(&self.dir_fd));
+        let nm = self.name.as_bytes();
+        let res = match &self.op {
+            CreateOp::Mkdir(p) => self.backend.mkdir(
+                &dir_obj,
+                nm,
+                host_create_permissions(FileKind::Directory, *p),
+            ),
+            CreateOp::Mknod(ftype_bits, p) => {
+                self.backend
+                    .mknod(&dir_obj, nm, *ftype_bits | host_mode(*p), 0)
+            }
+            CreateOp::Symlink(target) => self.backend.symlink(&dir_obj, nm, target.as_slice()),
         };
-        let matched = check.matches(fd.as_fd(), &attr, self.server_uid)?;
+        res.map_err(errno_of_storage)
+    }
+
+    fn pin_and_finish(&self) -> Result<(OwnedFd, BackendAttr, Option<StoredMetadata>), Errno> {
+        let obj = PosixOwnedObject::new(pin_child(self.dir_fd.as_fd(), &self.name)?);
+        let mut attr = self.backend.stat(&obj).map_err(errno_of_storage)?;
+        let matched = matches_created_entry(
+            &self.op,
+            self.backend.as_ref(),
+            &obj,
+            &attr,
+            self.server_uid,
+        )
+        .map_err(errno_of_storage)?;
         let stored = if matched {
             finish_created_attrs(
                 &self.ns,
-                fd.as_fd(),
+                self.backend.as_ref(),
+                &obj,
                 &mut attr,
                 self.caller,
                 self.requested_mode,
-            )?
+            )
+            .map_err(errno_of_storage)?
         } else {
-            metadata::read_for_fd(&self.ns, fd.as_fd(), &attr, false)?
+            metadata::read_for_object(&self.ns, self.backend.as_ref(), &obj, &attr, false)
+                .map_err(errno_of_storage)?
         };
-        Ok((fd, attr, stored))
+        Ok((obj.into_fd(), attr, stored))
     }
 }
 
@@ -371,9 +425,11 @@ async fn create_and_adopt(
         CreateOp::Symlink(_) => None,
     };
     if let Some((kind, perm)) = requested_mode {
-        metadata::check_privileged_writable(&site.namespace, kind, perm, true)?;
+        metadata::check_privileged_writable(&site.namespace, kind, perm, true)
+            .map_err(errno_of_storage)?;
     }
     let spec = CreateSpec {
+        backend: Arc::clone(&ctx.plane.backend),
         dir_fd: Arc::clone(&site.dir_fd),
         name: site.name.clone(),
         ns: Arc::clone(&site.namespace),
@@ -437,11 +493,12 @@ pub async fn mkdir(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, E
 pub async fn mknod(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
     let req = frame.request::<MknodRequest>().map_err(|_| Errno::INVAL)?;
     let body = req.body();
-    let ftype @ (FileType::Fifo | FileType::Socket) = FileType::from_raw_mode(body.mode.get())
+    let ftype_bits @ (mode_bits::S_IFIFO | mode_bits::S_IFSOCK) =
+        body.mode.get() & mode_bits::S_IFMT
     else {
         return Err(Errno::PERM);
     };
-    let op = CreateOp::Mknod(ftype, permissions(body.mode.get(), body.umask.get()));
+    let op = CreateOp::Mknod(ftype_bits, permissions(body.mode.get(), body.umask.get()));
     let entry = create_entry_at(ctx, req.head(), req.name(), op).await?;
     ctx.reply(&MknodResponse { entry })
 }
@@ -488,12 +545,16 @@ pub(super) fn finish_removed(
 }
 
 pub(super) fn pin_child_opt(
+    backend: &dyn StorageBackend,
     dir: BorrowedFd<'_>,
     name: &Name,
-) -> Result<Option<(OwnedFd, NodeIdentity)>, Errno> {
+) -> Result<Option<(Arc<OwnedFd>, NodeIdentity)>, Errno> {
     match pin_child(dir, name) {
         Ok(fd) => {
-            let id = HostAttr::of(fd.as_fd())?.node_identity();
+            let fd = Arc::new(fd);
+            let obj = PosixObject::new(Arc::clone(&fd));
+            let attr = backend.stat(&obj).map_err(errno_of_storage)?;
+            let id = NodeIdentity::from_backend_attr(&attr);
             Ok(Some((fd, id)))
         }
         Err(Errno::NOENT) => Ok(None),
@@ -503,44 +564,46 @@ pub(super) fn pin_child_opt(
 
 fn unlink_and_check(
     ns: &Namespace,
-    dir: BorrowedFd<'_>,
+    backend: &dyn StorageBackend,
+    dir: &Arc<OwnedFd>,
     name: &Name,
-    flags: AtFlags,
-    victim: Option<BorrowedFd<'_>>,
+    is_dir: bool,
+    victim: Option<&Arc<OwnedFd>>,
 ) -> Result<bool, Errno> {
-    unlinkat(dir, name.as_bytes(), flags)?;
+    let dir_obj = PosixObject::new(Arc::clone(dir));
+    backend
+        .unlink(&dir_obj, name.as_bytes(), is_dir)
+        .map_err(errno_of_storage)?;
     let no_name = match victim {
-        Some(fd) => match HostAttr::of(fd) {
-            Ok(attr) if attr.has_no_name() => {
-                metadata::remove_for_fd(ns, fd, &attr);
-                true
+        Some(fd) => {
+            let victim_obj = PosixObject::new(Arc::clone(fd));
+            match backend.stat(&victim_obj) {
+                Ok(attr) if attr.has_no_name() => {
+                    metadata::remove_for_object(ns, backend, &victim_obj, &attr);
+                    true
+                }
+                _ => false,
             }
-            _ => false,
-        },
+        }
         None => false,
     };
     Ok(no_name)
 }
 
 enum RemoveAttempt {
-    Done(Option<(OwnedFd, NodeIdentity)>, bool),
-    NeedGuard(OwnedFd, NodeIdentity),
+    Done(Option<(Arc<OwnedFd>, NodeIdentity)>, bool),
+    NeedGuard(Arc<OwnedFd>, NodeIdentity),
 }
 
 async fn remove_entry(
     ctx: &OpCtx<'_>,
     parent_id: u64,
     raw_name: &[u8],
-    flags: AtFlags,
+    is_dir: bool,
 ) -> Result<(), Errno> {
     let name = name_of(raw_name)?;
     let (parent_node, warm_child) = ctx.session.lookup_nodes(parent_id, name.clone()).await?;
-    let warm_victim = warm_child.and_then(|c| {
-        Some((
-            c.identity?,
-            flags.contains(AtFlags::REMOVEDIR) || c.is_directory(),
-        ))
-    });
+    let warm_victim = warm_child.and_then(|c| Some((c.identity?, is_dir || c.is_directory())));
     let mut site = resolve_write_site_for(
         ctx,
         &parent_node,
@@ -552,8 +615,9 @@ async fn remove_entry(
         .filter(|_| site.has_dir_write())
         .map(|(id, _)| id);
 
-    let (ns_unlink, dfd, nm) = (
+    let (ns_unlink, backend_unlink, dfd, nm) = (
         Arc::clone(&site.namespace),
+        Arc::clone(&ctx.plane.backend),
         Arc::clone(&site.dir_fd),
         site.name.clone(),
     );
@@ -561,18 +625,24 @@ async fn remove_entry(
         .plane
         .budget
         .open_making_room(|| {
-            let (ns, dfd, nm) = (Arc::clone(&ns_unlink), Arc::clone(&dfd), nm.clone());
-            move || match pin_child_opt(dfd.as_fd(), &nm)? {
+            let (ns, backend, dfd, nm) = (
+                Arc::clone(&ns_unlink),
+                Arc::clone(&backend_unlink),
+                Arc::clone(&dfd),
+                nm.clone(),
+            );
+            move || match pin_child_opt(backend.as_ref(), dfd.as_fd(), &nm)? {
                 Some((fd, actual)) if !guarded.is_some_and(|exp| exp.matches(&actual)) => {
                     Ok(RemoveAttempt::NeedGuard(fd, actual))
                 }
                 found => {
                     let no_name = unlink_and_check(
                         &ns,
-                        dfd.as_fd(),
+                        backend.as_ref(),
+                        &dfd,
                         &nm,
-                        flags,
-                        found.as_ref().map(|(fd, _)| fd.as_fd()),
+                        is_dir,
+                        found.as_ref().map(|(fd, _)| fd),
                     )?;
                     Ok(RemoveAttempt::Done(found, no_name))
                 }
@@ -580,14 +650,12 @@ async fn remove_entry(
         })
         .await?
     {
-        RemoveAttempt::Done(victim, no_name) => {
-            (victim.map(|(fd, id)| (Arc::new(fd), id)), no_name, None)
-        }
+        RemoveAttempt::Done(victim, no_name) => (victim, no_name, None),
         RemoveAttempt::NeedGuard(fd, id) => {
             let victim_change = acquire_own_change(ctx, Some(id.host_identity())).await?;
-            let fd = Arc::new(fd);
-            let (ns, dfd, nm, check_fd) = (
+            let (ns, backend, dfd, nm, check_fd) = (
                 Arc::clone(&site.namespace),
+                Arc::clone(&ctx.plane.backend),
                 Arc::clone(&site.dir_fd),
                 site.name.clone(),
                 Arc::clone(&fd),
@@ -597,7 +665,7 @@ async fn remove_entry(
                 .host_io
                 .pool()
                 .spawn(move || {
-                    unlink_and_check(&ns, dfd.as_fd(), &nm, flags, Some(check_fd.as_fd()))
+                    unlink_and_check(&ns, backend.as_ref(), &dfd, &nm, is_dir, Some(&check_fd))
                 })
                 .await
                 .map_err(|_| Errno::IO)??;
@@ -614,18 +682,110 @@ async fn remove_entry(
 
 pub async fn unlink(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
     let req = frame.request::<UnlinkRequest>().map_err(|_| Errno::INVAL)?;
-    remove_entry(ctx, req.head().node_id.get(), req.name(), AtFlags::empty()).await?;
+    remove_entry(ctx, req.head().node_id.get(), req.name(), false).await?;
     ctx.reply(&UnlinkResponse {})
 }
 
 pub async fn rmdir(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
     let req = frame.request::<RmdirRequest>().map_err(|_| Errno::INVAL)?;
-    remove_entry(
-        ctx,
-        req.head().node_id.get(),
-        req.name(),
-        AtFlags::REMOVEDIR,
-    )
-    .await?;
+    remove_entry(ctx, req.head().node_id.get(), req.name(), true).await?;
     ctx.reply(&RmdirResponse {})
+}
+
+#[cfg(test)]
+mod tests {
+    use rustix::fs::{CWD, Mode, openat};
+    use voidport_backend_posix::PosixBackend;
+    use voidport_host::PIN_FLAGS;
+    use voidport_test_server::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn matches_created_rejects_multi_link_entries_swapped_during_create_race()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new("create-race-nlink");
+        let backend = PosixBackend::new();
+        let uid = rustix::process::geteuid().as_raw();
+        let dir_obj =
+            PosixObject::new(Arc::new(openat(CWD, dir.path(), PIN_FLAGS, Mode::empty())?));
+
+        backend.mknod(&dir_obj, b"fifo", mode_bits::S_IFIFO | 0o600, 0)?;
+        let fifo_obj = PosixObject::new(Arc::new(openat(
+            CWD,
+            dir.join("fifo"),
+            PIN_FLAGS,
+            Mode::empty(),
+        )?));
+        let single_link_attr = backend.stat(&fifo_obj)?;
+        let fifo_op = CreateOp::Mknod(mode_bits::S_IFIFO, 0o600);
+        assert!(matches_created_entry(
+            &fifo_op,
+            &backend,
+            &fifo_obj,
+            &single_link_attr,
+            uid
+        )?);
+
+        backend.link(&fifo_obj, &dir_obj, b"fifo-link")?;
+        let multi_link_attr = backend.stat(&fifo_obj)?;
+        assert_eq!(multi_link_attr.link_count(), 2);
+        assert!(
+            !matches_created_entry(&fifo_op, &backend, &fifo_obj, &multi_link_attr, uid)?,
+            "multi-link FIFO must not match freshly created entry"
+        );
+
+        backend.symlink(&dir_obj, b"sym", b"target")?;
+        let sym_obj = PosixObject::new(Arc::new(openat(
+            CWD,
+            dir.join("sym"),
+            PIN_FLAGS,
+            Mode::empty(),
+        )?));
+        let sym_op = CreateOp::Symlink(b"target".to_vec());
+        let sym_attr = backend.stat(&sym_obj)?;
+        assert!(matches_created_entry(
+            &sym_op, &backend, &sym_obj, &sym_attr, uid
+        )?);
+        assert!(!matches_created_entry(
+            &CreateOp::Symlink(b"other".to_vec()),
+            &backend,
+            &sym_obj,
+            &sym_attr,
+            uid
+        )?);
+        backend.link(&sym_obj, &dir_obj, b"sym-link")?;
+        assert!(!matches_created_entry(
+            &sym_op,
+            &backend,
+            &sym_obj,
+            &backend.stat(&sym_obj)?,
+            uid
+        )?);
+
+        backend.mkdir(&dir_obj, b"sub", 0o755)?;
+        let sub_obj = PosixObject::new(Arc::new(openat(
+            CWD,
+            dir.join("sub"),
+            PIN_FLAGS,
+            Mode::empty(),
+        )?));
+        let mkdir_op = CreateOp::Mkdir(0o755);
+        let sub_attr = backend.stat(&sub_obj)?;
+        assert!(matches_created_entry(
+            &mkdir_op, &backend, &sub_obj, &sub_attr, uid
+        )?);
+        assert!(!matches_created_entry(
+            &fifo_op, &backend, &sub_obj, &sub_attr, uid
+        )?);
+        backend.mkdir(&sub_obj, b"nested", 0o755)?;
+        assert!(!matches_created_entry(
+            &mkdir_op,
+            &backend,
+            &sub_obj,
+            &backend.stat(&sub_obj)?,
+            uid
+        )?);
+        Ok(())
+    }
 }

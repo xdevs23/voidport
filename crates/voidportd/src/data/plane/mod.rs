@@ -8,10 +8,12 @@ use std::sync::Arc;
 use rustix::io::Errno;
 use tokio::sync::watch;
 use voidport_actor::try_vec_with_capacity;
+use voidport_backend::{BackendObject, StorageBackend};
+use voidport_backend_posix::PosixObject;
 use voidport_coherence::{ChannelId, CoherenceError, CoherenceHandle};
 use voidport_control::{ListenerInfo, NamespaceName};
 use voidport_host::open::pin_relative_no_symlinks;
-use voidport_host::{ChildXattrProbe, HostAttr, HostIdentity, HostIo, SynthesizedTimes};
+use voidport_host::{HostAttr, HostIdentity, HostIo, IntoSharedFd, SynthesizedTimes};
 use voidport_linux_limits::LIMITS;
 use voidport_locks::LockHandle;
 use voidport_proto::PROTOCOL_VERSION;
@@ -45,10 +47,10 @@ pub struct DataPlane {
     pub budget: DescriptorBudget,
     pub dax: DaxRouter,
     pub host_io: HostIo,
+    pub backend: Arc<dyn StorageBackend>,
     pub signer: Option<Arc<Signer>>,
     pub max_token_len: usize,
     pub synthesized_times: SynthesizedTimes,
-    pub child_xattr: ChildXattrProbe,
     pub accept_gate: AcceptGate,
     pub releases: ReleaseSignal,
     pub mesh: MeshBridge,
@@ -63,6 +65,11 @@ impl std::fmt::Debug for DataPlane {
 }
 
 impl DataPlane {
+    #[must_use]
+    pub fn backend_object(fd: impl IntoSharedFd) -> Arc<dyn BackendObject> {
+        Arc::new(PosixObject::new(fd))
+    }
+
     pub fn defer_close(&self, fd: OwnedFd) {
         self.host_io
             .pool()

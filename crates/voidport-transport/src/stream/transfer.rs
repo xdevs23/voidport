@@ -247,9 +247,8 @@ fn spawn_collected_write<W: Socket, H: RequestHandler>(
                         .host_io
                         .pool()
                         .spawn(move || {
-                            if let Some(raw) = fd.borrow_fd() {
-                                commit(raw);
-                            }
+                            commit();
+                            drop(fd);
                         })
                         .await
                 {
@@ -266,7 +265,7 @@ fn spawn_collected_write<W: Socket, H: RequestHandler>(
                     if written > 0
                         && let Some(commit) = on_written
                     {
-                        commit(raw);
+                        commit();
                     }
                     Ok(written as u64)
                 })
@@ -377,9 +376,8 @@ where
             .host_io
             .pool()
             .spawn(move || {
-                if let Some(raw) = fd.borrow_fd() {
-                    commit(raw);
-                }
+                commit();
+                drop(fd);
             })
             .await
         {

@@ -8,7 +8,6 @@ use std::time::{Duration, SystemTime};
 
 use rustix::fs::{CWD, Mode, OFlags, StatxFlags, openat};
 use rustix::io::Errno;
-use rustix::process::geteuid;
 use tempfile::TempDir;
 use voidport_meta::{PRIVILEGED_BITS, Privileged};
 use voidport_proto::attr::{Timespec, file_type};
@@ -20,12 +19,12 @@ use voidport_rules::{
 use super::TestResult;
 use crate::attr::{
     Birth, FileKind, HostAttr, IdentityMatch, NodeIdentity, PresentOutcome, SynthesizedTimes,
-    synthesized_attr,
+    present_backend_attr, synthesized_attr,
 };
 use crate::direct::{FileOffset, pread};
 use crate::open::{
-    Grafts, IfExists, MadeEntry, PIN_FLAGS, create_or_pin, open_without_waiting,
-    out_of_descriptors, pin_child, pin_relative, pin_relative_no_symlinks, reopen,
+    Grafts, IfExists, PIN_FLAGS, create_or_pin, open_without_waiting, out_of_descriptors,
+    pin_relative, pin_relative_no_symlinks, reopen,
 };
 
 fn pin(path: &Path) -> Result<OwnedFd, Errno> {
@@ -134,7 +133,7 @@ fn grafts_pin_unique_targets_and_symlinks() -> TestResult {
 }
 
 #[test]
-fn create_or_pin_strips_privileged_bits_and_verifies_made_entries() -> TestResult {
+fn create_or_pin_strips_privileged_bits_and_honors_if_exists() -> TestResult {
     let dir = TempDir::new()?;
     let parent = pin(dir.path())?;
     let privileged_mode = Mode::from_bits_truncate(0o6755);
@@ -167,19 +166,6 @@ fn create_or_pin_strips_privileged_bits_and_verifies_made_entries() -> TestResul
     )?;
     assert!(existing.created.is_none());
 
-    fs::create_dir(dir.path().join("sub"))?;
-    symlink("dest", dir.path().join("sym"))?;
-    let uid = geteuid().as_raw();
-    let sub_fd = pin_child(parent.as_fd(), &name("sub")?)?;
-    let sub_attr = HostAttr::of(sub_fd.as_fd())?;
-    assert!(MadeEntry::Directory.matches(sub_fd.as_fd(), &sub_attr, uid)?);
-    assert!(!MadeEntry::Fifo.matches(sub_fd.as_fd(), &sub_attr, uid)?);
-
-    let sym_fd = pin_child(parent.as_fd(), &name("sym")?)?;
-    let sym_attr = HostAttr::of(sym_fd.as_fd())?;
-    assert!(MadeEntry::Symlink(b"dest").matches(sym_fd.as_fd(), &sym_attr, uid)?);
-    assert!(!MadeEntry::Symlink(b"other").matches(sym_fd.as_fd(), &sym_attr, uid)?);
-
     assert!(out_of_descriptors(Errno::MFILE));
     assert!(out_of_descriptors(Errno::NFILE));
     assert!(!out_of_descriptors(Errno::NOMEM));
@@ -191,7 +177,7 @@ fn create_or_pin_strips_privileged_bits_and_verifies_made_entries() -> TestResul
 }
 
 #[test]
-fn attr_statx_birth_validation_and_typed_presentation_outcomes() -> TestResult {
+fn birth_and_node_identity_matching() -> TestResult {
     assert_eq!(size_of::<Option<Birth>>(), size_of::<Birth>());
     assert_eq!(Birth::new(0, 1_000_000_000), None);
     let b1 = Birth::new(10, 5).ok_or("invalid b1")?;
@@ -215,7 +201,11 @@ fn attr_statx_birth_validation_and_typed_presentation_outcomes() -> TestResult {
     assert_eq!(id_a.matching(&id_a), IdentityMatch::ProvenByBirth);
     assert_eq!(id_a.matching(&id_b), IdentityMatch::Different);
     assert_eq!(id_a.matching(&id_no_birth), IdentityMatch::ByNumbers);
+    Ok(())
+}
 
+#[test]
+fn attr_statx_and_typed_presentation_outcomes() -> TestResult {
     let dir = TempDir::new()?;
     let file = dir.path().join("rw.txt");
     fs::write(&file, b"hello")?;
@@ -224,8 +214,8 @@ fn attr_statx_birth_validation_and_typed_presentation_outcomes() -> TestResult {
     let host = HostAttr::of(pinned.as_fd())?;
     let owner = passthrough()?;
 
-    let presented = host
-        .present(7, &owner, Privileged::Masked, None, None)
+    let backend_attr = host.to_backend_attr();
+    let presented = present_backend_attr(&backend_attr, 7, &owner, Privileged::Masked, None, None)
         .into_attr()
         .ok_or("expected visible attr")?;
     assert_eq!(presented.mode.get() & 0o777, 0o644);
@@ -235,10 +225,16 @@ fn attr_statx_birth_validation_and_typed_presentation_outcomes() -> TestResult {
         uid: 1234,
         gid: 5678,
     };
-    let virtual_presented = host
-        .present(7, &owner, Privileged::Masked, None, Some(virtual_owner))
-        .into_attr()
-        .ok_or("expected visible virtual owner attr")?;
+    let virtual_presented = present_backend_attr(
+        &backend_attr,
+        7,
+        &owner,
+        Privileged::Masked,
+        None,
+        Some(virtual_owner),
+    )
+    .into_attr()
+    .ok_or("expected visible virtual owner attr")?;
     assert_eq!(virtual_presented.uid.get(), 1234);
     assert_eq!(virtual_presented.gid.get(), 5678);
 
@@ -247,16 +243,16 @@ fn attr_statx_birth_validation_and_typed_presentation_outcomes() -> TestResult {
         ServerIdentity::new(1000, 100),
         SquashIds::new(65534, 65534),
     )?;
-    let static_presented = host
-        .present(
-            7,
-            &static_owner,
-            Privileged::Masked,
-            None,
-            Some(virtual_owner),
-        )
-        .into_attr()
-        .ok_or("expected visible static owner attr")?;
+    let static_presented = present_backend_attr(
+        &backend_attr,
+        7,
+        &static_owner,
+        Privileged::Masked,
+        None,
+        Some(virtual_owner),
+    )
+    .into_attr()
+    .ok_or("expected visible static owner attr")?;
     assert_eq!(static_presented.uid.get(), 42);
     assert_eq!(static_presented.gid.get(), 43);
 
@@ -270,9 +266,9 @@ fn attr_statx_birth_validation_and_typed_presentation_outcomes() -> TestResult {
 
     let mut wide_rdev = *host.raw();
     wide_rdev.stx_rdev_major = 1 << 12;
-    let wide_attr = HostAttr::from_statx(wide_rdev)?;
+    let wide_attr = HostAttr::from_statx(wide_rdev)?.to_backend_attr();
     assert_eq!(
-        wide_attr.present(1, &owner, Privileged::Masked, None, None),
+        present_backend_attr(&wide_attr, 1, &owner, Privileged::Masked, None, None),
         PresentOutcome::DeviceNumberTooWide
     );
 
@@ -286,7 +282,14 @@ fn attr_statx_birth_validation_and_typed_presentation_outcomes() -> TestResult {
         SquashIds::new(65534, 65534),
     )?;
     assert_eq!(
-        host.present(1, &hiding, Privileged::Masked, None, Some(virtual_owner)),
+        present_backend_attr(
+            &backend_attr,
+            1,
+            &hiding,
+            Privileged::Masked,
+            None,
+            Some(virtual_owner),
+        ),
         PresentOutcome::HiddenOwner
     );
 
