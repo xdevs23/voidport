@@ -14,6 +14,7 @@ use thiserror::Error;
 use tokio::sync::{Notify, oneshot};
 
 use crate::actor::Reply;
+use crate::fair::{FairKey, FairQueue, current_fair_key};
 use crate::health::{HealthListener, HealthSnapshot, HostHealthHandle};
 use crate::oom::OomError;
 
@@ -92,7 +93,7 @@ impl PoolState {
 
 #[derive(Default)]
 struct ShardQueue {
-    jobs: VecDeque<QueuedJob>,
+    jobs: FairQueue<QueuedJob>,
     epochs: ShardEpochs,
     waiting: usize,
     pending_wakeups: usize,
@@ -103,6 +104,7 @@ struct Shard {
     inner: Mutex<ShardQueue>,
     cv: Condvar,
     unnotified: AtomicUsize,
+    homed_workers: AtomicUsize,
 }
 
 impl Shard {
@@ -111,6 +113,7 @@ impl Shard {
             inner: Mutex::new(ShardQueue::default()),
             cv: Condvar::new(),
             unnotified: AtomicUsize::new(0),
+            homed_workers: AtomicUsize::new(0),
         }
     }
 
@@ -287,6 +290,18 @@ impl PoolShared {
                 remaining -= 1;
             }
         }
+    }
+
+    fn select_shard(&self) -> usize {
+        let len = self.shards.len();
+        let start = self.next_shard.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if self.shards[idx].homed_workers.load(Ordering::Acquire) > 0 {
+                return idx;
+            }
+        }
+        start
     }
 
     fn all_epochs_past(&self, ended: u64) -> bool {
@@ -470,7 +485,7 @@ impl IoPool {
     {
         let (tx, rx) = oneshot::channel();
         let reply = Reply::new(tx);
-        self.submit_raw(Box::new(move || reply.send(f())))?;
+        self.submit_raw(current_fair_key(), Box::new(move || reply.send(f())))?;
         rx.await.map_err(|_| IoPoolError::Panicked)
     }
 
@@ -478,7 +493,14 @@ impl IoPool {
     where
         F: FnOnce() + Send + 'static,
     {
-        self.submit_raw(Box::new(f))
+        self.submit_detached_with_key(current_fair_key(), f)
+    }
+
+    fn submit_detached_with_key<F>(&self, key: FairKey, f: F) -> Result<(), IoPoolError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.submit_raw(key, Box::new(f))
     }
 
     pub async fn wait_epoch_drained(&self) {
@@ -725,7 +747,10 @@ impl IoPool {
             .store(true, Ordering::SeqCst);
         let shared = Arc::clone(&self.handle.shared);
         if self
-            .submit_raw(Box::new(move || drain_close_queue(&shared)))
+            .submit_raw(
+                FairKey::Global,
+                Box::new(move || drain_close_queue(&shared)),
+            )
             .is_err()
         {
             let fallback = Arc::clone(&self.handle.shared);
@@ -746,12 +771,15 @@ impl IoPool {
         let notify_in_job = notify.cloned();
         let notify_on_err = notify.cloned();
         if self
-            .submit_raw(Box::new(move || {
-                drop(owned);
-                if let Some(notify) = notify_in_job {
-                    notify.notify_waiters();
-                }
-            }))
+            .submit_raw(
+                FairKey::Global,
+                Box::new(move || {
+                    drop(owned);
+                    if let Some(notify) = notify_in_job {
+                        notify.notify_waiters();
+                    }
+                }),
+            )
             .is_err()
         {
             tracing::warn!("io_pool rejected fallback close job");
@@ -761,13 +789,13 @@ impl IoPool {
         }
     }
 
-    fn submit_raw(&self, job: BoxedJob) -> Result<(), IoPoolError> {
+    fn submit_raw(&self, key: FairKey, job: BoxedJob) -> Result<(), IoPoolError> {
         let shared = &self.handle.shared;
         if shared.state() != PoolState::Open {
             return Err(IoPoolError::Closed);
         }
 
-        let shard_idx = shared.next_shard.fetch_add(1, Ordering::Relaxed) % shared.shards.len();
+        let shard_idx = shared.select_shard();
         let target = &shared.shards[shard_idx];
 
         let (needed, woke_local) = {
@@ -775,15 +803,18 @@ impl IoPool {
             if sq.closed {
                 return Err(IoPoolError::Closed);
             }
-            sq.jobs.try_reserve(1).map_err(|_| OomError::new())?;
+            let reservation = sq.jobs.try_reserve_one(key)?;
             let epoch = shared.current_epoch.load(Ordering::Acquire);
             sq.epochs.try_reserve_for_engage(epoch)?;
             sq.epochs.engage(epoch);
-            sq.jobs.push_back(QueuedJob {
-                epoch,
-                origin_shard: shard_idx,
-                job,
-            });
+            sq.jobs.push_reserved(
+                reservation,
+                QueuedJob {
+                    epoch,
+                    origin_shard: shard_idx,
+                    job,
+                },
+            );
             let prev_queued = shared.total_queued.fetch_add(1, Ordering::SeqCst);
             debug_assert!(prev_queued < usize::MAX);
             let needed = shared.active_jobs.fetch_add(1, Ordering::AcqRel) + 1;
@@ -892,10 +923,47 @@ impl CloseBatcher {
     }
 }
 
+struct HomedWorkerGuard {
+    shared: Arc<PoolShared>,
+    home_shard: usize,
+    active: bool,
+}
+
+impl HomedWorkerGuard {
+    fn new(shared: Arc<PoolShared>, home_shard: usize) -> Self {
+        let prev = shared.shards[home_shard]
+            .homed_workers
+            .fetch_add(1, Ordering::AcqRel);
+        debug_assert!(prev < usize::MAX);
+        Self {
+            shared,
+            home_shard,
+            active: true,
+        }
+    }
+
+    fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            let prev = self.shared.shards[self.home_shard]
+                .homed_workers
+                .fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0);
+        }
+    }
+}
+
+impl Drop for HomedWorkerGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 fn spawn_worker_thread(shared: Arc<PoolShared>, home_shard: usize) -> io::Result<JoinHandle<()>> {
+    let home_guard = HomedWorkerGuard::new(shared, home_shard);
     thread::Builder::new()
         .name("voidport-io".to_owned())
-        .spawn(move || worker_loop(&shared, home_shard))
+        .spawn(move || worker_loop(home_guard))
 }
 
 fn spawn_spawner_thread(shared: Arc<PoolShared>) -> io::Result<JoinHandle<()>> {
@@ -1084,18 +1152,30 @@ fn pop_from_shard(shared: &PoolShared, target: &Shard) -> Option<QueuedJob> {
     Some(job)
 }
 
-fn try_steal_other_shards(shared: &PoolShared, home_shard: usize) -> Option<QueuedJob> {
+fn try_steal_other_shards(
+    shared: &PoolShared,
+    home_shard: usize,
+    steal_cursor: &mut usize,
+) -> Option<QueuedJob> {
     let len = shared.shards.len();
-    for offset in 1..len {
-        let idx = (home_shard + offset) % len;
+    if len <= 1 {
+        return None;
+    }
+    let start = *steal_cursor % len;
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        if idx == home_shard {
+            continue;
+        }
         if let Some(job) = pop_from_shard(shared, &shared.shards[idx]) {
+            *steal_cursor = (idx + 1) % len;
             return Some(job);
         }
     }
     None
 }
 
-fn try_claim_retire(shared: &PoolShared) -> bool {
+fn try_claim_retire(shared: &PoolShared, home_guard: &mut HomedWorkerGuard) -> bool {
     let has_budget = shared.retire_budget.load(Ordering::Acquire) > 0;
     if !has_budget {
         let live = shared.total_threads.load(Ordering::Acquire);
@@ -1118,6 +1198,7 @@ fn try_claim_retire(shared: &PoolShared) -> bool {
         if budget > 0 {
             shared.retire_budget.store(budget - 1, Ordering::SeqCst);
         }
+        home_guard.release();
         let prev = shared.total_threads.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 1);
         lc.exiting_threads += 1;
@@ -1134,7 +1215,13 @@ fn try_claim_retire(shared: &PoolShared) -> bool {
     }
 }
 
-fn next_worker_action(shared: &PoolShared, home: &Shard, home_shard: usize) -> LoopAction {
+fn next_worker_action(
+    shared: &PoolShared,
+    home: &Shard,
+    home_shard: usize,
+    steal_cursor: &mut usize,
+    home_guard: &mut HomedWorkerGuard,
+) -> LoopAction {
     loop {
         if shared.close_pending.swap(false, Ordering::AcqRel) {
             drain_close_queue(shared);
@@ -1144,7 +1231,7 @@ fn next_worker_action(shared: &PoolShared, home: &Shard, home_shard: usize) -> L
             if let Some(queued) = pop_from_shard(shared, home) {
                 return LoopAction::Run(queued);
             }
-            if let Some(queued) = try_steal_other_shards(shared, home_shard) {
+            if let Some(queued) = try_steal_other_shards(shared, home_shard, steal_cursor) {
                 return LoopAction::Run(queued);
             }
         }
@@ -1152,12 +1239,13 @@ fn next_worker_action(shared: &PoolShared, home: &Shard, home_shard: usize) -> L
         if shared.shards_closed.load(Ordering::SeqCst)
             && shared.total_queued.load(Ordering::SeqCst) == 0
         {
+            home_guard.release();
             let prev = shared.total_threads.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0);
             return LoopAction::ExitClosing;
         }
 
-        if try_claim_retire(shared) {
+        if try_claim_retire(shared, home_guard) {
             return LoopAction::ExitRetiring;
         }
 
@@ -1247,8 +1335,11 @@ fn finish_worker_retire(shared: &PoolShared) {
     }
 }
 
-fn worker_loop(shared: &PoolShared, home_shard: usize) {
+fn worker_loop(mut home_guard: HomedWorkerGuard) {
+    let shared = Arc::clone(&home_guard.shared);
+    let home_shard = home_guard.home_shard;
     let home = &shared.shards[home_shard];
+    let mut steal_cursor = (home_shard + 1) % shared.shards.len();
     let mut completed: Option<(u64, usize)> = None;
 
     loop {
@@ -1262,9 +1353,15 @@ fn worker_loop(shared: &PoolShared, home_shard: usize) {
             }
         }
 
-        match next_worker_action(shared, home, home_shard) {
+        match next_worker_action(
+            &shared,
+            home,
+            home_shard,
+            &mut steal_cursor,
+            &mut home_guard,
+        ) {
             LoopAction::Run(queued) => {
-                adjust_retire_budget_on_job_start(shared);
+                adjust_retire_budget_on_job_start(&shared);
                 if panic::catch_unwind(AssertUnwindSafe(queued.job)).is_err() {
                     tracing::error!("io_pool worker job panicked");
                 }
@@ -1272,7 +1369,7 @@ fn worker_loop(shared: &PoolShared, home_shard: usize) {
             }
             LoopAction::ExitClosing => break,
             LoopAction::ExitRetiring => {
-                finish_worker_retire(shared);
+                finish_worker_retire(&shared);
                 break;
             }
         }
@@ -1390,13 +1487,17 @@ mod tests {
     use std::future::Future;
     use std::io;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier as OsBarrier, mpsc as std_mpsc};
     use std::task::{Context, Poll, Waker};
     use std::thread;
+    use std::time::Duration;
 
     use tokio::sync::oneshot;
+    use tokio::time::timeout;
 
     use super::{IoPool, Reply};
+    use crate::{FairKey, HealthSnapshot, ManualHealth, PressureLevel, with_fair_key};
 
     fn is_pending<F: Future<Output = ()>>(fut: Pin<&mut F>) -> bool {
         let mut cx = Context::from_waker(Waker::noop());
@@ -1548,6 +1649,138 @@ mod tests {
         assert_eq!(engaged_epoch_entries(&pool), 0);
 
         pool.close().await;
+        Ok(())
+    }
+
+    async fn start_blocked_job(pool: &IoPool, key: FairKey) -> std_mpsc::Sender<()> {
+        const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std_mpsc::channel::<()>();
+        let submitted = with_fair_key(key, async {
+            pool.submit_detached(move || {
+                Reply::new(entered_tx).send(());
+                assert_eq!(release_rx.recv(), Ok(()));
+            })
+        })
+        .await;
+        assert_eq!(submitted, Ok(()));
+        assert_eq!(timeout(WAIT_TIMEOUT, entered_rx).await, Ok(Ok(())));
+        release_tx
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shard_selection_targets_surviving_non_zero_home_shard_for_fair_queue() -> io::Result<()>
+    {
+        const BACKLOG: usize = 32;
+        const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+        let healthy = HealthSnapshot {
+            online_cpus: 2,
+            cpu_pressure: PressureLevel::Normal,
+            memory_pressure: PressureLevel::Normal,
+            io_pressure: PressureLevel::Normal,
+            runnable_tasks: Some(1),
+            system_threads: Some(64),
+            process_threads: Some(4),
+            task_headroom: Some(100),
+        };
+        let (health, manual) = ManualHealth::new(healthy);
+        let pool = IoPool::with_health(health)?;
+        let shard_count = pool.handle.shared.shards.len();
+        let expected_survivor = 1 % shard_count;
+
+        let release0 = start_blocked_job(&pool, FairKey::Global).await;
+        let release1 = start_blocked_job(&pool, FairKey::Session(1)).await;
+        assert_eq!(pool.worker_count(), 2);
+
+        let critical = HealthSnapshot {
+            memory_pressure: PressureLevel::Critical,
+            ..healthy
+        };
+        manual.set(critical);
+        pool.apply_health(critical);
+        assert!(release0.send(()).is_ok());
+
+        assert!(
+            timeout(WAIT_TIMEOUT, async {
+                while pool.worker_count() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .is_ok()
+        );
+
+        let homed_counts: Vec<usize> = pool
+            .handle
+            .shared
+            .shards
+            .iter()
+            .map(|shard| shard.homed_workers.load(Ordering::Acquire))
+            .collect();
+        let mut expected_counts = vec![0usize; shard_count];
+        expected_counts[expected_survivor] = 1;
+        assert_eq!(homed_counts, expected_counts);
+
+        for _ in 0..(shard_count * 4) {
+            assert_eq!(pool.handle.shared.select_shard(), expected_survivor);
+        }
+
+        assert!(release1.send(()).is_ok());
+        pool.wait_epoch_drained().await;
+
+        let release_running = start_blocked_job(&pool, FairKey::Session(1)).await;
+
+        let backlog_done = Arc::new(AtomicUsize::new(0));
+        let mut backlog_gates = Vec::with_capacity(BACKLOG);
+        with_fair_key(FairKey::Session(1), async {
+            for _ in 0..BACKLOG {
+                let (tx, rx) = std_mpsc::channel::<()>();
+                backlog_gates.push(tx);
+                let done = Arc::clone(&backlog_done);
+                assert_eq!(
+                    pool.submit_detached(move || {
+                        assert_eq!(rx.recv(), Ok(()));
+                        let prev = done.fetch_add(1, Ordering::AcqRel);
+                        assert!(prev < BACKLOG);
+                    }),
+                    Ok(())
+                );
+            }
+        })
+        .await;
+
+        let mut fast_fut =
+            std::pin::pin!(with_fair_key(FairKey::Session(2), pool.spawn(|| 99usize)));
+        let mut noop_cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            fast_fut.as_mut().poll(&mut noop_cx),
+            Poll::Pending
+        ));
+
+        for (idx, shard) in pool.handle.shared.shards.iter().enumerate() {
+            let expected_queued = if idx == expected_survivor {
+                BACKLOG + 1
+            } else {
+                0
+            };
+            assert_eq!(shard.lock().jobs.len(), expected_queued);
+        }
+
+        assert!(release_running.send(()).is_ok());
+        assert_eq!(timeout(WAIT_TIMEOUT, fast_fut).await, Ok(Ok(99)));
+        assert_eq!(backlog_done.load(Ordering::Acquire), 0);
+
+        for tx in backlog_gates {
+            assert!(tx.send(()).is_ok());
+        }
+        pool.wait_epoch_drained().await;
+        assert_eq!(backlog_done.load(Ordering::Acquire), BACKLOG);
+
+        drop(manual);
+        pool.close().await;
+        for shard in &pool.handle.shared.shards {
+            assert_eq!(shard.homed_workers.load(Ordering::Acquire), 0);
+        }
         Ok(())
     }
 }

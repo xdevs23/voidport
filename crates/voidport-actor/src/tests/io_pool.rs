@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::cell::Cell;
+use std::future::Future;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier as OsBarrier, mpsc as std_mpsc};
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::Duration;
 
 use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 
-use crate::{HealthSnapshot, IoPool, IoPoolError, ManualHealth, PressureLevel, Reply};
+use crate::{
+    FairKey, HealthSnapshot, IoPool, IoPoolError, ManualHealth, PressureLevel, Reply, with_fair_key,
+};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -582,5 +586,73 @@ async fn io_pool_close_drain_fallback_completes_when_pool_closed() -> io::Result
 
     let mut buf = [0u8; 1];
     assert_eq!(read_end.read(&mut buf)?, 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn io_pool_fair_queue_serves_other_key_immediately_after_running_job() -> io::Result<()> {
+    const BACKLOG: usize = 64;
+    let single_worker = HealthSnapshot {
+        cpu_pressure: PressureLevel::Elevated,
+        ..manual_snapshot(1, 100)
+    };
+    let (health, manual) = ManualHealth::new(single_worker);
+    let pool = IoPool::with_health(health)?;
+
+    let (running_tx, running_rx) = oneshot::channel();
+    let (release_running_tx, release_running_rx) = std_mpsc::channel::<()>();
+    let first = with_fair_key(FairKey::Session(1), async {
+        pool.submit_detached(move || {
+            Reply::new(running_tx).send(());
+            assert_eq!(release_running_rx.recv(), Ok(()));
+        })
+    })
+    .await;
+    assert_eq!(first, Ok(()));
+    assert_eq!(timeout(TEST_TIMEOUT, running_rx).await, Ok(Ok(())));
+    assert_eq!(pool.worker_count(), 1);
+
+    let backlog_done = Arc::new(AtomicUsize::new(0));
+    let mut backlog_gates = Vec::with_capacity(BACKLOG);
+    with_fair_key(FairKey::Session(1), async {
+        for _ in 0..BACKLOG {
+            let (tx, rx) = std_mpsc::channel::<()>();
+            backlog_gates.push(tx);
+            let done = Arc::clone(&backlog_done);
+            assert_eq!(
+                pool.submit_detached(move || {
+                    assert_eq!(rx.recv(), Ok(()));
+                    let prev = done.fetch_add(1, Ordering::AcqRel);
+                    assert!(prev < BACKLOG);
+                }),
+                Ok(())
+            );
+        }
+    })
+    .await;
+
+    let mut fast_fut = std::pin::pin!(with_fair_key(FairKey::Session(2), pool.spawn(|| 42usize)));
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        fast_fut.as_mut().poll(&mut noop_cx),
+        Poll::Pending
+    ));
+
+    assert!(release_running_tx.send(()).is_ok());
+    assert_eq!(timeout(TEST_TIMEOUT, fast_fut).await, Ok(Ok(42)));
+    assert_eq!(backlog_done.load(Ordering::Acquire), 0);
+
+    for tx in backlog_gates {
+        assert!(tx.send(()).is_ok());
+    }
+    pool.wait_epoch_drained().await;
+    assert_eq!(backlog_done.load(Ordering::Acquire), BACKLOG);
+    assert_eq!(
+        with_fair_key(FairKey::Session(3), pool.spawn(|| 7usize)).await,
+        Ok(7)
+    );
+
+    drop(manual);
+    pool.close().await;
     Ok(())
 }
