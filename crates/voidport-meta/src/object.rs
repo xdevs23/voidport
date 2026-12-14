@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::ffi::CStr;
+use std::fmt;
+
+use crate::error::MetadataError;
+
+pub const NSEC_PER_SEC: u32 = 1_000_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjectId {
+    pub volume_id: u64,
+    pub file_id: u64,
+}
+
+impl ObjectId {
+    #[must_use]
+    pub const fn new(volume_id: u64, file_id: u64) -> Self {
+        Self { volume_id, file_id }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileKind {
+    Directory,
+    Symlink,
+    Regular,
+    Other,
+}
+
+impl FileKind {
+    #[must_use]
+    pub const fn is_directory(self) -> bool {
+        matches!(self, Self::Directory)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Timestamp {
+    sec: i64,
+    nsec: u32,
+}
+
+impl Timestamp {
+    #[must_use]
+    pub const fn new(sec: i64, nsec: u32) -> Option<Self> {
+        if nsec < NSEC_PER_SEC {
+            Some(Self { sec, nsec })
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn sec(self) -> i64 {
+        self.sec
+    }
+
+    #[must_use]
+    pub const fn nsec(self) -> u32 {
+        self.nsec
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileFingerprint {
+    kind: FileKind,
+    size: u64,
+    mtime: Timestamp,
+    birth: Option<Timestamp>,
+}
+
+impl FileFingerprint {
+    #[must_use]
+    pub const fn new(
+        kind: FileKind,
+        size: u64,
+        mtime: Timestamp,
+        birth: Option<Timestamp>,
+    ) -> Self {
+        Self {
+            kind,
+            size,
+            mtime,
+            birth,
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> FileKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    #[must_use]
+    pub const fn mtime(&self) -> Timestamp {
+        self.mtime
+    }
+
+    #[must_use]
+    pub const fn birth(&self) -> Option<Timestamp> {
+        self.birth
+    }
+
+    #[must_use]
+    pub fn matches(&self, stored: &Self) -> bool {
+        self == stored
+    }
+}
+
+pub trait XattrIo: Sync {
+    fn get_xattr(&self, name: &CStr) -> Result<Option<Vec<u8>>, MetadataError>;
+
+    fn set_xattr(&self, name: &CStr, value: &[u8]) -> Result<(), MetadataError>;
+
+    fn remove_xattr(&self, name: &CStr) -> Result<(), MetadataError>;
+}
+
+#[derive(Clone, Copy)]
+pub struct MetadataTarget<'a> {
+    pub id: ObjectId,
+    pub fingerprint: FileFingerprint,
+    pub xattr_io: Option<&'a dyn XattrIo>,
+}
+
+impl<'a> MetadataTarget<'a> {
+    #[must_use]
+    pub const fn new(id: ObjectId, fingerprint: FileFingerprint) -> Self {
+        Self {
+            id,
+            fingerprint,
+            xattr_io: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_xattr_io(
+        id: ObjectId,
+        fingerprint: FileFingerprint,
+        xattr_io: &'a dyn XattrIo,
+    ) -> Self {
+        Self {
+            id,
+            fingerprint,
+            xattr_io: Some(xattr_io),
+        }
+    }
+}
+
+impl fmt::Debug for MetadataTarget<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetadataTarget")
+            .field("id", &self.id)
+            .field("fingerprint", &self.fingerprint)
+            .field("has_xattr_io", &self.xattr_io.is_some())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts(sec: i64, nsec: u32) -> Timestamp {
+        Timestamp::new(sec, nsec).unwrap_or_else(|| panic!("invalid test timestamp"))
+    }
+
+    #[test]
+    fn object_id_equality_and_ordering() {
+        let a = ObjectId::new(1, 2);
+        let b = ObjectId {
+            volume_id: 1,
+            file_id: 2,
+        };
+        let c = ObjectId::new(1, 3);
+        let d = ObjectId::new(2, 1);
+        assert_eq!(a, b);
+        assert!(a < c);
+        assert!(c < d);
+    }
+
+    #[test]
+    fn timestamp_rejects_out_of_range_nanoseconds() {
+        assert_eq!(Timestamp::new(0, NSEC_PER_SEC), None);
+        assert_eq!(Timestamp::new(0, u32::MAX), None);
+        let valid = ts(-1_700_000_000, NSEC_PER_SEC - 1);
+        assert_eq!(valid.sec(), -1_700_000_000);
+        assert_eq!(valid.nsec(), NSEC_PER_SEC - 1);
+    }
+
+    #[test]
+    fn fingerprint_matching_checks_kind_size_mtime_and_birth() {
+        let mtime = ts(1_700_000_010, 42);
+        let birth = Some(ts(1_700_000_000, 7));
+        let regular = FileFingerprint::new(FileKind::Regular, 128, mtime, birth);
+        assert_eq!(regular.kind(), FileKind::Regular);
+        assert_eq!(regular.size(), 128);
+        assert_eq!(regular.mtime(), mtime);
+        assert_eq!(regular.birth(), birth);
+        assert!(regular.matches(&FileFingerprint::new(FileKind::Regular, 128, mtime, birth)));
+        assert!(
+            FileFingerprint::new(FileKind::Directory, 0, mtime, None)
+                .matches(&FileFingerprint::new(FileKind::Directory, 0, mtime, None))
+        );
+
+        for other in [
+            FileFingerprint::new(FileKind::Directory, 128, mtime, birth),
+            FileFingerprint::new(FileKind::Regular, 129, mtime, birth),
+            FileFingerprint::new(FileKind::Regular, 128, ts(1_700_000_010, 43), birth),
+            FileFingerprint::new(FileKind::Regular, 128, ts(1_700_000_011, 42), birth),
+            FileFingerprint::new(FileKind::Regular, 128, mtime, Some(ts(1_700_000_000, 8))),
+            FileFingerprint::new(FileKind::Regular, 128, mtime, Some(ts(1_700_000_001, 7))),
+            FileFingerprint::new(FileKind::Regular, 128, mtime, None),
+        ] {
+            assert!(!regular.matches(&other), "{other:?}");
+        }
+        assert!(!FileFingerprint::new(FileKind::Regular, 128, mtime, None).matches(&regular));
+    }
+
+    #[test]
+    fn file_kind_is_directory() {
+        assert!(FileKind::Directory.is_directory());
+        for kind in [FileKind::Symlink, FileKind::Regular, FileKind::Other] {
+            assert!(!kind.is_directory(), "{kind:?}");
+        }
+    }
+}

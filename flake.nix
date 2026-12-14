@@ -174,6 +174,7 @@
             public-inbox
             python3
             fuse3
+            sqlite
             btrfs-progs
             util-linux
             iproute2

@@ -10,6 +10,9 @@ members = [
     "crates/voidport-control",
     "crates/voidport-rules",
     "crates/voidport-actor",
+    "crates/voidport-meta",
+    "crates/voidport-meta-xattr",
+    "crates/voidport-meta-sqlite",
     "crates/voidport-host",
     "crates/voidport-state",
     "crates/voidport-locks",
@@ -72,6 +75,9 @@ voidport-vsock = { path = "crates/voidport-vsock" }
 voidport-inotify = { path = "crates/voidport-inotify" }
 voidport-socket = { path = "crates/voidport-socket" }
 voidport-actor = { path = "crates/voidport-actor" }
+voidport-meta = { path = "crates/voidport-meta" }
+voidport-meta-xattr = { path = "crates/voidport-meta-xattr" }
+voidport-meta-sqlite = { path = "crates/voidport-meta-sqlite" }
 voidport-host = { path = "crates/voidport-host" }
 voidport-state = { path = "crates/voidport-state" }
 voidport-locks = { path = "crates/voidport-locks" }
@@ -116,6 +122,7 @@ memchr = { version = "=2.8.3", default-features = false }
 percent-encoding = "=2.3.2"
 procfs = { version = "=0.18.0", default-features = false }
 ratatui = { version = "=0.30.2", features = ["crossterm_0_29"] }
+rusqlite = { version = "=0.43.0", default-features = false }
 rustix = { version = "=1.1.4", features = [
     "event",
     "fs",

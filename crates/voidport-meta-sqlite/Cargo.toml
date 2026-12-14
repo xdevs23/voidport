@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "voidport-meta-sqlite"
+description = "SQLite WAL metadata backend keyed by file identity for voidport"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+autotests = false
+
+[dependencies]
+rusqlite = { workspace = true }
+voidport-meta = { workspace = true }
+voidport-session = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

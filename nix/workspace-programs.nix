@@ -5,6 +5,7 @@
   rustPlatform,
   pkg-config,
   fuse3,
+  sqlite,
 }:
 {
   packages ? [ ],
@@ -16,7 +17,10 @@ rustPlatform.buildRustPackage (
   // {
     cargoLock.lockFile = ../Cargo.lock;
     nativeBuildInputs = [ pkg-config ] ++ nativeBuildInputs;
-    buildInputs = [ fuse3 ];
+    buildInputs = [
+      fuse3
+      sqlite
+    ];
 
     doCheck = false;
   }
