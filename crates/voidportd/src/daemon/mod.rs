@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::watch;
-use voidport_actor::{IoPool, MemoryCoordinator, MemoryHandle};
+use voidport_actor::{HostHealthMonitor, IoPool, MemoryCoordinator, MemoryHandle};
 use voidport_socket::HandedUnixSocket;
 use voidport_state::{
     BindError, ControlSocket, Environment, InstanceLock, KeyError, LoadError, LockError,
@@ -22,7 +22,7 @@ use voidport_transport::{
     DataListeners, Handed, Holder, ListenerError, ListenerSockets, SocketsError, reconcile,
 };
 
-use self::actors::DaemonActors;
+use self::actors::{DaemonActors, DaemonRuntime};
 use crate::control::service::{SERVER_VERSION, Service};
 use crate::data::ClockError;
 use crate::data::plane::DataPlane;
@@ -127,7 +127,8 @@ impl Daemon {
             control,
             listeners,
         } = handed;
-        let io_pool = IoPool::new().map_err(StartupError::Runtime)?;
+        let (health, health_monitor) = HostHealthMonitor::start(&memory);
+        let io_pool = IoPool::with_health(health.clone()).map_err(StartupError::Runtime)?;
         let environment = Environment::for_state_file(&config.state_file);
         let loaded = load(&config.state_file, &environment)?;
         let sockets: Arc<dyn ListenerSockets> = Arc::new(holder);
@@ -152,7 +153,13 @@ impl Daemon {
             signer,
             listeners,
             sockets,
-            (io_pool, memory, memory_coordinator),
+            DaemonRuntime {
+                io_pool,
+                memory,
+                memory_coordinator,
+                health,
+                health_monitor,
+            },
         )
         .await?;
         Ok(Self {

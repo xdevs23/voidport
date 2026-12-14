@@ -61,21 +61,23 @@ impl DataPlane {
                 return true;
             }
         }
-        let open_fds = self
-            .host_io
-            .pool()
-            .spawn(count_open_fds)
-            .await
-            .unwrap_or(Err(Errno::IO));
-        match open_fds {
-            Ok(fds) => {
+        match self.host_io.pool().spawn(count_open_fds).await {
+            Ok(Ok(fds)) => {
                 let over = should_spill_local(counts, fds, soft_nofile, false);
                 if !over && pressure.emfile {
                     self.budget.clear_emfile();
                 }
                 over
             }
-            Err(_) => true,
+            Ok(Err(errno)) if voidport_host::out_of_descriptors(errno) => true,
+            Ok(Err(errno)) => {
+                tracing::debug!(%errno, "failed to count open descriptors on primary");
+                pressure.emfile
+            }
+            Err(err) => {
+                tracing::debug!(%err, "io_pool failed while counting open descriptors on primary");
+                pressure.emfile
+            }
         }
     }
     fn op_ctx<'a>(

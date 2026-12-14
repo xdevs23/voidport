@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,7 +9,8 @@ use std::sync::Arc;
 use rustix::io::Errno;
 use tokio::sync::{Notify, mpsc, watch};
 use voidport_actor::{
-    Actor, ActorContext, Control, IoPool, OomError, Reply, try_push_vec, try_reserve_map,
+    Actor, ActorContext, Control, HostHealthHandle, IoPool, OomError, Reply, try_push_vec,
+    try_reserve_map,
 };
 use voidport_coherence::CoherenceHandle;
 use voidport_control::{NamespaceName, SessionSummary};
@@ -78,10 +78,10 @@ pub(super) struct MeshCoordinatorActor {
     pub(super) ino: InoHandle,
     pub(super) signer: Arc<Signer>,
     pub(super) io_pool: IoPool,
+    pub(super) health: HostHealthHandle,
     pub(super) synthesized_times: SynthesizedTimes,
     pub(super) node_descriptor_budget: Option<usize>,
     pub(super) soft_nofile: u64,
-    target_workers: usize,
     fd_released: Arc<Notify>,
     has_workers_tx: watch::Sender<bool>,
     session_owners_tx: watch::Sender<HashMap<u64, WorkerId>>,
@@ -114,10 +114,10 @@ impl MeshCoordinatorActor {
             ino: config.ino,
             signer: config.signer,
             io_pool: config.io_pool,
+            health: config.health,
             synthesized_times: config.synthesized_times,
             node_descriptor_budget: config.node_descriptor_budget,
             soft_nofile: config.soft_nofile,
-            target_workers: std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
             fd_released: config.fd_released,
             has_workers_tx,
             session_owners_tx,
@@ -363,8 +363,9 @@ impl MeshCoordinatorActor {
         if let Some(wid) = idle {
             return reply.send(self.park_worker_reservation(wid).map(Some));
         }
+        let health = self.health.sample_now();
         let active_workers = self.workers.values().filter(|w| !w.stopping).count();
-        if active_workers < self.target_workers {
+        if health.may_spawn_worker_process(active_workers) {
             return self.spawn_new_worker(program, reply, ctx);
         }
         let candidate = self
@@ -384,7 +385,15 @@ impl MeshCoordinatorActor {
                 return;
             }
         }
-        self.spawn_new_worker(program, reply, ctx);
+        if health.may_spawn_fd_overflow_worker(active_workers) {
+            return self.spawn_new_worker(program, reply, ctx);
+        }
+        tracing::debug!(
+            ?health,
+            active_workers,
+            "deferring spillover worker spawn due to host health"
+        );
+        reply.send(Ok(None));
     }
 
     fn spawn_new_worker(

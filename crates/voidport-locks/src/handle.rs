@@ -4,7 +4,9 @@ use std::io;
 use std::sync::Arc;
 
 use tokio::sync::watch;
-use voidport_actor::{ActorHandle, ActorJoinError, ActorRunner, IoPool, spawn_actor};
+use voidport_actor::{
+    ActorHandle, ActorJoinError, ActorRunner, HostHealthHandle, IoPool, spawn_actor,
+};
 
 use crate::actor::{LockActor, LockMsg};
 use crate::types::{
@@ -17,6 +19,7 @@ use crate::types::{
 pub struct LockHandle {
     inner: ActorHandle<LockMsg>,
     waiting_rx: watch::Receiver<usize>,
+    pub(crate) waiter_pool: IoPool,
 }
 
 macro_rules! lock_ask {
@@ -55,6 +58,10 @@ impl LockHandle {
     pub fn watch_waiting_count(&self) -> watch::Receiver<usize> {
         self.waiting_rx.clone()
     }
+
+    pub async fn shrink_idle(&self) {
+        self.waiter_pool.shrink_idle().await;
+    }
 }
 
 #[derive(Debug)]
@@ -75,35 +82,46 @@ impl LockRunner {
 pub fn spawn_lock_actor<B: HostLockBackend>(
     backend: Arc<B>,
 ) -> io::Result<(LockHandle, LockRunner)> {
-    let op_pool = IoPool::new()?;
-    spawn_lock_actor_inner(backend, op_pool, true)
+    let health = HostHealthHandle::local_host();
+    let op_pool = IoPool::with_health(health.clone())?;
+    spawn_lock_actor_inner(backend, op_pool, true, health)
 }
 
 pub fn spawn_lock_actor_with_op_pool<B: HostLockBackend>(
     backend: Arc<B>,
     op_pool: IoPool,
 ) -> io::Result<(LockHandle, LockRunner)> {
-    spawn_lock_actor_inner(backend, op_pool, false)
+    spawn_lock_actor_inner(backend, op_pool, false, HostHealthHandle::local_host())
+}
+
+pub fn spawn_lock_actor_with_op_pool_and_health<B: HostLockBackend>(
+    backend: Arc<B>,
+    op_pool: IoPool,
+    health: HostHealthHandle,
+) -> io::Result<(LockHandle, LockRunner)> {
+    spawn_lock_actor_inner(backend, op_pool, false, health)
 }
 
 fn spawn_lock_actor_inner<B: HostLockBackend>(
     backend: Arc<B>,
     op_pool: IoPool,
     owns_op_pool: bool,
+    health: HostHealthHandle,
 ) -> io::Result<(LockHandle, LockRunner)> {
-    let waiter_pool = IoPool::new()?;
+    let waiter_pool = IoPool::with_health_blocking(health)?;
     let (waiting_tx, waiting_rx) = watch::channel(0usize);
     let (handle, runner) = spawn_actor(LockActor::new(
         backend,
         op_pool,
         owns_op_pool,
-        waiter_pool,
+        waiter_pool.clone(),
         waiting_tx,
     ));
     Ok((
         LockHandle {
             inner: handle,
             waiting_rx,
+            waiter_pool,
         },
         LockRunner { inner: runner },
     ))

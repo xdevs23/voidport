@@ -8,7 +8,8 @@ use std::sync::Arc;
 use rustix::io::Errno;
 use tokio::sync::{Notify, watch};
 use voidport_actor::{
-    ActorHandle, ActorRunner, IoPool, MemoryHandle, Reply, WeakActorHandle, spawn_actor_with_memory,
+    ActorHandle, ActorRunner, HostHealthHandle, IoPool, MemoryHandle, Reply, WeakActorHandle,
+    spawn_actor_with_memory,
 };
 use voidport_coherence::{CoherenceHandle, CutGuard, PeerCoherence};
 use voidport_control::{NamespaceName, SessionSummary};
@@ -31,6 +32,7 @@ pub struct MeshCoordinatorConfig {
     pub ino: InoHandle,
     pub signer: Arc<Signer>,
     pub io_pool: IoPool,
+    pub health: HostHealthHandle,
     pub synthesized_times: SynthesizedTimes,
     pub node_descriptor_budget: Option<usize>,
     pub soft_nofile: u64,

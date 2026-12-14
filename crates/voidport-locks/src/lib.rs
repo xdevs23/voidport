@@ -12,7 +12,10 @@ mod runtime;
 mod synthesized;
 pub mod types;
 
-pub use handle::{LockHandle, LockRunner, spawn_lock_actor, spawn_lock_actor_with_op_pool};
+pub use handle::{
+    LockHandle, LockRunner, spawn_lock_actor, spawn_lock_actor_with_op_pool,
+    spawn_lock_actor_with_op_pool_and_health,
+};
 pub use release::{HandleRelease, Released};
 pub use types::{
     FileKey, FlockMode, FlockRequest, FlockUnlockRequest, HandleId, HostLockBackend, HostLockFd,

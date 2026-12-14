@@ -8,14 +8,18 @@ use std::sync::Arc;
 
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
-use voidport_actor::{ActorRunner, IoPool, MemoryCoordinator, MemoryHandle};
+use voidport_actor::{
+    ActorRunner, HostHealthHandle, HostHealthMonitor, IoPool, MemoryCoordinator, MemoryHandle,
+};
 use voidport_backend::StorageBackend;
 use voidport_backend_posix::PosixBackend;
 use voidport_coherence::{
     CoherenceConfig, CoherenceHandle, CoherenceRunner, spawn_coherence_actor_with_pool,
 };
 use voidport_host::{HostIo, SynthesizedTimes};
-use voidport_locks::{LinuxHostLockBackend, LockHandle, LockRunner, spawn_lock_actor_with_op_pool};
+use voidport_locks::{
+    LinuxHostLockBackend, LockHandle, LockRunner, spawn_lock_actor_with_op_pool_and_health,
+};
 use voidport_state::{
     FdRecovery, LoadedState, NoopBridge, RuntimeBridge, Signer, Snapshot, StateConfig, StateService,
 };
@@ -35,6 +39,14 @@ use crate::data::sessions::SessionsHandle;
 use crate::mesh::{MeshBridge, MeshCoordinator, MeshCoordinatorConfig, current_soft_nofile};
 use crate::reclaim::{ReleaseSignal, run_reclaim};
 
+pub(super) struct DaemonRuntime {
+    pub(super) io_pool: IoPool,
+    pub(super) memory: MemoryHandle,
+    pub(super) memory_coordinator: MemoryCoordinator,
+    pub(super) health: HostHealthHandle,
+    pub(super) health_monitor: HostHealthMonitor,
+}
+
 pub(super) struct DaemonActors {
     mesh: MeshCoordinator,
     sessions: SessionsHandle,
@@ -47,6 +59,7 @@ pub(super) struct DaemonActors {
     budget_runner: ActorRunner,
     ino_runner: ActorRunner,
     dax_runner: ActorRunner,
+    health_monitor: HostHealthMonitor,
     memory_coordinator: MemoryCoordinator,
     reclaim_stop: watch::Sender<bool>,
     reclaim_task: JoinHandle<()>,
@@ -80,6 +93,7 @@ fn spawn_core(
     node_budget: Option<std::num::NonZeroUsize>,
     io_pool: &IoPool,
     memory: &MemoryHandle,
+    health: &HostHealthHandle,
     releases: &ReleaseSignal,
     fd_released: &Arc<Notify>,
 ) -> Result<SpawnedCore, StartupError> {
@@ -98,9 +112,12 @@ fn spawn_core(
         Some(memory),
     )
     .map_err(StartupError::Runtime)?;
-    let (locks, locks_runner) =
-        spawn_lock_actor_with_op_pool(Arc::new(LinuxHostLockBackend), io_pool.clone())
-            .map_err(StartupError::Runtime)?;
+    let (locks, locks_runner) = spawn_lock_actor_with_op_pool_and_health(
+        Arc::new(LinuxHostLockBackend),
+        io_pool.clone(),
+        health.clone(),
+    )
+    .map_err(StartupError::Runtime)?;
     let (ino, ino_runner) =
         InoHandle::spawn(memory, releases.clone()).map_err(StartupError::Runtime)?;
     let (budget, budget_runner) = DescriptorBudget::spawn(
@@ -139,6 +156,7 @@ struct MeshPlaneInputs<'a> {
     io_pool: &'a IoPool,
     host_io: &'a HostIo,
     memory: &'a MemoryHandle,
+    health: &'a HostHealthHandle,
     releases: ReleaseSignal,
     fd_released: Arc<Notify>,
 }
@@ -163,6 +181,7 @@ fn build_mesh_and_plane(inputs: MeshPlaneInputs<'_>) -> BuiltMeshPlane {
         io_pool,
         host_io,
         memory,
+        health,
         releases,
         fd_released,
     } = inputs;
@@ -177,6 +196,7 @@ fn build_mesh_and_plane(inputs: MeshPlaneInputs<'_>) -> BuiltMeshPlane {
             ino: core.ino.clone(),
             signer: Arc::clone(&signer),
             io_pool: io_pool.clone(),
+            health: health.clone(),
             synthesized_times,
             node_descriptor_budget,
             soft_nofile: core.soft_nofile,
@@ -228,7 +248,7 @@ impl SpawnedCore {
         mesh: (MeshCoordinator, ActorRunner),
         host_io: HostIo,
         state_runner: ActorRunner,
-        memory_coordinator: MemoryCoordinator,
+        monitors: (HostHealthMonitor, MemoryCoordinator),
         reclaim: (watch::Sender<bool>, JoinHandle<()>, FdRecovery),
     ) -> DaemonActors {
         DaemonActors {
@@ -243,7 +263,8 @@ impl SpawnedCore {
             budget_runner: self.budget_runner,
             ino_runner: self.ino_runner,
             dax_runner: self.dax_runner,
-            memory_coordinator,
+            health_monitor: monitors.0,
+            memory_coordinator: monitors.1,
             reclaim_stop: reclaim.0,
             reclaim_task: reclaim.1,
             fd_recovery: reclaim.2,
@@ -269,6 +290,34 @@ async fn run_startup_scrub(
     }
 }
 
+async fn build_data_listeners(
+    listeners: Vec<HeldListener>,
+    sockets: Arc<dyn ListenerSockets>,
+    plane: &Arc<DataPlane>,
+    accept_gate: AcceptGate,
+    host_io: &HostIo,
+    memory: &MemoryHandle,
+    coherence: &CoherenceHandle,
+) -> Result<DataListeners<DataPlane>, StartupError> {
+    let dax_window_len = u64::try_from(rustix::param::page_size())
+        .map_err(|_| StartupError::Runtime(io::Error::other("invalid page size")))?;
+    let data = DataListeners::new(
+        listeners,
+        ListenerServices {
+            handler: Arc::clone(plane),
+            sockets,
+            host_io: host_io.clone(),
+            memory: Some(memory.clone()),
+            accept_gate,
+            window_files: Arc::new(CoherenceWindowFiles::new(coherence.mapped_files())),
+            dax_window_len,
+        },
+    );
+    plane.attach_listeners(data.controller());
+    plane.refresh_listeners_info().await;
+    Ok(data)
+}
+
 impl DaemonActors {
     pub(super) async fn start(
         (state_config, worker_program): (StateConfig, Option<PathBuf>),
@@ -276,10 +325,16 @@ impl DaemonActors {
         signer: Signer,
         listeners: Vec<HeldListener>,
         sockets: Arc<dyn ListenerSockets>,
-        runtime: (IoPool, MemoryHandle, MemoryCoordinator),
+        runtime: DaemonRuntime,
     ) -> Result<(Arc<Service>, StateService, DataListeners<DataPlane>, Self), StartupError> {
-        let (io_pool, memory, memory_coordinator) = runtime;
-        let host_io = HostIo::new(io_pool.clone());
+        let DaemonRuntime {
+            io_pool,
+            memory,
+            memory_coordinator,
+            health,
+            health_monitor,
+        } = runtime;
+        let host_io = HostIo::with_health(io_pool.clone(), health.clone());
         let state_file = state_config.state_file.clone();
         let node_descriptor_budget = loaded
             .document
@@ -292,12 +347,11 @@ impl DaemonActors {
         });
         let (releases, released_rx) = ReleaseSignal::new();
         let fd_released = Arc::new(Notify::new());
-        let dax_window_len = u64::try_from(rustix::param::page_size())
-            .map_err(|_| StartupError::Runtime(io::Error::other("invalid page size")))?;
         let core = spawn_core(
             loaded.document.server.node_descriptor_budget,
             &io_pool,
             &memory,
+            &health,
             &releases,
             &fd_released,
         )?;
@@ -320,6 +374,7 @@ impl DaemonActors {
             io_pool: &io_pool,
             host_io: &host_io,
             memory: &memory,
+            health: &health,
             releases,
             fd_released,
         });
@@ -330,24 +385,21 @@ impl DaemonActors {
             tracing::warn!("state actor stopped before attaching runtime bridge");
         }
         run_startup_scrub(&fallback_snapshot.registry, &built.plane.backend, &io_pool).await;
-        let data = DataListeners::new(
+        let data = build_data_listeners(
             listeners,
-            ListenerServices {
-                handler: Arc::clone(&built.plane),
-                sockets,
-                host_io: host_io.clone(),
-                memory: Some(memory.clone()),
-                accept_gate: built.accept_gate,
-                window_files: Arc::new(CoherenceWindowFiles::new(core.coherence.mapped_files())),
-                dax_window_len,
-            },
-        );
-        built.plane.attach_listeners(data.controller());
-        built.plane.refresh_listeners_info().await;
+            sockets,
+            &built.plane,
+            built.accept_gate,
+            &host_io,
+            &memory,
+            &core.coherence,
+        )
+        .await?;
         let (reclaim_stop, stop_rx) = watch::channel(false);
         let reclaim_task = tokio::spawn(run_reclaim(
             memory.clone(),
             io_pool.clone(),
+            core.locks.clone(),
             released_rx,
             stop_rx,
         ));
@@ -364,7 +416,7 @@ impl DaemonActors {
             (built.mesh, built.mesh_runner),
             host_io,
             state_runner,
-            memory_coordinator,
+            (health_monitor, memory_coordinator),
             (reclaim_stop, reclaim_task, built.fd_recovery),
         );
         Ok((service, state, data, actors))
@@ -397,6 +449,7 @@ impl DaemonActors {
         ] {
             stop_runner(name, runner).await;
         }
+        self.health_monitor.stop().await;
         self.memory_coordinator.stop().await;
         self.host_io.shutdown().await;
         self.host_io.pool().close().await;

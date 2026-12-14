@@ -527,7 +527,17 @@ pub(super) async fn run_pressure_reporter(
                         (fds, pressure.emfile)
                     }
                 }
-                Ok(Err(_)) | Err(_) => (usize::try_from(soft_nofile).unwrap_or(usize::MAX), true),
+                Ok(Err(errno)) if voidport_host::out_of_descriptors(errno) => {
+                    (usize::try_from(soft_nofile).unwrap_or(usize::MAX), true)
+                }
+                Ok(Err(errno)) => {
+                    tracing::debug!(%errno, "failed to count open descriptors in worker");
+                    (tracked, pressure.emfile)
+                }
+                Err(err) => {
+                    tracing::debug!(%err, "io_pool failed while counting open descriptors in worker");
+                    (tracked, pressure.emfile)
+                }
             }
         } else {
             (0, false)

@@ -4,6 +4,7 @@ use std::future::Future;
 
 use tokio::sync::watch;
 use voidport_actor::{IoPool, MemoryHandle, ReclaimSubscription};
+use voidport_locks::LockHandle;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReleaseSignal {
@@ -25,6 +26,7 @@ impl ReleaseSignal {
 pub(crate) async fn run_reclaim(
     memory: MemoryHandle,
     io_pool: IoPool,
+    locks: LockHandle,
     released: watch::Receiver<u64>,
     stop: watch::Receiver<bool>,
 ) {
@@ -36,6 +38,7 @@ pub(crate) async fn run_reclaim(
         || io_pool.wait_epoch_drained(),
         || async {
             io_pool.shrink_idle().await;
+            locks.shrink_idle().await;
             io_pool
                 .spawn(|| {
                     if voidport_host::trim_heap() {
@@ -47,6 +50,10 @@ pub(crate) async fn run_reclaim(
         },
     )
     .await;
+}
+
+async fn wait_stop(stop: &mut watch::Receiver<bool>) {
+    drop(stop.wait_for(|stopped| *stopped).await);
 }
 
 async fn reclaim_loop<I, T>(
@@ -62,7 +69,7 @@ async fn reclaim_loop<I, T>(
     loop {
         tokio::select! {
             biased;
-            _ = stop.wait_for(|stopped| *stopped) => return,
+            () = wait_stop(&mut stop) => return,
             level = sub.next_reclaim() => {
                 if level.is_none() {
                     return;
@@ -81,8 +88,14 @@ async fn reclaim_loop<I, T>(
             }
         }
         released.mark_unchanged();
-        if !trim().await {
-            return;
+        tokio::select! {
+            biased;
+            () = wait_stop(&mut stop) => return,
+            trimmed = trim() => {
+                if !trimmed {
+                    return;
+                }
+            }
         }
         sub.report_reclaimed();
     }
@@ -254,5 +267,39 @@ mod tests {
         assert!(task.await.is_ok());
         coord.stop().await;
         drop(idle_rx);
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_in_flight_trim_immediately() {
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (releases, released_rx) = ReleaseSignal::new();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (idle_tx, idle_rx) = watch::channel(true);
+        let (trim_started_tx, trim_started_rx) = watch::channel(false);
+
+        let mut loop_fut = pin!(reclaim_loop(
+            memory.subscribe_reclaim(),
+            released_rx,
+            stop_rx,
+            || wait_idle(&idle_tx),
+            || {
+                let started_tx = trim_started_tx.clone();
+                async move {
+                    started_tx.send_modify(|started| *started = true);
+                    std::future::pending::<bool>().await
+                }
+            },
+        ));
+
+        releases.notify();
+        assert!(is_pending(loop_fut.as_mut()));
+        assert!(*trim_started_rx.borrow());
+
+        stop_tx.send_modify(|stopped| *stopped = true);
+        assert!(!is_pending(loop_fut.as_mut()));
+
+        coord.stop().await;
+        drop((pressure, idle_rx));
     }
 }

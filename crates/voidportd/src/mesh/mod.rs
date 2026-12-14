@@ -4,6 +4,8 @@ mod coordinator;
 mod coordinator_actor;
 mod coordinator_cuts;
 mod coordinator_rpc;
+#[cfg(test)]
+mod coordinator_tests;
 mod link;
 mod protocol;
 mod worker;

@@ -13,14 +13,17 @@ use rustix::process::{Signal, set_parent_process_death_signal};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
-use voidport_actor::{ActorRunner, IoPool, MemoryCoordinator, PsiPressureSource};
+use voidport_actor::{
+    ActorRunner, HostHealthHandle, HostHealthMonitor, IoPool, MemoryCoordinator, MemoryHandle,
+    PsiPressureSource,
+};
 use voidport_backend::StorageBackend;
 use voidport_backend_posix::PosixBackend;
 use voidport_coherence::{
     CoherenceConfig, CoherenceRunner, CutGuard, spawn_coherence_actor_with_pool,
 };
 use voidport_host::{FileKind, HostIdentity, HostIo, SynthesizedTimes};
-use voidport_locks::{LinuxHostLockBackend, LockRunner, spawn_lock_actor_with_op_pool};
+use voidport_locks::{LinuxHostLockBackend, LockRunner, spawn_lock_actor_with_op_pool_and_health};
 use voidport_state::{
     Environment, LoadedState, NoopBridge, Registry, StateConfig, StateDocument, StateService,
     rebuild_registry,
@@ -42,6 +45,14 @@ use crate::data::plane::DataPlane;
 use crate::data::sessions::SessionsHandle;
 use crate::reclaim::{ReleaseSignal, run_reclaim};
 
+struct WorkerHostRuntime {
+    io_pool: IoPool,
+    memory: MemoryHandle,
+    memory_coordinator: MemoryCoordinator,
+    health: HostHealthHandle,
+    health_monitor: HostHealthMonitor,
+}
+
 struct WorkerActors {
     sessions_runner: ActorRunner,
     locks_runner: LockRunner,
@@ -51,6 +62,7 @@ struct WorkerActors {
     ino_runner: ActorRunner,
     dax_runner: ActorRunner,
     client_runner: ActorRunner,
+    health_monitor: HostHealthMonitor,
     memory_coordinator: MemoryCoordinator,
     host_io: HostIo,
 }
@@ -77,6 +89,7 @@ impl WorkerActors {
         ] {
             stop_runner(name, runner).await;
         }
+        self.health_monitor.stop().await;
         self.memory_coordinator.stop().await;
         self.host_io.shutdown().await;
         self.host_io.pool().close().await;
@@ -210,18 +223,23 @@ fn spawn_worker_plane(
     environment: &Environment,
     init: &InitPayload,
     registry: Registry,
-    io_pool: &IoPool,
+    host_rt: WorkerHostRuntime,
     host_io: &HostIo,
 ) -> io::Result<(
     Arc<DataPlane>,
     WorkerActors,
     WorkerMeshClient,
-    voidport_actor::MemoryHandle,
+    MemoryHandle,
     WorkerChannels,
 )> {
+    let WorkerHostRuntime {
+        io_pool,
+        memory,
+        memory_coordinator,
+        health,
+        health_monitor,
+    } = host_rt;
     let ids = IdSpace::seeded().map_err(io::Error::other)?;
-    let (memory, memory_coordinator) =
-        MemoryCoordinator::start(PsiPressureSource::system_default());
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Outgoing>();
     let (client, client_runner) = WorkerMeshClient::spawn(out_tx);
     let (releases, released_rx) = ReleaseSignal::new();
@@ -241,8 +259,11 @@ fn spawn_worker_plane(
         Some(&memory),
     )?;
     coherence.attach_peer_coherence(Arc::new(client.clone()));
-    let (locks, locks_runner) =
-        spawn_lock_actor_with_op_pool(Arc::new(LinuxHostLockBackend), io_pool.clone())?;
+    let (locks, locks_runner) = spawn_lock_actor_with_op_pool_and_health(
+        Arc::new(LinuxHostLockBackend),
+        io_pool.clone(),
+        health,
+    )?;
     let (ino, ino_runner) = InoHandle::spawn_with_keys(
         init.scramble_keys,
         Some(Arc::new(client.clone())),
@@ -262,7 +283,7 @@ fn spawn_worker_plane(
         environment,
         init.document.clone(),
         registry,
-        io_pool,
+        &io_pool,
         &memory,
     );
     sessions.attach_services(coherence.clone(), locks.clone(), state.clone());
@@ -275,6 +296,7 @@ fn spawn_worker_plane(
         ino_runner,
         dax_runner,
         client_runner,
+        health_monitor,
         memory_coordinator,
         host_io: host_io.clone(),
     };
@@ -313,19 +335,21 @@ fn spawn_worker_runtime(
     environment: Environment,
     init: &InitPayload,
     registry: Registry,
-    io_pool: &IoPool,
+    host_rt: WorkerHostRuntime,
     soft_nofile: u64,
 ) -> io::Result<WorkerRuntime> {
     let dax_window_len = u64::try_from(rustix::param::page_size())
         .map_err(|_| io::Error::other("invalid page size"))?;
-    let host_io = HostIo::new(io_pool.clone());
+    let io_pool = host_rt.io_pool.clone();
+    let host_io = HostIo::with_health(io_pool.clone(), host_rt.health.clone());
     let (plane, actors, client, memory, (released_rx, mut session_ended_rx, out_rx)) =
-        spawn_worker_plane(state_file, &environment, init, registry, io_pool, &host_io)?;
+        spawn_worker_plane(state_file, &environment, init, registry, host_rt, &host_io)?;
     let (draining_tx, draining_rx) = watch::channel(false);
     let (reclaim_stop, reclaim_stop_rx) = watch::channel(false);
     let reclaim_task = tokio::spawn(run_reclaim(
         memory.clone(),
         io_pool.clone(),
+        plane.locks.clone(),
         released_rx,
         reclaim_stop_rx,
     ));
@@ -341,7 +365,7 @@ fn spawn_worker_runtime(
     let pressure_task = tokio::spawn(run_pressure_reporter(
         plane.budget.clone(),
         plane.sessions.clone(),
-        io_pool.clone(),
+        io_pool,
         client.clone(),
         soft_nofile,
         draining_rx.clone(),
@@ -575,7 +599,10 @@ pub async fn run_worker(state_file: PathBuf, ipc_fd: OwnedFd) -> io::Result<()> 
     let pair = PairEnd::new(ipc_fd).map_err(io::Error::other)?;
     let init = receive_init(&pair).await?;
 
-    let io_pool = IoPool::new()?;
+    let (memory, memory_coordinator) =
+        MemoryCoordinator::start(PsiPressureSource::system_default());
+    let (health, health_monitor) = HostHealthMonitor::start(&memory);
+    let io_pool = IoPool::with_health(health.clone())?;
     let environment = Environment::for_state_file(&state_file);
     let doc_for_build = init.document.clone();
     let env_for_build = environment.clone();
@@ -590,7 +617,13 @@ pub async fn run_worker(state_file: PathBuf, ipc_fd: OwnedFd) -> io::Result<()> 
         environment,
         &init,
         registry,
-        &io_pool,
+        WorkerHostRuntime {
+            io_pool,
+            memory,
+            memory_coordinator,
+            health,
+            health_monitor,
+        },
         soft_nofile,
     )?;
     for &(cut_id, device, inode, new_size) in &init.active_cuts {
