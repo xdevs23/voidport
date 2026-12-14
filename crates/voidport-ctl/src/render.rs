@@ -30,7 +30,10 @@ fn render_reply(reply: &Reply) -> String {
             format!("control socket: {control_socket}"),
             format!("namespaces:     {namespaces}"),
             format!("listeners:      {}", render_listeners(listeners)),
-            format!("node fd cache:  {node_descriptors} / {node_descriptor_budget}"),
+            match node_descriptor_budget {
+                Some(budget) => format!("node fd cache:  {node_descriptors} / {budget}"),
+                None => format!("node fd cache:  {node_descriptors} (host-bounded)"),
+            },
             format!("removed nodes:  {unnamed_node_descriptors} fds outside the cache"),
             format!(
                 "log file:       {}",
@@ -267,7 +270,7 @@ mod tests {
             listeners: vec![ListenerInfo::new("tcp", "127.0.0.1:9000")],
             node_descriptors: 12,
             unnamed_node_descriptors: 3,
-            node_descriptor_budget: 4096,
+            node_descriptor_budget: Some(4096),
             log_file: Some("/srv/voidportd.log".to_owned()),
         }));
         assert!(rendered.contains("version:        0.1.0"), "{rendered}");
@@ -296,10 +299,14 @@ mod tests {
             listeners: Vec::new(),
             node_descriptors: 0,
             unnamed_node_descriptors: 0,
-            node_descriptor_budget: 4096,
+            node_descriptor_budget: None,
             log_file: None,
         }));
         assert!(quiet.contains("listeners:      none"), "{quiet}");
+        assert!(
+            quiet.contains("node fd cache:  0 (host-bounded)"),
+            "{quiet}"
+        );
         assert!(quiet.contains("log file:       none (stderr)"), "{quiet}");
     }
 

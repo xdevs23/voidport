@@ -33,7 +33,8 @@ use super::worker_loop::{
 use super::{MeshBridge, current_soft_nofile};
 use crate::control::service::SERVER_VERSION;
 use crate::data::dax::DaxRouter;
-use crate::data::descriptor_budget::{DescriptorBudget, DescriptorLimit};
+use crate::data::descriptor_budget::DescriptorBudget;
+use crate::data::ids::IdSpace;
 use crate::data::ino::InoHandle;
 use crate::data::metadata::MetadataHandle;
 use crate::data::plane::DataPlane;
@@ -213,7 +214,6 @@ fn spawn_worker_plane(
     registry: Registry,
     io_pool: &IoPool,
     host_io: &HostIo,
-    soft_nofile: u64,
 ) -> io::Result<(
     Arc<DataPlane>,
     WorkerActors,
@@ -221,6 +221,7 @@ fn spawn_worker_plane(
     voidport_actor::MemoryHandle,
     WorkerChannels,
 )> {
+    let ids = IdSpace::seeded().map_err(io::Error::other)?;
     let (memory, memory_coordinator) =
         MemoryCoordinator::start(PsiPressureSource::system_default());
     let (out_tx, out_rx) = mpsc::unbounded_channel::<Outgoing>();
@@ -252,7 +253,6 @@ fn spawn_worker_plane(
     );
     let (budget, budget_runner) = DescriptorBudget::spawn(
         init.node_descriptor_budget,
-        DescriptorLimit::reached(soft_nofile),
         io_pool.clone(),
         &memory,
         releases.clone(),
@@ -294,6 +294,7 @@ fn spawn_worker_plane(
         coherence,
         locks,
         ino,
+        ids,
         accept_gate: AcceptGate::with_notify(Arc::new(budget.clone()), fd_released),
         budget,
         metadata,
@@ -329,15 +330,7 @@ fn spawn_worker_runtime(
         .map_err(|_| io::Error::other("invalid page size"))?;
     let host_io = HostIo::new(io_pool.clone());
     let (plane, actors, client, memory, (released_rx, mut session_ended_rx, out_rx)) =
-        spawn_worker_plane(
-            state_file,
-            &environment,
-            init,
-            registry,
-            io_pool,
-            &host_io,
-            soft_nofile,
-        )?;
+        spawn_worker_plane(state_file, &environment, init, registry, io_pool, &host_io)?;
     let (draining_tx, draining_rx) = watch::channel(false);
     let (reclaim_stop, reclaim_stop_rx) = watch::channel(false);
     let reclaim_task = tokio::spawn(run_reclaim(

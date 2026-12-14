@@ -38,7 +38,8 @@ fn cache(fixture: &Fixture) -> (usize, usize) {
     else {
         panic!("expected server info");
     };
-    (node_descriptors, node_descriptor_budget)
+    let budget = node_descriptor_budget.expect("configured descriptor budget");
+    (node_descriptors, budget)
 }
 
 fn unnamed_descriptors(fixture: &Fixture) -> usize {

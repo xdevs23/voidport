@@ -125,9 +125,6 @@ DAX_IMMUTABLE_FILE = "dax-immutable.bin"
 # virtio console has an interrupt of its own: a third ISA serial port would
 # share one with the serial console.
 PROGRAMS_LOG = "programs.log"
-# The processors of every guest. The virtio filesystem device has one request
-# queue for each, so the requests of both processors go on queues of their own.
-PROCESSORS = 2
 
 
 class Child:
@@ -333,7 +330,17 @@ async def start_server(args, directory, name, state, children):
     return server
 
 
-async def run(args, work):
+def available_processors(mode):
+    processors = len(os.sched_getaffinity(0))
+    if mode == "mount" and processors < 2:
+        raise SystemExit(
+            f"mount-mode tests (signal-answered) require at least 2 CPUs, "
+            f"but only {processors} available"
+        )
+    return processors
+
+
+async def run(args, work, processors):
     guest = Path(args.guest)
     tree = work / "tree"
     closure = speed = verdicts = None
@@ -384,7 +391,7 @@ async def run(args, work):
             keeper_directory = work / "keeper"
             keeper_directory.mkdir()
             device_description = [
-                "--tag", TAG, "--queues", str(PROCESSORS), "--dax-window", str(DAX_WINDOW),
+                "--tag", TAG, "--queues", str(processors), "--dax-window", str(DAX_WINDOW),
             ] if dax else []
             keeper = await Child.start(
                 [args.keeper, "--vm", KEEPER_SOCKET, "--server",
@@ -413,10 +420,10 @@ async def run(args, work):
                 # The queue of urgent requests comes before the request queues.
                 filesystem = (f"vhost-user-test-device-pci,chardev=voidport,"
                               f"virtio-id={VIRTIO_ID_FS},config_size={VIRTIO_FS_CONFIG_SIZE},"
-                              f"num_vqs={PROCESSORS + 1},vq_size={QUEUE_SIZE}")
+                              f"num_vqs={processors + 1},vq_size={QUEUE_SIZE}")
             else:
                 filesystem = (f"vhost-user-fs-pci,chardev=voidport,tag={TAG},"
-                              f"num-request-queues={PROCESSORS}")
+                              f"num-request-queues={processors}")
             device = [
                 "-object", f"memory-backend-memfd,id=guest-memory,size={memory}M,share=on",
                 "-chardev", "socket,id=voidport,path="
@@ -425,7 +432,7 @@ async def run(args, work):
             ]
         command = [
             args.qemu, "-machine", machine, "-cpu", "host",
-            "-smp", str(PROCESSORS), "-m", f"{memory}M",
+            "-smp", str(processors), "-m", f"{memory}M",
             "-nographic", "-no-reboot",
             "-nic", f"user,model=virtio-net-pci,net={NETWORK},host={HOST_ADDRESS}",
             *device,
@@ -630,6 +637,7 @@ async def main():
         parser.error("runs must be positive")
     if args.focus in DEVICE_FOCUSES and args.keeper is None:
         parser.error(f"the {args.focus} focus needs --keeper")
+    processors = available_processors(args.mode)
     directory = Path(args.directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     task = asyncio.current_task()
@@ -641,7 +649,7 @@ async def main():
         (work / "verdict.json").write_bytes(events.encode({"verdict": "incomplete"}))
         (work / "inputs.json").write_bytes(events.encode(vars(args)))
         print(f"kernel guest evidence: {work}", flush=True)
-        await run(args, work)
+        await run(args, work, processors)
 
 
 if __name__ == "__main__":

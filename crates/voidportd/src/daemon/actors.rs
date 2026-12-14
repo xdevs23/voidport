@@ -25,7 +25,8 @@ use voidport_transport::{
 use super::StartupError;
 use crate::control::service::Service;
 use crate::data::dax::{CoherenceWindowFiles, DaxRouter};
-use crate::data::descriptor_budget::{DescriptorBudget, DescriptorLimit};
+use crate::data::descriptor_budget::DescriptorBudget;
+use crate::data::ids::IdSpace;
 use crate::data::ino::InoHandle;
 use crate::data::metadata::MetadataHandle;
 use crate::data::plane::DataPlane;
@@ -66,6 +67,7 @@ struct SpawnedCore {
     coherence: CoherenceHandle,
     locks: LockHandle,
     ino: InoHandle,
+    ids: IdSpace,
     budget: DescriptorBudget,
     sessions_runner: ActorRunner,
     dax_runner: ActorRunner,
@@ -83,6 +85,7 @@ fn spawn_core(
     fd_released: &Arc<Notify>,
 ) -> Result<SpawnedCore, StartupError> {
     let soft = current_soft_nofile();
+    let ids = IdSpace::seeded()?;
     let (sessions, sessions_runner) = SessionsHandle::spawn(memory);
     let (dax, dax_runner) = DaxRouter::spawn();
     let (coherence, coherence_runner) = spawn_coherence_actor_with_pool(
@@ -103,7 +106,6 @@ fn spawn_core(
         InoHandle::spawn(memory, releases.clone()).map_err(StartupError::Runtime)?;
     let (budget, budget_runner) = DescriptorBudget::spawn(
         node_budget,
-        DescriptorLimit::reached(soft),
         io_pool.clone(),
         memory,
         releases.clone(),
@@ -117,6 +119,7 @@ fn spawn_core(
         coherence,
         locks,
         ino,
+        ids,
         budget,
         sessions_runner,
         dax_runner,
@@ -199,6 +202,7 @@ fn build_mesh_and_plane(inputs: MeshPlaneInputs<'_>) -> BuiltMeshPlane {
         coherence: core.coherence.clone(),
         locks: core.locks.clone(),
         ino: core.ino.clone(),
+        ids: core.ids,
         budget: core.budget.clone(),
         metadata: metadata.clone(),
         dax: core.dax.clone(),

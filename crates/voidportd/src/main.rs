@@ -20,7 +20,6 @@ use voidportd::daemon::{self, Daemon, DaemonConfig};
 use voidportd::error::render;
 use voidportd::holder::{self, Ended, HolderError, Launch, PairError, Serving};
 use voidportd::launch::LaunchSummary;
-use voidportd::reclaim;
 use voidportd::seed::Seed;
 use voidportd::seed::shared_path::SharedPath;
 use voidportd::state::Listener;
@@ -37,9 +36,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if matches!(plan, Plan::Serve { .. } | Plan::Worker { .. }) {
-        reclaim::confine_arenas();
-    }
     if matches!(plan, Plan::Serve { .. })
         && let Err(error) = set_parent_process_death_signal(Some(Signal::KILL))
     {

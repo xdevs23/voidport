@@ -25,6 +25,7 @@ use voidport_transport::{
 
 use self::actors::DaemonActors;
 use crate::control::service::{SERVER_VERSION, Service};
+use crate::data::ClockError;
 use crate::data::plane::DataPlane;
 use crate::holder::Held;
 use crate::seed::{Seed, SeedError};
@@ -289,6 +290,8 @@ pub enum StartupError {
     StateService(#[source] MetadataError),
     #[error("failed to initialize daemon runtime")]
     Runtime(#[source] io::Error),
+    #[error(transparent)]
+    Clock(#[from] ClockError),
 }
 
 async fn stopped(mut stop: watch::Receiver<bool>) {

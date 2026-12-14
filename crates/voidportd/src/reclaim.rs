@@ -4,7 +4,6 @@ use std::future::Future;
 
 use tokio::sync::watch;
 use voidport_actor::{IoPool, MemoryHandle, ReclaimSubscription};
-pub use voidport_host::confine_arenas;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReleaseSignal {

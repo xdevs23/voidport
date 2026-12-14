@@ -328,7 +328,7 @@ fn spillover_spawns_worker_preserves_inodes_joins_metadata_and_retires_cleanly()
     else {
         panic!("expected ServerInfo");
     };
-    assert_eq!(node_descriptor_budget, 4);
+    assert_eq!(node_descriptor_budget, Some(4));
 
     let Reply::SessionList { sessions } = control.expect_ok(&Request::SessionList {}) else {
         panic!("expected SessionList");
@@ -949,7 +949,7 @@ fn assert_all_workers_retired(control: &mut ControlClient, serving: &Pidfd, daem
     else {
         panic!("expected ServerInfo");
     };
-    assert_eq!(node_descriptor_budget, 2);
+    assert_eq!(node_descriptor_budget, Some(2));
     assert!(
         children_of(serving.pid()).is_empty(),
         "all scaled workers must retire when idle:\n{}",
@@ -1014,7 +1014,7 @@ fn concurrent_spilled_sessions_scale_across_distinct_workers_with_coherence_and_
     else {
         panic!("expected ServerInfo");
     };
-    assert_eq!(node_descriptor_budget, 2 * (1 + expected_workers));
+    assert_eq!(node_descriptor_budget, Some(2 * (1 + expected_workers)));
 
     let Reply::SessionList { sessions } = control.expect_ok(&Request::SessionList {}) else {
         panic!("expected SessionList");

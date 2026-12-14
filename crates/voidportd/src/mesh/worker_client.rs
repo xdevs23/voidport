@@ -514,7 +514,7 @@ impl WorkerMeshClient {
         &self,
         resident: usize,
         unnamed: usize,
-        budget: usize,
+        budget: Option<usize>,
         open_fds: usize,
         soft_nofile: u64,
         hit_emfile: bool,

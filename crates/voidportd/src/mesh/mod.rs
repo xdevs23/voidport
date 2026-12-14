@@ -78,7 +78,9 @@ pub(crate) fn should_spill_local(
     if hit_emfile {
         return true;
     }
-    if local_counts.resident.saturating_add(local_counts.unnamed) >= local_counts.budget {
+    if let Some(cap) = local_counts.budget
+        && local_counts.resident.saturating_add(local_counts.unnamed) >= cap
+    {
         return true;
     }
     let half_soft = usize::try_from(soft_nofile / 2).unwrap_or(usize::MAX);
@@ -100,7 +102,7 @@ mod tests {
         let low = DescriptorCounts {
             resident: 1,
             unnamed: 0,
-            budget: 10,
+            budget: Some(10),
         };
         assert!(!should_spill_local(low, 16, 1024, false));
         assert!(should_spill_local(low, 16, 1024, true));
@@ -110,9 +112,19 @@ mod tests {
         let at_budget = DescriptorCounts {
             resident: 8,
             unnamed: 2,
-            budget: 10,
+            budget: Some(10),
         };
         assert!(should_spill_local(at_budget, 16, 1024, false));
+
+        let unbounded = DescriptorCounts {
+            resident: 100,
+            unnamed: 10,
+            budget: None,
+        };
+        assert!(!should_spill_local(unbounded, 16, 1024, false));
+        assert!(should_spill_local(unbounded, 16, 1024, true));
+        assert!(should_spill_local(unbounded, 512, 1024, false));
+
         assert!(count_open_fds().is_ok_and(|fds| fds > 0));
         assert!(current_soft_nofile() > 0);
     }

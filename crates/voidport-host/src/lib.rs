@@ -52,7 +52,7 @@ pub use open::{
     pin_child, pin_relative, pin_relative_no_symlinks, proc_path, reopen, reopen_backing,
     reopen_backing_without_waiting,
 };
-pub use reclaim::{confine_arenas, trim_heap};
+pub use reclaim::trim_heap;
 pub use sidecar::{
     HostLocator, PrivilegedRecord, RecordHome, RecordMove, RecordedKind, SidecarDocument,
     SidecarMetadataStore, SidecarRow,

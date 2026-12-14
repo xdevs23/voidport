@@ -19,7 +19,7 @@ pub type BridgeFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct DescriptorCounts {
     pub resident: usize,
     pub unnamed: usize,
-    pub budget: usize,
+    pub budget: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

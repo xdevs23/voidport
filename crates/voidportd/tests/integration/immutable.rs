@@ -350,7 +350,7 @@ fn immutable_evicted_file_rebinds_on_hardlink_dedup_while_non_immutable_returns_
     else {
         panic!("expected server info");
     };
-    assert_eq!(node_descriptor_budget, BUDGET);
+    assert_eq!(node_descriptor_budget, Some(BUDGET));
     assert!(node_descriptors <= BUDGET);
 
     dedup_replace_with_hardlink(&imm_host, PAYLOAD, 0o644, MTIME);

@@ -629,8 +629,8 @@ mod tests {
     use voidport_state::{Environment, StateDocument, build_namespace};
 
     use super::*;
-    use crate::data::descriptor_budget::{DescriptorBudget, DescriptorLimit, PinSpec, Placement};
-    use crate::data::ids::Generations;
+    use crate::data::descriptor_budget::{DescriptorBudget, PinSpec, Placement};
+    use crate::data::ids::IdSpace;
     use crate::data::ino::InoHold;
     use crate::reclaim::ReleaseSignal;
 
@@ -731,7 +731,6 @@ mod tests {
         let (releases, _rx) = ReleaseSignal::new();
         let (budget, budget_runner) = DescriptorBudget::spawn(
             None,
-            DescriptorLimit::reached(32),
             io_pool.clone(),
             &memory,
             releases,
@@ -739,7 +738,7 @@ mod tests {
         );
 
         let path = NamespacePath::parse("/share/note.txt")?;
-        let mut table = NodeTable::new(Generations::seeded().space());
+        let mut table = NodeTable::new(IdSpace::seeded()?);
         let (rw_key, snap, identity) =
             intern_file(&mut table, &budget, &writable_ns, &path, &file_path, 100).await?;
         assert_eq!(snap.mode, Some(EffectiveMode::Rw));
@@ -872,7 +871,6 @@ mod tests {
         let (releases, _rx) = ReleaseSignal::new();
         let (budget, budget_runner) = DescriptorBudget::spawn(
             None,
-            DescriptorLimit::reached(32),
             io_pool.clone(),
             &memory,
             releases,
@@ -896,7 +894,7 @@ mod tests {
             p("/share/other/sub/child.txt")?,
         );
 
-        let mut table = NodeTable::new(Generations::seeded().space());
+        let mut table = NodeTable::new(IdSpace::seeded()?);
         let (_, a, a_id) = intern_file(&mut table, &budget, &ns, &a_p, &a_dir, 200).await?;
         let (_, sub, _) = intern_file(&mut table, &budget, &ns, &sub_p, &sub_dir, 201).await?;
         let (_, child, _) =

@@ -42,7 +42,9 @@ impl DataPlane {
     async fn should_spill_on_primary(&self, soft_nofile: u64) -> bool {
         let pressure = self.budget.pressure_snapshot();
         let counts = pressure.counts;
-        if !pressure.lowered && counts.resident.saturating_add(counts.unnamed) >= counts.budget {
+        if let Some(cap) = counts.budget
+            && counts.resident.saturating_add(counts.unnamed) >= cap
+        {
             return true;
         }
         let half_soft = usize::try_from(soft_nofile / 2).unwrap_or(usize::MAX);
@@ -51,7 +53,7 @@ impl DataPlane {
             .resident
             .saturating_add(counts.unnamed)
             .saturating_add(active_conns);
-        if !pressure.emfile && !pressure.lowered {
+        if !pressure.emfile {
             if tracked < half_soft / 2 {
                 return false;
             }
@@ -67,13 +69,9 @@ impl DataPlane {
             .unwrap_or(Err(Errno::IO));
         match open_fds {
             Ok(fds) => {
-                let over = if pressure.lowered {
-                    fds >= half_soft
-                } else {
-                    should_spill_local(counts, fds, soft_nofile, false)
-                };
-                if !over && (pressure.emfile || pressure.lowered) {
-                    self.budget.clear_emfile(fds, soft_nofile);
+                let over = should_spill_local(counts, fds, soft_nofile, false);
+                if !over && pressure.emfile {
+                    self.budget.clear_emfile();
                 }
                 over
             }

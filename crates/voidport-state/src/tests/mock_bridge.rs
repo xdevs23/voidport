@@ -112,7 +112,7 @@ impl Actor for MockBridgeActor {
                     reply.send(Ok(DescriptorCounts {
                         resident: 11,
                         unnamed: 2,
-                        budget: 1024,
+                        budget: Some(1024),
                     }));
                 }
             }

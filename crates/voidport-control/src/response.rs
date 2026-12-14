@@ -54,8 +54,8 @@ pub enum Reply {
         node_descriptors: usize,
         #[serde(default)]
         unnamed_node_descriptors: usize,
-        #[serde(default)]
-        node_descriptor_budget: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_descriptor_budget: Option<usize>,
         #[serde(default)]
         log_file: Option<String>,
     },
@@ -295,7 +295,7 @@ mod tests {
             ],
             node_descriptors: 17,
             unnamed_node_descriptors: 2,
-            node_descriptor_budget: 4096,
+            node_descriptor_budget: Some(4096),
             log_file: Some("/srv/voidportd.log".to_owned()),
         };
         let encoded = serde_json::to_string(&reply).expect("serializable");
@@ -323,19 +323,29 @@ mod tests {
         );
 
         let older = r#"{"reply":"server-info","version":"0.1.0","state_file":"s","control_socket":"c","namespaces":0}"#;
+        let unbounded = Reply::ServerInfo {
+            version: "0.1.0".to_owned(),
+            state_file: "s".to_owned(),
+            control_socket: "c".to_owned(),
+            namespaces: 0,
+            listeners: Vec::new(),
+            node_descriptors: 0,
+            unnamed_node_descriptors: 0,
+            node_descriptor_budget: None,
+            log_file: None,
+        };
         assert_eq!(
             serde_json::from_str::<Reply>(older).expect("parses"),
-            Reply::ServerInfo {
-                version: "0.1.0".to_owned(),
-                state_file: "s".to_owned(),
-                control_socket: "c".to_owned(),
-                namespaces: 0,
-                listeners: Vec::new(),
-                node_descriptors: 0,
-                unnamed_node_descriptors: 0,
-                node_descriptor_budget: 0,
-                log_file: None,
-            }
+            unbounded
+        );
+        let unbounded_encoded = serde_json::to_string(&unbounded).expect("serializable");
+        assert!(
+            !unbounded_encoded.contains("node_descriptor_budget"),
+            "{unbounded_encoded}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Reply>(&unbounded_encoded).expect("parses"),
+            unbounded
         );
     }
 

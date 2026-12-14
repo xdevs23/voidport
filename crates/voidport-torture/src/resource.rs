@@ -114,7 +114,7 @@ impl Probe {
         Some((
             Some(node_descriptors as u64),
             Some(unnamed_node_descriptors as u64),
-            Some(node_descriptor_budget as u64),
+            node_descriptor_budget.map(|budget| budget as u64),
         ))
     }
 

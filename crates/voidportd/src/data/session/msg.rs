@@ -19,6 +19,7 @@ use voidport_transport::subscribe::{NoticeProvider, NotificationQueue, RecallNot
 use super::conn::NoticeAck;
 use super::{CancelTarget, OpenHandle, RequestOutcome};
 use crate::data::descriptor_budget::DescriptorBudget;
+use crate::data::ids::IdSpace;
 use crate::data::metadata::PrivilegedMap;
 use crate::data::node::{
     GivenName, NamespaceReconcile, NodeBacking, NodeEntry, NodeKey, NodeMove, NodeSnapshot,
@@ -62,6 +63,7 @@ pub struct SessionInit {
     pub removed_names: RemovedNames,
     pub mutability: Mutability,
     pub root: NodeEntry,
+    pub ids: IdSpace,
     pub budget: DescriptorBudget,
     pub releases: ReleaseSignal,
 }

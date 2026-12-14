@@ -549,18 +549,20 @@ pub(super) async fn run_pressure_reporter(
             .saturating_add(counts.unnamed)
             .saturating_add(active_conns);
         let need_scan = pressure.emfile
-            || pressure.lowered
-            || counts.resident.saturating_add(counts.unnamed) >= counts.budget / 2
+            || counts
+                .budget
+                .is_some_and(|cap| counts.resident.saturating_add(counts.unnamed) >= cap / 2)
             || tracked >= scan_threshold;
         let (open_fds, hit_emfile) = if need_scan {
             match io_pool.spawn(count_open_fds).await {
                 Ok(Ok(fds)) => {
-                    if (pressure.emfile || pressure.lowered)
+                    if pressure.emfile
                         && fds < half_soft
-                        && (pressure.lowered
-                            || counts.resident.saturating_add(counts.unnamed) < counts.budget)
+                        && counts
+                            .budget
+                            .is_none_or(|cap| counts.resident.saturating_add(counts.unnamed) < cap)
                     {
-                        budget.clear_emfile(fds, soft_nofile);
+                        budget.clear_emfile();
                         (fds, false)
                     } else {
                         (fds, pressure.emfile)

@@ -74,6 +74,23 @@ fn a_server_reports_the_log_file_it_was_launched_with() {
 }
 
 #[test]
+fn server_info_reports_configured_node_descriptor_budget() {
+    let directory = temp("configured-budget");
+    let server = server(
+        &directory,
+        &format!("[server]\nnode_descriptor_budget = 64\n{STATE}"),
+    );
+    let Reply::ServerInfo {
+        node_descriptor_budget,
+        ..
+    } = server.connect().expect_ok(&Request::ServerInfo {})
+    else {
+        panic!("expected server info");
+    };
+    assert_eq!(node_descriptor_budget, Some(64));
+}
+
+#[test]
 fn every_operation_works_over_the_socket() {
     let directory = temp("operations");
     let server = server(&directory, STATE);
@@ -93,14 +110,7 @@ fn every_operation_works_over_the_socket() {
     else {
         panic!("expected server info");
     };
-    let reached = rustix::process::getrlimit(rustix::process::Resource::Nofile)
-        .current
-        .and_then(|soft| usize::try_from(soft).ok())
-        .unwrap_or(usize::MAX);
-    assert!(
-        node_descriptor_budget <= reached,
-        "an unconfigured budget of {node_descriptor_budget} never passes the open-file limit {reached}"
-    );
+    assert_eq!(node_descriptor_budget, None);
     assert_eq!(version, env!("CARGO_PKG_VERSION"));
     assert_eq!(Path::new(&state_file), directory.join("state.toml"));
     assert_eq!(Path::new(&control_socket), server.socket());

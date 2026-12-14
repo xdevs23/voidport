@@ -569,7 +569,8 @@ mod tests {
 
     use super::super::SessionsHandle;
     use super::*;
-    use crate::data::descriptor_budget::{DescriptorBudget, DescriptorLimit};
+    use crate::data::descriptor_budget::DescriptorBudget;
+    use crate::data::ids::IdSpace;
     use crate::data::ino::InoHold;
     use crate::data::metadata::MetadataHandle;
     use crate::data::node::{NodeBacking, NodeEntry, ROOT_NODE_ID};
@@ -616,6 +617,7 @@ mod tests {
         name: &NamespaceName,
         namespace: Arc<voidport_state::Namespace>,
         privileged_rx: watch::Receiver<Arc<crate::data::metadata::PrivilegedMap>>,
+        ids: IdSpace,
         budget: DescriptorBudget,
         releases: ReleaseSignal,
     ) -> SessionInit {
@@ -641,6 +643,7 @@ mod tests {
                 indexed: true,
                 unnamed: false,
             },
+            ids,
             budget,
             releases,
         }
@@ -688,7 +691,6 @@ mod tests {
         let (releases, rel_rx) = ReleaseSignal::new();
         let (budget, budget_runner) = DescriptorBudget::spawn(
             None,
-            DescriptorLimit::reached(64),
             io_pool.clone(),
             &memory,
             releases.clone(),
@@ -737,6 +739,7 @@ mod tests {
         )?);
         let (priv_tx, priv_rx) = watch::channel(Arc::new(HashMap::new()));
 
+        let ids = IdSpace::seeded()?;
         let s1 = sessions.allocate_id().await?;
         let s2 = sessions.allocate_id().await?;
         for (sid, chan) in [(s1, 1u64), (s2, 2u64)] {
@@ -748,6 +751,7 @@ mod tests {
                             &spec.name,
                             Arc::clone(&ns),
                             priv_rx.clone(),
+                            ids,
                             budget.clone(),
                             releases.clone(),
                         ),

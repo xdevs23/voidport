@@ -444,9 +444,8 @@ fn set_nofile(pid: Pid, limit: u64) {
 fn emfile_on_lookup_and_open_evicts_cached_pins_and_recovers_without_hanging() {
     let directory = TempDir::new("daemon-emfile-recover");
     let tree = directory.directory("tree");
-    let total_files = 80usize;
     let primed_files = 60usize;
-    for i in 0..total_files {
+    for i in 0..primed_files {
         fs::write(tree.join(format!("file-{i:03}")), format!("payload-{i:03}")).expect("writable");
     }
     let data = directory.join("data.sock");
@@ -477,11 +476,12 @@ fn emfile_on_lookup_and_open_evicts_cached_pins_and_recovers_without_hanging() {
     let mut client = WireClient::unix(&data).expect("connect data");
     client.hello("plain", "/tree").map(drop).expect("mount");
 
+    let mut primed_nodes = Vec::with_capacity(primed_files);
     for i in 0..primed_files {
-        client
+        let entry = client
             .lookup(ROOT, &format!("file-{i:03}"))
-            .map(drop)
             .expect("prime cached pin");
+        primed_nodes.push(entry.node_id);
     }
     let cached_before = cached_descriptors(&mut control);
     assert!(
@@ -492,7 +492,12 @@ fn emfile_on_lookup_and_open_evicts_cached_pins_and_recovers_without_hanging() {
     let open_fds = fs::read_dir(format!("/proc/{}/fd", serving_pid.as_raw_nonzero().get()))
         .expect("list serving child fds")
         .count();
-    set_nofile(serving_pid, u64::try_from(open_fds + 2).expect("u64"));
+    let soft_limit = open_fds + 2;
+    let total_files = soft_limit + 20;
+    for i in primed_files..total_files {
+        fs::write(tree.join(format!("file-{i:03}")), format!("payload-{i:03}")).expect("writable");
+    }
+    set_nofile(serving_pid, u64::try_from(soft_limit).expect("u64"));
 
     for i in primed_files..total_files {
         let name = format!("file-{i:03}");
@@ -506,11 +511,24 @@ fn emfile_on_lookup_and_open_evicts_cached_pins_and_recovers_without_hanging() {
         assert_eq!(bytes, format!("payload-{i:03}").as_bytes());
         client.release(handle).expect("release handle");
     }
+    for (i, &node_id) in primed_nodes.iter().enumerate() {
+        let handle = client
+            .open(node_id, OFlags::RDONLY)
+            .unwrap_or_else(|err| panic!("reopen file-{i:03} under tight NOFILE failed: {err}"));
+        let bytes = client.read(handle, 0, 64).expect("read reopened file");
+        assert_eq!(bytes, format!("payload-{i:03}").as_bytes());
+        client.release(handle).expect("release handle");
+    }
 
     let cached_after = cached_descriptors(&mut control);
     assert!(
-        cached_after < cached_before,
-        "cached pins should have been evicted ({cached_after} < {cached_before})"
+        cached_after > 0,
+        "cached pins should remain near host capacity instead of draining completely ({cached_after})"
+    );
+    assert!(
+        cached_after <= cached_before + 2,
+        "cached pins must stay within the tightened NOFILE headroom ({cached_after} <= {})",
+        cached_before + 2
     );
 
     set_nofile(serving_pid, 0);

@@ -445,12 +445,15 @@ impl MeshCoordinatorActor {
         req_id: u64,
         resident: usize,
         unnamed: usize,
-        budget: usize,
+        budget: Option<usize>,
     ) {
         let done = if let Some(query) = self.descriptor_queries.get_mut(&req_id) {
             query.total.resident = query.total.resident.saturating_add(resident);
             query.total.unnamed = query.total.unnamed.saturating_add(unnamed);
-            query.total.budget = query.total.budget.saturating_add(budget);
+            query.total.budget = match (query.total.budget, budget) {
+                (Some(total), Some(worker)) => Some(total.saturating_add(worker)),
+                _ => None,
+            };
             del_set(&mut query.remaining, &wid);
             query.remaining.is_empty()
         } else {

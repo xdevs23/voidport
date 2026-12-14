@@ -6,11 +6,13 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use tokio::sync::futures::OwnedNotified;
 use tokio::sync::{Notify, watch};
 use voidport_actor::{
     Actor, ActorContext, Control, IoPool, PressureLevel, Reply, try_reserve_map, try_reserve_vec,
     try_vec_with_capacity,
 };
+use voidport_coherence::CoherenceHandle;
 use voidport_host::open::{ImmutableFingerprint, ReopenPolicy, out_of_descriptors};
 use voidport_host::{HostIdentity, IdentityMatch, NodeIdentity};
 use voidport_rules::{HostBacking, HostTarget};
@@ -93,20 +95,73 @@ impl PinSlot {
     }
 }
 
+struct ReopenSpec {
+    namespace: Arc<Namespace>,
+    placement: Placement,
+    host_paths: Vec<HostBacking>,
+    identity: NodeIdentity,
+    policy: ReopenPolicy,
+}
+
+struct InFlightReopen {
+    spec: Arc<ReopenSpec>,
+    waiters: Vec<DescriptorWaiter>,
+}
+
+enum ReopenStart {
+    Direct,
+    AfterFlush,
+    EvictLease {
+        coherence: CoherenceHandle,
+        fallback_errno: Errno,
+        released: OwnedNotified,
+    },
+}
+
+async fn prepare_reopen_start(
+    start: ReopenStart,
+    io_pool: &IoPool,
+    fd_released: &Notify,
+) -> Result<(), Errno> {
+    match start {
+        ReopenStart::Direct => {}
+        ReopenStart::AfterFlush => {
+            io_pool.flush_closes().await;
+            fd_released.notify_waiters();
+        }
+        ReopenStart::EvictLease {
+            coherence,
+            fallback_errno,
+            released,
+        } => {
+            let mut released = std::pin::pin!(released);
+            let already_released = released.as_mut().enable();
+            if coherence.evict_idle_leases(1).await.unwrap_or(0) == 0 {
+                if !already_released && !released.as_mut().enable() {
+                    return Err(fallback_errno);
+                }
+            } else {
+                io_pool.flush_closes().await;
+                fd_released.notify_waiters();
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct DescriptorBudgetActor {
     configured: Option<usize>,
-    ceiling: usize,
-    budget: usize,
     next_id: u64,
     tick: u64,
     pins: HashMap<PinId, PinSlot>,
     by_identity: HashMap<HostIdentity, SmallSet<PinId>>,
     lru: BTreeMap<u64, PinId>,
-    in_flight: HashMap<PinId, Vec<DescriptorWaiter>>,
+    in_flight: HashMap<PinId, InFlightReopen>,
     resident_count: usize,
     unnamed_count: usize,
     io_pool: IoPool,
     pressure_tx: watch::Sender<BudgetPressure>,
+    coherence: watch::Receiver<Option<CoherenceHandle>>,
     emfile: bool,
     releases: ReleaseSignal,
     fd_released: Arc<Notify>,
@@ -117,17 +172,14 @@ pub(super) struct DescriptorBudgetActor {
 impl DescriptorBudgetActor {
     pub(super) fn new(
         configured: Option<usize>,
-        ceiling: usize,
-        budget: usize,
         io_pool: IoPool,
         pressure_tx: watch::Sender<BudgetPressure>,
+        coherence: watch::Receiver<Option<CoherenceHandle>>,
         releases: ReleaseSignal,
         fd_released: Arc<Notify>,
     ) -> Self {
         Self {
             configured,
-            ceiling,
-            budget,
             next_id: 0,
             tick: 0,
             pins: HashMap::new(),
@@ -138,6 +190,7 @@ impl DescriptorBudgetActor {
             unnamed_count: 0,
             io_pool,
             pressure_tx,
+            coherence,
             emfile: false,
             releases,
             fd_released,
@@ -199,10 +252,9 @@ impl DescriptorBudgetActor {
                 counts: DescriptorCounts {
                     resident: self.resident_count,
                     unnamed: self.unnamed_count,
-                    budget: self.budget,
+                    budget: self.configured,
                 },
                 emfile: self.emfile,
-                lowered: self.configured.is_none() && self.budget < self.ceiling,
             };
         });
     }
@@ -256,23 +308,18 @@ impl DescriptorBudgetActor {
     }
 
     fn enforce_budget(&mut self, ctx: &mut ActorContext<BudgetMsg>) {
-        let evicted = self.evict_count(self.resident_count.saturating_sub(self.budget), false, ctx);
-        if evicted > 0 && self.configured.is_none() && self.budget < self.ceiling {
-            self.budget = self.budget.saturating_add(evicted).min(self.ceiling);
-            self.publish_counts();
+        if let Some(cap) = self.configured {
+            let excess = self.resident_count.saturating_sub(cap);
+            if excess > 0 {
+                let evicted = self.evict_count(excess, ctx);
+                tracing::trace!(evicted, cap, "enforced configured descriptor budget");
+                return;
+            }
         }
+        self.publish_counts();
     }
 
-    fn default_evict_batch(&self) -> usize {
-        (self.resident_count / 8).max(1)
-    }
-
-    fn evict_count(
-        &mut self,
-        want: usize,
-        lower_budget: bool,
-        ctx: &mut ActorContext<BudgetMsg>,
-    ) -> usize {
+    fn evict_count(&mut self, want: usize, ctx: &mut ActorContext<BudgetMsg>) -> usize {
         let mut evicted = Vec::new();
         for _ in 0..want {
             let Some(owned) = self.evict_one_lru() else {
@@ -282,9 +329,6 @@ impl DescriptorBudgetActor {
         }
         let freed = evicted.len();
         self.defer_close_batch(evicted, ctx);
-        if lower_budget && self.configured.is_none() && freed > 0 {
-            self.budget = self.resident_count.max(1);
-        }
         self.publish_counts();
         freed
     }
@@ -417,6 +461,9 @@ impl DescriptorBudgetActor {
         waiter: DescriptorWaiter,
         ctx: &mut ActorContext<BudgetMsg>,
     ) {
+        if waiter.is_closed() {
+            return;
+        }
         let Some(slot) = self.pins.get_mut(&pin) else {
             return waiter.send_err(Errno::STALE);
         };
@@ -436,31 +483,89 @@ impl DescriptorBudgetActor {
             }
             PinFd::Evicted => {}
         }
-        if let Some(waiters) = self.in_flight.get_mut(&pin) {
-            if try_reserve_vec(waiters, 1).is_err() {
+        if let Some(entry) = self.in_flight.get_mut(&pin) {
+            entry.waiters.retain(|existing| !existing.is_closed());
+            if try_reserve_vec(&mut entry.waiters, 1).is_err() {
                 return waiter.send_err(Errno::NOMEM);
             }
-            waiters.push(waiter);
+            entry.waiters.push(waiter);
             return;
         }
-        let placement = slot.placement.clone();
-        let host_paths = slot.host_paths_vec();
-        let identity = slot.identity;
-        let policy = slot
-            .immutable_fingerprint
-            .map_or(ReopenPolicy::Strict, ReopenPolicy::ImmutableRebind);
-        drop(self.in_flight.insert(pin, vec![waiter]));
-        let (io_pool, weak_self) = (self.io_pool.clone(), ctx.weak_self());
+        let spec = Arc::new(ReopenSpec {
+            namespace,
+            placement: slot.placement.clone(),
+            host_paths: slot.host_paths_vec(),
+            identity: slot.identity,
+            policy: slot
+                .immutable_fingerprint
+                .map_or(ReopenPolicy::Strict, ReopenPolicy::ImmutableRebind),
+        });
+        drop(self.in_flight.insert(
+            pin,
+            InFlightReopen {
+                spec: Arc::clone(&spec),
+                waiters: vec![waiter],
+            },
+        ));
+        self.spawn_reopen(pin, spec, ReopenStart::Direct, ctx);
+    }
+
+    fn spawn_reopen(
+        &self,
+        pin: PinId,
+        spec: Arc<ReopenSpec>,
+        start: ReopenStart,
+        ctx: &mut ActorContext<BudgetMsg>,
+    ) {
+        let (io_pool, fd_released, weak_self) = (
+            self.io_pool.clone(),
+            Arc::clone(&self.fd_released),
+            ctx.weak_self(),
+        );
         ctx.spawn(async move {
-            let outcome = io_pool
-                .spawn(move || {
-                    reopen_pin_blocking(&namespace, &placement, &host_paths, identity, policy)
-                })
-                .await
-                .unwrap_or(Err(Errno::IO));
+            if let Err(fallback_errno) = prepare_reopen_start(start, &io_pool, &fd_released).await {
+                if let Some(handle) = weak_self.upgrade() {
+                    handle
+                        .send(BudgetMsg::ReopenFinished {
+                            pin,
+                            result: Err(fallback_errno),
+                            exhausted: true,
+                        })
+                        .or_trace("descriptor budget stopped before ReopenFinished");
+                }
+                return;
+            }
+            let outcome = loop {
+                let mut released = std::pin::pin!(fd_released.notified());
+                let already_released = released.as_mut().enable();
+                let spec_for_io = Arc::clone(&spec);
+                let result = io_pool
+                    .spawn(move || {
+                        reopen_pin_blocking(
+                            &spec_for_io.namespace,
+                            &spec_for_io.placement,
+                            &spec_for_io.host_paths,
+                            spec_for_io.identity,
+                            spec_for_io.policy,
+                        )
+                    })
+                    .await
+                    .unwrap_or(Err(Errno::IO));
+                if let Err(errno) = result
+                    && out_of_descriptors(errno)
+                    && (already_released || released.as_mut().enable())
+                {
+                    continue;
+                }
+                break result;
+            };
             if let Some(handle) = weak_self.upgrade() {
                 handle
-                    .send(BudgetMsg::ReopenFinished(pin, outcome))
+                    .send(BudgetMsg::ReopenFinished {
+                        pin,
+                        result: outcome,
+                        exhausted: false,
+                    })
                     .or_trace("descriptor budget stopped before ReopenFinished");
             }
         });
@@ -492,9 +597,15 @@ impl DescriptorBudgetActor {
         &mut self,
         pin: PinId,
         result: Result<ReopenResult, Errno>,
+        exhausted: bool,
         ctx: &mut ActorContext<BudgetMsg>,
     ) {
-        let waiters = self.in_flight.remove(&pin).unwrap_or_default();
+        let Some(mut entry) = self.in_flight.remove(&pin) else {
+            if let Ok(reopened) = result {
+                self.defer_close(reopened.fd, ctx);
+            }
+            return;
+        };
         match result {
             Ok(reopened) => {
                 let arc_fd = Arc::new(reopened.fd);
@@ -512,19 +623,54 @@ impl DescriptorBudgetActor {
                     self.index_pin(new_host, pin);
                 }
                 self.admit_resident(pin, Arc::clone(&arc_fd), ctx);
-                for waiter in waiters {
-                    waiter.send_ok(Arc::clone(&arc_fd));
+                for waiter in entry.waiters {
+                    if !waiter.is_closed() {
+                        waiter.send_ok(Arc::clone(&arc_fd));
+                    }
+                }
+                if let Ok(owned) = Arc::try_unwrap(arc_fd) {
+                    self.defer_close(owned, ctx);
                 }
             }
             Err(errno) => {
+                let mut reply_errno = errno;
                 if out_of_descriptors(errno) {
-                    self.emfile = true;
-                    let step = self.default_evict_batch();
-                    let evicted = self.evict_count(step, true, ctx);
-                    tracing::trace!(evicted, "evicted pins after EMFILE reopen");
+                    if self.pins.contains_key(&pin) {
+                        self.emfile = true;
+                        entry.waiters.retain(|waiter| !waiter.is_closed());
+                        if !entry.waiters.is_empty() {
+                            if self.evict_count(1, ctx) > 0 {
+                                let spec = Arc::clone(&entry.spec);
+                                drop(self.in_flight.insert(pin, entry));
+                                self.spawn_reopen(pin, spec, ReopenStart::AfterFlush, ctx);
+                                return;
+                            }
+                            if !exhausted && let Some(coherence) = self.coherence.borrow().clone() {
+                                self.publish_counts();
+                                let spec = Arc::clone(&entry.spec);
+                                drop(self.in_flight.insert(pin, entry));
+                                self.spawn_reopen(
+                                    pin,
+                                    spec,
+                                    ReopenStart::EvictLease {
+                                        coherence,
+                                        fallback_errno: errno,
+                                        released: Arc::clone(&self.fd_released).notified_owned(),
+                                    },
+                                    ctx,
+                                );
+                                return;
+                            }
+                        }
+                        self.publish_counts();
+                    } else {
+                        reply_errno = Errno::STALE;
+                    }
                 }
-                for waiter in waiters {
-                    waiter.send_err(errno);
+                for waiter in entry.waiters {
+                    if !waiter.is_closed() {
+                        waiter.send_err(reply_errno);
+                    }
                 }
             }
         }
@@ -555,7 +701,10 @@ impl DescriptorBudgetActor {
     }
 
     fn finish_drop_pins(&mut self) {
-        if self.resident_count.saturating_add(self.unnamed_count) < self.budget {
+        if self
+            .configured
+            .is_none_or(|cap| self.resident_count.saturating_add(self.unnamed_count) < cap)
+        {
             self.emfile = false;
         }
         if self.shrink_if_sparse() {
@@ -692,7 +841,11 @@ impl Actor for DescriptorBudgetActor {
             BudgetMsg::DescriptorForGraft(pin, graft, ns, reply) => {
                 self.handle_descriptor_for_graft(pin, &graft, ns, reply, ctx);
             }
-            BudgetMsg::ReopenFinished(pin, result) => self.handle_reopen_finished(pin, result, ctx),
+            BudgetMsg::ReopenFinished {
+                pin,
+                result,
+                exhausted,
+            } => self.handle_reopen_finished(pin, result, exhausted, ctx),
             BudgetMsg::DropPin(pin) => self.handle_drop_pin(pin, ctx),
             BudgetMsg::DropPins(pins) => self.handle_drop_pins(pins, ctx),
             BudgetMsg::AdoptUnnamed(id, fd) => self.handle_adopt_unnamed(id, &fd, ctx),
@@ -703,9 +856,8 @@ impl Actor for DescriptorBudgetActor {
                     slot.push_host_path(hp);
                 }
             }
-            BudgetMsg::EvictForRoom(count, reply) => {
-                let want = count.unwrap_or_else(|| self.default_evict_batch()).max(1);
-                reply.send(self.evict_count(want, true, ctx));
+            BudgetMsg::EvictForRoom(reply) => {
+                reply.send(self.evict_count(1, ctx));
             }
             BudgetMsg::SnapshotPaths(pin, reply) => reply.send(
                 self.pins
@@ -715,28 +867,15 @@ impl Actor for DescriptorBudgetActor {
             BudgetMsg::Counts(reply) => reply.send(DescriptorCounts {
                 resident: self.resident_count,
                 unnamed: self.unnamed_count,
-                budget: self.budget,
+                budget: self.configured,
             }),
             BudgetMsg::NoteEmfile => {
                 self.emfile = true;
                 self.publish_counts();
             }
-            BudgetMsg::ClearEmfile(open_fds, soft_nofile) => {
-                let lowered = self.configured.is_none() && self.budget < self.ceiling;
-                let headroom = usize::try_from(soft_nofile)
-                    .unwrap_or(usize::MAX)
-                    .saturating_sub(open_fds);
-                let used = self.resident_count.saturating_add(self.unnamed_count);
-                let target = used.saturating_add(headroom / 2).min(self.ceiling);
-                let raised = lowered && target > self.budget;
-                if raised {
-                    self.budget = target;
-                }
-                let cleared = self.emfile && used < self.budget;
-                if cleared {
+            BudgetMsg::ClearEmfile => {
+                if self.emfile {
                     self.emfile = false;
-                }
-                if raised || cleared {
                     self.publish_counts();
                 }
             }
@@ -750,8 +889,11 @@ impl Actor for DescriptorBudgetActor {
         level: PressureLevel,
         ctx: &mut ActorContext<Self::Message>,
     ) -> impl Future<Output = bool> + Send {
+        for entry in self.in_flight.values_mut() {
+            entry.waiters.retain(|waiter| !waiter.is_closed());
+        }
         let freed = level > PressureLevel::Normal && self.resident_count > 0 && {
-            let evicted = self.evict_count((self.resident_count / 2).max(1), false, ctx) > 0;
+            let evicted = self.evict_count(self.resident_count, ctx) > 0;
             if self.shrink_if_sparse() {
                 self.releases.notify();
             }
@@ -764,20 +906,103 @@ impl Actor for DescriptorBudgetActor {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
+    use std::future::Future;
     use std::num::NonZeroUsize;
-    use std::os::fd::{AsFd as _, OwnedFd};
+    use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
     use std::path::Path;
+    use std::pin::Pin;
     use std::sync::Arc;
+    use std::task::{Context, Waker};
+    use std::time::Duration;
 
-    use tokio::sync::Notify;
-    use voidport_actor::{IoPool, ManualPressure, MemoryCoordinator, PressureLevel};
+    use rustix::fs::OFlags;
+    use rustix::io::Errno;
+    use tokio::sync::{Notify, watch};
+    use voidport_actor::{
+        ActorError, ActorHandle, IoPool, ManualPressure, MemoryCoordinator, PressureLevel,
+        spawn_actor_with_memory,
+    };
+    use voidport_coherence::{
+        ChannelId, CoherenceConfig, Coverage, DaxWindowBackend, NoticeSink, OpenFileRequest, Pages,
+        SessionId, spawn_coherence_actor_with_pool,
+    };
     use voidport_host::HostAttr;
+    use voidport_host::open::ReopenPolicy;
+    use voidport_proto::ops::recall::Grants;
     use voidport_rules::{NamespacePath, Resolution};
-    use voidport_state::{Environment, Namespace, StateDocument, build_namespace};
+    use voidport_session::Window;
+    use voidport_state::{
+        DescriptorCounts, Environment, Namespace, StateDocument, build_namespace,
+    };
 
-    use super::PinSlot;
-    use crate::data::descriptor_budget::{DescriptorBudget, DescriptorLimit, PinSpec, Placement};
+    use super::{
+        DescriptorBudgetActor, InFlightReopen, PinSlot, ReopenSpec, ReopenStart,
+        prepare_reopen_start,
+    };
+    use crate::data::descriptor_budget::{
+        BudgetMsg, BudgetPressure, DescriptorBudget, PinId, PinSpec, Placement,
+    };
     use crate::reclaim::ReleaseSignal;
+
+    struct NoopNoticeSink;
+
+    impl NoticeSink for NoopNoticeSink {
+        fn send_recall(&self, _session: SessionId, _recall_id: u64, _node: u64, _covers: Grants) {}
+
+        fn send_window_recall(
+            &self,
+            _session: SessionId,
+            _recall_id: u64,
+            _node: u64,
+            _from_offset: u64,
+        ) {
+        }
+    }
+
+    struct NoopDaxBackend;
+
+    impl DaxWindowBackend for NoopDaxBackend {
+        fn map_region<'a>(
+            &'a self,
+            _channel: ChannelId,
+            _shm_offset: u64,
+            _len: u64,
+            _fd: BorrowedFd<'a>,
+            _file_offset: u64,
+            _writable: bool,
+        ) -> Pin<Box<dyn Future<Output = Result<(), Errno>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn unmap_region(
+            &self,
+            _channel: ChannelId,
+            _shm_offset: u64,
+            _len: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<(), Errno>> + Send + '_>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    type DescriptorFut =
+        Pin<Box<dyn Future<Output = Result<Result<Arc<OwnedFd>, Errno>, ActorError>> + Send>>;
+
+    fn enqueue_descriptor(
+        handle: &ActorHandle<BudgetMsg>,
+        pin: PinId,
+        ns: Arc<Namespace>,
+    ) -> DescriptorFut {
+        let handle = handle.clone();
+        let mut fut = Box::pin(async move {
+            handle
+                .ask(|reply| BudgetMsg::Descriptor(pin, ns, reply))
+                .await
+        });
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        fut
+    }
 
     fn test_namespace(dir: &Path) -> Result<Arc<Namespace>, Box<dyn std::error::Error>> {
         let toml = format!(
@@ -835,7 +1060,6 @@ mod tests {
         let fd_released = Arc::new(Notify::new());
         let (budget, runner) = DescriptorBudget::spawn(
             None,
-            DescriptorLimit::reached(32),
             io_pool.clone(),
             &memory,
             releases,
@@ -852,19 +1076,19 @@ mod tests {
         let held_a = budget.descriptor(pin_a, Arc::clone(&ns)).await?;
         let held_b = budget.descriptor(pin_b, Arc::clone(&ns)).await?;
 
-        assert_eq!(budget.evict_for_room(Some(2)).await, 0);
+        assert_eq!(budget.evict_for_room().await, 0);
         assert_eq!(budget.counts().await.resident, 2);
 
         drop(held_b);
         let evicted_waiter = fd_released.notified();
         tokio::pin!(evicted_waiter);
         assert!(!evicted_waiter.as_mut().enable());
-        assert_eq!(budget.evict_for_room(Some(2)).await, 1);
+        assert_eq!(budget.evict_for_room().await, 1);
         evicted_waiter.await;
         assert_eq!(budget.counts().await.resident, 1);
 
         drop(held_a);
-        assert_eq!(budget.evict_for_room(Some(1)).await, 1);
+        assert_eq!(budget.evict_for_room().await, 1);
         assert_eq!(budget.counts().await.resident, 0);
 
         budget.drop_pins(vec![pin_a, pin_b]);
@@ -896,7 +1120,6 @@ mod tests {
         let (releases, rel_rx) = ReleaseSignal::new();
         let (budget, runner) = DescriptorBudget::spawn(
             NonZeroUsize::new(4),
-            DescriptorLimit::reached(32),
             io_pool.clone(),
             &memory,
             releases,
@@ -938,7 +1161,10 @@ mod tests {
         assert!(reopened.is_some());
 
         drop((held_0, held_1, reopened));
-        assert_eq!(budget.evict_for_room(Some(4)).await, 4);
+        for _ in 0..4 {
+            assert_eq!(budget.evict_for_room().await, 1);
+        }
+        assert_eq!(budget.evict_for_room().await, 0);
         assert_eq!(budget.counts().await.resident, 0);
 
         let mut all_pins = initial_pins;
@@ -967,7 +1193,6 @@ mod tests {
         let fd_released = Arc::new(Notify::new());
         let (budget, runner) = DescriptorBudget::spawn(
             None,
-            DescriptorLimit::reached(32),
             io_pool.clone(),
             &memory,
             releases,
@@ -997,7 +1222,703 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn psi_reclaim_evicts_resident_without_lowering_budget_and_clear_emfile_restores()
+    async fn unconfigured_cache_grows_without_artificial_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("descriptor-budget-unbounded");
+        let count = 40usize;
+        let mut files = Vec::with_capacity(count);
+        for idx in 0..count {
+            let p = dir.path().join(format!("u{idx}.txt"));
+            drop(File::create(&p)?);
+            files.push(p);
+        }
+
+        let ns = test_namespace(dir.path())?;
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (releases, rel_rx) = ReleaseSignal::new();
+        let (budget, runner) = DescriptorBudget::spawn(
+            None,
+            io_pool.clone(),
+            &memory,
+            releases,
+            Arc::new(Notify::new()),
+        );
+
+        let specs: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| spec_for_file(&ns, &format!("/share/u{idx}.txt"), p))
+            .collect::<Result<_, _>>()?;
+        let pins = budget.install_batch(specs).await?;
+        let counts = budget.counts().await;
+        assert_eq!(counts.resident, count);
+        assert_eq!(counts.budget, None);
+
+        budget.drop_pins(pins);
+        budget.flush_drops().await;
+        runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        drop((pressure, rel_rx));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn emfile_eviction_releases_single_lru_descriptor_and_wakes_waiters()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("descriptor-budget-emfile-one");
+        let count = 16usize;
+        let mut files = Vec::with_capacity(count);
+        for idx in 0..count {
+            let p = dir.path().join(format!("e{idx}.txt"));
+            drop(File::create(&p)?);
+            files.push(p);
+        }
+
+        let ns = test_namespace(dir.path())?;
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (releases, rel_rx) = ReleaseSignal::new();
+        let fd_released = Arc::new(Notify::new());
+        let (budget, runner) = DescriptorBudget::spawn(
+            None,
+            io_pool.clone(),
+            &memory,
+            releases,
+            Arc::clone(&fd_released),
+        );
+
+        let specs: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| spec_for_file(&ns, &format!("/share/e{idx}.txt"), p))
+            .collect::<Result<_, _>>()?;
+        let pins = budget.install_batch(specs).await?;
+        assert_eq!(budget.counts().await.resident, count);
+
+        let waiter = fd_released.notified();
+        tokio::pin!(waiter);
+        assert!(!waiter.as_mut().enable());
+
+        let mut attempts = 0usize;
+        let recovered = budget
+            .retry_emfile(|| {
+                attempts += 1;
+                let attempt = attempts;
+                async move {
+                    if attempt == 1 {
+                        Err(Errno::MFILE)
+                    } else {
+                        Ok(attempt)
+                    }
+                }
+            })
+            .await?;
+        assert_eq!(recovered, 2);
+        waiter.await;
+
+        let after_emfile = budget.pressure_snapshot();
+        assert_eq!(after_emfile.counts.resident, count - 1);
+        assert_eq!(after_emfile.counts.budget, None);
+        assert!(after_emfile.emfile);
+
+        budget.clear_emfile();
+        assert_eq!(budget.counts().await.resident, count - 1);
+        assert!(!budget.pressure_snapshot().emfile);
+
+        budget.drop_pins(pins);
+        budget.flush_drops().await;
+        runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        drop((pressure, rel_rx));
+        Ok(())
+    }
+
+    struct EvictedReopenFixture {
+        handle: ActorHandle<BudgetMsg>,
+        runner: voidport_actor::ActorRunner,
+        target_pin: PinId,
+        idle_pins: Vec<PinId>,
+        expected_identity: voidport_host::NodeIdentity,
+        pressure_rx: watch::Receiver<BudgetPressure>,
+        coherence_tx: watch::Sender<Option<voidport_coherence::CoherenceHandle>>,
+        rel_rx: watch::Receiver<u64>,
+    }
+
+    fn spawn_evicted_reopen_fixture(
+        ns: &Arc<Namespace>,
+        target: (&str, &Path),
+        idle_files: &[(&str, &Path)],
+        io_pool: &IoPool,
+        memory: &voidport_actor::MemoryHandle,
+        coherence: Option<voidport_coherence::CoherenceHandle>,
+        fd_released: Arc<Notify>,
+    ) -> Result<EvictedReopenFixture, Box<dyn std::error::Error>> {
+        let (releases, rel_rx) = ReleaseSignal::new();
+        let (pressure_tx, pressure_rx) = watch::channel(BudgetPressure {
+            counts: DescriptorCounts::default(),
+            emfile: false,
+        });
+        let (coherence_tx, coherence_rx) = watch::channel(coherence);
+        let mut actor = DescriptorBudgetActor::new(
+            None,
+            io_pool.clone(),
+            pressure_tx,
+            coherence_rx,
+            releases,
+            fd_released,
+        );
+        let spec = spec_for_file(ns, target.0, target.1)?;
+        let expected_identity = spec.identity;
+        let reopen_spec = Arc::new(ReopenSpec {
+            namespace: Arc::clone(ns),
+            placement: spec.placement.clone(),
+            host_paths: vec![spec.host_path.clone()],
+            identity: spec.identity,
+            policy: ReopenPolicy::Strict,
+        });
+        let (target_pin, target_fd) = actor.insert_pin_slot(spec);
+        drop(target_fd);
+        let evicted = actor.evict_one_lru();
+        assert!(evicted.is_some());
+        drop(evicted);
+
+        let mut idle_pins = Vec::with_capacity(idle_files.len());
+        for &(name, path) in idle_files {
+            let (idle_pin, fd) = actor.insert_pin_slot(spec_for_file(ns, name, path)?);
+            drop(fd);
+            idle_pins.push(idle_pin);
+        }
+        drop(actor.in_flight.insert(
+            target_pin,
+            InFlightReopen {
+                spec: reopen_spec,
+                waiters: Vec::new(),
+            },
+        ));
+        let (handle, runner) = spawn_actor_with_memory(actor, memory);
+        Ok(EvictedReopenFixture {
+            handle,
+            runner,
+            target_pin,
+            idle_pins,
+            expected_identity,
+            pressure_rx,
+            coherence_tx,
+            rel_rx,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_waiter_ends_emfile_retry_and_reopen_without_stalling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("descriptor-budget-cancel");
+        let idle_count = 3usize;
+        let mut files = Vec::with_capacity(idle_count + 1);
+        for idx in 0..=idle_count {
+            let path = dir.path().join(format!("c{idx}.txt"));
+            drop(File::create(&path)?);
+            files.push(path);
+        }
+
+        let ns = test_namespace(dir.path())?;
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let idle_names: Vec<String> = (1..=idle_count)
+            .map(|idx| format!("/share/c{idx}.txt"))
+            .collect();
+        let idle_specs: Vec<(&str, &Path)> = idle_names
+            .iter()
+            .zip(files.iter().skip(1))
+            .map(|(name, path)| (name.as_str(), path.as_path()))
+            .collect();
+        let fixture = spawn_evicted_reopen_fixture(
+            &ns,
+            ("/share/c0.txt", &files[0]),
+            &idle_specs,
+            &io_pool,
+            &memory,
+            None,
+            Arc::new(Notify::new()),
+        )?;
+
+        let cancelled_waiter =
+            enqueue_descriptor(&fixture.handle, fixture.target_pin, Arc::clone(&ns));
+        assert_eq!(
+            fixture.handle.ask(BudgetMsg::Counts).await?.resident,
+            idle_count
+        );
+
+        drop(cancelled_waiter);
+        fixture.handle.send(BudgetMsg::ReopenFinished {
+            pin: fixture.target_pin,
+            result: Err(Errno::MFILE),
+            exhausted: false,
+        })?;
+
+        assert_eq!(
+            fixture.handle.ask(BudgetMsg::Counts).await?.resident,
+            idle_count
+        );
+        assert!(fixture.pressure_rx.borrow().emfile);
+
+        let reopened_fd = fixture
+            .handle
+            .ask(|reply| BudgetMsg::Descriptor(fixture.target_pin, Arc::clone(&ns), reply))
+            .await??;
+        assert!(
+            fixture
+                .expected_identity
+                .matches(&HostAttr::of(reopened_fd.as_fd())?.node_identity())
+        );
+        assert_eq!(
+            fixture.handle.ask(BudgetMsg::Counts).await?.resident,
+            idle_count + 1
+        );
+        drop(reopened_fd);
+
+        let mut all_pins = vec![fixture.target_pin];
+        all_pins.extend(fixture.idle_pins);
+        fixture.handle.send(BudgetMsg::DropPins(all_pins))?;
+        assert_eq!(fixture.handle.ask(BudgetMsg::Counts).await?.resident, 0);
+        io_pool.flush_closes().await;
+        fixture.runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        drop((pressure, fixture.coherence_tx, fixture.rel_rx));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn emfile_on_dropped_pin_returns_stale_without_evicting_live_pins()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("descriptor-budget-dropped-emfile");
+        let idle_count = 3usize;
+        let mut files = Vec::with_capacity(idle_count + 1);
+        for idx in 0..=idle_count {
+            let path = dir.path().join(format!("d{idx}.txt"));
+            drop(File::create(&path)?);
+            files.push(path);
+        }
+
+        let ns = test_namespace(dir.path())?;
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let idle_names: Vec<String> = (1..=idle_count)
+            .map(|idx| format!("/share/d{idx}.txt"))
+            .collect();
+        let idle_specs: Vec<(&str, &Path)> = idle_names
+            .iter()
+            .zip(files.iter().skip(1))
+            .map(|(name, path)| (name.as_str(), path.as_path()))
+            .collect();
+        let fixture = spawn_evicted_reopen_fixture(
+            &ns,
+            ("/share/d0.txt", &files[0]),
+            &idle_specs,
+            &io_pool,
+            &memory,
+            None,
+            Arc::new(Notify::new()),
+        )?;
+
+        let live_waiter = enqueue_descriptor(&fixture.handle, fixture.target_pin, Arc::clone(&ns));
+        assert_eq!(
+            fixture.handle.ask(BudgetMsg::Counts).await?.resident,
+            idle_count
+        );
+
+        fixture
+            .handle
+            .send(BudgetMsg::DropPin(fixture.target_pin))?;
+        fixture.handle.send(BudgetMsg::ReopenFinished {
+            pin: fixture.target_pin,
+            result: Err(Errno::MFILE),
+            exhausted: false,
+        })?;
+
+        assert_eq!(live_waiter.await?.err(), Some(Errno::STALE));
+        assert_eq!(
+            fixture.handle.ask(BudgetMsg::Counts).await?.resident,
+            idle_count
+        );
+        assert!(!fixture.pressure_rx.borrow().emfile);
+        assert_eq!(
+            fixture
+                .handle
+                .ask(|reply| BudgetMsg::Descriptor(fixture.target_pin, Arc::clone(&ns), reply))
+                .await?
+                .err(),
+            Some(Errno::STALE)
+        );
+
+        fixture
+            .handle
+            .send(BudgetMsg::DropPins(fixture.idle_pins))?;
+        assert_eq!(fixture.handle.ask(BudgetMsg::Counts).await?.resident, 0);
+        io_pool.flush_closes().await;
+        fixture.runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        drop((pressure, fixture.coherence_tx, fixture.rel_rx));
+        Ok(())
+    }
+
+    async fn stop_evicted_fixture(
+        fixture: EvictedReopenFixture,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut pins = vec![fixture.target_pin];
+        pins.extend(fixture.idle_pins);
+        fixture.handle.send(BudgetMsg::DropPins(pins))?;
+        assert_eq!(fixture.handle.ask(BudgetMsg::Counts).await?.resident, 0);
+        fixture.runner.stop().await?;
+        drop((fixture.pressure_rx, fixture.coherence_tx, fixture.rel_rx));
+        Ok(())
+    }
+
+    async fn seed_idle_lease(
+        coherence: &voidport_coherence::CoherenceHandle,
+        lease_path: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let session = SessionId(1);
+        coherence.subscribe(session).await?;
+        let window = Window::new(Duration::from_secs(10), Duration::from_secs(5))
+            .ok_or("valid recall window")?;
+        assert_eq!(
+            coherence.grant_window(session, Some(window)).await?,
+            Some(window)
+        );
+        let lease_fd: OwnedFd = File::open(lease_path)?.into();
+        let leased_identity = HostAttr::of(lease_fd.as_fd())?.host_identity();
+        let opened = coherence
+            .open_file(OpenFileRequest {
+                session,
+                identity: leased_identity,
+                node_id: 1,
+                coverage: Coverage::HostLease,
+                pinned: Arc::new(lease_fd),
+                flags: OFlags::RDONLY,
+                created: None,
+                transfer: None,
+            })
+            .await?;
+        assert_eq!(opened.pages, Pages::Taken);
+        coherence
+            .close_handle(session, leased_identity, true)
+            .await?;
+        assert_eq!(coherence.stats().await?.idle_fds, 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn emfile_evicts_idle_lease_and_retries_on_concurrent_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("descriptor-budget-evict-lease");
+        let target_path = dir.path().join("target.txt");
+        let lease_path = dir.path().join("lease.txt");
+        drop(File::create(&target_path)?);
+        drop(File::create(&lease_path)?);
+
+        let ns = test_namespace(dir.path())?;
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let fd_released = Arc::new(Notify::new());
+        let (coherence, coherence_runner) = spawn_coherence_actor_with_pool(
+            io_pool.clone(),
+            Arc::new(NoopNoticeSink),
+            Arc::new(NoopDaxBackend),
+            CoherenceConfig {
+                fd_released: Some(Arc::clone(&fd_released)),
+                ..CoherenceConfig::default()
+            },
+            Some(&memory),
+        )?;
+        seed_idle_lease(&coherence, &lease_path).await?;
+
+        let fixture = spawn_evicted_reopen_fixture(
+            &ns,
+            ("/share/target.txt", &target_path),
+            &[],
+            &io_pool,
+            &memory,
+            Some(coherence.clone()),
+            Arc::clone(&fd_released),
+        )?;
+        let waiter = enqueue_descriptor(&fixture.handle, fixture.target_pin, Arc::clone(&ns));
+        assert_eq!(fixture.handle.ask(BudgetMsg::Counts).await?.resident, 0);
+        fixture.handle.send(BudgetMsg::ReopenFinished {
+            pin: fixture.target_pin,
+            result: Err(Errno::MFILE),
+            exhausted: false,
+        })?;
+        let reopened = waiter.await??;
+        assert!(
+            fixture
+                .expected_identity
+                .matches(&HostAttr::of(reopened.as_fd())?.node_identity())
+        );
+        assert_eq!(coherence.stats().await?.idle_fds, 0);
+        assert_eq!(fixture.handle.ask(BudgetMsg::Counts).await?.resident, 1);
+        drop(reopened);
+
+        let released = Arc::clone(&fd_released).notified_owned();
+        fd_released.notify_waiters();
+        assert_eq!(
+            prepare_reopen_start(
+                ReopenStart::EvictLease {
+                    coherence: coherence.clone(),
+                    fallback_errno: Errno::MFILE,
+                    released,
+                },
+                &io_pool,
+                &fd_released,
+            )
+            .await,
+            Ok(())
+        );
+        let released = Arc::clone(&fd_released).notified_owned();
+        assert_eq!(
+            prepare_reopen_start(
+                ReopenStart::EvictLease {
+                    coherence,
+                    fallback_errno: Errno::MFILE,
+                    released,
+                },
+                &io_pool,
+                &fd_released,
+            )
+            .await,
+            Err(Errno::MFILE)
+        );
+
+        stop_evicted_fixture(fixture).await?;
+        coherence_runner.stop().await?;
+        io_pool.flush_closes().await;
+        coord.stop().await;
+        io_pool.close().await;
+        drop(pressure);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn emfile_exhausted_returns_error_or_evicts_newly_idle_pin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("descriptor-budget-exhausted-lease");
+        let target_path = dir.path().join("target.txt");
+        let idle_path = dir.path().join("idle.txt");
+        drop(File::create(&target_path)?);
+        drop(File::create(&idle_path)?);
+
+        let ns = test_namespace(dir.path())?;
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let fd_released = Arc::new(Notify::new());
+        let (coherence, coherence_runner) = spawn_coherence_actor_with_pool(
+            io_pool.clone(),
+            Arc::new(NoopNoticeSink),
+            Arc::new(NoopDaxBackend),
+            CoherenceConfig {
+                fd_released: Some(Arc::clone(&fd_released)),
+                ..CoherenceConfig::default()
+            },
+            Some(&memory),
+        )?;
+
+        let exhausted_fixture = spawn_evicted_reopen_fixture(
+            &ns,
+            ("/share/target.txt", &target_path),
+            &[],
+            &io_pool,
+            &memory,
+            Some(coherence.clone()),
+            Arc::clone(&fd_released),
+        )?;
+        let exhausted_waiter = enqueue_descriptor(
+            &exhausted_fixture.handle,
+            exhausted_fixture.target_pin,
+            Arc::clone(&ns),
+        );
+        assert_eq!(
+            exhausted_fixture
+                .handle
+                .ask(BudgetMsg::Counts)
+                .await?
+                .resident,
+            0
+        );
+        exhausted_fixture.handle.send(BudgetMsg::ReopenFinished {
+            pin: exhausted_fixture.target_pin,
+            result: Err(Errno::MFILE),
+            exhausted: false,
+        })?;
+        assert_eq!(exhausted_waiter.await?.err(), Some(Errno::MFILE));
+        stop_evicted_fixture(exhausted_fixture).await?;
+
+        let newly_idle_fixture = spawn_evicted_reopen_fixture(
+            &ns,
+            ("/share/target.txt", &target_path),
+            &[("/share/idle.txt", &idle_path)],
+            &io_pool,
+            &memory,
+            Some(coherence),
+            fd_released,
+        )?;
+        let retry_waiter = enqueue_descriptor(
+            &newly_idle_fixture.handle,
+            newly_idle_fixture.target_pin,
+            Arc::clone(&ns),
+        );
+        assert_eq!(
+            newly_idle_fixture
+                .handle
+                .ask(BudgetMsg::Counts)
+                .await?
+                .resident,
+            1
+        );
+        newly_idle_fixture.handle.send(BudgetMsg::ReopenFinished {
+            pin: newly_idle_fixture.target_pin,
+            result: Err(Errno::MFILE),
+            exhausted: true,
+        })?;
+        let recovered = retry_waiter.await??;
+        assert!(
+            newly_idle_fixture
+                .expected_identity
+                .matches(&HostAttr::of(recovered.as_fd())?.node_identity())
+        );
+        assert_eq!(
+            newly_idle_fixture
+                .handle
+                .ask(BudgetMsg::Counts)
+                .await?
+                .resident,
+            1
+        );
+        drop(recovered);
+
+        stop_evicted_fixture(newly_idle_fixture).await?;
+        coherence_runner.stop().await?;
+        io_pool.flush_closes().await;
+        coord.stop().await;
+        io_pool.close().await;
+        drop(pressure);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_waiters_on_emfile_reopen_trigger_single_eviction()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("descriptor-budget-coalesce-emfile");
+        let idle_count = 5usize;
+        let waiter_count = 4usize;
+        let mut files = Vec::with_capacity(idle_count + 1);
+        for idx in 0..=idle_count {
+            let path = dir.path().join(format!("c{idx}.txt"));
+            drop(File::create(&path)?);
+            files.push(path);
+        }
+
+        let ns = test_namespace(dir.path())?;
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (releases, rel_rx) = ReleaseSignal::new();
+        let (pressure_tx, pressure_rx) = watch::channel(BudgetPressure {
+            counts: DescriptorCounts::default(),
+            emfile: false,
+        });
+        let (coherence_tx, coherence_rx) = watch::channel(None);
+        let mut actor = DescriptorBudgetActor::new(
+            None,
+            io_pool.clone(),
+            pressure_tx,
+            coherence_rx,
+            releases,
+            Arc::new(Notify::new()),
+        );
+
+        let target_spec = spec_for_file(&ns, "/share/c0.txt", &files[0])?;
+        let expected_identity = target_spec.identity;
+        let reopen_spec = Arc::new(ReopenSpec {
+            namespace: Arc::clone(&ns),
+            placement: target_spec.placement.clone(),
+            host_paths: vec![target_spec.host_path.clone()],
+            identity: target_spec.identity,
+            policy: ReopenPolicy::Strict,
+        });
+        let (target_pin, target_fd) = actor.insert_pin_slot(target_spec);
+        drop(target_fd);
+        let evicted_target = actor.evict_one_lru();
+        assert!(evicted_target.is_some());
+        drop(evicted_target);
+
+        let mut all_pins = vec![target_pin];
+        for (idx, path) in files.iter().enumerate().skip(1) {
+            let (pin, fd) =
+                actor.insert_pin_slot(spec_for_file(&ns, &format!("/share/c{idx}.txt"), path)?);
+            drop(fd);
+            all_pins.push(pin);
+        }
+        drop(actor.in_flight.insert(
+            target_pin,
+            InFlightReopen {
+                spec: reopen_spec,
+                waiters: Vec::new(),
+            },
+        ));
+        let (handle, runner) = spawn_actor_with_memory(actor, &memory);
+
+        let waiters: Vec<_> = (0..waiter_count)
+            .map(|_| enqueue_descriptor(&handle, target_pin, Arc::clone(&ns)))
+            .collect();
+
+        let before = handle.ask(BudgetMsg::Counts).await?;
+        assert_eq!(before.resident, idle_count);
+        assert_eq!(before.budget, None);
+
+        handle.send(BudgetMsg::ReopenFinished {
+            pin: target_pin,
+            result: Err(Errno::MFILE),
+            exhausted: false,
+        })?;
+
+        let mut received = Vec::with_capacity(waiter_count);
+        for waiter in waiters {
+            let fd = waiter.await??;
+            assert!(expected_identity.matches(&HostAttr::of(fd.as_fd())?.node_identity()));
+            received.push(fd);
+        }
+        for fd in &received[1..] {
+            assert!(Arc::ptr_eq(&received[0], fd));
+        }
+
+        let after = handle.ask(BudgetMsg::Counts).await?;
+        assert_eq!(after.resident, idle_count);
+        assert_eq!(after.budget, None);
+        assert!(pressure_rx.borrow().emfile);
+        drop(received);
+
+        handle.send(BudgetMsg::DropPins(all_pins))?;
+        assert_eq!(handle.ask(BudgetMsg::Counts).await?.resident, 0);
+        io_pool.flush_closes().await;
+        runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        drop((pressure, coherence_tx, rel_rx));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn psi_reclaim_evicts_resident_descriptors_without_adding_a_cap()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = voidport_test_host::TempDir::new("descriptor-budget-psi");
         let mut files = Vec::new();
@@ -1014,7 +1935,6 @@ mod tests {
         let (releases, rel_rx) = ReleaseSignal::new();
         let (budget, runner) = DescriptorBudget::spawn(
             None,
-            DescriptorLimit::reached(64),
             io_pool.clone(),
             &memory,
             releases,
@@ -1028,46 +1948,24 @@ mod tests {
             .map(|(idx, p)| spec_for_file(&ns, &format!("/share/p{idx}.txt"), p))
             .collect::<Result<_, _>>()?;
         let pins = budget.install_batch(specs).await?;
+        let held = budget.descriptor(pins[0], Arc::clone(&ns)).await?;
         let initial = budget.counts().await;
         assert_eq!(initial.resident, 8);
-        assert_eq!(initial.budget, 32);
-        assert!(!budget.pressure_snapshot().lowered);
+        assert_eq!(initial.budget, None);
         assert_eq!(pressure_rx.borrow_and_update().counts, initial);
 
         pressure.set(PressureLevel::Elevated)?;
         pressure_rx.changed().await?;
         let after_elevated = *pressure_rx.borrow_and_update();
-        assert_eq!(after_elevated.counts.resident, 4);
-        assert_eq!(after_elevated.counts.budget, 32);
-        assert!(!after_elevated.lowered);
+        assert_eq!(after_elevated.counts.resident, 1);
+        assert_eq!(after_elevated.counts.budget, None);
 
+        drop(held);
         pressure.set(PressureLevel::Critical)?;
         pressure_rx.changed().await?;
         let after_critical = *pressure_rx.borrow_and_update();
-        assert_eq!(after_critical.counts.resident, 2);
-        assert_eq!(after_critical.counts.budget, 32);
-        assert!(!after_critical.lowered);
-
-        budget.note_emfile();
-        assert_eq!(budget.evict_for_room(Some(1)).await, 1);
-        let after_emfile = budget.pressure_snapshot();
-        assert_eq!(after_emfile.counts.resident, 1);
-        assert_eq!(after_emfile.counts.budget, 1);
-        assert!(after_emfile.emfile);
-        assert!(after_emfile.lowered);
-
-        budget.clear_emfile(54, 64);
-        let partial = budget.counts().await;
-        assert_eq!(partial.budget, 6);
-        assert!(!budget.pressure_snapshot().emfile);
-        assert!(budget.pressure_snapshot().lowered);
-
-        budget.clear_emfile(2, 64);
-        let recovered = budget.counts().await;
-        let recovered_pressure = budget.pressure_snapshot();
-        assert_eq!(recovered.budget, 32);
-        assert!(!recovered_pressure.emfile);
-        assert!(!recovered_pressure.lowered);
+        assert_eq!(after_critical.counts.resident, 0);
+        assert_eq!(after_critical.counts.budget, None);
 
         budget.drop_pins(pins);
         budget.flush_drops().await;

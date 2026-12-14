@@ -45,7 +45,7 @@ async fn server_info_preserves_configured_version_and_propagates_bridge_error() 
             unnamed_node_descriptors,
             node_descriptor_budget
         ),
-        (11, 2, 1024)
+        (11, 2, Some(1024))
     );
     assert!(log_file.is_some());
 

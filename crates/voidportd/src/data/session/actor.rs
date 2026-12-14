@@ -25,7 +25,7 @@ use super::msg::{
 use super::read_view::{SessionReadView, SessionReadWriter};
 use super::{CancelTarget, OpenHandle};
 use crate::data::descriptor_budget::{DescriptorBudget, PinId};
-use crate::data::ids::{Generations, IdSpace};
+use crate::data::ids::IdSpace;
 use crate::data::node::{NamespaceReconcile, NodeSnapshot, NodeTable};
 use crate::data::{ResultTraceExt as _, put_map, shrink_map_if_sparse, shrink_set_if_sparse};
 use crate::reclaim::ReleaseSignal;
@@ -66,8 +66,7 @@ impl SessionActor {
         notices: NoticePump,
         ack_rx: mpsc::UnboundedReceiver<NoticeAck>,
     ) -> Result<(Self, SessionReadView), Errno> {
-        let generations = Generations::seeded();
-        let mut nodes = NodeTable::new(generations.space());
+        let mut nodes = NodeTable::new(init.ids);
         let root_snap = init.root.snapshot();
         let root_indexed = init.root.indexed && !init.root.unnamed;
         nodes.insert_root(init.root).map_err(|_| Errno::NOMEM)?;
@@ -86,7 +85,7 @@ impl SessionActor {
                 mutability: init.mutability,
                 nodes,
                 read_writer,
-                handle_ids: generations.space(),
+                handle_ids: init.ids,
                 next_conn: 0,
                 open_conns: 0,
                 connections: HashMap::new(),
@@ -648,7 +647,7 @@ mod tests {
 
     use super::super::{DirHandleData, FileHandleData, SessionHandle};
     use super::*;
-    use crate::data::descriptor_budget::{DescriptorLimit, PinSpec, Placement};
+    use crate::data::descriptor_budget::{PinSpec, Placement};
     use crate::data::ino::InoHold;
     use crate::data::node::{GivenName, NodeBacking, NodeEntry, NodeKey, NodeMove, ROOT_NODE_ID};
 
@@ -687,6 +686,7 @@ mod tests {
     struct TestSessionEnv {
         namespace: Arc<Namespace>,
         privileged_rx: watch::Receiver<Arc<crate::data::metadata::PrivilegedMap>>,
+        ids: IdSpace,
         budget: DescriptorBudget,
         releases: ReleaseSignal,
         memory: voidport_actor::MemoryHandle,
@@ -717,6 +717,7 @@ mod tests {
                 removed_names: RemovedNames::Ignored,
                 mutability,
                 root: synth_root(subpath),
+                ids: env.ids,
                 budget: env.budget.clone(),
                 releases: env.releases.clone(),
             },
@@ -786,7 +787,6 @@ mod tests {
         let (releases, rel_rx) = ReleaseSignal::new();
         let (budget, budget_runner) = DescriptorBudget::spawn(
             None,
-            DescriptorLimit::reached(32),
             io_pool.clone(),
             &memory,
             releases.clone(),
@@ -798,6 +798,7 @@ mod tests {
         let env = TestSessionEnv {
             namespace: Arc::clone(&initial_ns),
             privileged_rx: priv_rx,
+            ids: IdSpace::seeded()?,
             budget: budget.clone(),
             releases,
             memory,
@@ -863,7 +864,6 @@ mod tests {
         let (releases, rel_rx) = ReleaseSignal::new();
         let (budget, budget_runner) = DescriptorBudget::spawn(
             None,
-            DescriptorLimit::reached(32),
             io_pool.clone(),
             &memory,
             releases.clone(),
@@ -886,6 +886,7 @@ mod tests {
                 removed_names: RemovedNames::Ignored,
                 mutability: Mutability::Mutable,
                 root: synth_root(&subpath),
+                ids: IdSpace::seeded()?,
                 budget,
                 releases,
             },
@@ -1187,7 +1188,6 @@ mod tests {
         let (releases, rel_rx) = ReleaseSignal::new();
         let (budget, budget_runner) = DescriptorBudget::spawn(
             None,
-            DescriptorLimit::reached(64),
             io_pool.clone(),
             &memory,
             releases.clone(),
@@ -1198,6 +1198,7 @@ mod tests {
         let env = TestSessionEnv {
             namespace: Arc::clone(&ns),
             privileged_rx: priv_rx,
+            ids: IdSpace::seeded()?,
             budget: budget.clone(),
             releases,
             memory,

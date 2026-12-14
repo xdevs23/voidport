@@ -38,6 +38,13 @@ pub(super) enum DescriptorWaiter {
 }
 
 impl DescriptorWaiter {
+    pub(super) fn is_closed(&self) -> bool {
+        match self {
+            Self::Fd(reply) => reply.is_closed(),
+            Self::ForGraft { reply, .. } => reply.is_closed(),
+        }
+    }
+
     pub(super) fn send_ok(self, fd: Arc<OwnedFd>) {
         match self {
             Self::Fd(reply) => reply.send(Ok(fd)),
@@ -58,18 +65,22 @@ pub(super) enum BudgetMsg {
     InstallBatch(Vec<PinSpec>, Reply<Result<Vec<PinId>, Errno>>),
     Descriptor(PinId, Arc<Namespace>, DescriptorReply),
     DescriptorForGraft(PinId, HostTarget, Arc<Namespace>, GraftDescriptorReply),
-    ReopenFinished(PinId, Result<ReopenResult, Errno>),
+    ReopenFinished {
+        pin: PinId,
+        result: Result<ReopenResult, Errno>,
+        exhausted: bool,
+    },
     DropPin(PinId),
     DropPins(Vec<PinId>),
     AdoptUnnamed(NodeIdentity, Arc<OwnedFd>),
     UpdatePaths(Vec<PinPathUpdate>),
     RewriteHostPaths(Vec<(HostBacking, HostBacking)>),
     AddHostPath(PinId, HostBacking),
-    EvictForRoom(Option<usize>, Reply<usize>),
+    EvictForRoom(Reply<usize>),
     SnapshotPaths(PinId, Reply<Option<(Placement, Vec<HostBacking>)>>),
     Counts(Reply<DescriptorCounts>),
     NoteEmfile,
-    ClearEmfile(usize, u64),
+    ClearEmfile,
     CloseNotifyDone,
 }
 
@@ -77,23 +88,6 @@ pub(super) enum BudgetMsg {
 pub(crate) struct BudgetPressure {
     pub counts: DescriptorCounts,
     pub emfile: bool,
-    pub lowered: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DescriptorLimit(usize);
-
-impl DescriptorLimit {
-    #[must_use]
-    pub fn reached(soft: u64) -> Self {
-        let clamped = usize::try_from(soft).unwrap_or(usize::MAX);
-        Self((clamped / 2).max(1))
-    }
-
-    #[must_use]
-    pub const fn get(self) -> usize {
-        self.0
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -127,30 +121,26 @@ impl DescriptorBudget {
     #[must_use]
     pub fn spawn(
         configured: Option<NonZeroUsize>,
-        limit: DescriptorLimit,
         io_pool: IoPool,
         memory: &MemoryHandle,
         releases: ReleaseSignal,
         fd_released: Arc<Notify>,
     ) -> (Self, ActorRunner) {
-        let initial_budget = configured.map_or_else(|| limit.get(), NonZeroUsize::get);
         let initial_pressure = BudgetPressure {
             counts: DescriptorCounts {
                 resident: 0,
                 unnamed: 0,
-                budget: initial_budget,
+                budget: configured.map(NonZeroUsize::get),
             },
             emfile: false,
-            lowered: false,
         };
         let (pressure_tx, pressure) = watch::channel(initial_pressure);
-        let (coherence_tx, _) = watch::channel(None);
+        let (coherence_tx, coherence_rx) = watch::channel(None);
         let actor = DescriptorBudgetActor::new(
             configured.map(NonZeroUsize::get),
-            limit.get(),
-            initial_budget,
             io_pool.clone(),
             pressure_tx,
+            coherence_rx,
             releases,
             Arc::clone(&fd_released),
         );
@@ -194,11 +184,8 @@ impl DescriptorBudget {
         self.fire(BudgetMsg::NoteEmfile, "note_emfile");
     }
 
-    pub fn clear_emfile(&self, open_fds: usize, soft_nofile: u64) {
-        self.fire(
-            BudgetMsg::ClearEmfile(open_fds, soft_nofile),
-            "clear_emfile",
-        );
+    pub fn clear_emfile(&self) {
+        self.fire(BudgetMsg::ClearEmfile, "clear_emfile");
     }
 
     pub async fn counts(&self) -> DescriptorCounts {
@@ -234,11 +221,16 @@ impl DescriptorBudget {
         Fut: std::future::Future<Output = Result<T, Errno>>,
     {
         loop {
+            let mut released = std::pin::pin!(self.fd_released.notified());
+            let already_released = released.as_mut().enable();
             match op().await {
                 Ok(val) => return Ok(val),
                 Err(errno) if out_of_descriptors(errno) => {
+                    if already_released || released.as_mut().enable() {
+                        continue;
+                    }
                     self.note_emfile();
-                    if self.evict_for_room(None).await == 0 {
+                    if self.evict_for_room().await == 0 {
                         return Err(errno);
                     }
                 }
@@ -252,13 +244,10 @@ impl DescriptorBudget {
         pin: PinId,
         namespace: Arc<Namespace>,
     ) -> Result<Arc<OwnedFd>, Errno> {
-        self.retry_emfile(|| async {
-            self.inner
-                .ask(|r| BudgetMsg::Descriptor(pin, Arc::clone(&namespace), r))
-                .await
-                .map_err(|_| Errno::NODEV)?
-        })
-        .await
+        self.inner
+            .ask(|r| BudgetMsg::Descriptor(pin, namespace, r))
+            .await
+            .map_err(|_| Errno::NODEV)?
     }
 
     pub async fn descriptor_for_graft(
@@ -267,15 +256,10 @@ impl DescriptorBudget {
         graft: HostTarget,
         namespace: Arc<Namespace>,
     ) -> Result<Option<(Arc<OwnedFd>, HostBacking)>, Errno> {
-        self.retry_emfile(|| async {
-            self.inner
-                .ask(|r| {
-                    BudgetMsg::DescriptorForGraft(pin, graft.clone(), Arc::clone(&namespace), r)
-                })
-                .await
-                .map_err(|_| Errno::NODEV)?
-        })
-        .await
+        self.inner
+            .ask(|r| BudgetMsg::DescriptorForGraft(pin, graft, namespace, r))
+            .await
+            .map_err(|_| Errno::NODEV)?
     }
 
     pub fn drop_pin(&self, pin: PinId) {
@@ -324,12 +308,8 @@ impl DescriptorBudget {
         self.io_pool.flush_closes().await;
     }
 
-    pub async fn evict_for_room(&self, count: Option<usize>) -> usize {
-        let evicted_pins = self
-            .inner
-            .ask(|r| BudgetMsg::EvictForRoom(count, r))
-            .await
-            .unwrap_or(0);
+    pub async fn evict_for_room(&self) -> usize {
+        let evicted_pins = self.inner.ask(BudgetMsg::EvictForRoom).await.unwrap_or(0);
         if evicted_pins > 0 {
             self.io_pool.flush_closes().await;
             self.fd_released.notify_waiters();
@@ -337,8 +317,7 @@ impl DescriptorBudget {
         }
         let coherence = self.coherence_tx.borrow().clone();
         if let Some(coherence) = coherence {
-            let want = count.unwrap_or(1).max(1);
-            let evicted_leases = coherence.evict_idle_leases(want).await.unwrap_or(0);
+            let evicted_leases = coherence.evict_idle_leases(1).await.unwrap_or(0);
             if evicted_leases > 0 {
                 self.io_pool.flush_closes().await;
                 self.fd_released.notify_waiters();
@@ -364,14 +343,14 @@ impl DescriptorBudget {
 impl EvictionCallback for DescriptorBudget {
     fn evict_descriptors(&self) -> EvictionFuture {
         let budget = self.clone();
-        Box::pin(async move { budget.evict_for_room(None).await })
+        Box::pin(async move { budget.evict_for_room().await })
     }
 }
 
 impl FdEvictor for DescriptorBudget {
     fn evict_descriptors(&self) -> FdEvictionFuture {
         let budget = self.clone();
-        Box::pin(async move { budget.evict_for_room(None).await })
+        Box::pin(async move { budget.evict_for_room().await })
     }
 }
 

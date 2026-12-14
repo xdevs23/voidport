@@ -27,6 +27,7 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::data::dax::DaxRouter;
 use crate::data::descriptor_budget::{DescriptorBudget, PinSpec, Placement};
+use crate::data::ids::IdSpace;
 use crate::data::ino::{InoHandle, Numbered};
 use crate::data::metadata::MetadataHandle;
 use crate::data::node::{NodeBacking, NodeEntry, ROOT_NODE_ID};
@@ -41,6 +42,7 @@ pub struct DataPlane {
     pub coherence: CoherenceHandle,
     pub locks: LockHandle,
     pub ino: InoHandle,
+    pub ids: IdSpace,
     pub budget: DescriptorBudget,
     pub metadata: MetadataHandle,
     pub dax: DaxRouter,
@@ -240,6 +242,7 @@ impl DataPlane {
                 removed_names,
                 mutability,
                 root,
+                ids: self.ids,
                 budget: self.budget.clone(),
                 releases: self.releases.clone(),
             };

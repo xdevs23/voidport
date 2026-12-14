@@ -13,7 +13,6 @@ use voidport_control::{
 use voidport_rules::{GuestIds, HostIds, NamespacePath, OwnerPresentation};
 use voidport_test_support::create_directory;
 use voidportd::control::service::{Handled, Service};
-use voidportd::data::descriptor_budget::DescriptorLimit;
 use voidportd::error::render;
 use voidportd::state::{
     InstanceLock, LoadError, LockError, StateDocument, load, load_document, persist,
@@ -53,7 +52,6 @@ fn service(directory: &Path, state_file: &Path) -> Service {
         directory.join("control.sock"),
         environment,
         loaded,
-        DescriptorLimit::reached(u64::MAX),
         None,
     )
 }

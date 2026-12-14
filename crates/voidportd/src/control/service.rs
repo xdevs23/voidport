@@ -13,7 +13,6 @@ use voidport_control::{ControlError, ErrorCode, ListenerInfo, Request, Response,
 use voidport_locks::LockHandle;
 use voidport_state::{Environment, LoadedState, NoopBridge, Snapshot, StateConfig, StateService};
 
-use crate::data::descriptor_budget::DescriptorLimit;
 use crate::data::session::SessionHandle;
 use crate::data::sessions::SessionsHandle;
 
@@ -166,7 +165,6 @@ impl Service {
         control_socket: impl Into<PathBuf>,
         environment: Environment,
         loaded: LoadedState,
-        _descriptor_limit: DescriptorLimit,
         log_file: Option<PathBuf>,
     ) -> Self {
         let fallback_snapshot = Arc::new(Snapshot {

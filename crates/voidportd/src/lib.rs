@@ -11,7 +11,7 @@ pub mod holder;
 pub mod host;
 pub mod launch;
 pub mod mesh;
-pub mod reclaim;
+pub(crate) mod reclaim;
 pub mod seed;
 pub mod socket;
 pub mod state;

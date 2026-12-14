@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
 use std::hash::Hash;
 
-pub use descriptor_budget::DescriptorLimit;
+pub use ids::ClockError;
 pub use voidport_transport::{Endpoint, SocketTransport, Transport};
 
 pub(crate) fn put_map<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, val: V) {
