@@ -6,15 +6,12 @@ use std::sync::Arc;
 use rustix::fs::{AtFlags, FileType, Mode};
 use rustix::io::Errno;
 use voidport_coherence::{CoherenceError, OwnChangeGuard, OwnDirWriteGuard};
-use voidport_host::metadata::{
-    MODE_PERM_MASK, MetadataError, PrivilegedBits, XattrMetadataStore, host_mode,
-    host_mode_with_owner_floor,
-};
 use voidport_host::open::{MadeEntry, out_of_descriptors, pin_child};
 use voidport_host::{
-    FileKind, HostAttr, HostIdentity, HostLocator, NodeIdentity, chown_fd, mkdirat, mknodat,
-    symlinkat, unlinkat,
+    FileKind, HostAttr, HostIdentity, NodeIdentity, chown_fd, host_mode_with_owner_floor, mkdirat,
+    mknodat, symlinkat, unlinkat,
 };
+use voidport_meta::{MODE_PERM_MASK, StoredMetadata, host_mode};
 use voidport_proto::attr::EntryOut;
 use voidport_proto::frame::Frame;
 use voidport_proto::message::RequestHead;
@@ -29,8 +26,9 @@ use voidport_transport::FrameOutcome;
 use super::node::{
     ParentDir, PinnedChild, Resolved, admit_pinned, entry_of, is_direct_child_backing,
 };
-use super::{OpCtx, apply_mode_with_floor, name_of};
-use crate::data::descriptor_budget::{PinId, Placement};
+use super::{OpCtx, name_of};
+use crate::data::descriptor_budget::Placement;
+use crate::data::metadata;
 use crate::data::node::NodeSnapshot;
 
 pub fn finish_created_attrs(
@@ -39,7 +37,7 @@ pub fn finish_created_attrs(
     found: &mut HostAttr,
     caller: GuestIds,
     requested_mode: Option<(FileKind, u32)>,
-) -> Result<Option<u32>, Errno> {
+) -> Result<Option<StoredMetadata>, Errno> {
     let host_ids = namespace.ownership().reverse_for_create(caller);
     let chowned = found.owner() != host_ids
         && match chown_fd(fd, Some(host_ids.uid), Some(host_ids.gid)) {
@@ -50,67 +48,22 @@ pub fn finish_created_attrs(
                 false
             }
         };
-    let mode_changed = if let Some((kind, mode)) = requested_mode
-        && let (actual, needed_vmode) = host_mode_with_owner_floor(kind, mode)
-        && (needed_vmode.is_some() || (found.host_mode() & MODE_PERM_MASK) != actual)
-    {
-        apply_mode_with_floor(fd, kind, mode)?;
-        true
-    } else {
-        false
-    };
-    if chowned || mode_changed {
+    if chowned {
         *found = HostAttr::of(fd)?;
-        XattrMetadataStore::read_virtual_mode_for(fd, found)
+    }
+    let Some((kind, mode)) = requested_mode else {
+        metadata::remove_for_fd(namespace, fd, found);
+        return Ok(None);
+    };
+    let (actual, needed_vmode) = host_mode_with_owner_floor(kind, mode);
+    if needed_vmode.is_some() || (found.host_mode() & MODE_PERM_MASK) != actual {
+        let (updated_attr, stored) =
+            metadata::apply_mode_and_metadata(namespace, fd, kind, mode, true)?;
+        *found = updated_attr;
+        Ok(stored)
     } else {
-        Ok(None)
+        metadata::record_created_metadata(namespace, fd, found, mode)
     }
-}
-
-pub(super) async fn set_privileged_bits(
-    ctx: &OpCtx<'_>,
-    identity: NodeIdentity,
-    locators: Vec<HostLocator>,
-    bits: PrivilegedBits,
-) -> Result<(), Errno> {
-    match ctx
-        .plane
-        .metadata
-        .set_privileged(ctx.session.name().clone(), identity, locators, bits)
-        .await
-    {
-        Ok(_) | Err(MetadataError::Retired) => Ok(()),
-        Err(MetadataError::Oom(_)) => Err(Errno::NOMEM),
-        Err(_) => Err(Errno::IO),
-    }
-}
-
-pub(super) async fn record_created_privileged(
-    ctx: &OpCtx<'_>,
-    site: &WriteSite,
-    identity: NodeIdentity,
-    mode: u32,
-) -> Result<(), Errno> {
-    let bits = PrivilegedBits::of(mode);
-    if bits.is_empty() || ctx.session.privileged(&site.namespace).is_masked() {
-        return Ok(());
-    }
-    set_privileged_bits(ctx, identity, vec![HostLocator::of(&site.host_path)], bits).await
-}
-
-pub async fn record_locators_for(
-    ctx: &OpCtx<'_>,
-    pin: PinId,
-    fallback: Option<&HostBacking>,
-) -> Vec<HostLocator> {
-    if let Some((_, paths)) = ctx.plane.budget.snapshot_paths(pin).await
-        && !paths.is_empty()
-    {
-        return paths.iter().map(HostLocator::of).collect();
-    }
-    fallback
-        .map(|b| vec![HostLocator::of(b)])
-        .unwrap_or_default()
 }
 
 pub struct WriteSite {
@@ -149,7 +102,7 @@ impl WriteSite {
         &'a self,
         fd: OwnedFd,
         host_attr: &'a HostAttr,
-        vmode: Option<u32>,
+        stored: Option<StoredMetadata>,
     ) -> PinnedChild<'a> {
         PinnedChild {
             parent: &self.parent,
@@ -160,7 +113,7 @@ impl WriteSite {
             mode: self.mode,
             fd,
             host_attr,
-            vmode,
+            stored,
         }
     }
 }
@@ -364,7 +317,7 @@ enum CreateOp {
 }
 
 enum CreateAttempt {
-    Done(OwnedFd, Box<HostAttr>, Option<u32>, bool),
+    Done(OwnedFd, Box<HostAttr>, Option<StoredMetadata>),
     NeedsPin,
 }
 
@@ -393,7 +346,7 @@ impl CreateSpec {
         }
     }
 
-    fn pin_and_finish(&self) -> Result<(OwnedFd, HostAttr, Option<u32>, bool), Errno> {
+    fn pin_and_finish(&self) -> Result<(OwnedFd, HostAttr, Option<StoredMetadata>), Errno> {
         let fd = pin_child(self.dir_fd.as_fd(), &self.name)?;
         let mut attr = HostAttr::of(fd.as_fd())?;
         let check = match &self.op {
@@ -403,7 +356,7 @@ impl CreateSpec {
             CreateOp::Symlink(target) => MadeEntry::Symlink(target.as_slice()),
         };
         let matched = check.matches(fd.as_fd(), &attr, self.server_uid)?;
-        let vmode = if matched {
+        let stored = if matched {
             finish_created_attrs(
                 &self.ns,
                 fd.as_fd(),
@@ -412,9 +365,9 @@ impl CreateSpec {
                 self.requested_mode,
             )?
         } else {
-            XattrMetadataStore::read_virtual_mode_for(fd.as_fd(), &attr)?
+            metadata::read_for_fd(&self.ns, fd.as_fd(), &attr)?
         };
-        Ok((fd, attr, vmode, matched))
+        Ok((fd, attr, stored))
     }
 }
 
@@ -429,6 +382,9 @@ async fn create_and_adopt(
         CreateOp::Mknod(_, perm) => Some((FileKind::Other, perm)),
         CreateOp::Symlink(_) => None,
     };
+    if let Some((kind, perm)) = requested_mode {
+        metadata::check_privileged_writable(&site.namespace, kind, perm, true)?;
+    }
     let spec = CreateSpec {
         dir_fd: Arc::clone(&site.dir_fd),
         name: site.name.clone(),
@@ -446,17 +402,15 @@ async fn create_and_adopt(
         .spawn(move || {
             first_spec.create_on_host()?;
             match first_spec.pin_and_finish() {
-                Ok((fd, attr, vmode, matched)) => {
-                    Ok(CreateAttempt::Done(fd, Box::new(attr), vmode, matched))
-                }
+                Ok((fd, attr, stored)) => Ok(CreateAttempt::Done(fd, Box::new(attr), stored)),
                 Err(err) if out_of_descriptors(err) => Ok(CreateAttempt::NeedsPin),
                 Err(err) => Err(err),
             }
         })
         .await
         .map_err(|_| Errno::IO)??;
-    let (fd, attr, vmode, matched) = match first {
-        CreateAttempt::Done(fd, attr, vmode, matched) => (fd, *attr, vmode, matched),
+    let (fd, attr, stored) = match first {
+        CreateAttempt::Done(fd, attr, stored) => (fd, *attr, stored),
         CreateAttempt::NeedsPin => {
             ctx.plane.budget.note_emfile();
             ctx.plane
@@ -468,17 +422,7 @@ async fn create_and_adopt(
                 .await?
         }
     };
-    if matched && let Some((_, m)) = requested_mode {
-        record_created_privileged(ctx, site, attr.node_identity(), m).await?;
-    }
-    let priv_after = ctx.session.privileged(&site.namespace);
-    admit_pinned(
-        ctx,
-        &site.namespace,
-        &priv_after,
-        site.pinned_child(fd, &attr, vmode),
-    )
-    .await
+    admit_pinned(ctx, &site.namespace, site.pinned_child(fd, &attr, stored)).await
 }
 
 async fn create_entry_at(
@@ -570,13 +514,24 @@ pub(super) fn pin_child_opt(
 }
 
 fn unlink_and_check(
+    ns: &Namespace,
     dir: BorrowedFd<'_>,
     name: &Name,
     flags: AtFlags,
     victim: Option<BorrowedFd<'_>>,
 ) -> Result<bool, Errno> {
     unlinkat(dir, name.as_bytes(), flags)?;
-    Ok(victim.is_some_and(|fd| HostAttr::of(fd).is_ok_and(|a| a.has_no_name())))
+    let no_name = match victim {
+        Some(fd) => match HostAttr::of(fd) {
+            Ok(attr) if attr.has_no_name() => {
+                metadata::remove_for_fd(ns, fd, &attr);
+                true
+            }
+            _ => false,
+        },
+        None => false,
+    };
+    Ok(no_name)
 }
 
 enum RemoveAttempt {
@@ -609,18 +564,23 @@ async fn remove_entry(
         .filter(|_| site.has_dir_write())
         .map(|(id, _)| id);
 
-    let (dfd, nm) = (Arc::clone(&site.dir_fd), site.name.clone());
+    let (ns_unlink, dfd, nm) = (
+        Arc::clone(&site.namespace),
+        Arc::clone(&site.dir_fd),
+        site.name.clone(),
+    );
     let (victim, no_name, victim_change) = match ctx
         .plane
         .budget
         .open_making_room(|| {
-            let (dfd, nm) = (Arc::clone(&dfd), nm.clone());
+            let (ns, dfd, nm) = (Arc::clone(&ns_unlink), Arc::clone(&dfd), nm.clone());
             move || match pin_child_opt(dfd.as_fd(), &nm)? {
                 Some((fd, actual)) if !guarded.is_some_and(|exp| exp.matches(&actual)) => {
                     Ok(RemoveAttempt::NeedGuard(fd, actual))
                 }
                 found => {
                     let no_name = unlink_and_check(
+                        &ns,
                         dfd.as_fd(),
                         &nm,
                         flags,
@@ -638,13 +598,19 @@ async fn remove_entry(
         RemoveAttempt::NeedGuard(fd, id) => {
             let victim_change = acquire_own_change(ctx, Some(id.host_identity())).await?;
             let fd = Arc::new(fd);
-            let (dfd, nm, check_fd) =
-                (Arc::clone(&site.dir_fd), site.name.clone(), Arc::clone(&fd));
+            let (ns, dfd, nm, check_fd) = (
+                Arc::clone(&site.namespace),
+                Arc::clone(&site.dir_fd),
+                site.name.clone(),
+                Arc::clone(&fd),
+            );
             let no_name = ctx
                 .plane
                 .host_io
                 .pool()
-                .spawn(move || unlink_and_check(dfd.as_fd(), &nm, flags, Some(check_fd.as_fd())))
+                .spawn(move || {
+                    unlink_and_check(&ns, dfd.as_fd(), &nm, flags, Some(check_fd.as_fd()))
+                })
                 .await
                 .map_err(|_| Errno::IO)??;
             (Some((fd, id)), no_name, victim_change)

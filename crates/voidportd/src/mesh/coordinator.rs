@@ -20,7 +20,6 @@ use super::coordinator_actor::MeshCoordinatorActor;
 use super::protocol::{FromWorker, WorkerId};
 use crate::data::ResultTraceExt as _;
 use crate::data::ino::{InoHandle, Numbered};
-use crate::data::metadata::{MetadataHandle, MetadataObserver, PrivilegedMap};
 use crate::data::sessions::SessionsHandle;
 
 pub struct MeshCoordinatorConfig {
@@ -30,7 +29,6 @@ pub struct MeshCoordinatorConfig {
     pub sessions: SessionsHandle,
     pub coherence: CoherenceHandle,
     pub ino: InoHandle,
-    pub metadata: MetadataHandle,
     pub signer: Arc<Signer>,
     pub io_pool: IoPool,
     pub synthesized_times: SynthesizedTimes,
@@ -137,11 +135,6 @@ pub(super) enum CoordMsg {
     NotifyNamespaceDeleted {
         name: NamespaceName,
     },
-    BroadcastPrivilegedUpdated {
-        namespace: NamespaceName,
-        version: u64,
-        map: Arc<PrivilegedMap>,
-    },
     AggregateSessions {
         local: Vec<SessionSummary>,
         reply: Reply<Vec<SessionSummary>>,
@@ -169,13 +162,6 @@ pub(super) enum CoordMsg {
     SendToWorker {
         worker_id: WorkerId,
         outgoing: Outgoing,
-    },
-    SendBatchToWorker {
-        worker_id: WorkerId,
-        outgoing: Vec<Outgoing>,
-    },
-    KillWorker {
-        worker_id: WorkerId,
     },
     FromWorker {
         worker_id: WorkerId,
@@ -390,24 +376,6 @@ impl MeshCoordinator {
             .or_trace("mesh coordinator stopped before NotifyNamespaceDeleted");
     }
 
-    pub fn broadcast_privileged_updated(
-        &self,
-        namespace: NamespaceName,
-        version: u64,
-        map: Arc<PrivilegedMap>,
-    ) {
-        if !self.has_live_workers() {
-            return;
-        }
-        self.inner
-            .send(CoordMsg::BroadcastPrivilegedUpdated {
-                namespace,
-                version,
-                map,
-            })
-            .or_trace("mesh coordinator stopped before BroadcastPrivilegedUpdated");
-    }
-
     pub async fn aggregate_sessions(&self, local: Vec<SessionSummary>) -> Vec<SessionSummary> {
         if !self.has_live_workers() {
             return local;
@@ -451,11 +419,5 @@ impl MeshCoordinator {
 impl PeerCoherence for MeshCoordinator {
     fn request_give_way(&self, file: HostIdentity, kind: LeaseKind) {
         self.broadcast_give_way(WorkerId::LOCAL, file, kind);
-    }
-}
-
-impl MetadataObserver for MeshCoordinator {
-    fn on_privileged_updated(&self, name: NamespaceName, version: u64, map: Arc<PrivilegedMap>) {
-        self.broadcast_privileged_updated(name, version, map);
     }
 }

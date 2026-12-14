@@ -29,7 +29,6 @@ use crate::data::dax::DaxRouter;
 use crate::data::descriptor_budget::{DescriptorBudget, PinSpec, Placement};
 use crate::data::ids::IdSpace;
 use crate::data::ino::{InoHandle, Numbered};
-use crate::data::metadata::MetadataHandle;
 use crate::data::node::{NodeBacking, NodeEntry, ROOT_NODE_ID};
 use crate::data::session::{AttachedConnection, SessionHandle, SessionInit};
 use crate::data::sessions::SessionsHandle;
@@ -44,7 +43,6 @@ pub struct DataPlane {
     pub ino: InoHandle,
     pub ids: IdSpace,
     pub budget: DescriptorBudget,
-    pub metadata: MetadataHandle,
     pub dax: DaxRouter,
     pub host_io: HostIo,
     pub signer: Option<Arc<Signer>>,
@@ -214,11 +212,6 @@ impl DataPlane {
             if mutability == Mutability::Immutable && !namespace.rules().is_immutable_at(&subpath) {
                 return Err(Errno::INVAL);
             }
-            let privileged_rx = self
-                .metadata
-                .subscribe_namespace(name.clone())
-                .await
-                .map_err(|_| Errno::IO)?;
             let (id, token) = if let Some((id, token)) = assigned_session {
                 (id, token)
             } else {
@@ -242,7 +235,6 @@ impl DataPlane {
                 name,
                 subpath,
                 namespace,
-                privileged_rx,
                 removed_names,
                 mutability,
                 root,

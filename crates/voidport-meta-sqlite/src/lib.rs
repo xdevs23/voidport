@@ -276,6 +276,15 @@ impl MetadataStore for SqliteMetadataStore {
     }
 
     fn remove(&self, target: &MetadataTarget<'_>) -> Result<(), MetadataError> {
+        let present = self.with_reader(|connection| {
+            let reading = begin(connection, TransactionBehavior::Deferred)?;
+            let present = rows::has_object(&reading, target.id)?;
+            commit(reading)?;
+            Ok(present)
+        })?;
+        if !present {
+            return Ok(());
+        }
         self.with_writer(|connection| {
             let transaction = begin(connection, TransactionBehavior::Immediate)?;
             rows::delete_object(&transaction, target.id)?;
@@ -318,6 +327,63 @@ impl MetadataStore for SqliteMetadataStore {
                     if had_row {
                         rows::delete_object(&transaction, target.id)?;
                     }
+                    None
+                }
+            };
+            commit(transaction)?;
+            Ok(result)
+        })
+    }
+
+    fn rekey(
+        &self,
+        target: &MetadataTarget<'_>,
+        previous_fingerprint: FileFingerprint,
+        apply: &mut dyn FnMut(StoredMetadata) -> Option<StoredMetadata>,
+    ) -> Result<Option<StoredMetadata>, MetadataError> {
+        let maybe_matches = self.with_reader(|connection| {
+            let reading = begin(connection, TransactionBehavior::Deferred)?;
+            let matches = rows::read_object(&reading, target.id)?.is_some_and(|stored| {
+                stored
+                    .fingerprint
+                    .rekey_target(&previous_fingerprint, &target.fingerprint)
+                    .is_some()
+            });
+            commit(reading)?;
+            Ok(matches)
+        })?;
+        if !maybe_matches {
+            return Ok(None);
+        }
+        self.with_writer(|connection| {
+            let transaction = begin(connection, TransactionBehavior::Immediate)?;
+            let Some(stored) = rows::read_object(&transaction, target.id)? else {
+                commit(transaction)?;
+                return Ok(None);
+            };
+            let Some(next_fingerprint) = stored
+                .fingerprint
+                .rekey_target(&previous_fingerprint, &target.fingerprint)
+            else {
+                commit(transaction)?;
+                return Ok(None);
+            };
+            let before_xattrs = rows::read_xattrs(&transaction, target.id)?;
+            let current = StoredMetadata {
+                privileged_bits: stored.privileged_bits,
+                virtual_mode: stored.virtual_mode,
+                virtual_owner: stored.virtual_owner,
+                xattrs: before_xattrs.clone(),
+            };
+            let result = match apply(current) {
+                Some(meta) if !meta.is_empty() => {
+                    meta.validate()?;
+                    rows::upsert_object(&transaction, target.id, next_fingerprint, &meta)?;
+                    rows::sync_xattrs(&transaction, target.id, &before_xattrs, &meta.xattrs)?;
+                    Some(meta)
+                }
+                Some(_) | None => {
+                    rows::delete_object(&transaction, target.id)?;
                     None
                 }
             };

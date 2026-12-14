@@ -7,10 +7,10 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_actor::{try_push_vec, try_vec_with_capacity};
 use voidport_host::dir::{DirReadError, RawDirEntry, read_dir_chunk, seek_dir};
-use voidport_host::metadata::XattrMetadataStore;
 use voidport_host::open::{out_of_descriptors, pin_child, pin_relative, reopen};
 use voidport_host::{ChildXattrProbe, HostAttr};
 use voidport_linux_limits::LIMITS;
+use voidport_meta::StoredMetadata;
 use voidport_proto::frame::FrameWriter;
 use voidport_proto::length::wire_len;
 use voidport_proto::ops::dir::{DirCursor, DirEntryHeader, EntryType, ReaddirplusResponse};
@@ -25,6 +25,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use super::OpCtx;
 use super::node::{ParentDir, is_direct_child_backing};
+use crate::data::metadata;
 
 const START: u8 = 0;
 const HOST: u8 = 1;
@@ -130,10 +131,10 @@ pub(super) struct ScannedHostEntry {
     pub(super) mode: EffectiveMode,
     pub(super) fd: Option<OwnedFd>,
     pub(super) attr: HostAttr,
-    pub(super) vmode: Option<u32>,
+    pub(super) stored: Option<StoredMetadata>,
 }
 
-pub(super) type PinnedCold = (OwnedFd, HostAttr, Option<u32>);
+pub(super) type PinnedCold = (OwnedFd, HostAttr, Option<StoredMetadata>);
 
 pub(super) struct ScanOutcome {
     pub(super) entries: Vec<ScannedHostEntry>,
@@ -183,14 +184,9 @@ fn scan_chunk_entry(
     ) {
         return Ok(None);
     }
-    let vmode = match &fd {
-        Some(fd) => XattrMetadataStore::read_virtual_mode_for(fd.as_fd(), &attr)?,
-        None => XattrMetadataStore::read_virtual_mode_of_child(
-            parent_fd.as_fd(),
-            name.as_bytes(),
-            &attr,
-            child_xattr,
-        )?,
+    let stored = match &fd {
+        Some(fd) => metadata::read_for_fd(ns, fd.as_fd(), &attr)?,
+        None => metadata::read_for_child(ns, parent_fd.as_fd(), &name, &attr, child_xattr)?,
     };
     let host_path = match (use_parent, parent_host_path) {
         (true, Some(hp)) => hp.child(&name),
@@ -205,7 +201,7 @@ fn scan_chunk_entry(
         mode,
         fd,
         attr,
-        vmode,
+        stored,
     }))
 }
 
@@ -217,7 +213,7 @@ fn verify_unpinned_entries(
 ) -> Result<(), Errno> {
     let mut write = 0;
     for read in 0..entries.len() {
-        if entries[read].fd.is_none() && (dir_changed || entries[read].vmode.is_some()) {
+        if entries[read].fd.is_none() && (dir_changed || entries[read].stored.is_some()) {
             let fd = match pin_child(parent_fd.as_fd(), &entries[read].name) {
                 Ok(fd) => fd,
                 Err(Errno::NOENT) => continue,
@@ -230,9 +226,9 @@ fn verify_unpinned_entries(
             ) {
                 continue;
             }
-            let vmode = XattrMetadataStore::read_virtual_mode_for(fd.as_fd(), &attr)?;
+            let stored = metadata::read_for_fd(ns, fd.as_fd(), &attr)?;
             entries[read].attr = attr;
-            entries[read].vmode = vmode;
+            entries[read].stored = stored;
         }
         if write != read {
             entries.swap(write, read);
@@ -244,6 +240,7 @@ fn verify_unpinned_entries(
 }
 
 fn pin_cold_batch(
+    ns: &Namespace,
     pfd: &OwnedFd,
     names: &[Name],
     partial: bool,
@@ -252,8 +249,8 @@ fn pin_cold_batch(
     for name in names {
         match pin_child(pfd.as_fd(), name).and_then(|fd| {
             let attr = HostAttr::of(fd.as_fd())?;
-            let vmode = XattrMetadataStore::read_virtual_mode_for(fd.as_fd(), &attr)?;
-            Ok((fd, attr, vmode))
+            let stored = metadata::read_for_fd(ns, fd.as_fd(), &attr)?;
+            Ok((fd, attr, stored))
         }) {
             Ok(p) => out.push(Some(p)),
             Err(Errno::NOENT) => out.push(None),
@@ -266,6 +263,7 @@ fn pin_cold_batch(
 
 pub(super) async fn pin_cold_entries(
     ctx: &OpCtx<'_>,
+    namespace: &Arc<Namespace>,
     parent_fd: &Arc<OwnedFd>,
     names: Vec<Name>,
 ) -> Result<Vec<Option<PinnedCold>>, Errno> {
@@ -274,18 +272,22 @@ pub(super) async fn pin_cold_entries(
         .plane
         .budget
         .open_making_room(|| {
-            let (pfd, names) = (Arc::clone(parent_fd), Arc::clone(&names));
-            move || pin_cold_batch(&pfd, &names, false)
+            let (ns, pfd, names) = (
+                Arc::clone(namespace),
+                Arc::clone(parent_fd),
+                Arc::clone(&names),
+            );
+            move || pin_cold_batch(&ns, &pfd, &names, false)
         })
         .await
     {
         Ok(res) => Ok(res),
         Err(err) if out_of_descriptors(err) => {
-            let pfd = Arc::clone(parent_fd);
+            let (ns, pfd) = (Arc::clone(namespace), Arc::clone(parent_fd));
             ctx.plane
                 .host_io
                 .pool()
-                .spawn(move || pin_cold_batch(&pfd, &names, true))
+                .spawn(move || pin_cold_batch(&ns, &pfd, &names, true))
                 .await
                 .map_err(|_| Errno::IO)?
         }
@@ -387,7 +389,7 @@ fn scan_host_batch_blocking(args: BlockingScanArgs) -> Result<ScanOutcome, Errno
         let dir_changed = parent_before.ctime() != parent_after.ctime()
             || parent_before.mtime() != parent_after.mtime()
             || parent_before.size() != parent_after.size();
-        if dir_changed || entries.iter().any(|e| e.fd.is_none() && e.vmode.is_some()) {
+        if dir_changed || entries.iter().any(|e| e.fd.is_none() && e.stored.is_some()) {
             verify_unpinned_entries(&ns, &parent_fd, &mut entries, dir_changed)?;
         }
     }

@@ -9,11 +9,11 @@ use rustix::fs::OFlags;
 use support::Dial as _;
 use support::fixture::Fixture;
 use support::wire::{ROOT, WireClient, setattr_request, status};
-use voidport_control::{NamespaceName, Request};
+use voidport_control::{NamespaceName, NamespaceSpec, Request, Rule, ShareMode};
 use voidport_proto::ops::dir::rename_flags::EXCHANGE as RENAME_EXCHANGE;
 use voidport_proto::ops::file::write_flags;
 use voidport_proto::ops::node::{SetattrRequest, setattr_valid};
-use voidport_test_support::{DirectoryEvent, DirectoryWatch, RunningServer, daemon_config};
+use voidport_test_support::{RunningServer, daemon_config};
 use zerocopy::byteorder::little_endian::U32;
 
 const PERMISSIONS: u32 = 0o7777;
@@ -340,7 +340,7 @@ fn a_host_backed_namespace_root_presents_its_own_record() {
 }
 
 #[test]
-fn the_records_survive_a_restart_through_the_sidecar() {
+fn the_records_survive_a_restart_through_the_metadata_store() {
     let fixture = Fixture::start("privbits-restart");
     let mut client = fixture.server.mount("plain", "/tree");
     let entry = client.lookup(ROOT, "data.bin").expect("resolves");
@@ -506,23 +506,18 @@ fn deleting_a_namespace_deletes_its_records() {
         .map(drop)
         .expect("the chmod succeeds");
 
-    let sidecars = || {
-        fs::read_dir(fixture.directory.path())
-            .expect("the directory reads")
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .ends_with(".records.toml")
-            })
-            .count()
-    };
+    let db_path = fixture.directory.path().join("meta/plain.db");
+    assert!(db_path.exists(), "default sqlite database exists");
+
     let name = NamespaceName::new("plain").expect("a valid namespace name");
     control.apply(&Request::NamespaceDelete { name: name.clone() });
-    assert_eq!(sidecars(), 0, "recorded truth dies with the namespace");
+    assert!(
+        !db_path.exists(),
+        "owned default metadata database dies with the namespace"
+    );
+    assert!(!fixture.directory.path().join("meta/plain.db-wal").exists());
+    assert!(!fixture.directory.path().join("meta/plain.db-shm").exists());
 
-    assert_eq!(presented(&mut client, "data.bin"), 0o4755);
     client
         .setattr(entry.node_id, chmod(0o2755))
         .map(drop)
@@ -532,15 +527,31 @@ fn deleting_a_namespace_deletes_its_records() {
         0o0755,
         "the host applied the chmod, masked as always"
     );
+    assert!(
+        !db_path.exists(),
+        "an unlinked sqlite store does not recreate its database on disk"
+    );
+    assert!(!fixture.directory.path().join("meta/plain.db-wal").exists());
+    assert!(!fixture.directory.path().join("meta/plain.db-shm").exists());
+
+    let mut recreated = NamespaceSpec::new(name);
+    recreated.privileged_bits = true;
+    recreated.rules.push(
+        Rule::new("/tree", ShareMode::Rw).with_target(fixture.join("tree").to_string_lossy()),
+    );
+    control.apply(&Request::NamespaceCreate {
+        namespace: recreated,
+    });
+    let mut fresh_client = fixture.server.mount("plain", "/tree");
     assert_eq!(
-        presented(&mut client, "data.bin"),
-        0o4755,
-        "a retired store answers with what it holds and takes no further writes"
+        presented(&mut fresh_client, "data.bin"),
+        0o0755,
+        "a newly created namespace of the same name starts empty"
     );
 }
 
 #[test]
-fn a_marked_write_whose_clear_cannot_be_carried_out_writes_nothing() {
+fn a_marked_write_clears_a_forgotten_node_and_refuses_to_write_when_clear_fails() {
     let fixture = Fixture::start("privbits-stale-clear");
     let mut client = fixture.server.mount("plain", "/tree");
     let entry = client.lookup(ROOT, "data.bin").expect("resolves");
@@ -554,26 +565,59 @@ fn a_marked_write_whose_clear_cannot_be_carried_out_writes_nothing() {
     client.forget(entry.node_id, 1);
 
     assert_eq!(
+        client.write_marked(
+            entry.node_id,
+            handle,
+            0,
+            b"WRITTEN",
+            write_flags::PRIVILEGED_STRIP
+        ),
+        Ok(7),
+        "an open writable handle clears privileged bits directly without needing the forgotten node"
+    );
+    assert_eq!(presented(&mut client, "data.bin"), 0o0755);
+    assert_eq!(
+        client.read(handle, 0, 64).expect("the handle reads"),
+        b"WRITTEN789"
+    );
+    client.release(handle).expect("the handle releases");
+
+    let (corrupt_entry, corrupt_handle) = client
+        .create(ROOT, "corrupt.bin", OFlags::RDWR, 0o4755)
+        .expect("create corrupt.bin");
+    assert_eq!(
+        client
+            .write_marked(corrupt_entry.node_id, corrupt_handle, 0, b"0123456789", 0)
+            .expect("unmarked write"),
+        10
+    );
+
+    let db_path = fixture.directory.path().join("meta/plain.db");
+    let conn = rusqlite::Connection::open(&db_path).expect("open sqlite metadata db");
+    conn.execute_batch(
+        "PRAGMA ignore_check_constraints = ON; UPDATE objects SET privileged_bits = 99999;",
+    )
+    .expect("corrupt privileged_bits column");
+    drop(conn);
+
+    assert_eq!(
         client
             .write_marked(
-                entry.node_id,
-                handle,
+                corrupt_entry.node_id,
+                corrupt_handle,
                 0,
-                b"WRITTEN",
+                b"BLOCKED",
                 write_flags::PRIVILEGED_STRIP
             )
-            .expect_err("the clear cannot apply to a forgotten node"),
-        status::STALE
+            .expect_err("a marked write whose clear fails must refuse before writing"),
+        status::IO
     );
     assert_eq!(
-        client.read(handle, 0, 64).expect("the handle still reads"),
+        client.read(corrupt_handle, 0, 64).expect("read unchanged"),
         b"0123456789",
-        "no byte was written to the file the handle refers to"
+        "no byte was written when privileged-bit stripping failed"
     );
-    assert_eq!(
-        client.write_marked(entry.node_id, handle, 0, b"WRITTEN", 0),
-        Ok(7)
-    );
+    client.release(corrupt_handle).expect("release");
 }
 
 #[test]
@@ -701,31 +745,5 @@ fn a_marked_write_past_the_last_file_offset_is_refused_and_clears_nothing() {
         fs::read(fixture.tree("data.bin")).expect("readable"),
         b"0123456789",
         "and no byte was written to the file"
-    );
-}
-
-#[test]
-fn the_records_written_as_the_server_stops_land_before_its_directory_goes() {
-    let fixture = Fixture::start("privbits-teardown");
-    let watch = DirectoryWatch::new(fixture.directory.path());
-    let mut client = fixture.server.mount("plain", "/tree");
-    let entry = client.lookup(ROOT, "data.bin").expect("resolves");
-    client
-        .setattr(entry.node_id, chmod(0o4755))
-        .map(drop)
-        .expect("the chmod succeeds");
-    drop(client);
-    drop(fixture);
-
-    let events = watch.events();
-    let sidecar = events.iter().position(
-        |event| matches!(event, DirectoryEvent::MovedIn(name) if name.ends_with(".records.toml")),
-    );
-    let removed = events
-        .iter()
-        .position(|event| *event == DirectoryEvent::Removed);
-    assert!(
-        matches!((sidecar, removed), (Some(sidecar), Some(removed)) if sidecar < removed),
-        "the sidecar lands before the directory is removed: {events:?}"
     );
 }

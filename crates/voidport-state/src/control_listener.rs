@@ -458,7 +458,7 @@ mod tests {
             LoadedState::default(),
             io.clone(),
             Arc::new(NoopBridge),
-        )?;
+        );
         Ok((service, runner, io))
     }
 

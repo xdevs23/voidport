@@ -6,7 +6,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use voidport_control::{Listener, ListenerInfo, NamespaceName, SessionSummary};
+use voidport_control::{Listener, ListenerInfo, SessionSummary};
 use voidport_linux_limits::LIMITS;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::Frame;
@@ -264,7 +264,7 @@ impl RequestHandler for DataPlane {
         &self,
         connection_id: u64,
         request_id: u64,
-        node_id: u64,
+        _node_id: u64,
         request: WriteRequest,
     ) -> WritePlan {
         let Some(route) = self.sessions.route(connection_id) else {
@@ -273,7 +273,7 @@ impl RequestHandler for DataPlane {
         route
             .session
             .record_read(route.session_conn_id, request_id, true);
-        ops::io::prepare_write(&self.op_ctx(&route, request_id), node_id, request).await
+        ops::io::prepare_write(&self.op_ctx(&route, request_id), request).await
     }
 
     fn on_store_write_reply(
@@ -477,11 +477,5 @@ impl RuntimeBridge for DataPlane {
                 }
             }
         }
-    }
-
-    fn retire_namespace(&self, name: NamespaceName) -> BridgeFuture<'_, ()> {
-        Box::pin(async move {
-            self.metadata.remove_namespace_and_wait(name).await;
-        })
     }
 }

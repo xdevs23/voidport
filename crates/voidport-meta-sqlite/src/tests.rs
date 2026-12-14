@@ -839,3 +839,120 @@ fn wal_readers_proceed_concurrently_while_writer_holds_transaction() -> Result<(
     assert_eq!(row_counts(&db_path(&scratch))?, (0, 0));
     Ok(())
 }
+
+#[test]
+fn rekey_preserves_concurrent_chmod_clear_and_never_resurrects_privileged_bits()
+-> Result<(), Box<dyn Error>> {
+    let scratch = TempDir::new()?;
+    let store = SqliteMetadataStore::open(&db_path(&scratch))?;
+    let fp_before = regular();
+    let fp_after = FileFingerprint::new(
+        FileKind::Regular,
+        2048,
+        ts(1_700_000_010, 0),
+        Some(ts(1_699_000_000, 12)),
+    );
+    let cleared_before = target(1, fp_before);
+    let cleared_after = target(1, fp_after);
+
+    let initial = StoredMetadata {
+        privileged_bits: PrivilegedBits::of(0o4000),
+        virtual_mode: Some(0o0444),
+        ..StoredMetadata::default()
+    };
+    store.put(&cleared_before, &initial)?;
+
+    let cleared = store.update(&cleared_before, &mut |cur| {
+        let mut meta = cur?;
+        meta.privileged_bits = PrivilegedBits::NONE;
+        (!meta.is_empty()).then_some(meta)
+    })?;
+    assert_eq!(
+        cleared,
+        Some(StoredMetadata {
+            virtual_mode: Some(0o0444),
+            ..StoredMetadata::default()
+        })
+    );
+
+    let rekeyed = store.rekey(&cleared_after, fp_before, &mut Some)?;
+    assert_eq!(rekeyed, cleared);
+    assert_eq!(store.get(&cleared_after)?, cleared);
+
+    let stale_rekey = store.rekey(&cleared_after, fp_before, &mut |_| Some(initial.clone()))?;
+    assert_eq!(stale_rekey, None);
+    assert_eq!(store.get(&cleared_after)?, cleared);
+
+    let deleted_before = target(2, fp_before);
+    let deleted_after = target(2, fp_after);
+    store.put(
+        &deleted_before,
+        &StoredMetadata {
+            privileged_bits: PrivilegedBits::of(0o4000),
+            ..StoredMetadata::default()
+        },
+    )?;
+    assert_eq!(store.update(&deleted_before, &mut |_| None)?, None);
+    assert_eq!(store.rekey(&deleted_after, fp_before, &mut Some)?, None);
+    assert_eq!(store.get(&deleted_after)?, None);
+
+    let stripped_before = target(3, fp_before);
+    let stripped_after = target(3, fp_after);
+    store.put(&stripped_before, &initial)?;
+    let stripped = store.rekey(&stripped_after, fp_before, &mut |mut meta| {
+        meta.privileged_bits = PrivilegedBits::NONE;
+        (!meta.is_empty()).then_some(meta)
+    })?;
+    assert_eq!(stripped, cleared);
+    assert_eq!(store.get(&stripped_after)?, cleared);
+    Ok(())
+}
+
+#[test]
+fn rekey_survives_concurrent_writes_in_either_completion_order() -> Result<(), Box<dyn Error>> {
+    let scratch = TempDir::new()?;
+    let store = SqliteMetadataStore::open(&db_path(&scratch))?;
+    let birth = Some(ts(1_700_000_000, 5));
+    let f0 = FileFingerprint::new(FileKind::Regular, 10, ts(1_700_000_010, 0), birth);
+    let f1 = FileFingerprint::new(FileKind::Regular, 20, ts(1_700_000_011, 0), birth);
+    let f2 = FileFingerprint::new(FileKind::Regular, 30, ts(1_700_000_012, 0), birth);
+
+    let initial = StoredMetadata {
+        privileged_bits: PrivilegedBits::of(0o4000),
+        virtual_mode: Some(0o0444),
+        ..StoredMetadata::default()
+    };
+    let expected_after_strip = StoredMetadata {
+        virtual_mode: Some(0o0444),
+        ..StoredMetadata::default()
+    };
+
+    store.put(&target(10, f0), &initial)?;
+    assert_eq!(
+        store.rekey(&target(10, f1), f0, &mut Some)?,
+        Some(initial.clone())
+    );
+    assert_eq!(
+        store.rekey(&target(10, f2), f0, &mut |mut meta| {
+            meta.privileged_bits = PrivilegedBits::NONE;
+            (!meta.is_empty()).then_some(meta)
+        })?,
+        Some(expected_after_strip.clone())
+    );
+    assert_eq!(
+        store.get(&target(10, f2))?,
+        Some(expected_after_strip.clone())
+    );
+
+    store.put(&target(11, f0), &initial)?;
+    assert_eq!(store.rekey(&target(11, f2), f0, &mut Some)?, Some(initial));
+    assert_eq!(
+        store.rekey(&target(11, f1), f0, &mut |mut meta| {
+            meta.privileged_bits = PrivilegedBits::NONE;
+            (!meta.is_empty()).then_some(meta)
+        })?,
+        Some(expected_after_strip.clone())
+    );
+    assert_eq!(store.get(&target(11, f2))?, Some(expected_after_strip));
+    Ok(())
+}

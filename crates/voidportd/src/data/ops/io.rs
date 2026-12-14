@@ -6,9 +6,9 @@ use std::sync::Arc;
 use rustix::fs::OFlags;
 use rustix::io::{Errno, ReadWriteFlags};
 use voidport_coherence::{CoherenceError, DirectMode, IoGuard};
-use voidport_host::metadata::StripReason;
-use voidport_host::{FileOffset, HostAttr, HostIo};
+use voidport_host::{FileOffset, HostAttr, HostIo, fingerprint_of};
 use voidport_locks::LockKind;
+use voidport_meta::StripReason;
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::file::{
     FsyncRequest, FsyncResponse, ReadInto, ReadRequest, WriteRequest, fsync_flags, read_flags,
@@ -17,14 +17,16 @@ use voidport_proto::ops::file::{
 use voidport_proto::ops::recall::{
     RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
 };
-use voidport_transport::{FrameOutcome, ReadPlan, SharedFd, TransferFd, WritePlan};
+use voidport_transport::{
+    DeferredWrite, FrameOutcome, ReadPlan, SharedFd, TransferFd, WriteCommit, WritePlan,
+    WriteTarget,
+};
 use zerocopy::byteorder::little_endian::U32;
 
 use super::lock::reopen_pin;
-use super::{OpCtx, expect_request, strip_privileged_with};
+use super::{OpCtx, expect_request};
 use crate::data::ResultTraceExt as _;
-use crate::data::descriptor_budget::DescriptorBudget;
-use crate::data::metadata::MetadataHandle;
+use crate::data::metadata;
 use crate::data::session::{CancelTarget, FileHandleData, OpenHandle, SessionHandle};
 
 pub async fn recalled(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
@@ -102,38 +104,56 @@ async fn prepare_read_inner(ctx: &OpCtx<'_>, req: ReadRequest) -> Result<ReadPla
     })
 }
 
-pub async fn prepare_write(ctx: &OpCtx<'_>, node_id: u64, req: WriteRequest) -> WritePlan {
-    prepare_write_inner(ctx, node_id, req)
+pub async fn prepare_write(ctx: &OpCtx<'_>, req: WriteRequest) -> WritePlan {
+    prepare_write_inner(ctx, req)
         .await
         .unwrap_or_else(WritePlan::Error)
 }
 
-async fn strip_privileged_on_write(
+async fn prepare_write_metadata(
     host_io: &HostIo,
-    budget: &DescriptorBudget,
-    metadata: &MetadataHandle,
     session: &SessionHandle,
-    node_id: u64,
+    strip_priv: bool,
     fd: &SharedFd,
-) -> Result<(), Errno> {
+) -> Result<Option<WriteCommit>, Errno> {
     let namespace = session.namespace();
-    if session.privileged(&namespace).is_masked() {
-        return Ok(());
+    if namespace.metadata().is_noop() {
+        return Ok(None);
     }
-    let node = session.node(node_id).await?;
-    let pin = node.pin.ok_or(Errno::STALE)?;
-    let identity = node.identity.ok_or(Errno::STALE)?;
-    let mode_before = HostAttr::of_io(host_io, Arc::clone(fd)).await?.host_mode();
-    strip_privileged_with(
-        budget,
-        metadata,
-        session,
-        pin,
-        identity,
-        StripReason::Write,
-        mode_before,
-    )
-    .await
+    let ns_before = Arc::clone(&namespace);
+    let fd_before = Arc::clone(fd);
+    let before_fp = host_io
+        .pool()
+        .spawn(move || {
+            let raw = fd_before.borrow_fd().ok_or(Errno::BADF)?;
+            let attr = HostAttr::of(raw)?;
+            let before_fp = fingerprint_of(&attr)?;
+            if strip_priv && ns_before.privileged_bits() {
+                drop(metadata::strip_privileged_in_place(
+                    &ns_before,
+                    raw,
+                    &attr,
+                    StripReason::Write,
+                    attr.host_mode(),
+                )?);
+            }
+            Ok::<_, Errno>(before_fp)
+        })
+        .await
+        .map_err(|_| Errno::IO)??;
+    let strip_after = strip_priv && namespace.privileged_bits();
+    Ok(Some(Box::new(move |raw| {
+        let strip = strip_after
+            .then(|| {
+                HostAttr::of(raw)
+                    .ok()
+                    .map(|attr| (StripReason::Write, attr.host_mode()))
+            })
+            .flatten();
+        if let Err(errno) = metadata::rekey_after_mutation(&namespace, raw, before_fp, strip) {
+            tracing::debug!(?errno, "failed to refresh metadata fingerprint after write");
+        }
+    })))
 }
 
 #[derive(Debug)]
@@ -173,29 +193,22 @@ fn write_rw_flags(open: OFlags) -> ReadWriteFlags {
     rw_flags
 }
 
-fn defer_write_fd(
-    ctx: &OpCtx<'_>,
-    file: &FileHandleData,
-    node_id: u64,
-    strip_priv: bool,
-) -> voidport_transport::callback::DeferredFd {
+fn defer_write_fd(ctx: &OpCtx<'_>, file: &FileHandleData, strip_priv: bool) -> DeferredWrite {
     let coherence = ctx.plane.coherence.clone();
     let host_io = ctx.plane.host_io.clone();
-    let budget = ctx.plane.budget.clone();
-    let metadata = ctx.plane.metadata.clone();
     let session = ctx.session.clone();
-    let (conn_id, request_id) = (ctx.session_conn_id, ctx.request_id);
+    let (session_conn_id, request_id) = (ctx.session_conn_id, ctx.request_id);
     let (identity, cached, direct) = (
         file.identity.host_identity(),
         file.cached,
         DirectMode::of(file.transfer.is_direct()),
     );
     let (target, mut cancel_rx, _) = CancelTarget::new(None);
-    session.register_cancel(conn_id, request_id, target);
+    session.register_cancel(session_conn_id, request_id, target);
     Box::pin(async move {
         let cancel_guard = CancelGuard {
             session: session.clone(),
-            conn_id,
+            conn_id: session_conn_id,
             request_id,
         };
         let guard = tokio::select! {
@@ -207,18 +220,12 @@ fn defer_write_fd(
         };
         drop(cancel_guard);
         let fd: SharedFd = Arc::new(LeaseFd(guard));
-        if strip_priv {
-            strip_privileged_on_write(&host_io, &budget, &metadata, &session, node_id, &fd).await?;
-        }
-        Ok(fd)
+        let on_written = prepare_write_metadata(&host_io, &session, strip_priv, &fd).await?;
+        Ok(WriteTarget { fd, on_written })
     })
 }
 
-async fn prepare_write_inner(
-    ctx: &OpCtx<'_>,
-    node_id: u64,
-    req: WriteRequest,
-) -> Result<WritePlan, Errno> {
+async fn prepare_write_inner(ctx: &OpCtx<'_>, req: WriteRequest) -> Result<WritePlan, Errno> {
     let file = ctx.session.file_handle(req.handle.get()).await?;
     if !file.access.permits(LockKind::Write) {
         return Err(Errno::BADF);
@@ -233,34 +240,26 @@ async fn prepare_write_inner(
         .map(ActiveFd::into_shared)
     else {
         return Ok(WritePlan::Deferred {
-            ready: defer_write_fd(ctx, &file, node_id, strip_priv),
+            ready: defer_write_fd(ctx, &file, strip_priv),
             transfer,
             flags: rw_flags,
             offset,
         });
     };
 
-    if strip_priv {
-        strip_privileged_on_write(
-            &ctx.plane.host_io,
-            &ctx.plane.budget,
-            &ctx.plane.metadata,
-            ctx.session,
-            node_id,
-            &fd,
-        )
-        .await?;
-    }
+    let on_written =
+        prepare_write_metadata(&ctx.plane.host_io, ctx.session, strip_priv, &fd).await?;
+    let target = WriteTarget { fd, on_written };
     if rw_flags.contains(ReadWriteFlags::APPEND) {
         Ok(WritePlan::Collected {
-            fd,
+            target,
             transfer,
             flags: rw_flags,
             offset,
         })
     } else {
         Ok(WritePlan::Streamed {
-            fd,
+            target,
             transfer,
             flags: rw_flags,
             offset,
@@ -333,12 +332,16 @@ pub async fn fsync(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, E
     let req = frame.request::<FsyncRequest>().map_err(|_| Errno::INVAL)?;
     let body = req.body();
     let datasync = body.flags.get() & fsync_flags::DATASYNC != 0;
-    let active = match ctx.session.handle(body.handle.get()).await? {
+    let (active, synced_file) = match ctx.session.handle(body.handle.get()).await? {
         OpenHandle::File(file) => {
-            Some(acquire_active_fd(ctx, &file, false, DirectMode::Any).await?)
+            let host_id = file.identity.host_identity();
+            (
+                Some(acquire_active_fd(ctx, &file, false, DirectMode::Any).await?),
+                Some(host_id),
+            )
         }
         OpenHandle::Directory(dir) => {
-            if let Some(list_fd) = dir.list_fd {
+            let active = if let Some(list_fd) = dir.list_fd {
                 Some(ActiveFd::Owned(list_fd))
             } else if let Some(pin) = dir.pin {
                 Some(ActiveFd::Owned(
@@ -346,7 +349,8 @@ pub async fn fsync(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, E
                 ))
             } else {
                 None
-            }
+            };
+            (active, None)
         }
     };
     if let Some(active) = active {
@@ -354,6 +358,9 @@ pub async fn fsync(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, E
             .host_io
             .fsync(active.into_shared(), datasync)
             .await?;
+    }
+    if let Some(host_id) = synced_file {
+        ctx.plane.dax.refresh_file_metadata(host_id).await;
     }
     ctx.reply(&FsyncResponse {})
 }

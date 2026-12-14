@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use voidport_control::NamespaceName;
-use voidport_host::{MetadataError, RecordHome, SidecarMetadataStore};
 
-use crate::build::{NamespaceError, build_namespace};
+use crate::build::{NamespaceError, build_namespace_with_previous};
 use crate::document::{Environment, ServerSettingsError, StateDocument};
+use crate::metadata::{MetadataBackendError, ResolvedMetadataBackend};
 use crate::registry::Registry;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -24,20 +25,7 @@ pub fn load(path: &Path, environment: &Environment) -> Result<LoadedState, LoadE
         });
     }
     let checked = load_server(path)?;
-    let home = RecordHome::for_state_file(path).map_err(|_| LoadError::InvalidPath {
-        path: path.to_path_buf(),
-    })?;
     let registry = validate(&checked, environment)?;
-    for spec in &checked.document().namespaces {
-        drop(
-            SidecarMetadataStore::open(spec.name.as_str(), &home).map_err(|source| {
-                LoadError::Records {
-                    namespace: spec.name.clone(),
-                    source,
-                }
-            })?,
-        );
-    }
     Ok(LoadedState {
         document: checked.into_document(),
         registry,
@@ -97,14 +85,33 @@ pub fn rebuild_registry(
     if let Some(name) = document.duplicate_namespace() {
         return Err(LoadError::DuplicateNamespace { name: name.clone() });
     }
+    let mut databases = BTreeMap::<PathBuf, NamespaceName>::new();
+    for spec in &document.namespaces {
+        let backend = ResolvedMetadataBackend::resolve(&spec.name, &spec.metadata, environment)
+            .map_err(|source| LoadError::Namespace {
+                namespace: spec.name.clone(),
+                source: NamespaceError::Metadata(source),
+            })?;
+        if let Some(db_path) = backend.canonical_database_path()
+            && let Some(other) = databases.insert(db_path.clone(), spec.name.clone())
+        {
+            return Err(LoadError::Namespace {
+                namespace: spec.name.clone(),
+                source: NamespaceError::Metadata(MetadataBackendError::SharedDatabase {
+                    path: db_path,
+                    other,
+                }),
+            });
+        }
+    }
     let mut registry = previous.map_or_else(Registry::new, Registry::with_rule_child_ids_of);
     for spec in &document.namespaces {
-        let namespace =
-            build_namespace(spec, environment).map_err(|source| LoadError::Namespace {
+        let previous_ns = previous.and_then(|reg| reg.get(&spec.name));
+        let namespace = build_namespace_with_previous(spec, environment, previous_ns.as_deref())
+            .map_err(|source| LoadError::Namespace {
                 namespace: spec.name.clone(),
                 source,
             })?;
-        let previous_ns = previous.and_then(|reg| reg.get(&spec.name));
         if registry
             .insert_after(namespace, previous_ns.as_deref())
             .is_some()
@@ -143,11 +150,5 @@ pub enum LoadError {
         namespace: NamespaceName,
         #[source]
         source: NamespaceError,
-    },
-    #[error("namespace \"{namespace}\"")]
-    Records {
-        namespace: NamespaceName,
-        #[source]
-        source: MetadataError,
     },
 }

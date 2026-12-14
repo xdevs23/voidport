@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::os::fd::{AsFd as _, OwnedFd};
+use std::sync::Arc;
+
 use rustix::io::Errno;
 use voidport_coherence::{CoherenceError, DaxMapRequest};
+use voidport_host::{HostAttr, HostIdentity, fingerprint_of};
 use voidport_locks::LockKind;
+use voidport_meta::StripReason;
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::dax::{
     MapWindowRequest, MapWindowResponse, UnmapWindowRequest, UnmapWindowResponse, WindowAccess,
@@ -10,6 +15,58 @@ use voidport_proto::ops::dax::{
 use voidport_transport::FrameOutcome;
 
 use super::OpCtx;
+use crate::data::dax::RwDaxMapping;
+use crate::data::descriptor_budget::PinId;
+use crate::data::metadata;
+
+async fn prepare_rw_mapping(
+    ctx: &OpCtx<'_>,
+    own_fd: Option<&Arc<OwnedFd>>,
+    pin: PinId,
+    host_id: HostIdentity,
+) -> Result<Option<RwDaxMapping>, Errno> {
+    let namespace = ctx.session.namespace();
+    if namespace.metadata().is_noop() {
+        return Ok(None);
+    }
+    let meta_fd = match own_fd {
+        Some(fd) => Arc::clone(fd),
+        None => {
+            ctx.plane
+                .budget
+                .descriptor(pin, Arc::clone(&namespace))
+                .await?
+        }
+    };
+    let ns_prep = Arc::clone(&namespace);
+    let fd_prep = Arc::clone(&meta_fd);
+    let fingerprint = ctx
+        .plane
+        .host_io
+        .pool()
+        .spawn(move || {
+            let attr = HostAttr::of(fd_prep.as_fd())?;
+            let fp = fingerprint_of(&attr)?;
+            if ns_prep.privileged_bits() {
+                drop(metadata::strip_privileged_in_place(
+                    &ns_prep,
+                    fd_prep.as_fd(),
+                    &attr,
+                    StripReason::Write,
+                    attr.host_mode(),
+                )?);
+            }
+            Ok::<_, Errno>(fp)
+        })
+        .await
+        .map_err(|_| Errno::IO)??;
+    Ok(Some(RwDaxMapping {
+        host_id,
+        namespace,
+        fd: meta_fd,
+        fingerprint,
+    }))
+}
 
 pub async fn map_window(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
     let channel = ctx.dax_window.ok_or(Errno::NODEV)?;
@@ -24,22 +81,40 @@ pub async fn map_window(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutco
     if !readable || (access == WindowAccess::ReadWrite && !writable) {
         return Err(Errno::ACCESS);
     }
-    ctx.plane.coherence.mark_open_used(
-        ctx.session.coherence_session(),
-        handle.identity.host_identity(),
-        handle.epoch,
-    );
-    let fallback_fd = handle.own_fd;
+
+    let host_id = handle.identity.host_identity();
+    let rw_mapping = if access == WindowAccess::ReadWrite {
+        prepare_rw_mapping(ctx, handle.own_fd.as_ref(), handle.pin, host_id).await?
+    } else {
+        None
+    };
+
     ctx.plane
+        .coherence
+        .mark_open_used(ctx.session.coherence_session(), host_id, handle.epoch);
+    let fallback_fd = handle.own_fd;
+    let window_offset = body.window_offset.get();
+    let len = body.len.get();
+    let rw_token = match rw_mapping {
+        Some(mapping) => {
+            ctx.plane
+                .dax
+                .record_rw_mapping(channel, window_offset, len, mapping)
+                .await
+        }
+        None => None,
+    };
+    if let Err(err) = ctx
+        .plane
         .coherence
         .map_window(DaxMapRequest {
             session: ctx.session.coherence_session(),
             channel,
-            identity: handle.identity.host_identity(),
+            identity: host_id,
             node_id: handle.node_id,
             file_offset: body.file_offset.get(),
-            window_offset: body.window_offset.get(),
-            len: body.len.get(),
+            window_offset,
+            len,
             access,
             handle_cached: handle.cached,
             handle_readable: readable,
@@ -47,7 +122,15 @@ pub async fn map_window(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutco
             fallback_fd,
         })
         .await
-        .map_err(CoherenceError::to_errno)?;
+    {
+        if let Some(token) = rw_token {
+            ctx.plane
+                .dax
+                .discard_rw_mapping(channel, window_offset, len, token)
+                .await;
+        }
+        return Err(err.to_errno());
+    }
     ctx.reply(&MapWindowResponse)
 }
 

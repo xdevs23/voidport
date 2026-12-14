@@ -13,6 +13,7 @@ voidport-control = { workspace = true, features = ["client"] }
 voidport-host = { workspace = true }
 voidport-linux-limits = { workspace = true }
 voidport-locks = { workspace = true }
+voidport-meta = { workspace = true }
 voidport-proto = { workspace = true }
 voidport-rules = { workspace = true }
 voidport-session = { workspace = true }
@@ -39,6 +40,7 @@ zerocopy = { workspace = true }
 ed25519-dalek = { workspace = true, features = ["pem"] }
 jsonwebtoken = { workspace = true }
 libc = { workspace = true }
+rusqlite = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 voidport-pty = { workspace = true }
 voidport-test-host = { workspace = true }

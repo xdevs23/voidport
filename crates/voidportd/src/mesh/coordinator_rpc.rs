@@ -5,41 +5,18 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 use voidport_actor::{ActorContext, try_push_vec, try_vec_with_capacity};
-use voidport_control::{NamespaceName, SessionSummary};
-use voidport_host::{
-    FileKind, HostIdentity, HostLocator, LeaseKind, NodeIdentity, PrivilegedBits, RecordMove,
-    StripReason,
-};
+use voidport_control::SessionSummary;
+use voidport_host::{FileKind, HostIdentity, LeaseKind};
 use voidport_state::{DescriptorCounts, Refused};
 
 use super::coordinator::CoordMsg;
 use super::coordinator_actor::MeshCoordinatorActor;
 use super::protocol::{
-    FromWorker, HostLocatorWire, MetadataErrorWire, NodeIdentityWire, NumberedWire,
-    StripReasonWire, ToWorker, WorkerId, encode_outgoing, encode_privileged_map, errno_to_i32,
+    FromWorker, NumberedWire, ToWorker, WorkerId, encode_outgoing, errno_to_i32,
 };
 use super::should_spill_local;
 use crate::data::ino::{InoHandle, Numbered};
 use crate::data::{ResultTraceExt as _, del_map, del_set};
-
-struct MetadataSetArgs {
-    wid: WorkerId,
-    req_id: u64,
-    namespace: NamespaceName,
-    identity: NodeIdentityWire,
-    locators: Vec<HostLocatorWire>,
-    bits: u32,
-}
-
-struct MetadataStripArgs {
-    wid: WorkerId,
-    req_id: u64,
-    namespace: NamespaceName,
-    identity: NodeIdentityWire,
-    locators: Vec<HostLocatorWire>,
-    reason: StripReasonWire,
-    guest_mode: u32,
-}
 
 impl MeshCoordinatorActor {
     pub(super) fn trigger_doc_sync(&mut self) {
@@ -111,10 +88,6 @@ impl MeshCoordinatorActor {
             FromWorker::ReleaseCountedIno { numbered } => {
                 self.handle_release_counted_ino(wid, numbered);
             }
-            FromWorker::MetadataSubscribe { .. }
-            | FromWorker::MetadataSet { .. }
-            | FromWorker::MetadataStrip { .. }
-            | FromWorker::MetadataRelocate { .. } => self.handle_worker_metadata(wid, msg, ctx),
             FromWorker::MeshCutReady { cut_id, result } => {
                 self.handle_peer_cut_ready(wid, cut_id, result);
             }
@@ -149,59 +122,6 @@ impl MeshCoordinatorActor {
                 unnamed,
                 budget,
             } => self.handle_descriptors_reply(wid, req_id, resident, unnamed, budget),
-        }
-    }
-
-    fn handle_worker_metadata(
-        &self,
-        wid: WorkerId,
-        msg: FromWorker,
-        ctx: &mut ActorContext<CoordMsg>,
-    ) {
-        match msg {
-            FromWorker::MetadataSubscribe { req_id, namespace } => {
-                self.spawn_metadata_subscribe(wid, req_id, namespace, ctx);
-            }
-            FromWorker::MetadataSet {
-                req_id,
-                namespace,
-                identity,
-                locators,
-                bits,
-            } => self.spawn_metadata_set(
-                MetadataSetArgs {
-                    wid,
-                    req_id,
-                    namespace,
-                    identity,
-                    locators,
-                    bits,
-                },
-                ctx,
-            ),
-            FromWorker::MetadataStrip {
-                req_id,
-                namespace,
-                identity,
-                locators,
-                reason,
-                guest_mode,
-            } => self.spawn_metadata_strip(
-                MetadataStripArgs {
-                    wid,
-                    req_id,
-                    namespace,
-                    identity,
-                    locators,
-                    reason,
-                    guest_mode,
-                },
-                ctx,
-            ),
-            FromWorker::MetadataRelocate { namespace, moves } => {
-                self.handle_metadata_relocate(namespace, moves);
-            }
-            _ => {}
         }
     }
 
@@ -388,21 +308,6 @@ impl MeshCoordinatorActor {
         }
     }
 
-    fn handle_metadata_relocate(
-        &self,
-        namespace: NamespaceName,
-        moves: Vec<super::protocol::RecordMoveWire>,
-    ) {
-        let converted: Result<Vec<RecordMove>, _> =
-            moves.into_iter().map(RecordMove::try_from).collect();
-        match converted {
-            Ok(moves) => self.metadata.relocate(namespace, moves),
-            Err(error) => {
-                tracing::warn!(%error, "ignoring malformed MetadataRelocate from worker");
-            }
-        }
-    }
-
     fn handle_worker_give_way(&self, wid: WorkerId, device: u64, inode: u64, write: bool) {
         let file = HostIdentity {
             device,
@@ -462,182 +367,6 @@ impl MeshCoordinatorActor {
         if done && let Some(query) = self.descriptor_queries.remove(&req_id) {
             query.reply.send(query.total);
         }
-    }
-
-    fn spawn_metadata_subscribe(
-        &self,
-        wid: WorkerId,
-        req_id: u64,
-        namespace: NamespaceName,
-        ctx: &mut ActorContext<CoordMsg>,
-    ) {
-        let metadata = self.metadata.clone();
-        let weak = ctx.weak_self();
-        ctx.spawn(async move {
-            let result = match metadata.subscribe_namespace_versioned(namespace).await {
-                Ok((version, map)) => Ok((version, encode_privileged_map(&map))),
-                Err(err) => Err(MetadataErrorWire::from(err)),
-            };
-            match encode_outgoing(&ToWorker::MetadataSubscribed { req_id, result }, None) {
-                Ok(outgoing) => {
-                    if let Some(coord) = weak.upgrade() {
-                        coord
-                            .send(CoordMsg::SendToWorker {
-                                worker_id: wid,
-                                outgoing,
-                            })
-                            .or_trace("coord stopped before MetadataSubscribed");
-                    }
-                }
-                Err(error) => {
-                    tracing::error!(
-                        worker = wid.0,
-                        %error,
-                        "failed to encode MetadataSubscribed; terminating worker"
-                    );
-                    if let Some(coord) = weak.upgrade() {
-                        coord
-                            .send(CoordMsg::KillWorker { worker_id: wid })
-                            .or_trace("coord stopped before KillWorker");
-                    }
-                }
-            }
-        });
-    }
-
-    fn spawn_metadata_set(&self, args: MetadataSetArgs, ctx: &mut ActorContext<CoordMsg>) {
-        let metadata = self.metadata.clone();
-        let weak = ctx.weak_self();
-        ctx.spawn(async move {
-            let result = match args
-                .locators
-                .into_iter()
-                .map(HostLocator::try_from)
-                .collect::<Result<Vec<_>, _>>()
-            {
-                Ok(locs) => metadata
-                    .set_privileged(
-                        args.namespace.clone(),
-                        NodeIdentity::from(args.identity),
-                        locs,
-                        PrivilegedBits::of(args.bits),
-                    )
-                    .await
-                    .map_err(MetadataErrorWire::from),
-                Err(err) => Err(MetadataErrorWire::from(err)),
-            };
-            deliver_metadata_bool_reply(
-                args.wid,
-                args.req_id,
-                args.namespace,
-                result,
-                &metadata,
-                &weak,
-            )
-            .await;
-        });
-    }
-
-    fn spawn_metadata_strip(&self, args: MetadataStripArgs, ctx: &mut ActorContext<CoordMsg>) {
-        let metadata = self.metadata.clone();
-        let weak = ctx.weak_self();
-        ctx.spawn(async move {
-            let result = match args
-                .locators
-                .into_iter()
-                .map(HostLocator::try_from)
-                .collect::<Result<Vec<_>, _>>()
-            {
-                Ok(locs) => metadata
-                    .strip_privileged(
-                        args.namespace.clone(),
-                        NodeIdentity::from(args.identity),
-                        locs,
-                        StripReason::from(args.reason),
-                        args.guest_mode,
-                    )
-                    .await
-                    .map_err(MetadataErrorWire::from),
-                Err(err) => Err(MetadataErrorWire::from(err)),
-            };
-            deliver_metadata_bool_reply(
-                args.wid,
-                args.req_id,
-                args.namespace,
-                result,
-                &metadata,
-                &weak,
-            )
-            .await;
-        });
-    }
-}
-
-async fn deliver_metadata_bool_reply(
-    worker_id: WorkerId,
-    req_id: u64,
-    namespace: NamespaceName,
-    result: Result<bool, MetadataErrorWire>,
-    metadata: &crate::data::metadata::MetadataHandle,
-    weak: &voidport_actor::WeakActorHandle<CoordMsg>,
-) {
-    let mut batch = Vec::with_capacity(2);
-    if matches!(result, Ok(true)) {
-        let encoded = match metadata
-            .subscribe_namespace_versioned(namespace.clone())
-            .await
-        {
-            Ok((version, map)) => encode_outgoing(
-                &ToWorker::PrivilegedUpdated {
-                    namespace,
-                    version,
-                    map: encode_privileged_map(&map),
-                },
-                None,
-            )
-            .map_err(|err| err.to_string()),
-            Err(err) => Err(err.to_string()),
-        };
-        match encoded {
-            Ok(update) => batch.push(update),
-            Err(error) => {
-                tracing::error!(
-                    worker = worker_id.0,
-                    %error,
-                    "failed to build PrivilegedUpdated for mutating worker; terminating stale worker"
-                );
-                if let Some(coord) = weak.upgrade() {
-                    coord
-                        .send(CoordMsg::KillWorker { worker_id })
-                        .or_trace("coord stopped before KillWorker");
-                }
-                return;
-            }
-        }
-    }
-    match encode_outgoing(&ToWorker::MetadataBool { req_id, result }, None) {
-        Ok(reply) => batch.push(reply),
-        Err(error) => {
-            tracing::error!(
-                worker = worker_id.0,
-                %error,
-                "failed to encode MetadataBool reply; terminating worker"
-            );
-            if let Some(coord) = weak.upgrade() {
-                coord
-                    .send(CoordMsg::KillWorker { worker_id })
-                    .or_trace("coord stopped before KillWorker");
-            }
-            return;
-        }
-    }
-    if let Some(coord) = weak.upgrade() {
-        coord
-            .send(CoordMsg::SendBatchToWorker {
-                worker_id,
-                outgoing: batch,
-            })
-            .or_trace("coord stopped before MetadataBool batch");
     }
 }
 

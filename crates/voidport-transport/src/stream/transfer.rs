@@ -17,7 +17,7 @@ use zerocopy::byteorder::little_endian::U32;
 
 use super::read::memory_critical;
 use super::{Socket, StreamCtx, framing_io, oom_io};
-use crate::callback::{RequestHandler, SharedFd, WritePlan};
+use crate::callback::{DeferredWrite, RequestHandler, WritePlan, WriteTarget};
 use crate::wire::{
     self, End, Ending, FileOffset, FileSink, PieceBuffer, SocketSource, Transfer,
     WRITE_CALL_PIECES, exceeds_write_call,
@@ -55,7 +55,7 @@ where
             drain_and_refuse(ctx, reader, tasks, request_id, data_len, errno).await
         }
         WritePlan::Collected {
-            fd,
+            target,
             transfer,
             flags,
             offset,
@@ -67,7 +67,7 @@ where
                 CollectedWrite {
                     request_id,
                     data_len,
-                    target: CollectedTarget::Ready(fd),
+                    target: CollectedTarget::Ready(target),
                     transfer,
                     flags,
                     offset,
@@ -97,7 +97,7 @@ where
             .await
         }
         WritePlan::Streamed {
-            fd,
+            target,
             transfer,
             flags,
             offset,
@@ -113,7 +113,7 @@ where
                     request_id,
                     offset,
                     data_len,
-                    fd,
+                    target,
                     transfer,
                     flags,
                 },
@@ -124,8 +124,8 @@ where
 }
 
 enum CollectedTarget {
-    Ready(SharedFd),
-    Deferred(crate::callback::DeferredFd),
+    Ready(WriteTarget),
+    Deferred(DeferredWrite),
 }
 
 struct CollectedWrite {
@@ -212,15 +212,15 @@ fn spawn_collected_write<W: Socket, H: RequestHandler>(
     let payload_bytes: usize = pieces.iter().map(PieceBuffer::len).sum();
     let payload_guard = ctx.waiting_gate.enter_payload(payload_bytes);
     drop(tasks.spawn(async move {
-        let fd = match target {
-            CollectedTarget::Ready(fd) => {
+        let prepared = match target {
+            CollectedTarget::Ready(target) => {
                 if *task_ctx.stopped.borrow() {
                     task_ctx.retire(request_id);
                     drop(payload_guard);
                     drop(guard);
                     return;
                 }
-                Ok(fd)
+                Ok(target)
             }
             CollectedTarget::Deferred(ready) => {
                 let mut stopped = task_ctx.stopped.clone();
@@ -236,22 +236,42 @@ fn spawn_collected_write<W: Socket, H: RequestHandler>(
                 }
             }
         };
-        let outcome = match fd {
-            Ok(fd) if !direct && flags.is_empty() => {
-                wire::write_collected_io(&task_ctx.host_io, &fd, pieces, offset)
+        let outcome = match prepared {
+            Ok(WriteTarget { fd, on_written }) if !direct && flags.is_empty() => {
+                let res = wire::write_collected_io(&task_ctx.host_io, &fd, pieces, offset)
                     .await
-                    .map(|count| count as u64)
+                    .map(|count| count as u64);
+                if matches!(res, Ok(written) if written > 0)
+                    && let Some(commit) = on_written
+                    && let Err(err) = task_ctx
+                        .host_io
+                        .pool()
+                        .spawn(move || {
+                            if let Some(raw) = fd.borrow_fd() {
+                                commit(raw);
+                            }
+                        })
+                        .await
+                {
+                    tracing::debug!(%err, "I/O pool stopped before write commit");
+                }
+                res
             }
-            Ok(fd) => task_ctx
+            Ok(WriteTarget { fd, on_written }) => task_ctx
                 .host_io
                 .pool()
                 .spawn(move || {
                     let raw = fd.borrow_fd().ok_or(Errno::BADF)?;
-                    wire::write_collected(raw, direct, &pieces, offset, flags)
+                    let written = wire::write_collected(raw, direct, &pieces, offset, flags)?;
+                    if written > 0
+                        && let Some(commit) = on_written
+                    {
+                        commit(raw);
+                    }
+                    Ok(written as u64)
                 })
                 .await
-                .unwrap_or(Err(Errno::IO))
-                .map(|count| count as u64),
+                .unwrap_or(Err(Errno::IO)),
             Err(errno) => Err(errno),
         };
         drop(payload_guard);
@@ -297,7 +317,7 @@ struct StreamedWrite {
     request_id: u64,
     offset: FileOffset,
     data_len: u32,
-    fd: SharedFd,
+    target: WriteTarget,
     transfer: Transfer,
     flags: ReadWriteFlags,
 }
@@ -317,7 +337,7 @@ where
         request_id,
         offset,
         data_len,
-        fd,
+        target: WriteTarget { fd, on_written },
         transfer,
         flags,
     } = write;
@@ -332,7 +352,13 @@ where
 
     let handler_guard = ctx.handlers.enter();
     let mut source = SocketSource::new(&mut *reader, ctx.stopped.clone());
-    let mut sink = FileSink::new(ctx.host_io.clone(), fd, transfer, flags, offset);
+    let mut sink = FileSink::new(
+        ctx.host_io.clone(),
+        std::sync::Arc::clone(&fd),
+        transfer,
+        flags,
+        offset,
+    );
     let mut counter = ByteCounter::default();
     let carried = wire::carry(
         &mut source,
@@ -343,6 +369,25 @@ where
         |_, rest| wire::cut(piece_len, rest, transfer.offset_alignment()),
     )
     .await;
+    drop(sink);
+    if carried.moved > 0
+        && let Some(commit) = on_written
+    {
+        if let Err(err) = ctx
+            .host_io
+            .pool()
+            .spawn(move || {
+                if let Some(raw) = fd.borrow_fd() {
+                    commit(raw);
+                }
+            })
+            .await
+        {
+            tracing::debug!(%err, "I/O pool stopped before streamed write commit");
+        }
+    } else {
+        drop(fd);
+    }
 
     if let Ending::Failed(End::Socket(error)) = carried.ending {
         if carried.moved > 0

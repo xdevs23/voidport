@@ -103,6 +103,13 @@ pub trait MetadataStore: Send + Sync + fmt::Debug {
         apply: &mut dyn FnMut(Option<StoredMetadata>) -> Option<StoredMetadata>,
     ) -> Result<Option<StoredMetadata>, MetadataError>;
 
+    fn rekey(
+        &self,
+        target: &MetadataTarget<'_>,
+        previous_fingerprint: FileFingerprint,
+        apply: &mut dyn FnMut(StoredMetadata) -> Option<StoredMetadata>,
+    ) -> Result<Option<StoredMetadata>, MetadataError>;
+
     fn get_xattr(
         &self,
         target: &MetadataTarget<'_>,
@@ -207,6 +214,15 @@ impl MetadataStore for NullMetadataStore {
         }
     }
 
+    fn rekey(
+        &self,
+        _target: &MetadataTarget<'_>,
+        _previous_fingerprint: FileFingerprint,
+        _apply: &mut dyn FnMut(StoredMetadata) -> Option<StoredMetadata>,
+    ) -> Result<Option<StoredMetadata>, MetadataError> {
+        Ok(None)
+    }
+
     fn scrub_orphans(
         &self,
         _check_live: &dyn Fn(ObjectId, &FileFingerprint) -> LiveStatus,
@@ -249,6 +265,7 @@ mod tests {
             None
         );
         store.remove(&target)?;
+        assert_eq!(store.rekey(&target, target.fingerprint, &mut Some)?, None);
         assert_eq!(store.scrub_orphans(&|_, _| LiveStatus::Missing)?, 0);
 
         let non_empty = StoredMetadata {

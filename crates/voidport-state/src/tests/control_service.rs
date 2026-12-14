@@ -5,10 +5,10 @@ use std::sync::Arc;
 
 use tempfile::TempDir;
 use voidport_control::{
-    AdmittedMode, AuthMode, ErrorCode, HostDirectIo, NamespaceSpec, OwnershipSpec, PathResolution,
-    PermissionMode, Reply, Request, Response, Rule, ShareMode, XattrRule, XattrVerdict,
+    AdmittedMode, AuthMode, ErrorCode, HostDirectIo, MetadataSpec, NamespaceSpec, OwnershipSpec,
+    PathResolution, PermissionMode, Reply, Request, Response, Rule, ShareMode, XattrRule,
+    XattrVerdict,
 };
-use voidport_host::RecordHome;
 use voidport_rules::{EffectiveMode, NamespacePath};
 
 use super::mock_bridge::{MockBridge, spawn_service, spawn_service_with_version};
@@ -211,26 +211,41 @@ async fn assert_resolve_cases(service: &StateService, project_dir: &std::path::P
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn policy_mutations_validate_sidecar_on_create_and_emit_namespace_deleted() -> TestResult {
+async fn policy_mutations_validate_metadata_on_create_and_remove_owned_db_on_delete() -> TestResult
+{
     let dir = TempDir::new()?;
     let (bridge, bridge_runner) = MockBridge::spawn();
     let (service, runner, io, state_file) = spawn_service(&dir, bridge.clone())?;
 
-    let corrupt_path = RecordHome::for_state_file(&state_file)?.sidecar("corrupt");
-    fs::write(&corrupt_path, "not = [valid toml")?;
+    let blocker = dir.path().join("blocker");
+    fs::write(&blocker, b"not a directory")?;
+    let mut bad_ns = NamespaceSpec::new(ns_name("bad-meta")?);
+    bad_ns.metadata = MetadataSpec::Sqlite {
+        path: Some(blocker.join("meta.db").display().to_string()),
+    };
     assert_eq!(
         service
-            .request(Request::NamespaceCreate {
-                namespace: NamespaceSpec::new(ns_name("corrupt")?),
-            })
+            .request(Request::NamespaceCreate { namespace: bad_ns })
             .await
             .as_error()
             .map(|e| e.code),
         Some(ErrorCode::InvalidConfiguration)
     );
 
-    let sidecar_path = RecordHome::for_state_file(&state_file)?.sidecar("proj");
-    fs::write(&sidecar_path, "")?;
+    let mut empty_path_ns = NamespaceSpec::new(ns_name("empty-meta")?);
+    empty_path_ns.metadata = MetadataSpec::Sqlite {
+        path: Some(String::new()),
+    };
+    assert_eq!(
+        service
+            .request(Request::NamespaceCreate {
+                namespace: empty_path_ns,
+            })
+            .await
+            .as_error()
+            .map(|e| e.code),
+        Some(ErrorCode::InvalidConfiguration)
+    );
 
     assert_eq!(
         service
@@ -240,7 +255,25 @@ async fn policy_mutations_validate_sidecar_on_create_and_emit_namespace_deleted(
             .await,
         Response::ok(Reply::Done {})
     );
-    assert!(sidecar_path.exists());
+    let owned_db = dir.path().join("meta").join("proj.db");
+    assert!(owned_db.exists());
+    write_sample_metadata(&service, "proj").await?;
+    assert!(owned_db.exists());
+
+    let mut colliding = NamespaceSpec::new(ns_name("colliding")?);
+    colliding.metadata = MetadataSpec::Sqlite {
+        path: Some("meta/proj.db".to_owned()),
+    };
+    assert_eq!(
+        service
+            .request(Request::NamespaceCreate {
+                namespace: colliding,
+            })
+            .await
+            .as_error()
+            .map(|e| e.code),
+        Some(ErrorCode::InvalidConfiguration)
+    );
 
     assert_eq!(
         service
@@ -278,14 +311,38 @@ async fn policy_mutations_validate_sidecar_on_create_and_emit_namespace_deleted(
         "durable delete must emit RuntimeEvent::NamespaceDeleted: {events:?}"
     );
     assert!(
-        sidecar_path.exists(),
-        "state actor must not touch sidecar directly; MetadataActor owns retirement"
+        !owned_db.exists(),
+        "deleting a namespace removes its owned default metadata database"
     );
     assert_eq!(load_document(&state_file)?.namespaces, Vec::new());
 
     runner.stop().await?;
     bridge_runner.stop().await?;
     io.close().await;
+    Ok(())
+}
+
+async fn write_sample_metadata(service: &StateService, name: &str) -> TestResult {
+    let ns = service
+        .namespace(ns_name(name)?)
+        .await?
+        .ok_or("created namespace present")?;
+    let target = voidport_meta::MetadataTarget::new(
+        voidport_meta::ObjectId::new(1, 2),
+        voidport_meta::FileFingerprint::new(
+            voidport_meta::FileKind::Regular,
+            4,
+            voidport_meta::Timestamp::new(1, 0).ok_or("timestamp")?,
+            None,
+        ),
+    );
+    ns.metadata().put(
+        &target,
+        &voidport_meta::StoredMetadata {
+            privileged_bits: voidport_meta::PrivilegedBits::new(true, false),
+            ..voidport_meta::StoredMetadata::default()
+        },
+    )?;
     Ok(())
 }
 
@@ -353,6 +410,86 @@ async fn concurrent_mutations_and_reads_serialize_without_losing_updates() -> Te
 
     assert_eq!(service.snapshot().await?.registry.len(), 16);
     assert_eq!(load_document(&state_file)?.namespaces.len(), 16);
+
+    runner.stop().await?;
+    io.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_followed_immediately_by_recreate_starts_with_empty_db() -> TestResult {
+    let dir = TempDir::new()?;
+    let (service, runner, io, _) = spawn_service(&dir, Arc::new(NoopBridge))?;
+
+    assert_eq!(
+        service
+            .request(Request::NamespaceCreate {
+                namespace: NamespaceSpec::new(ns_name("ephemeral")?),
+            })
+            .await,
+        Response::ok(Reply::Done {})
+    );
+    write_sample_metadata(&service, "ephemeral").await?;
+
+    let delete_fut = service.request(Request::NamespaceDelete {
+        name: ns_name("ephemeral")?,
+    });
+    let recreate_fut = service.request(Request::NamespaceCreate {
+        namespace: NamespaceSpec::new(ns_name("ephemeral")?),
+    });
+    let (deleted, recreated) = tokio::join!(delete_fut, recreate_fut);
+    assert_eq!(deleted, Response::ok(Reply::Done {}));
+    assert_eq!(recreated, Response::ok(Reply::Done {}));
+
+    let fresh = service
+        .namespace(ns_name("ephemeral")?)
+        .await?
+        .ok_or("recreated namespace present")?;
+    let target = voidport_meta::MetadataTarget::new(
+        voidport_meta::ObjectId::new(1, 2),
+        voidport_meta::FileFingerprint::new(
+            voidport_meta::FileKind::Regular,
+            4,
+            voidport_meta::Timestamp::new(1, 0).ok_or("timestamp")?,
+            None,
+        ),
+    );
+    assert_eq!(fresh.metadata().get(&target)?, None);
+
+    runner.stop().await?;
+    io.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn symlinked_duplicate_sqlite_path_is_rejected_on_create() -> TestResult {
+    let dir = TempDir::new()?;
+    let (service, runner, io, _) = spawn_service(&dir, Arc::new(NoopBridge))?;
+
+    assert_eq!(
+        service
+            .request(Request::NamespaceCreate {
+                namespace: NamespaceSpec::new(ns_name("proj")?),
+            })
+            .await,
+        Response::ok(Reply::Done {})
+    );
+    let meta_link = dir.path().join("meta-link");
+    std::os::unix::fs::symlink(dir.path().join("meta"), &meta_link)?;
+    let mut colliding = NamespaceSpec::new(ns_name("symlink-colliding")?);
+    colliding.metadata = MetadataSpec::Sqlite {
+        path: Some(meta_link.join("proj.db").display().to_string()),
+    };
+    assert_eq!(
+        service
+            .request(Request::NamespaceCreate {
+                namespace: colliding,
+            })
+            .await
+            .as_error()
+            .map(|e| e.code),
+        Some(ErrorCode::InvalidConfiguration)
+    );
 
     runner.stop().await?;
     io.close().await;

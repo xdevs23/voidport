@@ -9,12 +9,12 @@ use voidport_control::{
     ControlError, ErrorCode, Listener, NamespaceName, NamespaceSpec, Reply, Request, RuleKey,
     VsockPort,
 };
-use voidport_host::{RecordHome, SidecarMetadataStore};
 use voidport_rules::{RuleChildIds, TableError, XattrRulesError};
 
 use crate::bridge::{AddListenerError, BridgeError, RuntimeBridge};
-use crate::build::{NamespaceError, build_namespace};
+use crate::build::{NamespaceError, build_namespace_with_previous};
 use crate::document::{Environment, StateDocument, render_error};
+use crate::metadata::{MetadataBackendError, ResolvedMetadataBackend};
 use crate::namespace::Namespace;
 use crate::persist::{PersistError, persist};
 
@@ -215,9 +215,47 @@ pub(crate) type MutationOutcome = Result<Box<CommittedMutation>, ControlError>;
 pub(crate) struct NamespaceIoContext {
     pub(crate) previous: Option<Arc<Namespace>>,
     pub(crate) rule_child_ids: RuleChildIds,
-    pub(crate) validate_sidecar: Option<RecordHome>,
     pub(crate) environment: Environment,
     pub(crate) state_file: PathBuf,
+}
+
+fn check_shared_database(
+    document: &StateDocument,
+    name: &NamespaceName,
+    spec: &NamespaceSpec,
+    environment: &Environment,
+) -> Result<(), ControlError> {
+    let backend =
+        ResolvedMetadataBackend::resolve(name, &spec.metadata, environment).map_err(|source| {
+            ControlError::new(
+                ErrorCode::InvalidConfiguration,
+                format!("namespace {:?}: {}", name.as_str(), render_error(&source)),
+            )
+        })?;
+    let Some(db_path) = backend.canonical_database_path() else {
+        return Ok(());
+    };
+    for other in &document.namespaces {
+        if &other.name == name {
+            continue;
+        }
+        let Ok(other_backend) =
+            ResolvedMetadataBackend::resolve(&other.name, &other.metadata, environment)
+        else {
+            continue;
+        };
+        if other_backend.canonical_database_path().as_deref() == Some(db_path.as_path()) {
+            let err = MetadataBackendError::SharedDatabase {
+                path: db_path,
+                other: other.name.clone(),
+            };
+            return Err(ControlError::new(
+                ErrorCode::InvalidConfiguration,
+                format!("namespace {:?}: {}", name.as_str(), render_error(&err)),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn build_change(
@@ -232,32 +270,26 @@ fn build_change(
     let spec = document
         .namespace(&name)
         .ok_or_else(|| internal("edited namespace missing from document"))?;
-    let mut namespace = build_namespace(spec, &ctx.environment).map_err(|source| {
-        let code = if matches!(
-            source,
-            NamespaceError::Rules(TableError::DuplicatePath { .. })
-                | NamespaceError::XattrRules(XattrRulesError::DuplicateMatch { .. })
-        ) {
-            ErrorCode::AlreadyExists
-        } else {
-            ErrorCode::InvalidConfiguration
-        };
-        ControlError::new(
-            code,
-            format!("namespace {:?}: {}", name.as_str(), render_error(&source)),
-        )
-    })?;
-    namespace.number_rule_children_after(ctx.previous.as_deref(), &mut ctx.rule_child_ids);
-    if let Some(home) = ctx.validate_sidecar {
-        drop(
-            SidecarMetadataStore::open(name.as_str(), &home).map_err(|source| {
+    check_shared_database(document, &name, spec, &ctx.environment)?;
+    let mut namespace =
+        build_namespace_with_previous(spec, &ctx.environment, ctx.previous.as_deref()).map_err(
+            |source| {
+                let code = if matches!(
+                    source,
+                    NamespaceError::Rules(TableError::DuplicatePath { .. })
+                        | NamespaceError::XattrRules(XattrRulesError::DuplicateMatch { .. })
+                ) {
+                    ErrorCode::AlreadyExists
+                } else {
+                    ErrorCode::InvalidConfiguration
+                };
                 ControlError::new(
-                    ErrorCode::InvalidConfiguration,
+                    code,
                     format!("namespace {:?}: {}", name.as_str(), render_error(&source)),
                 )
-            })?,
-        );
-    }
+            },
+        )?;
+    namespace.number_rule_children_after(ctx.previous.as_deref(), &mut ctx.rule_child_ids);
     Ok(BuiltChange::Upsert {
         namespace: Box::new(namespace),
         next_ids: ctx.rule_child_ids,
@@ -270,11 +302,23 @@ pub(crate) fn run_namespace_io(
     ctx: NamespaceIoContext,
 ) -> MutationOutcome {
     let state_file = ctx.state_file.clone();
+    let surviving_backend = ctx
+        .previous
+        .as_deref()
+        .map(|ns| ns.metadata_backend().clone());
     let change = build_change(&document, edit, ctx)?;
     let warning = match persist(&document, &state_file) {
         Ok(()) => None,
         Err(PersistError::Committed { path, source }) => Some((path, source)),
         Err(source) => {
+            if let BuiltChange::Upsert { namespace, .. } = change {
+                let abandoned = namespace.metadata_backend().clone();
+                drop(namespace);
+                crate::metadata::remove_owned_sqlite_if_replaced(
+                    &abandoned,
+                    surviving_backend.as_ref(),
+                );
+            }
             return Err(ControlError::new(
                 ErrorCode::PersistFailed,
                 render_error(&source),
@@ -432,4 +476,76 @@ pub(crate) fn not_found(name: &NamespaceName) -> ControlError {
 
 pub(crate) fn internal(message: &str) -> ControlError {
     ControlError::new(ErrorCode::Internal, message.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+    use voidport_control::{ErrorCode, MetadataSpec, NamespaceName, NamespaceSpec};
+    use voidport_meta::{
+        FileFingerprint, FileKind, MetadataTarget, ObjectId, PrivilegedBits, StoredMetadata,
+        Timestamp,
+    };
+    use voidport_rules::RuleChildIds;
+
+    use super::{DocumentEdit, NamespaceIoContext, run_namespace_io};
+    use crate::build::build_namespace;
+    use crate::document::{Environment, StateDocument};
+
+    #[test]
+    fn persist_rollback_switching_explicit_path_to_owned_default_preserves_live_db()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let env = Environment::new(1000, 100, dir.path());
+        let name = NamespaceName::new("proj")?;
+        let shared_db = dir.path().join("meta").join("proj.db");
+
+        let mut explicit_spec = NamespaceSpec::new(name.clone());
+        explicit_spec.metadata = MetadataSpec::Sqlite {
+            path: Some(shared_db.to_string_lossy().into_owned()),
+        };
+        let previous = Arc::new(build_namespace(&explicit_spec, &env)?);
+        let target = MetadataTarget::new(
+            ObjectId::new(1, 2),
+            FileFingerprint::new(
+                FileKind::Regular,
+                16,
+                Timestamp::new(1_700_000_000, 0).ok_or("valid timestamp")?,
+                None,
+            ),
+        );
+        let expected = StoredMetadata {
+            privileged_bits: PrivilegedBits::of(0o4000),
+            ..StoredMetadata::default()
+        };
+        previous.metadata().put(&target, &expected)?;
+        assert!(shared_db.exists());
+
+        let mut next_spec = NamespaceSpec::new(name.clone());
+        next_spec.metadata = MetadataSpec::Sqlite { path: None };
+        let mut document = StateDocument::default();
+        document.namespaces.push(next_spec);
+
+        let unpersisted = dir.path().join("missing-parent").join("state.toml");
+        let outcome = run_namespace_io(
+            document,
+            DocumentEdit::Upsert(name),
+            NamespaceIoContext {
+                previous: Some(Arc::clone(&previous)),
+                rule_child_ids: RuleChildIds::default(),
+                environment: env,
+                state_file: unpersisted,
+            },
+        );
+        let Err(err) = outcome else {
+            panic!("persist into nonexistent directory must fail");
+        };
+        assert_eq!(err.code, ErrorCode::PersistFailed);
+        assert!(shared_db.exists(), "rollback must preserve the live DB");
+        assert_eq!(previous.metadata().get(&target)?, Some(expected));
+        Ok(())
+    }
 }

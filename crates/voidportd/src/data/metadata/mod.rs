@@ -1,253 +1,342 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-mod actor;
-mod remote;
+pub mod scrub;
 
-use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
+use std::os::fd::BorrowedFd;
 
-use tokio::sync::watch;
-use voidport_actor::{
-    ActorHandle, ActorRunner, IoPool, IoPoolError, MemoryHandle, Reply, spawn_actor_with_memory,
-};
-use voidport_control::NamespaceName;
+use rustix::fs::Mode;
+use rustix::io::Errno;
 use voidport_host::{
-    HostLocator, MetadataError, NodeIdentity, Privileged, PrivilegedBits, RecordHome, RecordMove,
-    SidecarMetadataStore, StripReason,
+    ChildXattrIo, ChildXattrProbe, FdXattrIo, FileKind, HostAttr, PresentOutcome, chmod_fd,
+    errno_of_metadata_error, fingerprint_of, host_mode_with_owner_floor, needs_virtual_mode,
+    object_id_of,
 };
+use voidport_meta::{
+    FileFingerprint, LEGACY_MODE_XATTR_NAME, MetadataError, MetadataTarget, Privileged,
+    PrivilegedBits, StoredMetadata, StripReason, XattrIo, decode_legacy_mode, host_mode,
+};
+use voidport_proto::attr::Attr;
+use voidport_rules::Name;
+use voidport_state::{Namespace, ResolvedMetadataBackend};
 
-use self::actor::MetadataActor;
-use self::remote::RemoteMetadataActor;
-use crate::data::ResultTraceExt as _;
-
-pub type PrivilegedMap = HashMap<NodeIdentity, PrivilegedBits>;
-pub type MetadataFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-pub trait MetadataObserver: Send + Sync + 'static {
-    fn on_privileged_updated(&self, name: NamespaceName, version: u64, map: Arc<PrivilegedMap>);
+fn target_for_fd<'a>(
+    ns: &Namespace,
+    fd: BorrowedFd<'a>,
+    attr: &HostAttr,
+    io: &'a FdXattrIo<'a>,
+) -> Result<MetadataTarget<'a>, Errno> {
+    let volume_id = ns.grafts().volume_id_of(attr.host_identity().device, fd)?;
+    let id = object_id_of(attr, volume_id);
+    let fingerprint = fingerprint_of(attr)?;
+    Ok(MetadataTarget::with_xattr_io(id, fingerprint, io))
 }
 
-pub trait RemoteMetadata: Send + Sync + 'static {
-    fn subscribe_namespace(
-        &self,
-        name: NamespaceName,
-    ) -> MetadataFuture<'_, Result<(u64, PrivilegedMap), MetadataError>>;
-
-    fn set_privileged(
-        &self,
-        name: NamespaceName,
-        identity: NodeIdentity,
-        locators: Vec<HostLocator>,
-        bits: PrivilegedBits,
-    ) -> MetadataFuture<'_, Result<bool, MetadataError>>;
-
-    fn strip_privileged(
-        &self,
-        name: NamespaceName,
-        identity: NodeIdentity,
-        locators: Vec<HostLocator>,
-        reason: StripReason,
-        guest_mode: u32,
-    ) -> MetadataFuture<'_, Result<bool, MetadataError>>;
-
-    fn relocate_privileged(&self, name: NamespaceName, moves: Vec<RecordMove>);
+fn read_legacy_mode_fallback(
+    ns: &Namespace,
+    attr: &HostAttr,
+    io: &dyn XattrIo,
+) -> Option<StoredMetadata> {
+    if !needs_virtual_mode(attr)
+        || !ns.metadata().capabilities().supports_virtual_mode()
+        || matches!(ns.metadata_backend(), ResolvedMetadataBackend::Xattr)
+    {
+        return None;
+    }
+    let raw = io.get_xattr(LEGACY_MODE_XATTR_NAME).ok().flatten()?;
+    let mode = decode_legacy_mode(&raw)?;
+    Some(StoredMetadata {
+        virtual_mode: Some(mode),
+        ..StoredMetadata::default()
+    })
 }
-pub(super) type SubscribeReply = Reply<Result<watch::Receiver<Arc<PrivilegedMap>>, MetadataError>>;
-pub(super) type VersionedSnapshotReply = Reply<Result<(u64, Arc<PrivilegedMap>), MetadataError>>;
-pub(super) type OpenOutcome = Result<Result<SidecarMetadataStore, MetadataError>, IoPoolError>;
-pub(super) type FlushOutcome =
-    Result<(SidecarMetadataStore, Result<(), MetadataError>), IoPoolError>;
 
-#[derive(Clone, Debug)]
-pub struct PrivilegedView(Option<Arc<PrivilegedMap>>);
+fn clear_legacy_mode_xattr(ns: &Namespace, io: &dyn XattrIo) {
+    if matches!(ns.metadata_backend(), ResolvedMetadataBackend::Xattr) {
+        return;
+    }
+    if let Err(err) = io.remove_xattr(LEGACY_MODE_XATTR_NAME)
+        && !matches!(
+            err,
+            MetadataError::Unsupported | MetadataError::PermissionDenied | MetadataError::ReadOnly
+        )
+    {
+        tracing::debug!(%err, "failed to clear legacy user.voidport.mode xattr");
+    }
+}
 
-impl PrivilegedView {
-    #[must_use]
-    pub const fn masked() -> Self {
-        Self(None)
+pub fn read_for_fd(
+    ns: &Namespace,
+    fd: BorrowedFd<'_>,
+    attr: &HostAttr,
+) -> Result<Option<StoredMetadata>, Errno> {
+    if ns.metadata().is_noop() {
+        return Ok(None);
     }
-    #[must_use]
-    pub const fn recorded(map: Arc<PrivilegedMap>) -> Self {
-        Self(Some(map))
+    if !ns.privileged_bits() && !needs_virtual_mode(attr) {
+        return Ok(None);
     }
-    #[must_use]
-    pub const fn is_masked(&self) -> bool {
-        self.0.is_none()
+    let io = FdXattrIo::new(fd);
+    let target = target_for_fd(ns, fd, attr, &io)?;
+    let stored = ns
+        .metadata()
+        .get(&target)
+        .map_err(|err| errno_of_metadata_error(&err))?;
+    if stored.is_some() {
+        return Ok(stored);
     }
-    #[must_use]
-    pub fn of(&self, identity: &NodeIdentity) -> Privileged {
-        match &self.0 {
-            None => Privileged::Masked,
-            Some(map) => {
-                Privileged::Recorded(map.get(identity).copied().unwrap_or(PrivilegedBits::NONE))
+    Ok(read_legacy_mode_fallback(ns, attr, &io))
+}
+
+pub fn read_for_child(
+    ns: &Namespace,
+    parent_fd: BorrowedFd<'_>,
+    name: &Name,
+    attr: &HostAttr,
+    probe: ChildXattrProbe,
+) -> Result<Option<StoredMetadata>, Errno> {
+    if ns.metadata().is_noop() {
+        return Ok(None);
+    }
+    if !ns.privileged_bits() && !needs_virtual_mode(attr) {
+        return Ok(None);
+    }
+    let volume_id = ns
+        .grafts()
+        .volume_id_of_child(attr.host_identity().device, parent_fd, name)?;
+    let id = object_id_of(attr, volume_id);
+    let fingerprint = fingerprint_of(attr)?;
+    let io = ChildXattrIo::new(parent_fd, name.as_bytes(), probe);
+    let target = MetadataTarget::with_xattr_io(id, fingerprint, &io);
+    let stored = ns
+        .metadata()
+        .get(&target)
+        .map_err(|err| errno_of_metadata_error(&err))?;
+    if stored.is_some() {
+        return Ok(stored);
+    }
+    Ok(read_legacy_mode_fallback(ns, attr, &io))
+}
+
+pub fn present_attr(
+    attr: &HostAttr,
+    ino: u64,
+    ns: &Namespace,
+    stored: Option<&StoredMetadata>,
+) -> Result<Attr, Errno> {
+    let privileged = if ns.privileged_bits() {
+        Privileged::Recorded(stored.map_or(PrivilegedBits::NONE, |meta| meta.privileged_bits))
+    } else {
+        Privileged::Masked
+    };
+    let virtual_mode = stored.and_then(|meta| meta.virtual_mode);
+    match attr.present(ino, ns.ownership(), privileged, virtual_mode) {
+        PresentOutcome::Visible(presented) => Ok(presented),
+        PresentOutcome::HiddenOwner => Err(Errno::NOENT),
+        PresentOutcome::DeviceNumberTooWide => Err(Errno::OVERFLOW),
+    }
+}
+
+pub fn check_privileged_writable(
+    ns: &Namespace,
+    kind: FileKind,
+    delivered: u32,
+    for_create: bool,
+) -> Result<(), Errno> {
+    if PrivilegedBits::of(delivered).is_empty() {
+        return Ok(());
+    }
+    if !ns.privileged_bits() {
+        return if for_create { Ok(()) } else { Err(Errno::PERM) };
+    }
+    let caps = ns.metadata().capabilities();
+    if !caps.supports_privileged_bits() {
+        return Err(Errno::OPNOTSUPP);
+    }
+    if !matches!(kind, FileKind::Regular | FileKind::Directory)
+        && !caps.supports_non_regular_files()
+    {
+        return Err(Errno::PERM);
+    }
+    Ok(())
+}
+
+pub fn apply_mode_and_metadata(
+    ns: &Namespace,
+    fd: BorrowedFd<'_>,
+    kind: FileKind,
+    delivered: u32,
+    for_create: bool,
+) -> Result<(HostAttr, Option<StoredMetadata>), Errno> {
+    check_privileged_writable(ns, kind, delivered, for_create)?;
+    let priv_bits = PrivilegedBits::of(delivered);
+    let record_priv = ns.privileged_bits();
+    let caps = ns.metadata().capabilities();
+    let (actual_host, needed_vmode) = host_mode_with_owner_floor(kind, delivered);
+
+    if needed_vmode.is_some() && !caps.supports_virtual_mode() {
+        chmod_fd(fd, Mode::from_bits_truncate(host_mode(delivered)))?;
+        let attr = HostAttr::of(fd)?;
+        return Ok((attr, None));
+    }
+
+    chmod_fd(fd, Mode::from_bits_truncate(actual_host))?;
+    let attr = HostAttr::of(fd)?;
+    if ns.metadata().is_noop() {
+        return Ok((attr, None));
+    }
+    if for_create && needed_vmode.is_none() && (!record_priv || priv_bits.is_empty()) {
+        remove_for_fd(ns, fd, &attr);
+        return Ok((attr, None));
+    }
+
+    let io = FdXattrIo::new(fd);
+    let target = target_for_fd(ns, fd, &attr, &io)?;
+    let updated = ns.metadata().update(&target, &mut |current| {
+        let mut next = current.unwrap_or_default();
+        if record_priv {
+            next.privileged_bits = priv_bits;
+        }
+        next.virtual_mode = needed_vmode;
+        (!next.is_empty()).then_some(next)
+    });
+    match updated {
+        Ok(stored) => {
+            if !for_create {
+                clear_legacy_mode_xattr(ns, &io);
             }
+            Ok((attr, stored))
         }
-    }
-}
-
-pub(super) enum DeferredOp {
-    Set(
-        NodeIdentity,
-        Vec<HostLocator>,
-        PrivilegedBits,
-        Reply<Result<bool, MetadataError>>,
-    ),
-    Strip(
-        NodeIdentity,
-        Vec<HostLocator>,
-        StripReason,
-        u32,
-        Reply<Result<bool, MetadataError>>,
-    ),
-    Relocate(Vec<RecordMove>),
-}
-
-impl DeferredOp {
-    pub(super) fn fail_retired(self) {
-        match self {
-            Self::Set(_, _, _, reply) => reply.send(Err(MetadataError::Retired)),
-            Self::Strip(_, _, _, _, reply) => reply.send(Ok(false)),
-            Self::Relocate(_) => {}
+        Err(MetadataError::Unsupported)
+            if needed_vmode.is_some() && (!record_priv || priv_bits.is_empty()) =>
+        {
+            chmod_fd(fd, Mode::from_bits_truncate(host_mode(delivered)))?;
+            let fallback_attr = HostAttr::of(fd)?;
+            Ok((fallback_attr, None))
         }
+        Err(err) => Err(errno_of_metadata_error(&err)),
     }
 }
 
-pub(super) enum MetadataMsg {
-    EnsureNamespace(NamespaceName, SubscribeReply),
-    EnsureNamespaceVersioned(NamespaceName, VersionedSnapshotReply),
-    NamespaceOpened(NamespaceName, OpenOutcome),
-    RemoteSubscribed(
-        NamespaceName,
-        u64,
-        Result<(u64, PrivilegedMap), MetadataError>,
-    ),
-    PushUpdate(NamespaceName, u64, PrivilegedMap),
-    AttachObserver(Arc<dyn MetadataObserver>),
-    RemoveNamespace(NamespaceName, Option<Reply<()>>),
-    Op(NamespaceName, DeferredOp),
-    FlushOne(NamespaceName),
-    FlushFinished(NamespaceName, FlushOutcome),
-    FlushAll(Reply<()>),
+pub fn record_created_metadata(
+    ns: &Namespace,
+    fd: BorrowedFd<'_>,
+    attr: &HostAttr,
+    delivered: u32,
+) -> Result<Option<StoredMetadata>, Errno> {
+    if ns.metadata().is_noop() {
+        return Ok(None);
+    }
+    let priv_bits = if ns.privileged_bits() {
+        PrivilegedBits::of(delivered)
+    } else {
+        PrivilegedBits::NONE
+    };
+    let (_, needed_vmode) = host_mode_with_owner_floor(attr.kind(), delivered);
+    let vmode = needed_vmode.filter(|_| ns.metadata().capabilities().supports_virtual_mode());
+    if priv_bits.is_empty() && vmode.is_none() {
+        remove_for_fd(ns, fd, attr);
+        return Ok(None);
+    }
+    let metadata = StoredMetadata {
+        privileged_bits: priv_bits,
+        virtual_mode: vmode,
+        ..StoredMetadata::default()
+    };
+    let io = FdXattrIo::new(fd);
+    let target = target_for_fd(ns, fd, attr, &io)?;
+    match ns.metadata().put(&target, &metadata) {
+        Ok(()) => Ok(Some(metadata)),
+        Err(MetadataError::Unsupported) if priv_bits.is_empty() && vmode.is_some() => {
+            chmod_fd(fd, Mode::from_bits_truncate(host_mode(delivered)))?;
+            Ok(None)
+        }
+        Err(err) => Err(errno_of_metadata_error(&err)),
+    }
 }
 
-#[derive(Clone, Debug)]
-pub struct MetadataHandle {
-    inner: ActorHandle<MetadataMsg>,
+pub fn fingerprint_before_mutation(
+    ns: &Namespace,
+    attr: &HostAttr,
+) -> Result<Option<FileFingerprint>, Errno> {
+    if ns.metadata().is_noop() {
+        return Ok(None);
+    }
+    fingerprint_of(attr).map(Some)
 }
 
-impl MetadataHandle {
-    #[must_use]
-    pub fn spawn(home: RecordHome, io_pool: IoPool, memory: &MemoryHandle) -> (Self, ActorRunner) {
-        let (inner, runner) = spawn_actor_with_memory(MetadataActor::new(home, io_pool), memory);
-        (Self { inner }, runner)
-    }
+pub fn rekey_after_mutation(
+    ns: &Namespace,
+    fd: BorrowedFd<'_>,
+    previous: FileFingerprint,
+    strip: Option<(StripReason, u32)>,
+) -> Result<(), Errno> {
+    rekey_and_read_fingerprint(ns, fd, previous, strip).map(|_| ())
+}
 
-    #[must_use]
-    pub fn spawn_remote(
-        remote: Arc<dyn RemoteMetadata>,
-        memory: &MemoryHandle,
-    ) -> (Self, ActorRunner) {
-        let (inner, runner) = spawn_actor_with_memory(RemoteMetadataActor::new(remote), memory);
-        (Self { inner }, runner)
+pub fn rekey_and_read_fingerprint(
+    ns: &Namespace,
+    fd: BorrowedFd<'_>,
+    previous: FileFingerprint,
+    strip: Option<(StripReason, u32)>,
+) -> Result<FileFingerprint, Errno> {
+    let after_attr = HostAttr::of(fd)?;
+    let after_fp = fingerprint_of(&after_attr)?;
+    if ns.metadata().is_noop() {
+        return Ok(after_fp);
     }
-
-    pub fn attach_observer(&self, observer: Arc<dyn MetadataObserver>) {
-        self.inner
-            .send(MetadataMsg::AttachObserver(observer))
-            .or_trace("attach_observer");
+    let strip = strip.filter(|_| ns.privileged_bits());
+    if after_fp == previous && strip.is_none() {
+        return Ok(after_fp);
     }
-
-    pub fn push_update(&self, name: NamespaceName, version: u64, map: PrivilegedMap) {
-        self.inner
-            .send(MetadataMsg::PushUpdate(name, version, map))
-            .or_trace("push_update");
-    }
-
-    pub async fn subscribe_namespace(
-        &self,
-        name: NamespaceName,
-    ) -> Result<watch::Receiver<Arc<PrivilegedMap>>, MetadataError> {
-        self.inner
-            .ask(|r| MetadataMsg::EnsureNamespace(name, r))
-            .await
-            .map_err(|_| MetadataError::Retired)?
-    }
-
-    pub async fn subscribe_namespace_versioned(
-        &self,
-        name: NamespaceName,
-    ) -> Result<(u64, Arc<PrivilegedMap>), MetadataError> {
-        self.inner
-            .ask(|r| MetadataMsg::EnsureNamespaceVersioned(name, r))
-            .await
-            .map_err(|_| MetadataError::Retired)?
-    }
-
-    pub fn remove_namespace(&self, name: NamespaceName) {
-        self.inner
-            .send(MetadataMsg::RemoveNamespace(name, None))
-            .or_trace("remove_namespace");
-    }
-
-    pub async fn remove_namespace_and_wait(&self, name: NamespaceName) {
-        self.inner
-            .ask(|reply| MetadataMsg::RemoveNamespace(name, Some(reply)))
-            .await
-            .or_trace("remove_namespace_and_wait");
-    }
-
-    pub async fn set_privileged(
-        &self,
-        name: NamespaceName,
-        identity: NodeIdentity,
-        locators: Vec<HostLocator>,
-        bits: PrivilegedBits,
-    ) -> Result<bool, MetadataError> {
-        self.inner
-            .ask(|r| MetadataMsg::Op(name, DeferredOp::Set(identity, locators, bits, r)))
-            .await
-            .map_err(|_| MetadataError::Retired)?
-    }
-
-    pub async fn strip_privileged(
-        &self,
-        name: NamespaceName,
-        identity: NodeIdentity,
-        locators: Vec<HostLocator>,
-        reason: StripReason,
-        guest_mode: u32,
-    ) -> Result<bool, MetadataError> {
-        self.inner
-            .ask(|r| {
-                MetadataMsg::Op(
-                    name,
-                    DeferredOp::Strip(identity, locators, reason, guest_mode, r),
-                )
+    let io = FdXattrIo::new(fd);
+    let volume_id = ns
+        .grafts()
+        .volume_id_of(after_attr.host_identity().device, fd)?;
+    let id = object_id_of(&after_attr, volume_id);
+    let target = MetadataTarget::with_xattr_io(id, after_fp, &io);
+    drop(
+        ns.metadata()
+            .rekey(&target, previous, &mut |mut meta| {
+                if let Some((reason, mode_before)) = strip {
+                    meta.privileged_bits = meta.privileged_bits.stripped_for(reason, mode_before);
+                }
+                (!meta.is_empty()).then_some(meta)
             })
-            .await
-            .map_err(|_| MetadataError::Retired)?
-    }
+            .map_err(|err| errno_of_metadata_error(&err))?,
+    );
+    Ok(after_fp)
+}
 
-    pub fn relocate(&self, name: NamespaceName, moves: Vec<RecordMove>) {
-        if !moves.is_empty() {
-            self.inner
-                .send(MetadataMsg::Op(name, DeferredOp::Relocate(moves)))
-                .or_trace("relocate");
-        }
+pub fn strip_privileged_in_place(
+    ns: &Namespace,
+    fd: BorrowedFd<'_>,
+    attr: &HostAttr,
+    reason: StripReason,
+    mode_before: u32,
+) -> Result<Option<StoredMetadata>, Errno> {
+    if ns.metadata().is_noop() || !ns.privileged_bits() {
+        return Ok(None);
     }
+    let io = FdXattrIo::new(fd);
+    let target = target_for_fd(ns, fd, attr, &io)?;
+    ns.metadata()
+        .update(&target, &mut |current| {
+            let mut meta = current?;
+            meta.privileged_bits = meta.privileged_bits.stripped_for(reason, mode_before);
+            (!meta.is_empty()).then_some(meta)
+        })
+        .map_err(|err| errno_of_metadata_error(&err))
+}
 
-    pub fn flush_namespace(&self, name: NamespaceName) {
-        self.inner
-            .send(MetadataMsg::FlushOne(name))
-            .or_trace("flush_namespace");
+pub fn remove_for_fd(ns: &Namespace, fd: BorrowedFd<'_>, attr: &HostAttr) {
+    if ns.metadata().is_noop() {
+        return;
     }
-
-    pub async fn flush_all(&self) {
-        self.inner
-            .ask(MetadataMsg::FlushAll)
-            .await
-            .or_trace("flush_all");
+    let io = FdXattrIo::new(fd);
+    let Ok(target) = target_for_fd(ns, fd, attr, &io) else {
+        return;
+    };
+    if let Err(err) = ns.metadata().remove(&target) {
+        tracing::debug!(%err, "failed to remove metadata record");
     }
 }

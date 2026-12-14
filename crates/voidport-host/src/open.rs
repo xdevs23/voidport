@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::path::Path;
 
 use rustix::fs::{
     AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, fcntl_getfl, fcntl_setfl, open, openat,
@@ -9,12 +10,13 @@ use rustix::fs::{
 };
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
 use voidport_actor::try_vec_with_capacity;
+use voidport_meta::{MODE_PERM_MASK, host_mode};
 use voidport_rules::{
     EffectiveMode, HostBacking, HostTarget, Name, NamespacePath, Resolution, RuleTable,
 };
 
 use crate::attr::{FileKind, HostAttr, NodeIdentity};
-use crate::metadata::{MODE_PERM_MASK, host_mode};
+use crate::metadata::VolumeIds;
 use crate::retry_eintr;
 
 pub const CONTAINMENT: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_MAGICLINKS);
@@ -23,6 +25,7 @@ pub const PIN_FLAGS: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags:
 #[derive(Debug, Default)]
 pub struct Grafts {
     pinned: BTreeMap<HostTarget, PinnedGraft>,
+    volumes: VolumeIds,
 }
 
 #[derive(Debug)]
@@ -34,6 +37,7 @@ struct PinnedGraft {
 impl Grafts {
     pub fn pin(table: &RuleTable) -> Result<Self, GraftError> {
         let mut pinned = BTreeMap::new();
+        let mut volumes = VolumeIds::default();
         for target in table.graft_targets() {
             let fd = retry_eintr(|| openat(CWD, target.as_str(), PIN_FLAGS, Mode::empty()))
                 .map_err(|source| GraftError {
@@ -41,7 +45,20 @@ impl Grafts {
                     source,
                 })?;
             let kind = match HostAttr::of(fd.as_fd()) {
-                Ok(attr) => Some(attr.kind()),
+                Ok(attr) => {
+                    if let Err(errno) = volumes.record(
+                        attr.host_identity().device,
+                        fd.as_fd(),
+                        Some(Path::new(target.as_str())),
+                    ) {
+                        tracing::debug!(
+                            target = target.as_str(),
+                            %errno,
+                            "could not pre-populate volume id for graft"
+                        );
+                    }
+                    Some(attr.kind())
+                }
                 Err(Errno::NOENT) => None,
                 Err(source) => {
                     return Err(GraftError {
@@ -52,7 +69,20 @@ impl Grafts {
             };
             drop(pinned.insert(target.clone(), PinnedGraft { fd, kind }));
         }
-        Ok(Self { pinned })
+        Ok(Self { pinned, volumes })
+    }
+
+    pub fn volume_id_of(&self, device: u64, fd: BorrowedFd<'_>) -> Result<u64, Errno> {
+        self.volumes.of(device, fd)
+    }
+
+    pub fn volume_id_of_child(
+        &self,
+        device: u64,
+        parent_fd: BorrowedFd<'_>,
+        name: &Name,
+    ) -> Result<u64, Errno> {
+        self.volumes.of_child(device, parent_fd, name)
     }
 
     #[must_use]

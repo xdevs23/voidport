@@ -13,6 +13,7 @@ use crate::open::proc_path;
 use crate::{c_int_of, last_errno, retry_eintr};
 
 pub const USER_VOIDPORT_PREFIX: &[u8] = b"user.voidport.";
+pub const USER_VOIDPORT_META: &[u8] = b"user.voidport.meta";
 pub const USER_VOIDPORT_MODE: &[u8] = b"user.voidport.mode";
 pub const POSIX_ACL_ACCESS: &[u8] = b"system.posix_acl_access";
 pub const POSIX_ACL_DEFAULT: &[u8] = b"system.posix_acl_default";
@@ -35,6 +36,59 @@ pub(crate) fn size(fd: BorrowedFd<'_>, name: &[u8]) -> Result<usize, Errno> {
 pub(crate) fn get_into(fd: BorrowedFd<'_>, name: &[u8], into: &mut [u8]) -> Result<usize, Errno> {
     let path = proc_path(fd);
     retry_eintr(|| rustix::fs::getxattr(path.as_str(), name, &mut *into))
+}
+
+pub(crate) fn get_alloc(fd: BorrowedFd<'_>, name: &[u8]) -> Result<Option<Vec<u8>>, Errno> {
+    loop {
+        let len = match size(fd, name) {
+            Ok(len) => len,
+            Err(Errno::NODATA) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if len == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut buf = try_vec_with_capacity::<u8>(len).map_err(|_| Errno::NOMEM)?;
+        buf.resize(len, 0);
+        match get_into(fd, name, &mut buf) {
+            Ok(read) => {
+                buf.truncate(read);
+                return Ok(Some(buf));
+            }
+            Err(Errno::RANGE) => {}
+            Err(Errno::NODATA) => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub(crate) fn get_child_alloc(
+    parent_fd: BorrowedFd<'_>,
+    child_name: &[u8],
+    attr_name: &[u8],
+    probe: ChildXattrProbe,
+) -> Result<Option<Vec<u8>>, Errno> {
+    loop {
+        let len = match get_child_into(parent_fd, child_name, attr_name, &mut [], probe) {
+            Ok(len) => len,
+            Err(Errno::NODATA | Errno::NOENT) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if len == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut buf = try_vec_with_capacity::<u8>(len).map_err(|_| Errno::NOMEM)?;
+        buf.resize(len, 0);
+        match get_child_into(parent_fd, child_name, attr_name, &mut buf, probe) {
+            Ok(read) => {
+                buf.truncate(read);
+                return Ok(Some(buf));
+            }
+            Err(Errno::RANGE) => {}
+            Err(Errno::NODATA | Errno::NOENT) => return Ok(None),
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 const NAME_BUF_LEN: usize = NAME_MAX as usize + 1;

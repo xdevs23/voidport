@@ -721,7 +721,6 @@ mod tests {
 
     struct TestSessionEnv {
         namespace: Arc<Namespace>,
-        privileged_rx: watch::Receiver<Arc<crate::data::metadata::PrivilegedMap>>,
         ids: IdSpace,
         budget: DescriptorBudget,
         releases: ReleaseSignal,
@@ -749,7 +748,6 @@ mod tests {
                 name: env.namespace.name().clone(),
                 subpath: subpath.clone(),
                 namespace: Arc::clone(&env.namespace),
-                privileged_rx: env.privileged_rx.clone(),
                 removed_names: RemovedNames::Ignored,
                 mutability,
                 root: synth_root(subpath),
@@ -829,12 +827,10 @@ mod tests {
             releases.clone(),
             Arc::new(tokio::sync::Notify::new()),
         );
-        let (priv_tx, priv_rx) = watch::channel(Arc::new(HashMap::new()));
         let subpath = NamespacePath::parse("/tree/sub")?;
 
         let env = TestSessionEnv {
             namespace: Arc::clone(&initial_ns),
-            privileged_rx: priv_rx,
             ids: IdSpace::seeded()?,
             budget: budget.clone(),
             releases,
@@ -886,7 +882,7 @@ mod tests {
         budget_runner.stop().await?;
         coord.stop().await;
         io_pool.close().await;
-        drop((pressure, rel_rx, priv_tx));
+        drop((pressure, rel_rx));
         Ok(())
     }
 
@@ -906,7 +902,6 @@ mod tests {
             releases.clone(),
             Arc::new(tokio::sync::Notify::new()),
         );
-        let (priv_tx, priv_rx) = watch::channel(Arc::new(HashMap::new()));
         let subpath = NamespacePath::parse("/tree")?;
         let (ns_tx, _ns_rx) = watch::channel(Arc::clone(&ns));
         let (tomb_tx, _tomb_rx) = watch::channel(false);
@@ -919,7 +914,6 @@ mod tests {
                 name: ns.name().clone(),
                 subpath: subpath.clone(),
                 namespace: ns,
-                privileged_rx: priv_rx,
                 removed_names: RemovedNames::Ignored,
                 mutability: Mutability::Mutable,
                 root: synth_root(&subpath),
@@ -998,7 +992,7 @@ mod tests {
         budget_runner.stop().await?;
         coord.stop().await;
         io_pool.close().await;
-        drop((pressure, rel_rx, priv_tx));
+        drop((pressure, rel_rx));
         Ok(())
     }
 
@@ -1231,11 +1225,9 @@ mod tests {
             releases.clone(),
             Arc::new(tokio::sync::Notify::new()),
         );
-        let (priv_tx, priv_rx) = watch::channel(Arc::new(HashMap::new()));
         let subpath = NamespacePath::parse("/tree/sub")?;
         let env = TestSessionEnv {
             namespace: Arc::clone(&ns),
-            privileged_rx: priv_rx,
             ids: IdSpace::seeded()?,
             budget: budget.clone(),
             releases,
@@ -1311,7 +1303,7 @@ mod tests {
         budget_runner.stop().await?;
         coord.stop().await;
         io_pool.close().await;
-        drop((pressure, rel_rx, priv_tx));
+        drop((pressure, rel_rx));
         Ok(())
     }
 }

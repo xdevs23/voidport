@@ -60,6 +60,7 @@ fn toml_schema_round_trips_and_rejects_unknown_fields() -> TestResult {
                 gid_map: vec![IdMapping::new(IdSentinel::Gid, 0)],
             },
             privileged_bits: true,
+            metadata: voidport_control::MetadataSpec::default(),
             rules: vec![
                 Rule::new("/project", ShareMode::Rw).with_target("project"),
                 Rule::new("/project/*", ShareMode::Hidden),
@@ -180,11 +181,69 @@ names_file = "store-paths"
     };
     assert_eq!(vm.grafts().len(), 2);
 
-    let sidecar_path = crate::RecordHome::for_state_file(&state_file)?.sidecar("vm");
-    fs::write(&sidecar_path, "corrupt = [toml")?;
+    let blocker = dir.path().join("blocker");
+    fs::write(&blocker, b"not a dir")?;
+    let bad_meta_state = dir.path().join("bad-meta.toml");
+    fs::write(
+        &bad_meta_state,
+        format!(
+            "[[namespaces]]\nname = \"vm\"\n[namespaces.metadata]\nbackend = \"sqlite\"\npath = \"{}\"\n",
+            blocker.join("vm.db").display()
+        ),
+    )?;
     assert!(matches!(
-        load(&state_file, &env),
-        Err(LoadError::Records { .. })
+        load(&bad_meta_state, &env),
+        Err(LoadError::Namespace {
+            source: NamespaceError::Metadata(crate::MetadataBackendError::Open { .. }),
+            ..
+        })
+    ));
+
+    let shared_db_state = dir.path().join("shared-db.toml");
+    fs::write(
+        &shared_db_state,
+        r#"
+[[namespaces]]
+name = "alpha"
+[namespaces.metadata]
+backend = "sqlite"
+path = "meta/shared.db"
+
+[[namespaces]]
+name = "beta"
+[namespaces.metadata]
+backend = "sqlite"
+path = "meta/shared.db"
+"#,
+    )?;
+    assert!(matches!(
+        load(&shared_db_state, &env),
+        Err(LoadError::Namespace {
+            source: NamespaceError::Metadata(crate::MetadataBackendError::SharedDatabase { .. }),
+            ..
+        })
+    ));
+
+    let real_meta_dir = dir.path().join("real-meta");
+    fs::create_dir_all(&real_meta_dir)?;
+    let link_meta_dir = dir.path().join("link-meta");
+    std::os::unix::fs::symlink(&real_meta_dir, &link_meta_dir)?;
+    let symlink_shared_state = dir.path().join("symlink-shared-db.toml");
+    fs::write(
+        &symlink_shared_state,
+        format!(
+            "[[namespaces]]\nname = \"alpha\"\n[namespaces.metadata]\nbackend = \"sqlite\"\npath = \"{}\"\n\
+             [[namespaces]]\nname = \"beta\"\n[namespaces.metadata]\nbackend = \"sqlite\"\npath = \"{}\"\n",
+            real_meta_dir.join("sub").join("shared.db").display(),
+            link_meta_dir.join("sub").join("shared.db").display(),
+        ),
+    )?;
+    assert!(matches!(
+        load(&symlink_shared_state, &env),
+        Err(LoadError::Namespace {
+            source: NamespaceError::Metadata(crate::MetadataBackendError::SharedDatabase { .. }),
+            ..
+        })
     ));
     Ok(())
 }

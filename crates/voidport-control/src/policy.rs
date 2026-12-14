@@ -336,6 +336,73 @@ impl Default for OwnershipSpec {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MetadataBackend {
+    Sqlite,
+    Xattr,
+    None,
+}
+
+impl fmt::Display for MetadataBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Sqlite => "sqlite",
+            Self::Xattr => "xattr",
+            Self::None => "none",
+        })
+    }
+}
+
+impl std::str::FromStr for MetadataBackend {
+    type Err = UnknownMode;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "sqlite" => Ok(Self::Sqlite),
+            "xattr" => Ok(Self::Xattr),
+            "none" => Ok(Self::None),
+            _ => Err(UnknownMode {
+                kind: "metadata",
+                value: text.to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "backend", rename_all = "lowercase", deny_unknown_fields)]
+pub enum MetadataSpec {
+    Sqlite {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    Xattr {},
+    None {},
+}
+
+impl MetadataSpec {
+    #[must_use]
+    pub fn backend(&self) -> MetadataBackend {
+        match self {
+            Self::Sqlite { .. } => MetadataBackend::Sqlite,
+            Self::Xattr {} => MetadataBackend::Xattr,
+            Self::None {} => MetadataBackend::None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for MetadataSpec {
+    fn default() -> Self {
+        Self::Sqlite { path: None }
+    }
+}
+
 fn default_squash_id() -> u32 {
     DEFAULT_SQUASH_ID
 }
@@ -503,6 +570,8 @@ pub struct NamespaceSpec {
     pub ownership: OwnershipSpec,
     #[serde(default = "enabled")]
     pub privileged_bits: bool,
+    #[serde(default, skip_serializing_if = "MetadataSpec::is_default")]
+    pub metadata: MetadataSpec,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -519,6 +588,7 @@ impl NamespaceSpec {
             auth: AuthMode::default(),
             ownership: OwnershipSpec::default(),
             privileged_bits: enabled(),
+            metadata: MetadataSpec::default(),
             rules: Vec::new(),
             xattr: Vec::new(),
         }
@@ -918,5 +988,69 @@ mod tests {
                 .kind,
             "auth"
         );
+        for backend in [
+            MetadataBackend::Sqlite,
+            MetadataBackend::Xattr,
+            MetadataBackend::None,
+        ] {
+            assert_eq!(backend.to_string().parse(), Ok(backend));
+        }
+        assert_eq!(
+            "quantum"
+                .parse::<MetadataBackend>()
+                .expect_err("no such backend")
+                .kind,
+            "metadata"
+        );
+    }
+
+    #[test]
+    fn metadata_shapes_are_per_backend_and_round_trip() {
+        let cases = [
+            (
+                MetadataSpec::Sqlite { path: None },
+                MetadataBackend::Sqlite,
+                r#"{"backend":"sqlite"}"#,
+            ),
+            (
+                MetadataSpec::Sqlite {
+                    path: Some("meta/project.db".to_owned()),
+                },
+                MetadataBackend::Sqlite,
+                r#"{"backend":"sqlite","path":"meta/project.db"}"#,
+            ),
+            (
+                MetadataSpec::Xattr {},
+                MetadataBackend::Xattr,
+                r#"{"backend":"xattr"}"#,
+            ),
+            (
+                MetadataSpec::None {},
+                MetadataBackend::None,
+                r#"{"backend":"none"}"#,
+            ),
+        ];
+        for (spec, backend, encoded) in cases {
+            assert_eq!(spec.backend(), backend);
+            assert_eq!(json(&spec), encoded);
+            assert_eq!(parse::<MetadataSpec>(encoded), spec);
+        }
+
+        assert!(MetadataSpec::default().is_default());
+        assert!(!MetadataSpec::Xattr {}.is_default());
+        assert!(!MetadataSpec::None {}.is_default());
+        assert!(
+            !MetadataSpec::Sqlite {
+                path: Some("/var/lib/voidport/meta/p.db".to_owned()),
+            }
+            .is_default()
+        );
+
+        assert!(
+            serde_json::from_str::<MetadataSpec>(r#"{"backend":"xattr","path":"/a"}"#).is_err()
+        );
+        assert!(serde_json::from_str::<MetadataSpec>(r#"{"backend":"none","path":"/a"}"#).is_err());
+        assert!(serde_json::from_str::<MetadataSpec>(r#"{"backend":"postgres"}"#).is_err());
+        assert!(serde_json::from_str::<MetadataSpec>(r#"{"backend":"sqlite","extra":1}"#).is_err());
     }
 }

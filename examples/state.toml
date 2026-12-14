@@ -51,6 +51,16 @@ auth = "none"
 # true). When false, they are hidden and a chmod that sets one fails.
 privileged_bits = true
 
+# Where synthetic file metadata (setuid/setgid bits and virtual permission
+# bits) is stored for this namespace:
+#   "sqlite" (default): SQLite database; `path` is optional and defaults to
+#           `<state_dir>/meta/<namespace>.db`.
+#   "xattr": host extended attribute `user.voidport.meta` on each regular
+#           file or directory (`path` must be omitted).
+#   "none": disable metadata persistence (`path` must be omitted).
+[namespaces.metadata]
+backend = "sqlite"
+
 # "passthrough": host ids as they are.
 # "static" with `uid` and `gid`: every file shows those ids.
 # "map" with `uid_map` and `gid_map`: ids translated in both directions.

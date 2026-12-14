@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::future::Future;
-use std::os::fd::OwnedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -99,23 +99,48 @@ pub enum ReadPlan {
     Error(Errno),
 }
 
-pub type DeferredFd = Pin<Box<dyn Future<Output = Result<SharedFd, Errno>> + Send>>;
+pub type WriteCommit = Box<dyn FnOnce(BorrowedFd<'_>) + Send>;
+
+pub struct WriteTarget {
+    pub fd: SharedFd,
+    pub on_written: Option<WriteCommit>,
+}
+
+impl WriteTarget {
+    #[must_use]
+    pub fn new(fd: SharedFd) -> Self {
+        Self {
+            fd,
+            on_written: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_commit(fd: SharedFd, on_written: WriteCommit) -> Self {
+        Self {
+            fd,
+            on_written: Some(on_written),
+        }
+    }
+}
+
+pub type DeferredWrite = Pin<Box<dyn Future<Output = Result<WriteTarget, Errno>> + Send>>;
 
 pub enum WritePlan {
     Streamed {
-        fd: SharedFd,
+        target: WriteTarget,
         transfer: Transfer,
         flags: ReadWriteFlags,
         offset: FileOffset,
     },
     Collected {
-        fd: SharedFd,
+        target: WriteTarget,
         transfer: Transfer,
         flags: ReadWriteFlags,
         offset: FileOffset,
     },
     Deferred {
-        ready: DeferredFd,
+        ready: DeferredWrite,
         transfer: Transfer,
         flags: ReadWriteFlags,
         offset: FileOffset,

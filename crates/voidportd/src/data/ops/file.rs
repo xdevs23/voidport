@@ -8,10 +8,10 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_coherence::{CoherenceError, Coverage, DirectMode, OpenFileRequest, Pages};
 use voidport_control::HostDirectIo;
-use voidport_host::metadata::{StripReason, XattrMetadataStore};
 use voidport_host::open::{IfExists, Opened, create_or_pin, reopen};
 use voidport_host::{FileKind, FileOffset, HostAttr, NodeIdentity, Transfer, ftruncate};
 use voidport_locks::{HandleRelease, LockAccess, LockError};
+use voidport_meta::StripReason;
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, OpenRequest, OpenResponse, open_flags,
@@ -21,14 +21,12 @@ use voidport_state::Namespace;
 use voidport_transport::FrameOutcome;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
-use super::dir::{
-    finish_created_attrs, host_create_permissions, permissions, record_created_privileged,
-    resolve_write_site,
-};
+use super::dir::{finish_created_attrs, host_create_permissions, permissions, resolve_write_site};
 use super::node::{ParentDir, admit_pinned, entry_of};
-use super::{OpCtx, name_of, strip_privileged_bits};
+use super::{OpCtx, name_of};
 use crate::data::ResultTraceExt as _;
 use crate::data::descriptor_budget::PinId;
+use crate::data::metadata;
 use crate::data::session::{DirHandleData, FileHandleData, OpenHandle, SessionHandle};
 
 static NEXT_LOCK_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -246,10 +244,10 @@ async fn open_file_backing(
 
 async fn truncate_opened_regular(
     ctx: &OpCtx<'_>,
+    namespace: &Arc<Namespace>,
     host_id: voidport_host::HostIdentity,
     cached: bool,
-    read_mode: bool,
-) -> Result<Option<u32>, Errno> {
+) -> Result<(), Errno> {
     let sid = ctx.session.coherence_session();
     let guard = ctx
         .plane
@@ -258,17 +256,26 @@ async fn truncate_opened_regular(
         .await
         .map_err(CoherenceError::to_errno)?;
     let cut = ctx.plane.begin_cut(host_id, 0).await?;
+    let ns = Arc::clone(namespace);
     let result = ctx
         .plane
         .host_io
         .pool()
         .spawn(move || {
             let fd = guard.as_fd().ok_or(Errno::BADF)?;
-            let before = read_mode
-                .then(|| HostAttr::of(fd).map(|a| a.host_mode()))
-                .transpose()?;
+            let before_attr = HostAttr::of(fd)?;
+            let before_mode = before_attr.host_mode();
+            let before_fp = metadata::fingerprint_before_mutation(&ns, &before_attr)?;
             ftruncate(fd, FileOffset::ZERO)?;
-            Ok(before)
+            if let Some(previous) = before_fp {
+                metadata::rekey_after_mutation(
+                    &ns,
+                    fd,
+                    previous,
+                    Some((StripReason::OpenTrunc, before_mode)),
+                )?;
+            }
+            Ok::<(), Errno>(())
         })
         .await
         .map_err(|_| Errno::IO)?;
@@ -305,23 +312,8 @@ async fn open_and_install_file(
     let cached = !matches!(pages, Pages::Uncached);
     let close_coh = (args.identity.kind == FileKind::Regular).then_some(cached);
 
-    let mode_before = if will_trunc {
-        let read_mode = !ctx.session.privileged(args.namespace).is_masked();
-        match truncate_opened_regular(ctx, host_id, cached, read_mode).await {
-            Ok(before) => before,
-            Err(err) => {
-                rollback_file_open(ctx, args.identity, close_coh).await;
-                return Err(err);
-            }
-        }
-    } else {
-        None
-    };
-
-    if let Some(before) = mode_before
-        && let Err(err) =
-            strip_privileged_bits(ctx, args.pin, args.identity, StripReason::OpenTrunc, before)
-                .await
+    if will_trunc
+        && let Err(err) = truncate_opened_regular(ctx, args.namespace, host_id, cached).await
     {
         rollback_file_open(ctx, args.identity, close_coh).await;
         return Err(err);
@@ -399,6 +391,7 @@ pub async fn create(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
     let body = req.body();
     let flags = sanitize_open_flags(body.flags.get(), site.namespace.direct_io());
     let mode = permissions(body.mode.get(), body.umask.get());
+    metadata::check_privileged_writable(&site.namespace, FileKind::Regular, mode, true)?;
     let if_exists = if OFlags::from_bits_truncate(body.flags.get()).contains(OFlags::EXCL) {
         IfExists::Refuse
     } else {
@@ -411,7 +404,7 @@ pub async fn create(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
         site.name.clone(),
         Arc::clone(&site.namespace),
     );
-    let (pinned_fd, created_fd, attr, vmode, transfer) = ctx
+    let (pinned_fd, created_fd, attr, stored, transfer) = ctx
         .plane
         .budget
         .open_making_room(|| {
@@ -420,7 +413,7 @@ pub async fn create(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
                 let Opened { pinned, created } =
                     create_or_pin(dfd.as_fd(), &nm, host_perm, if_exists)?;
                 let mut attr = HostAttr::of(pinned.as_fd())?;
-                let vmode = if let Some(fd) = &created {
+                let stored = if let Some(fd) = &created {
                     finish_created_attrs(
                         &ns,
                         fd.as_fd(),
@@ -429,25 +422,19 @@ pub async fn create(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
                         Some((FileKind::Regular, mode)),
                     )?
                 } else {
-                    XattrMetadataStore::read_virtual_mode_for(pinned.as_fd(), &attr)?
+                    metadata::read_for_fd(&ns, pinned.as_fd(), &attr)?
                 };
                 let transfer = Transfer::of(pinned.as_fd(), flags.contains(OFlags::DIRECT)).ok();
-                Ok((pinned, created, attr, vmode, transfer))
+                Ok((pinned, created, attr, stored, transfer))
             }
         })
         .await?;
 
     let was_created = created_fd.is_some();
-    if was_created {
-        record_created_privileged(ctx, &site, attr.node_identity(), mode).await?;
-    }
-
-    let priv_after = ctx.session.privileged(&site.namespace);
     let resolved = admit_pinned(
         ctx,
         &site.namespace,
-        &priv_after,
-        site.pinned_child(pinned_fd, &attr, vmode),
+        site.pinned_child(pinned_fd, &attr, stored),
     )
     .await?;
 

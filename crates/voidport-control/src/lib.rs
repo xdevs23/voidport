@@ -16,9 +16,9 @@ pub use socket::{NoControlSocket, find_control_socket};
 
 pub use listener::{ANY_CID, ANY_PORT, Listener, VsockPort};
 pub use policy::{
-    AuthMode, DEFAULT_SQUASH_ID, HostDirectIo, HostId, IdMapping, IdSentinel, NamespaceName,
-    NamespaceNameError, NamespaceSpec, OwnershipMode, OwnershipSpec, PermissionMode, Rule, RuleKey,
-    ShareMode, UnknownMode, UnmappedPolicy, XattrRule, XattrVerdict,
+    AuthMode, DEFAULT_SQUASH_ID, HostDirectIo, HostId, IdMapping, IdSentinel, MetadataBackend,
+    MetadataSpec, NamespaceName, NamespaceNameError, NamespaceSpec, OwnershipMode, OwnershipSpec,
+    PermissionMode, Rule, RuleKey, ShareMode, UnknownMode, UnmappedPolicy, XattrRule, XattrVerdict,
 };
 pub use request::{CALLS, OPERATIONS, Request, STREAMS, parse_request};
 pub use response::{

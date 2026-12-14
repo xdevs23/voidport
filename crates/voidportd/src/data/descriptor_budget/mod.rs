@@ -77,7 +77,6 @@ pub(super) enum BudgetMsg {
     RewriteHostPaths(Vec<(HostBacking, HostBacking)>),
     AddHostPath(PinId, HostBacking),
     EvictForRoom(Reply<usize>),
-    SnapshotPaths(PinId, Reply<Option<(Placement, Vec<HostBacking>)>>),
     Counts(Reply<DescriptorCounts>),
     NoteEmfile,
     ClearEmfile,
@@ -290,14 +289,6 @@ impl DescriptorBudget {
 
     pub fn add_host_path(&self, pin: PinId, host_path: HostBacking) {
         self.fire(BudgetMsg::AddHostPath(pin, host_path), "add_host_path");
-    }
-
-    pub async fn snapshot_paths(&self, pin: PinId) -> Option<(Placement, Vec<HostBacking>)> {
-        self.inner
-            .ask(|r| BudgetMsg::SnapshotPaths(pin, r))
-            .await
-            .ok()
-            .flatten()
     }
 
     pub async fn flush_drops(&self) {

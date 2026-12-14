@@ -11,8 +11,9 @@ use std::ffi::CStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use voidport_meta::{
-    FileFingerprint, FileKind, LiveStatus, MetadataCapabilities, MetadataError, MetadataStore,
-    MetadataTarget, ObjectId, StoredMetadata, XattrIo,
+    FileFingerprint, FileKind, LEGACY_MODE_XATTR_NAME, LiveStatus, MetadataCapabilities,
+    MetadataError, MetadataStore, MetadataTarget, ObjectId, StoredMetadata, XattrIo,
+    decode_legacy_mode,
 };
 
 use crate::codec::StoredRecord;
@@ -20,7 +21,6 @@ use crate::codec::StoredRecord;
 pub use crate::sys::FdXattrIo;
 
 pub const META_XATTR_NAME: &CStr = c"user.voidport.meta";
-pub const LEGACY_MODE_XATTR_NAME: &CStr = c"user.voidport.mode";
 
 #[derive(Debug, Default)]
 pub struct XattrMetadataStore {
@@ -151,7 +151,7 @@ fn read_record(
         return Ok(ReadOutcome::Stale(stored_fingerprint));
     }
     if let Some(raw) = read_optional_xattr(io, fingerprint.kind(), LEGACY_MODE_XATTR_NAME)? {
-        return Ok(match codec::decode_legacy_mode(&raw) {
+        return Ok(match decode_legacy_mode(&raw) {
             Some(mode) => ReadOutcome::Matching(StoredMetadata {
                 virtual_mode: Some(mode),
                 ..StoredMetadata::default()
@@ -238,6 +238,57 @@ impl MetadataStore for XattrMetadataStore {
                     } else if had_stale {
                         remove_stale_xattr(io)?;
                     }
+                    Ok(None)
+                }
+            }
+        })
+    }
+
+    fn rekey(
+        &self,
+        target: &MetadataTarget<'_>,
+        previous_fingerprint: FileFingerprint,
+        apply: &mut dyn FnMut(StoredMetadata) -> Option<StoredMetadata>,
+    ) -> Result<Option<StoredMetadata>, MetadataError> {
+        let io = target.xattr_io.ok_or(MetadataError::Unsupported)?;
+        self.with_object_lock(target.id, || {
+            let (next_fingerprint, current) = if let Some(raw) =
+                read_optional_xattr(io, target.fingerprint.kind(), META_XATTR_NAME)?
+            {
+                let StoredRecord {
+                    fingerprint: stored_fingerprint,
+                    metadata,
+                } = codec::decode(&raw)?;
+                let Some(next_fp) =
+                    stored_fingerprint.rekey_target(&previous_fingerprint, &target.fingerprint)
+                else {
+                    return Ok(None);
+                };
+                (next_fp, metadata)
+            } else if let Some(raw) =
+                read_optional_xattr(io, target.fingerprint.kind(), LEGACY_MODE_XATTR_NAME)?
+            {
+                let Some(mode) = decode_legacy_mode(&raw) else {
+                    return Ok(None);
+                };
+                (
+                    target.fingerprint,
+                    StoredMetadata {
+                        virtual_mode: Some(mode),
+                        ..StoredMetadata::default()
+                    },
+                )
+            } else {
+                return Ok(None);
+            };
+            match apply(current) {
+                Some(meta) if !meta.is_empty() => {
+                    meta.validate()?;
+                    write_record(io, next_fingerprint, &meta)?;
+                    Ok(Some(meta))
+                }
+                Some(_) | None => {
+                    remove_with_io(io, target.fingerprint.kind())?;
                     Ok(None)
                 }
             }
@@ -857,6 +908,155 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rekey_preserves_concurrent_chmod_clear_and_skips_replaced_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("rekey-race");
+        fs::write(&path, b"data")?;
+
+        let fd = pin(&path)?;
+        let io = FdXattrIo::new(fd.as_fd());
+        let (id, _) = identify(&path)?;
+        let birth1 = Some(Timestamp::new(1_700_000_000, 0).ok_or("valid timestamp")?);
+        let birth2 = Some(Timestamp::new(1_700_000_005, 0).ok_or("valid timestamp")?);
+        let t1 = Timestamp::new(1_700_000_000, 1).ok_or("valid timestamp")?;
+        let t2 = Timestamp::new(1_700_000_001, 2).ok_or("valid timestamp")?;
+        let t3 = Timestamp::new(1_700_000_006, 0).ok_or("valid timestamp")?;
+        let fp_before = FileFingerprint::new(FileKind::Regular, 4, t1, birth1);
+        let fp_after = FileFingerprint::new(FileKind::Regular, 8, t2, birth1);
+        let fp_reborn = FileFingerprint::new(FileKind::Regular, 8, t3, birth2);
+        let store = XattrMetadataStore::new();
+
+        let initial = StoredMetadata {
+            privileged_bits: PrivilegedBits::of(0o4000),
+            virtual_mode: Some(0o0444),
+            ..StoredMetadata::default()
+        };
+        store.put(&MetadataTarget::with_xattr_io(id, fp_before, &io), &initial)?;
+
+        let cleared = store.update(
+            &MetadataTarget::with_xattr_io(id, fp_before, &io),
+            &mut |cur| {
+                let mut meta = cur?;
+                meta.privileged_bits = PrivilegedBits::NONE;
+                (!meta.is_empty()).then_some(meta)
+            },
+        )?;
+        assert_eq!(
+            cleared,
+            Some(StoredMetadata {
+                virtual_mode: Some(0o0444),
+                ..StoredMetadata::default()
+            })
+        );
+
+        let rekeyed = store.rekey(
+            &MetadataTarget::with_xattr_io(id, fp_after, &io),
+            fp_before,
+            &mut Some,
+        )?;
+        assert_eq!(rekeyed, cleared);
+        assert_eq!(
+            store.get(&MetadataTarget::with_xattr_io(id, fp_after, &io))?,
+            cleared
+        );
+
+        store.put(
+            &MetadataTarget::with_xattr_io(id, fp_reborn, &io),
+            &StoredMetadata {
+                virtual_mode: Some(0o0400),
+                ..StoredMetadata::default()
+            },
+        )?;
+        let stale_rekey = store.rekey(
+            &MetadataTarget::with_xattr_io(id, fp_after, &io),
+            fp_before,
+            &mut |_| Some(initial.clone()),
+        )?;
+        assert_eq!(stale_rekey, None);
+        assert_eq!(
+            store.get(&MetadataTarget::with_xattr_io(id, fp_reborn, &io))?,
+            Some(StoredMetadata {
+                virtual_mode: Some(0o0400),
+                ..StoredMetadata::default()
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rekey_survives_concurrent_writes_in_either_completion_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let birth = Some(Timestamp::new(1_700_000_000, 0).ok_or("valid timestamp")?);
+        let f0 = FileFingerprint::new(
+            FileKind::Regular,
+            10,
+            Timestamp::new(1_700_000_010, 0).ok_or("valid timestamp")?,
+            birth,
+        );
+        let f1 = FileFingerprint::new(
+            FileKind::Regular,
+            20,
+            Timestamp::new(1_700_000_011, 0).ok_or("valid timestamp")?,
+            birth,
+        );
+        let f2 = FileFingerprint::new(
+            FileKind::Regular,
+            30,
+            Timestamp::new(1_700_000_012, 0).ok_or("valid timestamp")?,
+            birth,
+        );
+        let store = XattrMetadataStore::new();
+        let initial = StoredMetadata {
+            privileged_bits: PrivilegedBits::of(0o4000),
+            virtual_mode: Some(0o0444),
+            ..StoredMetadata::default()
+        };
+        let expected_after_strip = StoredMetadata {
+            virtual_mode: Some(0o0444),
+            ..StoredMetadata::default()
+        };
+
+        for (name, first_fp, second_fp) in [("in-order", f1, f2), ("reversed", f2, f1)] {
+            let path = dir.path().join(name);
+            fs::write(&path, b"data")?;
+            let pinned = pin(&path)?;
+            let xattr = FdXattrIo::new(pinned.as_fd());
+            let (object_id, _) = identify(&path)?;
+
+            store.put(
+                &MetadataTarget::with_xattr_io(object_id, f0, &xattr),
+                &initial,
+            )?;
+            assert_eq!(
+                store.rekey(
+                    &MetadataTarget::with_xattr_io(object_id, first_fp, &xattr),
+                    f0,
+                    &mut Some,
+                )?,
+                Some(initial.clone())
+            );
+            assert_eq!(
+                store.rekey(
+                    &MetadataTarget::with_xattr_io(object_id, second_fp, &xattr),
+                    f0,
+                    &mut |mut meta| {
+                        meta.privileged_bits = PrivilegedBits::NONE;
+                        (!meta.is_empty()).then_some(meta)
+                    },
+                )?,
+                Some(expected_after_strip.clone())
+            );
+            assert_eq!(
+                store.get(&MetadataTarget::with_xattr_io(object_id, f2, &xattr))?,
+                Some(expected_after_strip.clone())
+            );
+        }
         Ok(())
     }
 }

@@ -1,11 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::ffi::CStr;
+
 const SETUID: u32 = 0o4000;
 const SETGID: u32 = 0o2000;
 const GROUP_EXECUTE: u32 = 0o0010;
 pub const PRIVILEGED_BITS: u32 = SETUID | SETGID;
 pub const MODE_PERM_MASK: u32 = 0o7777;
 pub const VIRTUAL_MODE_MASK: u32 = MODE_PERM_MASK & !PRIVILEGED_BITS;
+pub const LEGACY_MODE_XATTR_NAME: &CStr = c"user.voidport.mode";
+
+#[must_use]
+pub fn decode_legacy_mode(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 4 || !bytes.iter().all(|b| matches!(b, b'0'..=b'7')) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let parsed = u32::from_str_radix(text, 8).ok()?;
+    (parsed & !VIRTUAL_MODE_MASK == 0).then_some(parsed)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrivilegedBits(u32);

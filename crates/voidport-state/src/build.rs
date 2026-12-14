@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use voidport_control::{
     HostId, IdSentinel, NamespaceSpec, OwnershipSpec, Rule, ShareMode, UnmappedPolicy, XattrRule,
@@ -17,6 +18,7 @@ use voidport_rules::{
 };
 
 use crate::document::Environment;
+use crate::metadata::{MetadataBackendError, NamespaceMetadata, ResolvedMetadataBackend};
 use crate::names_file::{NamesFileError, read_child_names};
 use crate::namespace::{Namespace, PolicyModes};
 use crate::share::shared_paths;
@@ -25,9 +27,23 @@ pub fn build_namespace(
     spec: &NamespaceSpec,
     environment: &Environment,
 ) -> Result<Namespace, NamespaceError> {
+    build_namespace_with_previous(spec, environment, None)
+}
+
+pub fn build_namespace_with_previous(
+    spec: &NamespaceSpec,
+    environment: &Environment,
+    previous: Option<&Namespace>,
+) -> Result<Namespace, NamespaceError> {
     let ownership = build_ownership(&spec.ownership, environment)?;
     let rules = build_rules(&spec.rules, environment)?;
     let xattr = build_xattr_rules(&spec.xattr)?;
+    let backend = ResolvedMetadataBackend::resolve(&spec.name, &spec.metadata, environment)
+        .map_err(NamespaceError::Metadata)?;
+    let metadata = match previous {
+        Some(prev) if prev.metadata_backend() == &backend => Arc::clone(prev.metadata_handle()),
+        _ => Arc::new(NamespaceMetadata::open(backend).map_err(NamespaceError::Metadata)?),
+    };
     let grafts = Grafts::pin(&rules).map_err(NamespaceError::Graft)?;
     Ok(Namespace::new(
         spec.name.clone(),
@@ -35,12 +51,13 @@ pub fn build_namespace(
             permission: spec.permission,
             direct_io: spec.direct_io,
             auth: spec.auth,
+            privileged_bits: spec.privileged_bits,
         },
         ownership,
         rules,
         xattr,
-        spec.privileged_bits,
         grafts,
+        metadata,
     ))
 }
 
@@ -261,6 +278,8 @@ pub enum NamespaceError {
     Ownership(#[source] OwnershipError),
     #[error(transparent)]
     Graft(GraftError),
+    #[error("metadata")]
+    Metadata(#[source] MetadataBackendError),
     #[error("host target {target:?} resolves to the non-UTF-8 path {state_dir:?}")]
     NonUtf8Target { target: String, state_dir: String },
     #[error("rule {rule}")]

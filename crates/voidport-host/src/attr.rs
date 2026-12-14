@@ -9,12 +9,13 @@ use std::time::SystemTime;
 
 use rustix::fs::{AtFlags, CWD, FileType, Statx, StatxFlags, makedev, statx};
 use rustix::io::Errno;
+use voidport_meta::{MODE_PERM_MASK, Privileged, host_mode};
 use voidport_proto::attr::{Attr, Timespec, file_type};
 use voidport_rules::{GuestIds, HostIds, Name, OwnerPresentation, Ownership};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::io_uring::{HostIo, IntoSharedFd};
-use crate::metadata::{MODE_PERM_MASK, Privileged, host_mode, host_mode_with_owner_floor};
+use crate::metadata::host_mode_with_owner_floor;
 use crate::retry_eintr;
 
 const SYNTHESIZED_NLINK: u32 = 2;

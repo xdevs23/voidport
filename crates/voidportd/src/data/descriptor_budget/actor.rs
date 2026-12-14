@@ -859,11 +859,6 @@ impl Actor for DescriptorBudgetActor {
             BudgetMsg::EvictForRoom(reply) => {
                 reply.send(self.evict_count(1, ctx));
             }
-            BudgetMsg::SnapshotPaths(pin, reply) => reply.send(
-                self.pins
-                    .get(&pin)
-                    .map(|s| (s.placement.clone(), s.host_paths_vec())),
-            ),
             BudgetMsg::Counts(reply) => reply.send(DescriptorCounts {
                 resident: self.resident_count,
                 unnamed: self.unnamed_count,

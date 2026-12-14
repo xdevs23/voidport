@@ -36,7 +36,6 @@ use crate::data::dax::DaxRouter;
 use crate::data::descriptor_budget::DescriptorBudget;
 use crate::data::ids::IdSpace;
 use crate::data::ino::InoHandle;
-use crate::data::metadata::MetadataHandle;
 use crate::data::plane::DataPlane;
 use crate::data::sessions::SessionsHandle;
 use crate::reclaim::{ReleaseSignal, run_reclaim};
@@ -49,7 +48,6 @@ struct WorkerActors {
     budget_runner: ActorRunner,
     ino_runner: ActorRunner,
     dax_runner: ActorRunner,
-    metadata_runner: ActorRunner,
     client_runner: ActorRunner,
     memory_coordinator: MemoryCoordinator,
     host_io: HostIo,
@@ -74,7 +72,6 @@ impl WorkerActors {
             ("budget", self.budget_runner),
             ("ino", self.ino_runner),
             ("dax", self.dax_runner),
-            ("metadata", self.metadata_runner),
         ] {
             stop_runner(name, runner).await;
         }
@@ -188,7 +185,7 @@ fn spawn_worker_state(
     registry: Registry,
     io_pool: &IoPool,
     memory: &voidport_actor::MemoryHandle,
-) -> io::Result<(StateService, ActorRunner)> {
+) -> (StateService, ActorRunner) {
     let config = StateConfig::new(
         state_file,
         PathBuf::new(),
@@ -204,7 +201,6 @@ fn spawn_worker_state(
         Arc::new(NoopBridge),
         memory,
     )
-    .map_err(io::Error::other)
 }
 
 fn spawn_worker_plane(
@@ -231,7 +227,7 @@ fn spawn_worker_plane(
     let (sessions, sessions_runner) = SessionsHandle::spawn(&memory);
     let (session_ended_tx, session_ended_rx) = mpsc::unbounded_channel::<u64>();
     sessions.attach_session_ended(session_ended_tx);
-    let (dax, dax_runner) = DaxRouter::spawn();
+    let (dax, dax_runner) = DaxRouter::spawn(io_pool.clone());
     let (coherence, coherence_runner) = spawn_coherence_actor_with_pool(
         io_pool.clone(),
         Arc::new(sessions.clone()),
@@ -259,8 +255,6 @@ fn spawn_worker_plane(
         Arc::clone(&fd_released),
     );
     budget.attach_coherence(coherence.clone());
-    let (metadata, metadata_runner) =
-        MetadataHandle::spawn_remote(Arc::new(client.clone()), &memory);
     let (state, state_runner) = spawn_worker_state(
         state_file,
         environment,
@@ -268,13 +262,8 @@ fn spawn_worker_plane(
         registry,
         io_pool,
         &memory,
-    )?;
-    sessions.attach_services(
-        coherence.clone(),
-        locks.clone(),
-        state.clone(),
-        metadata.clone(),
     );
+    sessions.attach_services(coherence.clone(), locks.clone(), state.clone());
     let actors = WorkerActors {
         sessions_runner,
         locks_runner,
@@ -283,7 +272,6 @@ fn spawn_worker_plane(
         budget_runner,
         ino_runner,
         dax_runner,
-        metadata_runner,
         client_runner,
         memory_coordinator,
         host_io: host_io.clone(),
@@ -297,7 +285,6 @@ fn spawn_worker_plane(
         ids,
         accept_gate: AcceptGate::with_notify(Arc::new(budget.clone()), fd_released),
         budget,
-        metadata,
         dax,
         host_io: host_io.clone(),
         signer: None,
@@ -344,7 +331,6 @@ fn spawn_worker_runtime(
         ns_sync_rx,
         plane.state.clone(),
         plane.sessions.clone(),
-        plane.metadata.clone(),
         io_pool.clone(),
         environment,
         init.doc_version,
@@ -367,7 +353,6 @@ fn spawn_worker_runtime(
         coherence: plane.coherence.clone(),
         sessions: plane.sessions.clone(),
         budget: plane.budget.clone(),
-        metadata: plane.metadata.clone(),
         plane: Arc::clone(&plane),
         client: client.clone(),
         host_io,

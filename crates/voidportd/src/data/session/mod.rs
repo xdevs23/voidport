@@ -32,7 +32,6 @@ use self::msg::{ForgetTicket, OutcomeMsg, SessionMsg};
 use self::read_view::SessionReadView;
 use crate::data::ResultTraceExt as _;
 use crate::data::descriptor_budget::PinId;
-use crate::data::metadata::{PrivilegedMap, PrivilegedView};
 use crate::data::node::{GivenName, NamespaceReconcile, NodeKey, NodeMove, NodeSnapshot};
 
 #[derive(Clone, Debug)]
@@ -110,7 +109,6 @@ pub struct SessionHandle {
     forget_drained_rx: watch::Receiver<u64>,
     ns_rx: watch::Receiver<Arc<Namespace>>,
     tombstoned_rx: watch::Receiver<bool>,
-    privileged_rx: watch::Receiver<Arc<PrivilegedMap>>,
     waiting_locks: Arc<AtomicUsize>,
 }
 
@@ -122,7 +120,6 @@ impl SessionHandle {
         let (id, token) = (init.id, Arc::from(init.token.as_str()));
         let (name, subpath) = (init.name.clone(), init.subpath.clone());
         let (removed_names, mutability) = (init.removed_names, init.mutability);
-        let privileged_rx = init.privileged_rx.clone();
         let (ns_tx, ns_rx) = watch::channel(Arc::clone(&init.namespace));
         let (tombstoned_tx, tombstoned_rx) = watch::channel(false);
         let (forget_drained_tx, forget_drained_rx) = watch::channel(0u64);
@@ -145,7 +142,6 @@ impl SessionHandle {
             forget_drained_rx,
             ns_rx,
             tombstoned_rx,
-            privileged_rx,
             waiting_locks: Arc::new(AtomicUsize::new(0)),
         };
         Ok((handle, runner, attached))
@@ -210,14 +206,6 @@ impl SessionHandle {
     #[must_use]
     pub const fn coherence_session(&self) -> voidport_coherence::SessionId {
         voidport_coherence::SessionId(self.id)
-    }
-    #[must_use]
-    pub fn privileged(&self, namespace: &Namespace) -> PrivilegedView {
-        if namespace.privileged_bits() {
-            PrivilegedView::recorded(Arc::clone(&self.privileged_rx.borrow()))
-        } else {
-            PrivilegedView::masked()
-        }
     }
 
     async fn wait_forgets_drained(&self) {

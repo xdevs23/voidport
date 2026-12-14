@@ -6,11 +6,8 @@ use std::sync::Arc;
 use rustix::fs::RenameFlags;
 use rustix::io::Errno;
 use voidport_actor::try_push_vec;
-use voidport_host::metadata::XattrMetadataStore;
 use voidport_host::open::dup;
-use voidport_host::{
-    HostAttr, HostIdentity, HostLocator, NodeIdentity, RecordMove, linkat_fd, renameat_with,
-};
+use voidport_host::{HostAttr, HostIdentity, NodeIdentity, linkat_fd, renameat_with};
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::dir::{
     LinkRequest, LinkResponse, RenameRequest, RenameResponse, rename_flags,
@@ -24,6 +21,7 @@ use super::dir::{
 };
 use super::node::{admit_pinned, entry_of};
 use super::{OpCtx, name_of};
+use crate::data::metadata;
 use crate::data::node::{GivenName, NodeMove};
 
 fn record_moved_side(
@@ -32,7 +30,6 @@ fn record_moved_side(
     from: &WriteSite,
     to: &WriteSite,
     node_moves: &mut Vec<NodeMove>,
-    record_moves: &mut Vec<RecordMove>,
 ) {
     let host_id = id.host_identity();
     node_moves.push(NodeMove {
@@ -41,11 +38,6 @@ fn record_moved_side(
         new_host: to.host_path.clone(),
         old_place: Some(from.placement()),
         new_place: Some(to.placement()),
-    });
-    record_moves.push(RecordMove {
-        entry: host_id,
-        from: Some(HostLocator::of(&from.host_path)),
-        to: HostLocator::of(&to.host_path),
     });
     if let (Some(fpid), Some(tpid)) = (from.parent.node.identity, to.parent.node.identity) {
         ctx.session.rename_given_name(
@@ -89,12 +81,14 @@ async fn run_rename_on_host(
     guarded: Arc<[HostIdentity]>,
 ) -> Result<RenameAttempt, Errno> {
     let exchange = flags.contains(RenameFlags::EXCHANGE);
+    let ns_target = Arc::clone(&target.namespace);
     let (s_dir, s_nm) = (Arc::clone(&source.dir_fd), source.name.clone());
     let (t_dir, t_nm) = (Arc::clone(&target.dir_fd), target.name.clone());
     ctx.plane
         .budget
         .open_making_room(|| {
-            let (s_dir, s_nm, t_dir, t_nm, guarded) = (
+            let (ns, s_dir, s_nm, t_dir, t_nm, guarded) = (
+                Arc::clone(&ns_target),
                 Arc::clone(&s_dir),
                 s_nm.clone(),
                 Arc::clone(&t_dir),
@@ -138,9 +132,16 @@ async fn run_rename_on_host(
                 if same_target {
                     return Ok(RenameAttempt::Done(None));
                 }
-                let no_name = victim
-                    .as_ref()
-                    .is_some_and(|(fd, _)| HostAttr::of(fd.as_fd()).is_ok_and(|a| a.has_no_name()));
+                let no_name = match &victim {
+                    Some((fd, _)) => match HostAttr::of(fd.as_fd()) {
+                        Ok(attr) if attr.has_no_name() => {
+                            metadata::remove_for_fd(&ns, fd.as_fd(), &attr);
+                            true
+                        }
+                        _ => false,
+                    },
+                    None => false,
+                };
                 let check = |dir: &OwnedFd, nm: &Name, expected: Option<NodeIdentity>| {
                     let expected = expected?;
                     let actual = HostAttr::of_child(dir.as_fd(), nm).ok()?.node_identity();
@@ -223,22 +224,18 @@ pub async fn rename(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
             outcome.victim.map(|(fd, id)| (Arc::new(fd), id)),
             outcome.no_name,
         );
-        let (mut node_moves, mut record_moves, mut host_swaps) =
-            (Vec::new(), Vec::new(), Vec::new());
+        let (mut node_moves, mut host_swaps) = (Vec::new(), Vec::new());
         for (verified, from, to) in [
             (outcome.moved_verified, &sites.source, &sites.target),
             (outcome.exchanged_verified, &sites.target, &sites.source),
         ] {
             if let Some(id) = verified {
-                record_moved_side(ctx, id, from, to, &mut node_moves, &mut record_moves);
+                record_moved_side(ctx, id, from, to, &mut node_moves);
                 host_swaps.push((from.host_path.clone(), to.host_path.clone()));
             }
         }
         ctx.plane.budget.rewrite_host_paths(host_swaps);
         ctx.plane.sessions.rebind_all(node_moves).await;
-        ctx.plane
-            .metadata
-            .relocate(ctx.session.name().clone(), record_moves);
     }
     let reply = ctx.reply(&RenameResponse {})?;
     sites.commit();
@@ -263,22 +260,28 @@ pub async fn link(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Er
     let identity = target.identity.as_ref().map(NodeIdentity::host_identity);
     let target_change = acquire_own_change(ctx, identity).await?;
 
-    let (tfd, dfd, nm) = (
+    let (ns_link, tfd, dfd, nm) = (
+        Arc::clone(&site.namespace),
         Arc::clone(&target_fd),
         Arc::clone(&site.dir_fd),
         site.name.clone(),
     );
-    let (linked_fd, attr, vmode) = ctx
+    let (linked_fd, attr, stored) = ctx
         .plane
         .budget
         .open_making_room(|| {
-            let (tfd, dfd, nm) = (Arc::clone(&tfd), Arc::clone(&dfd), nm.clone());
+            let (ns, tfd, dfd, nm) = (
+                Arc::clone(&ns_link),
+                Arc::clone(&tfd),
+                Arc::clone(&dfd),
+                nm.clone(),
+            );
             move || {
                 let duped = dup(tfd.as_fd())?;
                 linkat_fd(tfd.as_fd(), dfd.as_fd(), nm.as_bytes())?;
                 let attr = HostAttr::of(duped.as_fd())?;
-                let vmode = XattrMetadataStore::read_virtual_mode_for(duped.as_fd(), &attr)?;
-                Ok((duped, attr, vmode))
+                let stored = metadata::read_for_fd(&ns, duped.as_fd(), &attr)?;
+                Ok((duped, attr, stored))
             }
         })
         .await?;
@@ -294,21 +297,11 @@ pub async fn link(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Er
             new_place: None,
         }])
         .await;
-    ctx.plane.metadata.relocate(
-        ctx.session.name().clone(),
-        vec![RecordMove {
-            entry: host_id,
-            from: None,
-            to: HostLocator::of(&site.host_path),
-        }],
-    );
 
-    let privileged = ctx.session.privileged(&site.namespace);
     let resolved = admit_pinned(
         ctx,
         &site.namespace,
-        &privileged,
-        site.pinned_child(linked_fd, &attr, vmode),
+        site.pinned_child(linked_fd, &attr, stored),
     )
     .await?;
     let reply = ctx.reply(&LinkResponse {

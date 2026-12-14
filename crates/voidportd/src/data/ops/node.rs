@@ -7,9 +7,9 @@ use rustix::io::Errno;
 use voidport_coherence::{
     AttrGrantPolicy, Coverage, DelegationGrant, Delivery, LookupDelegationRequest,
 };
-use voidport_host::metadata::XattrMetadataStore;
 use voidport_host::open::{ImmutableFingerprint, pin_child, pin_relative};
-use voidport_host::{FileKind, HostAttr, PresentOutcome, fstatfs, readlink_fd, synthesized_attr};
+use voidport_host::{FileKind, HostAttr, fstatfs, readlink_fd, synthesized_attr};
+use voidport_meta::StoredMetadata;
 use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::handshake::{Mutability, RemovedNames};
@@ -26,7 +26,7 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 use super::{OpCtx, name_of};
 use crate::data::descriptor_budget::{PinSpec, Placement};
 use crate::data::ino::Numbered;
-use crate::data::metadata::PrivilegedView;
+use crate::data::metadata;
 use crate::data::node::{GENERATION, GivenName, NodeBacking, NodeKey, NodeSnapshot};
 use crate::data::session::BatchInternItem;
 
@@ -120,21 +120,6 @@ pub(super) fn is_direct_child_backing(
     })
 }
 
-fn present_attr(
-    host_attr: &HostAttr,
-    ino: u64,
-    namespace: &Namespace,
-    privileged: &PrivilegedView,
-    vmode: Option<u32>,
-) -> Result<Attr, Errno> {
-    let identity = host_attr.node_identity();
-    match host_attr.present(ino, namespace.ownership(), privileged.of(&identity), vmode) {
-        PresentOutcome::Visible(attr) => Ok(attr),
-        PresentOutcome::HiddenOwner => Err(Errno::NOENT),
-        PresentOutcome::DeviceNumberTooWide => Err(Errno::OVERFLOW),
-    }
-}
-
 pub(super) async fn session_can_deliver(ctx: &OpCtx<'_>) -> bool {
     ctx.plane
         .coherence
@@ -161,21 +146,18 @@ pub(super) fn given_name_for(
 struct AdmitCtx<'a> {
     op: &'a OpCtx<'a>,
     namespace: &'a Arc<Namespace>,
-    privileged: &'a PrivilegedView,
     parent: &'a ParentDir,
 }
 
 pub async fn admit_name(
     ctx: &OpCtx<'_>,
     namespace: &Arc<Namespace>,
-    privileged: &PrivilegedView,
     parent: &ParentDir,
     name: &Name,
 ) -> Result<Resolved, Errno> {
     let admit = AdmitCtx {
         op: ctx,
         namespace,
-        privileged,
         parent,
     };
     admit_name_with_fd(&admit, name, None)
@@ -261,25 +243,25 @@ async fn try_warm_host_child(
     if !expected.matches(&host_attr.node_identity()) {
         return Ok(None);
     }
-    let vmode = if XattrMetadataStore::needs_virtual_mode(&host_attr) {
-        let efd = Arc::clone(&existing_fd);
+    let stored = if !admit.namespace.metadata().is_noop()
+        && (admit.namespace.privileged_bits() || voidport_host::needs_virtual_mode(&host_attr))
+    {
+        let (ns, efd, attr_copy) = (
+            Arc::clone(admit.namespace),
+            Arc::clone(&existing_fd),
+            host_attr,
+        );
         plane
             .host_io
             .pool()
-            .spawn(move || XattrMetadataStore::read_virtual_mode(efd.as_fd()))
+            .spawn(move || metadata::read_for_fd(&ns, efd.as_fd(), &attr_copy))
             .await
             .map_err(|_| Errno::IO)??
     } else {
         None
     };
     let identity = host_attr.node_identity();
-    let attr = present_attr(
-        &host_attr,
-        warm.ino,
-        admit.namespace,
-        admit.privileged,
-        vmode,
-    )?;
+    let attr = metadata::present_attr(&host_attr, warm.ino, admit.namespace, stored.as_ref())?;
     let key = NodeKey::of(
         &admit.parent.context.path().child(name),
         identity.host_identity(),
@@ -319,7 +301,7 @@ async fn admit_host_child(
         backing.clone(),
         parent_fd.clone(),
     );
-    let (fd, host_attr, vmode) = admit
+    let (fd, host_attr, stored) = admit
         .op
         .plane
         .budget
@@ -338,8 +320,8 @@ async fn admit_host_child(
                     pin_relative(graft, bk.relative())?
                 };
                 let attr = HostAttr::of(fd.as_fd())?;
-                let vmode = XattrMetadataStore::read_virtual_mode_for(fd.as_fd(), &attr)?;
-                Ok((fd, attr, vmode))
+                let stored = metadata::read_for_fd(&ns, fd.as_fd(), &attr)?;
+                Ok((fd, attr, stored))
             }
         })
         .await?;
@@ -347,7 +329,6 @@ async fn admit_host_child(
     admit_pinned_with_fd(
         admit.op,
         admit.namespace,
-        admit.privileged,
         PinnedChild {
             parent: admit.parent,
             name,
@@ -357,7 +338,7 @@ async fn admit_host_child(
             mode,
             fd,
             host_attr: &host_attr,
-            vmode,
+            stored,
         },
     )
     .await
@@ -372,16 +353,15 @@ pub struct PinnedChild<'a> {
     pub mode: EffectiveMode,
     pub fd: OwnedFd,
     pub host_attr: &'a HostAttr,
-    pub vmode: Option<u32>,
+    pub stored: Option<StoredMetadata>,
 }
 
 pub async fn admit_pinned(
     ctx: &OpCtx<'_>,
     namespace: &Arc<Namespace>,
-    privileged: &PrivilegedView,
     child: PinnedChild<'_>,
 ) -> Result<Resolved, Errno> {
-    admit_pinned_with_fd(ctx, namespace, privileged, child)
+    admit_pinned_with_fd(ctx, namespace, child)
         .await
         .map(|(resolved, _)| resolved)
 }
@@ -389,14 +369,14 @@ pub async fn admit_pinned(
 async fn admit_pinned_with_fd(
     ctx: &OpCtx<'_>,
     namespace: &Arc<Namespace>,
-    privileged: &PrivilegedView,
     child: PinnedChild<'_>,
 ) -> Result<(Resolved, Option<Arc<OwnedFd>>), Errno> {
     let identity = child.host_attr.node_identity();
     let host_id = identity.host_identity();
     let hold = ctx.plane.ino.hold(Numbered::host(host_id)).await?;
     let ino = hold.ino();
-    let attr = match present_attr(child.host_attr, ino, namespace, privileged, child.vmode) {
+    let attr = match metadata::present_attr(child.host_attr, ino, namespace, child.stored.as_ref())
+    {
         Ok(a) => a,
         Err(err) => {
             ctx.plane.defer_close(child.fd);
@@ -574,13 +554,11 @@ pub async fn lookup(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
         .lookup_nodes(req.head().node_id.get(), name.clone())
         .await?;
     let namespace = ctx.session.namespace();
-    let privileged = ctx.session.privileged(&namespace);
     let parent = ParentDir::of(ctx, &namespace, &parent_node).await?;
     let parent_holding = try_parent_delegation(ctx, &parent_node, parent.fd.clone()).await;
     let admit = AdmitCtx {
         op: ctx,
         namespace: &namespace,
-        privileged: &privileged,
         parent: &parent,
     };
     let is_imm_session = ctx.session.mutability() == Mutability::Immutable;

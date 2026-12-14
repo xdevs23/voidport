@@ -13,7 +13,6 @@ pub mod lock;
 pub mod metadata;
 pub mod open;
 pub mod reclaim;
-pub mod sidecar;
 pub mod xattr;
 
 #[cfg(test)]
@@ -43,8 +42,8 @@ pub use io_uring::{HostIo, IntoSharedFd, IoUringReactor, SharedFd, TransferFd};
 pub use lease::{Breaks, LeaseError, LeaseKind};
 pub use lock::{Conflict, FlockMode, Interrupt, LockKind, LockRange};
 pub use metadata::{
-    MODE_PERM_MASK, MetadataError, MetadataStore, PRIVILEGED_BITS, Privileged, PrivilegedBits,
-    StoredMetadata, StripReason, XattrMetadataStore, host_mode, host_mode_with_owner_floor,
+    ChildXattrIo, FdXattrIo, VolumeIds, errno_of_metadata_error, fingerprint_of,
+    host_mode_with_owner_floor, needs_virtual_mode, object_id_of,
 };
 pub use open::{
     CONTAINMENT, GraftError, Grafts, IfExists, ImmutableFingerprint, MadeEntry, Opened, PIN_FLAGS,
@@ -53,14 +52,10 @@ pub use open::{
     reopen_backing_without_waiting,
 };
 pub use reclaim::trim_heap;
-pub use sidecar::{
-    HostLocator, PrivilegedRecord, RecordHome, RecordMove, RecordedKind, SidecarDocument,
-    SidecarMetadataStore, SidecarRow,
-};
 pub use xattr::{
-    ChildXattrProbe, POSIX_ACL_ACCESS, POSIX_ACL_DEFAULT, USER_VOIDPORT_MODE, USER_VOIDPORT_PREFIX,
-    filter_guest_xattr_list, get_xattr_checked, is_internal_xattr, is_posix_acl,
-    list_xattr_checked, remove_xattr_checked, set_xattr_checked, size_xattr_checked,
+    ChildXattrProbe, POSIX_ACL_ACCESS, POSIX_ACL_DEFAULT, USER_VOIDPORT_META, USER_VOIDPORT_MODE,
+    USER_VOIDPORT_PREFIX, filter_guest_xattr_list, get_xattr_checked, is_internal_xattr,
+    is_posix_acl, list_xattr_checked, remove_xattr_checked, set_xattr_checked, size_xattr_checked,
 };
 
 #[inline]

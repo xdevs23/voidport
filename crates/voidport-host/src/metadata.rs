@@ -1,104 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::collections::BTreeMap;
+use std::ffi::{CStr, OsString};
+use std::fs;
 use std::io;
-use std::os::fd::BorrowedFd;
-use std::path::PathBuf;
+use std::os::fd::{AsFd as _, BorrowedFd};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::path::{Path, PathBuf};
 
-use rustix::fs::XattrFlags;
+use rustix::fs::{XattrFlags, major, minor};
 use rustix::io::Errno;
-use serde::{Deserialize, Serialize};
-use voidport_actor::OomError;
+use voidport_meta::{
+    FileFingerprint, MODE_PERM_MASK, MetadataError, ObjectId, Timestamp, XattrIo, host_mode,
+};
+use voidport_rules::Name;
 
-use crate::attr::{FileKind, HostAttr, NodeIdentity};
-use crate::sidecar::{HostLocator, RecordMove};
-use crate::xattr::{self, ChildXattrProbe, USER_VOIDPORT_MODE};
+use crate::attr::{FileKind, HostAttr};
+use crate::fs_ops::fstatvfs;
+use crate::open::{pin_child, proc_path};
+use crate::xattr::{self, ChildXattrProbe};
 
-const SETUID: u32 = libc::S_ISUID;
-const SETGID: u32 = libc::S_ISGID;
-const GROUP_EXECUTE: u32 = libc::S_IXGRP;
-pub const PRIVILEGED_BITS: u32 = SETUID | SETGID;
-pub const MODE_PERM_MASK: u32 =
-    libc::S_ISUID | libc::S_ISGID | libc::S_ISVTX | libc::S_IRWXU | libc::S_IRWXG | libc::S_IRWXO;
 const DIR_OWNER_FLOOR: u32 = libc::S_IRWXU;
 const FILE_OWNER_FLOOR: u32 = libc::S_IRUSR | libc::S_IWUSR;
-
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-pub struct PrivilegedBits(u32);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StripReason {
-    Write,
-    Truncate,
-    OpenTrunc,
-    Chown { is_dir: bool },
-}
-
-impl PrivilegedBits {
-    pub const NONE: Self = Self(0);
-
-    #[must_use]
-    pub const fn of(mode: u32) -> Self {
-        Self(mode & PRIVILEGED_BITS)
-    }
-
-    #[must_use]
-    pub const fn new(setuid: bool, setgid: bool) -> Self {
-        let uid_bit = if setuid { SETUID } else { 0 };
-        let gid_bit = if setgid { SETGID } else { 0 };
-        Self(uid_bit | gid_bit)
-    }
-
-    #[must_use]
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    #[must_use]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    #[must_use]
-    pub const fn setuid(self) -> bool {
-        self.0 & SETUID != 0
-    }
-
-    #[must_use]
-    pub const fn setgid(self) -> bool {
-        self.0 & SETGID != 0
-    }
-
-    #[must_use]
-    pub const fn stripped_for_write(self, mode: u32) -> Self {
-        let mut left = self.0 & !SETUID;
-        if mode & GROUP_EXECUTE != 0 {
-            left &= !SETGID;
-        }
-        Self(left)
-    }
-
-    #[must_use]
-    pub const fn stripped_for_chown(self, is_dir: bool) -> Self {
-        if is_dir { self } else { Self::NONE }
-    }
-
-    #[must_use]
-    pub const fn stripped_for(self, reason: StripReason, mode: u32) -> Self {
-        match reason {
-            StripReason::Write | StripReason::Truncate | StripReason::OpenTrunc => {
-                self.stripped_for_write(mode)
-            }
-            StripReason::Chown { is_dir } => self.stripped_for_chown(is_dir),
-        }
-    }
-}
-
-#[must_use]
-pub const fn host_mode(delivered: u32) -> u32 {
-    delivered & !PRIVILEGED_BITS
-}
 
 #[must_use]
 const fn owner_floor(kind: FileKind) -> u32 {
@@ -121,393 +44,335 @@ pub const fn host_mode_with_owner_floor(kind: FileKind, guest_mode: u32) -> (u32
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Privileged {
-    Recorded(PrivilegedBits),
-    #[default]
-    Masked,
+#[must_use]
+pub fn needs_virtual_mode(attr: &HostAttr) -> bool {
+    let floor = owner_floor(attr.kind());
+    floor != 0 && (attr.host_mode() & floor) == floor
 }
 
-impl Privileged {
-    #[must_use]
-    pub const fn apply(self, mode: u32) -> u32 {
-        match self {
-            Self::Recorded(bits) => mode | bits.bits(),
-            Self::Masked => mode & !PRIVILEGED_BITS,
+impl From<FileKind> for voidport_meta::FileKind {
+    fn from(kind: FileKind) -> Self {
+        match kind {
+            FileKind::Directory => Self::Directory,
+            FileKind::Symlink => Self::Symlink,
+            FileKind::Regular => Self::Regular,
+            FileKind::Other => Self::Other,
         }
     }
+}
 
-    #[must_use]
-    pub const fn is_masked(self) -> bool {
-        matches!(self, Self::Masked)
+pub fn fingerprint_of(attr: &HostAttr) -> Result<FileFingerprint, Errno> {
+    let kind = voidport_meta::FileKind::from(attr.kind());
+    let birth = attr
+        .birth()
+        .map(|b| Timestamp::new(b.seconds(), b.nanoseconds()).ok_or(Errno::IO))
+        .transpose()?;
+    if kind.is_directory() {
+        let zero = Timestamp::new(0, 0).ok_or(Errno::IO)?;
+        return Ok(FileFingerprint::new(kind, 0, zero, birth));
     }
+    let (sec, nsec) = attr.mtime();
+    let mtime = Timestamp::new(sec, nsec).ok_or(Errno::IO)?;
+    Ok(FileFingerprint::new(kind, attr.size(), mtime, birth))
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StoredMetadata {
-    pub privileged: PrivilegedBits,
-    pub virtual_mode: Option<u32>,
+#[must_use]
+pub fn object_id_of(attr: &HostAttr, volume_id: u64) -> ObjectId {
+    ObjectId::new(volume_id, attr.host_identity().inode)
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum MetadataError {
-    #[error("host metadata operation failed")]
-    Errno(#[from] Errno),
-    #[error("metadata I/O failed at {path}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("metadata parse failed at {path}")]
-    Parse {
-        path: PathBuf,
-        #[source]
-        source: Box<toml::de::Error>,
-    },
-    #[error("metadata serialization failed")]
-    Serialize(#[from] toml::ser::Error),
-    #[error("metadata committed, but directory fsync failed at {path}")]
-    Committed {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("conflicting duplicate sidecar records for inode {inode}")]
-    ConflictingRecord { inode: u64 },
-    #[error("invalid or empty host locator")]
-    InvalidLocator,
-    #[error("state file path must end in a file name")]
-    InvalidStatePath,
-    #[error("metadata store is retired")]
-    Retired,
-    #[error(transparent)]
-    Oom(#[from] OomError),
-}
+#[derive(Debug, Default)]
+pub struct VolumeIds(BTreeMap<u64, u64>);
 
-pub trait MetadataStore {
-    fn read(
+impl VolumeIds {
+    pub fn record(
+        &mut self,
+        device: u64,
+        fd: BorrowedFd<'_>,
+        fallback_target: Option<&Path>,
+    ) -> Result<u64, Errno> {
+        if let Some(&volume) = self.0.get(&device) {
+            return Ok(volume);
+        }
+        let volume = resolve_volume_id(device, fd, fallback_target)?;
+        Ok(*self.0.entry(device).or_insert(volume))
+    }
+
+    pub fn of(&self, device: u64, fd: BorrowedFd<'_>) -> Result<u64, Errno> {
+        if let Some(&volume) = self.0.get(&device) {
+            return Ok(volume);
+        }
+        resolve_volume_id(device, fd, None)
+    }
+
+    pub fn of_child(
         &self,
-        fd: BorrowedFd<'_>,
-        identity: &NodeIdentity,
-    ) -> Result<StoredMetadata, MetadataError>;
-
-    fn set_privileged(
-        &mut self,
-        fd: BorrowedFd<'_>,
-        identity: NodeIdentity,
-        locators: &[HostLocator],
-        bits: PrivilegedBits,
-    ) -> Result<bool, MetadataError>;
-
-    fn set_virtual_mode(
-        &mut self,
-        fd: BorrowedFd<'_>,
-        identity: NodeIdentity,
-        virtual_mode: Option<u32>,
-    ) -> Result<(), MetadataError>;
-
-    fn strip_privileged(
-        &mut self,
-        fd: BorrowedFd<'_>,
-        identity: NodeIdentity,
-        locators: &[HostLocator],
-        reason: StripReason,
-        guest_mode: u32,
-    ) -> Result<bool, MetadataError> {
-        let current = self.read(fd, &identity)?.privileged;
-        if current.is_empty() {
-            return Ok(false);
-        }
-        let next = current.stripped_for(reason, guest_mode);
-        if next == current {
-            return Ok(false);
-        }
-        self.set_privileged(fd, identity, locators, next)
-    }
-
-    fn relocate(&mut self, _moves: &[RecordMove]) -> Result<(), MetadataError> {
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), MetadataError> {
-        Ok(())
-    }
-
-    fn retire(&mut self) -> Result<(), MetadataError> {
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct XattrMetadataStore;
-
-impl XattrMetadataStore {
-    pub fn read_virtual_mode(fd: BorrowedFd<'_>) -> Result<Option<u32>, Errno> {
-        let mut buf = [0u8; 4];
-        decode_virtual_mode(xattr::get_into(fd, USER_VOIDPORT_MODE, &mut buf), buf)
-    }
-
-    #[must_use]
-    pub fn needs_virtual_mode(attr: &HostAttr) -> bool {
-        let floor = owner_floor(attr.kind());
-        floor != 0 && (attr.host_mode() & floor) == floor
-    }
-
-    pub fn read_virtual_mode_for(
-        fd: BorrowedFd<'_>,
-        attr: &HostAttr,
-    ) -> Result<Option<u32>, Errno> {
-        if !Self::needs_virtual_mode(attr) {
-            return Ok(None);
-        }
-        Self::read_virtual_mode(fd)
-    }
-
-    pub fn read_virtual_mode_of_child(
+        device: u64,
         parent_fd: BorrowedFd<'_>,
-        name: &[u8],
-        attr: &HostAttr,
-        probe: ChildXattrProbe,
-    ) -> Result<Option<u32>, Errno> {
-        if !Self::needs_virtual_mode(attr) {
-            return Ok(None);
+        name: &Name,
+    ) -> Result<u64, Errno> {
+        if let Some(&volume) = self.0.get(&device) {
+            return Ok(volume);
         }
-        let mut buf = [0u8; 4];
-        match xattr::get_child_into(parent_fd, name, USER_VOIDPORT_MODE, &mut buf, probe) {
-            Err(Errno::NOENT) => Ok(None),
-            res => decode_virtual_mode(res, buf),
-        }
-    }
-
-    pub fn write_virtual_mode(fd: BorrowedFd<'_>, virtual_mode: Option<u32>) -> Result<(), Errno> {
-        match virtual_mode {
-            Some(mode) => {
-                let encoded = encode_mode(mode & MODE_PERM_MASK);
-                xattr::set(fd, USER_VOIDPORT_MODE, &encoded, XattrFlags::empty())
-            }
-            None => match xattr::remove(fd, USER_VOIDPORT_MODE) {
-                Ok(()) | Err(Errno::NODATA | Errno::OPNOTSUPP | Errno::PERM) => Ok(()),
-                Err(err) => Err(err),
-            },
-        }
+        let pinned = pin_child(parent_fd, name)?;
+        resolve_volume_id(device, pinned.as_fd(), None)
     }
 }
 
-impl MetadataStore for XattrMetadataStore {
-    fn read(
-        &self,
-        fd: BorrowedFd<'_>,
-        _identity: &NodeIdentity,
-    ) -> Result<StoredMetadata, MetadataError> {
-        Ok(StoredMetadata {
-            privileged: PrivilegedBits::NONE,
-            virtual_mode: Self::read_virtual_mode(fd)?,
-        })
-    }
+const FNV1A_64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-    fn set_privileged(
-        &mut self,
-        _fd: BorrowedFd<'_>,
-        _identity: NodeIdentity,
-        _locators: &[HostLocator],
-        bits: PrivilegedBits,
-    ) -> Result<bool, MetadataError> {
-        if bits.is_empty() {
-            Ok(false)
+fn stable_volume_hash(bytes: &[u8]) -> u64 {
+    let mut hash = FNV1A_64_OFFSET;
+    for &byte in b"voidport-mount\0".iter().chain(bytes.iter()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
+fn decode_octal_escape(a: u8, b: u8, c: u8) -> Option<u8> {
+    let d0 = a.checked_sub(b'0').filter(|&d| d < 8)?;
+    let d1 = b.checked_sub(b'0').filter(|&d| d < 8)?;
+    let d2 = c.checked_sub(b'0').filter(|&d| d < 8)?;
+    u8::try_from((u16::from(d0) << 6) | (u16::from(d1) << 3) | u16::from(d2)).ok()
+}
+
+fn unescape_mountinfo(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\\'
+            && idx + 3 < bytes.len()
+            && let Some(octal) = decode_octal_escape(bytes[idx + 1], bytes[idx + 2], bytes[idx + 3])
+        {
+            out.push(octal);
+            idx += 4;
         } else {
-            Err(MetadataError::Errno(Errno::OPNOTSUPP))
+            out.push(bytes[idx]);
+            idx += 1;
         }
     }
-
-    fn set_virtual_mode(
-        &mut self,
-        fd: BorrowedFd<'_>,
-        _identity: NodeIdentity,
-        virtual_mode: Option<u32>,
-    ) -> Result<(), MetadataError> {
-        Ok(Self::write_virtual_mode(fd, virtual_mode)?)
-    }
+    PathBuf::from(OsString::from_vec(out))
 }
 
-fn encode_mode(mode: u32) -> [u8; 4] {
-    let mut out = [b'0'; 4];
-    for (idx, shift) in [9u32, 6, 3, 0].into_iter().enumerate() {
-        let digit = ((mode >> shift) & 0o7) as u8;
-        out[idx] = b'0' + digit;
-    }
-    out
-}
-
-fn decode_virtual_mode(res: Result<usize, Errno>, buf: [u8; 4]) -> Result<Option<u32>, Errno> {
-    match res {
-        Ok(len) => Ok(decode_mode(&buf[..len])),
-        Err(Errno::NODATA | Errno::OPNOTSUPP | Errno::PERM | Errno::RANGE) => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-fn decode_mode(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() || bytes.len() > 4 || !bytes.iter().all(|b| matches!(b, b'0'..=b'7')) {
+fn find_mountpoint_in_mountinfo(
+    contents: &str,
+    dev_major: u32,
+    dev_minor: u32,
+    fd_path: Option<&Path>,
+) -> Option<PathBuf> {
+    let wanted = format!("{dev_major}:{dev_minor}");
+    let mut matches: Vec<PathBuf> = contents
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let _mount_id = fields.next()?;
+            let _parent_id = fields.next()?;
+            let dev = fields.next()?;
+            if dev != wanted {
+                return None;
+            }
+            let _root = fields.next()?;
+            let mount_point = fields.next()?;
+            Some(unescape_mountinfo(mount_point))
+        })
+        .collect();
+    if matches.is_empty() {
         return None;
     }
-    let text = std::str::from_utf8(bytes).ok()?;
-    let parsed = u32::from_str_radix(text, 8).ok()?;
-    (parsed <= MODE_PERM_MASK).then_some(parsed)
+    matches.sort();
+    matches.dedup();
+    if let Some(path) = fd_path
+        && let Some(best) = matches
+            .iter()
+            .filter(|mp| path.starts_with(mp))
+            .max_by(|a, b| {
+                a.as_os_str()
+                    .len()
+                    .cmp(&b.as_os_str().len())
+                    .then_with(|| b.cmp(a))
+            })
+    {
+        return Some(best.clone());
+    }
+    matches.into_iter().next()
+}
+
+fn mountpoint_for_device(device: u64, fd_path: Option<&Path>) -> Option<PathBuf> {
+    let contents = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    find_mountpoint_in_mountinfo(&contents, major(device), minor(device), fd_path)
+}
+
+fn resolve_volume_id(
+    device: u64,
+    fd: BorrowedFd<'_>,
+    fallback_target: Option<&Path>,
+) -> Result<u64, Errno> {
+    let fsid = fstatvfs(fd)?.f_fsid;
+    if fsid != 0 {
+        return Ok(fsid);
+    }
+    let fd_path = fs::read_link(proc_path(fd)).ok();
+    if let Some(mountpoint) = mountpoint_for_device(device, fd_path.as_deref()) {
+        return Ok(stable_volume_hash(mountpoint.as_os_str().as_bytes()));
+    }
+    if let Some(target) = fallback_target {
+        let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        return Ok(stable_volume_hash(canonical.as_os_str().as_bytes()));
+    }
+    if let Some(path) = fd_path {
+        return Ok(stable_volume_hash(path.as_os_str().as_bytes()));
+    }
+    Ok(device)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FdXattrIo<'a> {
+    fd: BorrowedFd<'a>,
+}
+
+impl<'a> FdXattrIo<'a> {
+    #[must_use]
+    pub const fn new(fd: BorrowedFd<'a>) -> Self {
+        Self { fd }
+    }
+}
+
+impl XattrIo for FdXattrIo<'_> {
+    fn get_xattr(&self, name: &CStr) -> Result<Option<Vec<u8>>, MetadataError> {
+        xattr::get_alloc(self.fd, name.to_bytes())
+            .map_err(|err| map_xattr_errno(err, "read extended attribute"))
+    }
+
+    fn set_xattr(&self, name: &CStr, value: &[u8]) -> Result<(), MetadataError> {
+        xattr::set(self.fd, name.to_bytes(), value, XattrFlags::empty())
+            .map_err(|err| map_xattr_errno(err, "write extended attribute"))
+    }
+
+    fn remove_xattr(&self, name: &CStr) -> Result<(), MetadataError> {
+        match xattr::remove(self.fd, name.to_bytes()) {
+            Ok(()) | Err(Errno::NODATA) => Ok(()),
+            Err(err) => Err(map_xattr_errno(err, "remove extended attribute")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ChildXattrIo<'a> {
+    parent_fd: BorrowedFd<'a>,
+    child_name: &'a [u8],
+    probe: ChildXattrProbe,
+}
+
+impl<'a> ChildXattrIo<'a> {
+    #[must_use]
+    pub const fn new(
+        parent_fd: BorrowedFd<'a>,
+        child_name: &'a [u8],
+        probe: ChildXattrProbe,
+    ) -> Self {
+        Self {
+            parent_fd,
+            child_name,
+            probe,
+        }
+    }
+}
+
+impl XattrIo for ChildXattrIo<'_> {
+    fn get_xattr(&self, name: &CStr) -> Result<Option<Vec<u8>>, MetadataError> {
+        xattr::get_child_alloc(self.parent_fd, self.child_name, name.to_bytes(), self.probe)
+            .map_err(|err| map_xattr_errno(err, "read child extended attribute"))
+    }
+
+    fn set_xattr(&self, _name: &CStr, _value: &[u8]) -> Result<(), MetadataError> {
+        Err(MetadataError::Unsupported)
+    }
+
+    fn remove_xattr(&self, _name: &CStr) -> Result<(), MetadataError> {
+        Err(MetadataError::Unsupported)
+    }
+}
+
+fn map_xattr_errno(errno: Errno, operation: &'static str) -> MetadataError {
+    match errno {
+        Errno::OPNOTSUPP | Errno::NOSYS => MetadataError::Unsupported,
+        Errno::ROFS => MetadataError::ReadOnly,
+        Errno::ACCESS | Errno::PERM => MetadataError::PermissionDenied,
+        Errno::NOSPC | Errno::DQUOT => MetadataError::NoSpace,
+        Errno::TOOBIG => MetadataError::ValueTooLarge,
+        other => MetadataError::Io {
+            operation,
+            source: io::Error::from_raw_os_error(other.raw_os_error()),
+        },
+    }
+}
+
+#[must_use]
+pub fn errno_of_metadata_error(error: &MetadataError) -> Errno {
+    match error {
+        MetadataError::Unsupported => Errno::OPNOTSUPP,
+        MetadataError::Busy => Errno::BUSY,
+        MetadataError::ReadOnly => Errno::ROFS,
+        MetadataError::PermissionDenied => Errno::PERM,
+        MetadataError::NoSpace => Errno::NOSPC,
+        MetadataError::ValueTooLarge => Errno::TOOBIG,
+        MetadataError::InvalidValue { .. } | MetadataError::InvalidPath { .. } => Errno::INVAL,
+        MetadataError::Io { source, .. } => source
+            .raw_os_error()
+            .map_or(Errno::IO, Errno::from_raw_os_error),
+        _ => Errno::IO,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::os::fd::AsFd as _;
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
-
-    use rustix::fs::{CWD, Mode, openat};
-    use tempfile::TempDir;
-
     use super::*;
-    use crate::open::PIN_FLAGS;
 
     #[test]
-    fn read_virtual_mode_for_skips_xattr_when_owner_floor_absent()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = TempDir::new()?;
+    fn mountinfo_parsing_handles_escapes_bind_mounts_and_stable_hash() {
+        let mountinfo = "\
+101 1 0:42 / /mnt/fuse\\040share rw,nosuid - fuse.sshfs remote:/data rw\n\
+102 1 0:42 /sub /mnt/other\\040bind rw - fuse.sshfs remote:/data rw\n\
+103 1 0:55 / /mnt/fuse\\040share rw,nosuid - fuse.sshfs remote:/data rw\n";
 
-        let file = dir.path().join("file");
-        fs::write(&file, b"x")?;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
-        let file_fd = openat(CWD, &file, PIN_FLAGS, Mode::empty())?;
-        XattrMetadataStore::write_virtual_mode(file_fd.as_fd(), Some(0o444))?;
-
-        let floored_attr = HostAttr::of(file_fd.as_fd())?;
-        assert_eq!(
-            XattrMetadataStore::read_virtual_mode_for(file_fd.as_fd(), &floored_attr)?,
-            Some(0o444)
+        let mp1 = find_mountpoint_in_mountinfo(
+            mountinfo,
+            0,
+            42,
+            Some(Path::new("/mnt/fuse share/dir/file.txt")),
         );
+        assert_eq!(mp1, Some(PathBuf::from("/mnt/fuse share")));
 
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
-        let non_floored_attr = HostAttr::of(file_fd.as_fd())?;
-        assert_eq!(
-            XattrMetadataStore::read_virtual_mode(file_fd.as_fd())?,
-            Some(0o444)
+        let mp_bind = find_mountpoint_in_mountinfo(
+            mountinfo,
+            0,
+            42,
+            Some(Path::new("/mnt/other bind/file.txt")),
         );
-        assert_eq!(
-            XattrMetadataStore::read_virtual_mode_for(file_fd.as_fd(), &non_floored_attr)?,
-            None
+        assert_eq!(mp_bind, Some(PathBuf::from("/mnt/other bind")));
+
+        let mp_remounted = find_mountpoint_in_mountinfo(
+            mountinfo,
+            0,
+            55,
+            Some(Path::new("/mnt/fuse share/dir/file.txt")),
         );
+        assert_eq!(mp_remounted, mp1);
 
-        let sub = dir.path().join("sub");
-        fs::create_dir(&sub)?;
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700))?;
-        let dir_fd = openat(CWD, &sub, PIN_FLAGS, Mode::empty())?;
-        XattrMetadataStore::write_virtual_mode(dir_fd.as_fd(), Some(0o555))?;
-
-        let floored_dir = HostAttr::of(dir_fd.as_fd())?;
-        assert_eq!(
-            XattrMetadataStore::read_virtual_mode_for(dir_fd.as_fd(), &floored_dir)?,
-            Some(0o555)
-        );
-
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o555))?;
-        let non_floored_dir = HostAttr::of(dir_fd.as_fd())?;
-        assert_eq!(
-            XattrMetadataStore::read_virtual_mode(dir_fd.as_fd())?,
-            Some(0o555)
-        );
-        assert_eq!(
-            XattrMetadataStore::read_virtual_mode_for(dir_fd.as_fd(), &non_floored_dir)?,
-            None
-        );
-        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755))?;
-
-        let link = dir.path().join("link");
-        symlink("file", &link)?;
-        let link_fd = openat(CWD, &link, PIN_FLAGS, Mode::empty())?;
-        let link_attr = HostAttr::of(link_fd.as_fd())?;
-        assert_eq!(
-            XattrMetadataStore::read_virtual_mode_for(link_fd.as_fd(), &link_attr)?,
-            None
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn read_virtual_mode_of_child_handles_floored_unfloored_and_missing()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = TempDir::new()?;
-        let parent_fd = openat(CWD, dir.path(), PIN_FLAGS, Mode::empty())?;
-
-        let probes = [ChildXattrProbe::detect(), ChildXattrProbe::fallback()];
-        let with_xattr = dir.path().join("with_xattr");
-        fs::write(&with_xattr, b"x")?;
-        fs::set_permissions(&with_xattr, fs::Permissions::from_mode(0o600))?;
-        let with_fd = openat(CWD, &with_xattr, PIN_FLAGS, Mode::empty())?;
-        XattrMetadataStore::write_virtual_mode(with_fd.as_fd(), Some(0o444))?;
-        let floored_with = HostAttr::of(with_fd.as_fd())?;
-        for probe in probes {
-            assert_eq!(
-                XattrMetadataStore::read_virtual_mode_of_child(
-                    parent_fd.as_fd(),
-                    b"with_xattr",
-                    &floored_with,
-                    probe,
-                )?,
-                Some(0o444)
-            );
-        }
-
-        let without_xattr = dir.path().join("without_xattr");
-        fs::write(&without_xattr, b"y")?;
-        fs::set_permissions(&without_xattr, fs::Permissions::from_mode(0o600))?;
-        let without_fd = openat(CWD, &without_xattr, PIN_FLAGS, Mode::empty())?;
-        let floored_without = HostAttr::of(without_fd.as_fd())?;
-        for probe in probes {
-            assert_eq!(
-                XattrMetadataStore::read_virtual_mode_of_child(
-                    parent_fd.as_fd(),
-                    b"without_xattr",
-                    &floored_without,
-                    probe,
-                )?,
-                None
-            );
-        }
-
-        fs::set_permissions(&with_xattr, fs::Permissions::from_mode(0o444))?;
-        let non_floored = HostAttr::of(with_fd.as_fd())?;
-        assert_eq!(
-            XattrMetadataStore::read_virtual_mode(with_fd.as_fd())?,
-            Some(0o444)
-        );
-        for probe in probes {
-            assert_eq!(
-                XattrMetadataStore::read_virtual_mode_of_child(
-                    parent_fd.as_fd(),
-                    b"with_xattr",
-                    &non_floored,
-                    probe,
-                )?,
-                None
-            );
-            assert_eq!(
-                XattrMetadataStore::read_virtual_mode_of_child(
-                    parent_fd.as_fd(),
-                    b"missing",
-                    &floored_with,
-                    probe,
-                )?,
-                None
-            );
-            assert_eq!(
-                XattrMetadataStore::read_virtual_mode_of_child(
-                    parent_fd.as_fd(),
-                    b"",
-                    &floored_with,
-                    probe,
-                )?,
-                None
-            );
-        }
-        Ok(())
+        let Some(first) = mp1 else {
+            panic!("expected mountpoint");
+        };
+        let Some(second) = mp_remounted else {
+            panic!("expected remounted mountpoint");
+        };
+        let hash1 = stable_volume_hash(first.as_os_str().as_bytes());
+        let hash2 = stable_volume_hash(second.as_os_str().as_bytes());
+        assert_eq!(hash1, hash2);
+        assert_ne!(hash1, 0);
+        assert_ne!(hash1, stable_volume_hash(b"/mnt/other bind"));
+        assert_eq!(find_mountpoint_in_mountinfo(mountinfo, 0, 99, None), None);
     }
 }

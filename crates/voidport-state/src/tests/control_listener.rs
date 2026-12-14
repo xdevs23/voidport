@@ -277,7 +277,7 @@ async fn persist_failure_rolls_back_atomically_before_serving_listener() -> Test
     let io = IoPool::new()?;
     let (bridge, bridge_runner) = MockBridge::spawn();
     let (service, runner) =
-        StateService::spawn(config, LoadedState::default(), io.clone(), bridge.clone())?;
+        StateService::spawn(config, LoadedState::default(), io.clone(), bridge.clone());
 
     let res = service
         .request(Request::NamespaceCreate {
@@ -428,7 +428,7 @@ async fn ndjson_listener_refuses_buffer_growth_under_critical_memory_pressure() 
         io.clone(),
         Arc::new(NoopBridge),
         &memory,
-    )?;
+    );
 
     let handed = HandedUnixSocket::new(sock_path.clone(), StdUnixListener::bind(&sock_path)?);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -706,7 +706,7 @@ async fn state_actor_reclaim_prunes_closed_subscribers_and_stays_responsive() ->
         io.clone(),
         Arc::new(NoopBridge),
         &memory,
-    )?;
+    );
 
     let closed_sub = service
         .subscribe_shares(1, ns_name("proj")?, voidport_rules::NamespacePath::root())

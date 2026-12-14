@@ -470,7 +470,6 @@ pub(crate) fn spawn_service_with_version(
         version,
     );
     let io = IoPool::new()?;
-    let (service, runner) =
-        StateService::spawn(config, LoadedState::default(), io.clone(), bridge)?;
+    let (service, runner) = StateService::spawn(config, LoadedState::default(), io.clone(), bridge);
     Ok((service, runner, io, state_file))
 }

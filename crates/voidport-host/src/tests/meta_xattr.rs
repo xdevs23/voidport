@@ -1,33 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::ffi::OsString;
 use std::fs;
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 
 use rustix::fs::{CWD, Mode, XattrFlags, openat};
 use rustix::io::Errno;
 use tempfile::TempDir;
+use voidport_meta::{MetadataError, Privileged, PrivilegedBits, StripReason, XattrIo, host_mode};
 use voidport_rules::{
-    Ownership, OwnershipMode, ServerIdentity, SquashIds, XattrRules, XattrSpec, XattrVerdict,
+    Name, Ownership, OwnershipMode, ServerIdentity, SquashIds, XattrRules, XattrSpec, XattrVerdict,
 };
 
 use super::TestResult;
-use crate::attr::{Birth, FileKind, HostAttr, NodeIdentity};
+use crate::attr::{FileKind, HostAttr};
+use crate::fs_ops::fstatvfs;
 use crate::metadata::{
-    MetadataError, MetadataStore, Privileged, PrivilegedBits, StripReason, XattrMetadataStore,
-    host_mode, host_mode_with_owner_floor,
+    ChildXattrIo, FdXattrIo, VolumeIds, errno_of_metadata_error, fingerprint_of,
+    host_mode_with_owner_floor, needs_virtual_mode, object_id_of,
 };
 use crate::open::PIN_FLAGS;
-use crate::sidecar::{
-    HostLocator, RecordHome, RecordMove, RecordedKind, SIDECAR_FILE_MODE, SidecarDocument,
-    SidecarMetadataStore, SidecarRow,
-};
 use crate::xattr::{
-    self, POSIX_ACL_ACCESS, POSIX_ACL_DEFAULT, USER_VOIDPORT_MODE, get_xattr_checked,
-    list_xattr_checked, remove_xattr_checked, set_xattr_checked, size_xattr_checked,
+    self, ChildXattrProbe, POSIX_ACL_ACCESS, POSIX_ACL_DEFAULT, USER_VOIDPORT_META,
+    USER_VOIDPORT_MODE, get_xattr_checked, list_xattr_checked, remove_xattr_checked,
+    set_xattr_checked, size_xattr_checked,
 };
 
 fn pin(path: &Path) -> Result<OwnedFd, Errno> {
@@ -74,7 +71,7 @@ fn absent_posix_acl_remove_returns_enodata_on_write_denied_target() -> TestResul
 }
 
 #[test]
-fn sparse_virtual_mode_owner_floor_allows_ops_and_ignores_stale_mode() -> TestResult {
+fn owner_floor_needs_virtual_mode_and_presentation() -> TestResult {
     assert_eq!(
         host_mode_with_owner_floor(FileKind::Directory, 0o555),
         (0o755, Some(0o555))
@@ -99,45 +96,43 @@ fn sparse_virtual_mode_owner_floor_allows_ops_and_ignores_stale_mode() -> TestRe
     let dir = TempDir::new()?;
     let ro_dir = dir.path().join("mode555");
     fs::create_dir(&ro_dir)?;
-    let child = ro_dir.join("child");
-    fs::write(&child, b"data")?;
-
     let (actual_host_mode, virtual_mode) = host_mode_with_owner_floor(FileKind::Directory, 0o555);
     fs::set_permissions(&ro_dir, fs::Permissions::from_mode(actual_host_mode))?;
 
     let pinned = pin(&ro_dir)?;
-    let mut store = XattrMetadataStore;
     let attr = HostAttr::of(pinned.as_fd())?;
-    let id = attr.node_identity();
     let owner = passthrough()?;
-
-    store.set_virtual_mode(pinned.as_fd(), id, virtual_mode)?;
-    let meta = store.read(pinned.as_fd(), &id)?;
-    assert_eq!(meta.virtual_mode, Some(0o555));
-    assert_eq!(meta.privileged, PrivilegedBits::NONE);
+    assert!(needs_virtual_mode(&attr));
 
     let presented = attr
-        .present(10, &owner, Privileged::Masked, meta.virtual_mode)
+        .present(10, &owner, Privileged::Masked, virtual_mode)
         .into_attr()
         .ok_or("expected visible attr")?;
     assert_eq!(presented.mode.get() & 0o777, 0o555);
 
-    let renamed = ro_dir.join("renamed");
-    fs::rename(&child, &renamed)?;
-    fs::remove_file(&renamed)?;
-
     fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700))?;
     let after_chmod = HostAttr::of(pinned.as_fd())?;
     let presented_after_chmod = after_chmod
-        .present(10, &owner, Privileged::Masked, meta.virtual_mode)
+        .present(10, &owner, Privileged::Masked, virtual_mode)
         .into_attr()
         .ok_or("expected visible attr after chmod")?;
     assert_eq!(presented_after_chmod.mode.get() & 0o777, 0o700);
+
+    let file = dir.path().join("file");
+    fs::write(&file, b"x")?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
+    let file_fd = pin(&file)?;
+    assert!(!needs_virtual_mode(&HostAttr::of(file_fd.as_fd())?));
+
+    let link = dir.path().join("link");
+    symlink("file", &link)?;
+    let link_fd = pin(&link)?;
+    assert!(!needs_virtual_mode(&HostAttr::of(link_fd.as_fd())?));
     Ok(())
 }
 
 #[test]
-fn internal_voidport_xattrs_stay_hidden_and_corrupt_values_parse_as_none() -> TestResult {
+fn internal_voidport_xattrs_stay_hidden_for_meta_and_mode() -> TestResult {
     let dir = TempDir::new()?;
     let file = dir.path().join("xattr-file");
     fs::write(&file, b"x")?;
@@ -151,42 +146,120 @@ fn internal_voidport_xattrs_stay_hidden_and_corrupt_values_parse_as_none() -> Te
         b"0444",
         XattrFlags::empty(),
     )?;
+    xattr::set(
+        pinned.as_fd(),
+        USER_VOIDPORT_META,
+        b"blob",
+        XattrFlags::empty(),
+    )?;
     xattr::set(pinned.as_fd(), b"user.visible", b"yes", XattrFlags::empty())?;
 
     let mut val = [0u8; 16];
-    assert_eq!(
-        get_xattr_checked(pinned.as_fd(), &allow_all, USER_VOIDPORT_MODE, &mut val),
-        Err(Errno::NODATA)
-    );
-    assert_eq!(
-        size_xattr_checked(pinned.as_fd(), &allow_all, USER_VOIDPORT_MODE),
-        Err(Errno::NODATA)
-    );
-    assert_eq!(
-        set_xattr_checked(
-            pinned.as_fd(),
-            &allow_all,
-            USER_VOIDPORT_MODE,
-            b"0777",
-            XattrFlags::empty()
-        ),
-        Err(Errno::PERM)
-    );
-    assert_eq!(
-        remove_xattr_checked(pinned.as_fd(), &allow_all, USER_VOIDPORT_MODE),
-        Err(Errno::NODATA)
-    );
+    for internal in [USER_VOIDPORT_MODE, USER_VOIDPORT_META] {
+        assert_eq!(
+            get_xattr_checked(pinned.as_fd(), &allow_all, internal, &mut val),
+            Err(Errno::NODATA)
+        );
+        assert_eq!(
+            size_xattr_checked(pinned.as_fd(), &allow_all, internal),
+            Err(Errno::NODATA)
+        );
+        assert_eq!(
+            set_xattr_checked(
+                pinned.as_fd(),
+                &allow_all,
+                internal,
+                b"0777",
+                XattrFlags::empty()
+            ),
+            Err(Errno::PERM)
+        );
+        assert_eq!(
+            remove_xattr_checked(pinned.as_fd(), &allow_all, internal),
+            Err(Errno::NODATA)
+        );
+    }
     let listed = list_xattr_checked(pinned.as_fd(), &allow_all)?;
     assert!(listed.contains(&b"user.visible".to_vec()));
     assert!(!listed.iter().any(|n| n.starts_with(b"user.voidport.")));
+    Ok(())
+}
 
-    for bad in [b"0555-oversized".as_slice(), b"+555", b" 555", b"0999"] {
-        xattr::set(pinned.as_fd(), USER_VOIDPORT_MODE, bad, XattrFlags::empty())?;
+#[test]
+fn fd_and_child_xattr_io_round_trip_and_volume_fingerprint_helpers() -> TestResult {
+    let dir = TempDir::new()?;
+    let file = dir.path().join("target");
+    fs::write(&file, b"hello")?;
+    let parent_fd = pin(dir.path())?;
+    let fd = pin(&file)?;
+    let attr = HostAttr::of(fd.as_fd())?;
+
+    let io = FdXattrIo::new(fd.as_fd());
+    assert_eq!(io.get_xattr(c"user.voidport.meta")?, None);
+    io.set_xattr(c"user.voidport.meta", b"payload-123")?;
+    assert_eq!(
+        io.get_xattr(c"user.voidport.meta")?,
+        Some(b"payload-123".to_vec())
+    );
+
+    for probe in [ChildXattrProbe::detect(), ChildXattrProbe::fallback()] {
+        let child_io = ChildXattrIo::new(parent_fd.as_fd(), b"target", probe);
         assert_eq!(
-            XattrMetadataStore::read_virtual_mode(pinned.as_fd()),
-            Ok(None)
+            child_io.get_xattr(c"user.voidport.meta")?,
+            Some(b"payload-123".to_vec())
         );
+        assert!(matches!(
+            child_io.set_xattr(c"user.voidport.meta", b"x"),
+            Err(MetadataError::Unsupported)
+        ));
+        assert!(matches!(
+            child_io.remove_xattr(c"user.voidport.meta"),
+            Err(MetadataError::Unsupported)
+        ));
     }
+
+    io.remove_xattr(c"user.voidport.meta")?;
+    assert_eq!(io.get_xattr(c"user.voidport.meta")?, None);
+    io.remove_xattr(c"user.voidport.meta")?;
+
+    let volumes = VolumeIds::default();
+    let device = fs::metadata(&file)?.dev();
+    let fsid = fstatvfs(fd.as_fd())?.f_fsid;
+    let expected_vol = if fsid == 0 { device } else { fsid };
+    assert_eq!(volumes.of(device, fd.as_fd())?, expected_vol);
+    assert_eq!(
+        volumes.of_child(device, parent_fd.as_fd(), &Name::new(b"target")?)?,
+        expected_vol
+    );
+
+    let id = object_id_of(&attr, expected_vol);
+    assert_eq!(id.volume_id, expected_vol);
+    assert_eq!(id.file_id, attr.host_identity().inode);
+
+    let fp = fingerprint_of(&attr)?;
+    assert_eq!(fp.kind(), voidport_meta::FileKind::Regular);
+    assert_eq!(fp.size(), 5);
+
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub)?;
+    let sub_fd = pin(&sub)?;
+    let sub_fp_before = fingerprint_of(&HostAttr::of(sub_fd.as_fd())?)?;
+    fs::write(sub.join("child"), b"x")?;
+    let sub_fp_after = fingerprint_of(&HostAttr::of(sub_fd.as_fd())?)?;
+    assert!(sub_fp_before.matches(&sub_fp_after));
+
+    assert_eq!(
+        errno_of_metadata_error(&MetadataError::Unsupported),
+        Errno::OPNOTSUPP
+    );
+    assert_eq!(
+        errno_of_metadata_error(&MetadataError::PermissionDenied),
+        Errno::PERM
+    );
+    assert_eq!(
+        errno_of_metadata_error(&MetadataError::NoSpace),
+        Errno::NOSPC
+    );
     Ok(())
 }
 
@@ -216,184 +289,4 @@ fn privileged_bits_strip_on_write_truncate_open_trunc_and_chown() {
         both.stripped_for(StripReason::Chown { is_dir: true }, 0o6755),
         both
     );
-}
-
-#[test]
-fn sidecar_store_persists_revalidates_relocates_and_roundtrips_non_utf8() -> TestResult {
-    let dir = TempDir::new()?;
-    assert!(matches!(
-        RecordHome::for_state_file(Path::new("/")),
-        Err(MetadataError::InvalidStatePath)
-    ));
-    let home = RecordHome::for_state_file(&dir.path().join("state.toml"))?;
-    let sidecar_path = home.sidecar("project");
-    let fname = sidecar_path
-        .file_name()
-        .ok_or("missing sidecar file name")?
-        .to_string_lossy();
-    assert!(fname.starts_with(".state.toml.") && fname.ends_with(".records.toml"));
-    assert_eq!(
-        fname.len(),
-        ".state.toml.".len() + 64 + ".records.toml".len()
-    );
-
-    let tool = dir.path().join("tool");
-    let link = dir.path().join("tool-link");
-    let sub = dir.path().join("sub");
-    fs::create_dir(&sub)?;
-    let nested = sub.join(OsString::from_vec(b"nested-\xff-bin".to_vec()));
-    fs::write(&tool, b"bin")?;
-    fs::hard_link(&tool, &link)?;
-    fs::write(&nested, b"nested")?;
-
-    let tool_fd = pin(&tool)?;
-    let tool_identity = HostAttr::of(tool_fd.as_fd())?.node_identity();
-    assert!(tool_identity.birth.is_some());
-    let nested_fd = pin(&nested)?;
-    let nested_identity = HostAttr::of(nested_fd.as_fd())?.node_identity();
-
-    let mut store = SidecarMetadataStore::open("project", &home)?;
-    let loc_nested = HostLocator::from_path(nested)?;
-    assert!(store.set_privileged(
-        tool_fd.as_fd(),
-        tool_identity,
-        &[HostLocator::from_path(tool)?, HostLocator::from_path(link)?],
-        PrivilegedBits::new(true, true),
-    )?);
-    assert!(store.set_privileged(
-        nested_fd.as_fd(),
-        nested_identity,
-        std::slice::from_ref(&loc_nested),
-        PrivilegedBits::new(true, false),
-    )?);
-    store.flush()?;
-    let mode = fs::metadata(&sidecar_path)?.permissions().mode() & 0o777;
-    assert_eq!(mode, SIDECAR_FILE_MODE);
-
-    let reloaded = SidecarMetadataStore::open("project", &home)?;
-    assert_eq!(
-        reloaded.bits(&tool_identity),
-        PrivilegedBits::new(true, true)
-    );
-    assert_eq!(
-        reloaded.bits(&nested_identity),
-        PrivilegedBits::new(true, false)
-    );
-    let reloaded_nested = reloaded
-        .records()
-        .get(&nested_identity)
-        .ok_or("missing reloaded nested record")?;
-    assert_eq!(reloaded_nested.locators, vec![loc_nested]);
-
-    let sub2 = dir.path().join("sub2");
-    fs::rename(&sub, &sub2)?;
-    store.relocate(&[RecordMove {
-        entry: HostAttr::of_host_path(&sub2)?.host_identity(),
-        from: Some(HostLocator::from_path(sub)?),
-        to: HostLocator::from_path(sub2.clone())?,
-    }])?;
-    store.flush()?;
-
-    let after_move = SidecarMetadataStore::open("project", &home)?;
-    assert_eq!(
-        after_move.bits(&nested_identity),
-        PrivilegedBits::new(true, false)
-    );
-    let moved_nested = after_move
-        .records()
-        .get(&nested_identity)
-        .ok_or("missing moved nested record")?;
-    assert_eq!(
-        moved_nested.locators,
-        vec![HostLocator::from_path(
-            sub2.join(OsString::from_vec(b"nested-\xff-bin".to_vec()))
-        )?]
-    );
-    Ok(())
-}
-
-#[test]
-fn sidecar_store_rejects_conflicts_invalid_rows_and_writes_after_retire() -> TestResult {
-    let dir = TempDir::new()?;
-    let home = RecordHome::for_state_file(&dir.path().join("state.toml"))?;
-    let sidecar_path = home.sidecar("project");
-
-    let tool = dir.path().join("tool");
-    fs::write(&tool, b"bin")?;
-    let tool_fd = pin(&tool)?;
-    let tool_identity = HostAttr::of(tool_fd.as_fd())?.node_identity();
-    let birth = tool_identity.birth.ok_or("missing birth time")?;
-    let loc_tool = HostLocator::from_path(tool.clone())?;
-
-    let mut store = SidecarMetadataStore::open("project", &home)?;
-    assert!(matches!(
-        store.set_privileged(
-            tool_fd.as_fd(),
-            tool_identity,
-            &[],
-            PrivilegedBits::new(true, false)
-        ),
-        Err(MetadataError::InvalidLocator)
-    ));
-    assert!(store.set_privileged(
-        tool_fd.as_fd(),
-        tool_identity,
-        std::slice::from_ref(&loc_tool),
-        PrivilegedBits::new(true, true),
-    )?);
-    store.flush()?;
-    assert!(store.strip_privileged(
-        tool_fd.as_fd(),
-        tool_identity,
-        std::slice::from_ref(&loc_tool),
-        StripReason::OpenTrunc,
-        0o6755,
-    )?);
-    assert_eq!(store.bits(&tool_identity), PrivilegedBits::NONE);
-
-    let row = |setuid, setgid| SidecarRow {
-        inode: tool_identity.inode,
-        kind: RecordedKind::Regular,
-        birth_sec: Some(birth.seconds()),
-        birth_nsec: Some(birth.nanoseconds()),
-        locator: Some(tool.to_string_lossy().into_owned()),
-        locator_hex: None,
-        setuid,
-        setgid,
-    };
-    let conflicting = SidecarDocument {
-        records: vec![row(true, false), row(false, true)],
-    };
-    assert!(matches!(
-        conflicting.revalidate(),
-        Err(MetadataError::ConflictingRecord { inode }) if inode == tool_identity.inode
-    ));
-
-    let bogus = SidecarRow {
-        birth_sec: Some(0),
-        birth_nsec: Some(1_000_000_000),
-        ..row(true, false)
-    };
-    assert_eq!(bogus.birth(), None);
-    assert!(!bogus.describes(&NodeIdentity {
-        device: 1,
-        inode: tool_identity.inode,
-        kind: FileKind::Regular,
-        birth: Birth::new(0, 1),
-    }));
-
-    store.retire()?;
-    assert!(store.is_retired());
-    assert!(!sidecar_path.exists());
-    assert!(matches!(
-        store.set_privileged(
-            tool_fd.as_fd(),
-            tool_identity,
-            std::slice::from_ref(&loc_tool),
-            PrivilegedBits::new(true, false),
-        ),
-        Err(MetadataError::Retired)
-    ));
-    assert!(matches!(store.flush(), Err(MetadataError::Retired)));
-    Ok(())
 }

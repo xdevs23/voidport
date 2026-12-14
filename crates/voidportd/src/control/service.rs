@@ -209,25 +209,20 @@ impl Service {
                     return (None, memory, None, None, coordinator);
                 }
             };
-            match StateService::spawn_with_memory(
+            let (state, runner) = StateService::spawn_with_memory(
                 config,
                 loaded,
                 io_pool.clone(),
                 Arc::new(NoopBridge),
                 &memory,
-            ) {
-                Ok((state, runner)) => (
-                    Some(state),
-                    memory,
-                    Some(runner),
-                    Some(io_pool),
-                    coordinator,
-                ),
-                Err(err) => {
-                    tracing::error!(%err, "failed to start control state service");
-                    (None, memory, None, Some(io_pool), coordinator)
-                }
-            }
+            );
+            (
+                Some(state),
+                memory,
+                Some(runner),
+                Some(io_pool),
+                coordinator,
+            )
         });
         Self {
             state,

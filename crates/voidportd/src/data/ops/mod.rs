@@ -12,10 +12,8 @@ mod readdir_scan;
 pub mod rename;
 pub mod xattr;
 
-use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
-use rustix::fs::Mode;
 use rustix::io::Errno;
 use voidport_actor::try_vec_with_capacity;
 use voidport_coherence::ChannelId;
@@ -315,82 +313,4 @@ async fn retire(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errn
     ctx.reply(&RetireResponse {
         reserved: U32::ZERO,
     })
-}
-
-pub async fn strip_privileged_bits(
-    ctx: &OpCtx<'_>,
-    pin: crate::data::descriptor_budget::PinId,
-    identity: voidport_host::NodeIdentity,
-    reason: voidport_host::metadata::StripReason,
-    mode_before: u32,
-) -> Result<(), Errno> {
-    strip_privileged_with(
-        &ctx.plane.budget,
-        &ctx.plane.metadata,
-        ctx.session,
-        pin,
-        identity,
-        reason,
-        mode_before,
-    )
-    .await
-}
-
-pub async fn strip_privileged_with(
-    budget: &crate::data::descriptor_budget::DescriptorBudget,
-    metadata: &crate::data::metadata::MetadataHandle,
-    session: &SessionHandle,
-    pin: crate::data::descriptor_budget::PinId,
-    identity: voidport_host::NodeIdentity,
-    reason: voidport_host::metadata::StripReason,
-    mode_before: u32,
-) -> Result<(), Errno> {
-    let locators: Vec<voidport_host::HostLocator> = budget
-        .snapshot_paths(pin)
-        .await
-        .map(|(_, paths)| paths.iter().map(voidport_host::HostLocator::of).collect())
-        .unwrap_or_default();
-    match metadata
-        .strip_privileged(
-            session.name().clone(),
-            identity,
-            locators,
-            reason,
-            mode_before,
-        )
-        .await
-    {
-        Ok(_) | Err(voidport_host::metadata::MetadataError::Retired) => Ok(()),
-        Err(voidport_host::metadata::MetadataError::Oom(_)) => Err(Errno::NOMEM),
-        Err(_) => Err(Errno::IO),
-    }
-}
-
-pub fn apply_mode_with_floor(
-    fd: BorrowedFd<'_>,
-    kind: voidport_host::FileKind,
-    delivered: u32,
-) -> Result<(), Errno> {
-    let (actual_host, vmode) = voidport_host::metadata::host_mode_with_owner_floor(kind, delivered);
-    voidport_host::chmod_fd(fd, Mode::from_bits_truncate(actual_host))?;
-    if let Some(virtual_bits) = vmode {
-        match voidport_host::metadata::XattrMetadataStore::write_virtual_mode(
-            fd,
-            Some(virtual_bits),
-        ) {
-            Ok(()) => Ok(()),
-            Err(Errno::OPNOTSUPP) => voidport_host::chmod_fd(
-                fd,
-                Mode::from_bits_truncate(voidport_host::metadata::host_mode(delivered)),
-            ),
-            Err(err) => Err(err),
-        }
-    } else {
-        if let Err(err) = voidport_host::metadata::XattrMetadataStore::write_virtual_mode(fd, None)
-            && err != Errno::OPNOTSUPP
-        {
-            return Err(err);
-        }
-        Ok(())
-    }
 }

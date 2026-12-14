@@ -494,26 +494,26 @@ async fn serve_chain_write<H: RequestHandler>(
         .await
     {
         WritePlan::Streamed {
-            fd,
+            target,
             transfer,
             flags,
             offset,
         }
         | WritePlan::Collected {
-            fd,
+            target,
             transfer,
             flags,
             offset,
-        } => Ok((fd, transfer, flags, offset)),
+        } => Ok((target, transfer, flags, offset)),
         WritePlan::Deferred {
             ready,
             transfer,
             flags,
             offset,
-        } => ready.await.map(|fd| (fd, transfer, flags, offset)),
+        } => ready.await.map(|target| (target, transfer, flags, offset)),
         WritePlan::Error(errno) => Err(errno),
     };
-    let (fd, transfer, flags, offset) = match plan {
+    let (target, transfer, flags, offset) = match plan {
         Ok(ready) => ready,
         Err(errno) => return refuse_or_stop(open, &framed, request_id, Opcode::Write, errno),
     };
@@ -530,10 +530,10 @@ async fn serve_chain_write<H: RequestHandler>(
     let writing = Arc::clone(&framed);
     let res = io_pool
         .spawn(move || {
-            let Some(raw) = fd.borrow_fd() else {
+            let Some(raw) = target.fd.borrow_fd() else {
                 return Ok(Err(Errno::BADF));
             };
-            write_file_from_chain(
+            let outcome = write_file_from_chain(
                 &writing.chain,
                 raw,
                 transfer,
@@ -541,7 +541,13 @@ async fn serve_chain_write<H: RequestHandler>(
                 offset,
                 payload_start,
                 payload_len,
-            )
+            );
+            if matches!(outcome, Ok(Ok(written)) if written > 0)
+                && let Some(commit) = target.on_written
+            {
+                commit(raw);
+            }
+            outcome
         })
         .await;
     let outcome = match res {

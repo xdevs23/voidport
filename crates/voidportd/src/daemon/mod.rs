@@ -11,11 +11,10 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 use voidport_actor::{IoPool, MemoryCoordinator, MemoryHandle};
-use voidport_host::MetadataError;
 use voidport_socket::HandedUnixSocket;
 use voidport_state::{
     BindError, ControlSocket, Environment, InstanceLock, KeyError, LoadError, LockError,
-    PersistError, RecordHome, ServerChecked, Signer, StateConfig, StateDocument, StateService,
+    PersistError, ServerChecked, Signer, StateConfig, StateDocument, StateService,
     containing_directory, create_if_missing, load, load_server, persist, sweep_orphans, validate,
 };
 use voidport_transport::holder::LockDescriptors;
@@ -131,8 +130,6 @@ impl Daemon {
         let io_pool = IoPool::new().map_err(StartupError::Runtime)?;
         let environment = Environment::for_state_file(&config.state_file);
         let loaded = load(&config.state_file, &environment)?;
-        let record_home =
-            RecordHome::for_state_file(&config.state_file).map_err(StartupError::RecordHome)?;
         let sockets: Arc<dyn ListenerSockets> = Arc::new(holder);
         let entries = loaded.document.server.listeners.clone();
         let reconciling = Arc::clone(&sockets);
@@ -153,7 +150,6 @@ impl Daemon {
             (state_config, config.worker_program.clone()),
             loaded,
             signer,
-            record_home,
             listeners,
             sockets,
             (io_pool, memory, memory_coordinator),
@@ -284,10 +280,6 @@ pub enum StartupError {
     Listener(#[from] ListenerError),
     #[error(transparent)]
     Sockets(#[from] SocketsError),
-    #[error("cannot prepare metadata record directory")]
-    RecordHome(#[source] MetadataError),
-    #[error("failed to start state service")]
-    StateService(#[source] MetadataError),
     #[error("failed to initialize daemon runtime")]
     Runtime(#[source] io::Error),
     #[error(transparent)]

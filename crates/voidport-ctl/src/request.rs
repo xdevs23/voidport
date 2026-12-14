@@ -1,12 +1,14 @@
 use anyhow::{Result, bail};
 use voidport_control::{
-    Listener, NamespaceName, NamespaceSpec, OwnershipSpec, Request, Rule, ShareMode, XattrRule,
+    Listener, MetadataSpec, NamespaceName, NamespaceSpec, OwnershipSpec, Request, Rule, ShareMode,
+    XattrRule,
 };
 
 use crate::cli::{
-    AuthCommand, Command, DirectIoCommand, ListenerArgs, ListenerCommand, NamespaceCommand,
-    OwnershipArgs, OwnershipCommand, OwnershipModeArg, PermissionCommand, PrivilegedBitsCommand,
-    RuleCommand, SessionCommand, ShareModeArg, XattrCommand,
+    AuthCommand, Command, DirectIoCommand, ListenerArgs, ListenerCommand, MetadataArgs,
+    MetadataBackendArg, NamespaceCommand, OwnershipArgs, OwnershipCommand, OwnershipModeArg,
+    PermissionCommand, PrivilegedBitsCommand, RuleCommand, SessionCommand, ShareModeArg,
+    XattrCommand,
 };
 
 impl ListenerArgs {
@@ -81,6 +83,28 @@ impl OwnershipArgs {
     }
 }
 
+impl MetadataArgs {
+    pub fn to_spec(&self) -> Result<MetadataSpec> {
+        match self.backend.unwrap_or(MetadataBackendArg::Sqlite) {
+            MetadataBackendArg::Sqlite => Ok(MetadataSpec::Sqlite {
+                path: self.path.clone(),
+            }),
+            MetadataBackendArg::Xattr => {
+                if self.path.is_some() {
+                    bail!("--metadata-path applies only to --metadata sqlite");
+                }
+                Ok(MetadataSpec::Xattr {})
+            }
+            MetadataBackendArg::None => {
+                if self.path.is_some() {
+                    bail!("--metadata-path applies only to --metadata sqlite");
+                }
+                Ok(MetadataSpec::None {})
+            }
+        }
+    }
+}
+
 fn namespace_name(name: &str) -> Result<NamespaceName> {
     Ok(NamespaceName::new(name)?)
 }
@@ -98,6 +122,7 @@ impl NamespaceCommand {
                 permission,
                 direct_io,
                 auth,
+                metadata,
             } => Request::NamespaceCreate {
                 namespace: NamespaceSpec {
                     name: namespace_name(name)?,
@@ -106,6 +131,7 @@ impl NamespaceCommand {
                     auth: (*auth).into(),
                     ownership: ownership.to_spec(false)?,
                     privileged_bits: true,
+                    metadata: metadata.to_spec()?,
                     rules: Vec::new(),
                     xattr: Vec::new(),
                 },
@@ -879,5 +905,94 @@ mod tests {
             .to_request()
             .expect_err("invalid name");
         assert!(error.to_string().contains("separator"), "{error}");
+    }
+
+    #[test]
+    fn namespace_create_metadata_flags_build_each_backend_and_reject_mismatched_path() {
+        let sqlite_with_path = parse(&[
+            "voidport-ctl",
+            "namespace",
+            "create",
+            "p",
+            "--metadata",
+            "sqlite",
+            "--metadata-path",
+            "/var/lib/voidport/meta/p.db",
+        ])
+        .command
+        .to_request()
+        .expect("valid sqlite metadata");
+        assert_eq!(
+            sqlite_with_path,
+            Request::NamespaceCreate {
+                namespace: voidport_control::NamespaceSpec {
+                    metadata: voidport_control::MetadataSpec::Sqlite {
+                        path: Some("/var/lib/voidport/meta/p.db".to_owned()),
+                    },
+                    ..NamespaceSpec::new(NamespaceName::new("p").expect("valid"))
+                },
+            }
+        );
+
+        let xattr = parse(&[
+            "voidport-ctl",
+            "namespace",
+            "create",
+            "p",
+            "--metadata",
+            "xattr",
+        ])
+        .command
+        .to_request()
+        .expect("valid xattr metadata");
+        assert_eq!(
+            xattr,
+            Request::NamespaceCreate {
+                namespace: voidport_control::NamespaceSpec {
+                    metadata: voidport_control::MetadataSpec::Xattr {},
+                    ..NamespaceSpec::new(NamespaceName::new("p").expect("valid"))
+                },
+            }
+        );
+
+        let none = parse(&[
+            "voidport-ctl",
+            "namespace",
+            "create",
+            "p",
+            "--metadata",
+            "none",
+        ])
+        .command
+        .to_request()
+        .expect("valid none metadata");
+        assert_eq!(
+            none,
+            Request::NamespaceCreate {
+                namespace: voidport_control::NamespaceSpec {
+                    metadata: voidport_control::MetadataSpec::None {},
+                    ..NamespaceSpec::new(NamespaceName::new("p").expect("valid"))
+                },
+            }
+        );
+
+        for backend in ["xattr", "none"] {
+            let refused = parse(&[
+                "voidport-ctl",
+                "namespace",
+                "create",
+                "p",
+                "--metadata",
+                backend,
+                "--metadata-path",
+                "/tmp/bad.db",
+            ])
+            .command
+            .to_request();
+            assert!(
+                refused.is_err(),
+                "--metadata {backend} with --metadata-path"
+            );
+        }
     }
 }

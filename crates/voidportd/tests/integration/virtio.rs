@@ -825,3 +825,136 @@ fn a_stream_has_no_window_to_map_into() {
         );
     }
 }
+
+fn virtio_set_mode(
+    device: &mut Device<'_>,
+    server: &Server,
+    request_id: u64,
+    node: u64,
+    mode: u32,
+) -> u32 {
+    let req = SetattrRequest {
+        mode: U32::new(mode),
+        ..setattr_request(setattr_valid::MODE)
+    };
+    let reply: SetattrResponse = body(&device.exchange(
+        server,
+        0,
+        1,
+        &frame(request_id, node, &req, &[]),
+        &[],
+        &[REPLY_LEN],
+    ));
+    reply.attr.mode.get() & 0o7777
+}
+
+fn virtio_get_mode(device: &mut Device<'_>, server: &Server, request_id: u64, node: u64) -> u32 {
+    let reply: GetattrResponse = body(&device.exchange(
+        server,
+        0,
+        1,
+        &frame(request_id, node, &GetattrRequest::default(), &[]),
+        &[],
+        &[REPLY_LEN],
+    ));
+    reply.attr.mode.get() & 0o7777
+}
+
+#[test]
+fn dax_rw_map_strips_privileged_bits_and_unmap_preserves_virtual_mode() {
+    let directory = TempDir::new("virtio-dax-metadata");
+    let tree = directory.directory("tree");
+    let socket = directory.join("vhost-user.sock");
+    let page = page();
+    let page_len = usize::try_from(page).expect("a page fits");
+    let suid_path = tree.join("suid.bin");
+    let ro_path = tree.join("ro.bin");
+    fs::write(&suid_path, pattern(page_len, 0x11)).expect("write suid.bin");
+    fs::write(&ro_path, pattern(page_len, 0x22)).expect("write ro.bin");
+
+    let state = directory.write(
+        "state.toml",
+        &format!(
+            "[[server.listeners]]\n\
+             transport = \"vhost-user\"\n\
+             path = \"{}\"\n\n\
+             [[namespaces]]\n\
+             name = \"plain\"\n\
+             privileged_bits = true\n\n\
+             [[namespaces.rules]]\n\
+             path = \"/tree\"\n\
+             mode = \"rw\"\n\
+             target = \"{}\"\n",
+            socket.display(),
+            tree.display(),
+        ),
+    );
+    let running =
+        RunningServer::start(&daemon_config(&state), &directory).expect("the server starts");
+    let server = Server {
+        directory,
+        running,
+        socket,
+    };
+
+    let (memory, file) = guest_memory();
+    let mut device = server.windowed_device(&memory, &file);
+    let _window = Window::handed_to(&mut device);
+    leasing_session(&mut device, &server, 1, LISTENING);
+
+    let suid_node = crate::frontend::lookup_in_session(&mut device, &server, 1, "suid.bin");
+    let ro_node = crate::frontend::lookup_in_session(&mut device, &server, 1, "ro.bin");
+    assert_eq!(
+        virtio_set_mode(&mut device, &server, 10, suid_node, 0o4755),
+        0o4755
+    );
+    assert_eq!(
+        virtio_set_mode(&mut device, &server, 11, ro_node, 0o0444),
+        0o0444
+    );
+
+    let (suid_handle, suid_node) = leased_open(&mut device, &server, 1, "suid.bin", OFlags::RDWR);
+    let map_suid = MapWindowRequest::new(suid_handle, 0, 0, page, WindowAccess::ReadWrite);
+    assert_eq!(
+        status_of_request(&mut device, &server, 1, 12, suid_node, &map_suid),
+        0
+    );
+    assert_eq!(
+        virtio_get_mode(&mut device, &server, 13, suid_node),
+        0o0755,
+        "RW DAX map setup must strip privileged bits immediately"
+    );
+
+    let ro_opened = crate::frontend::open_node(&mut device, &server, 1, ro_node, OFlags::RDWR);
+    let map_ro = MapWindowRequest::new(ro_opened.handle, 0, page, page, WindowAccess::ReadWrite);
+    assert_eq!(
+        status_of_request(&mut device, &server, 1, 14, ro_node, &map_ro),
+        0
+    );
+
+    let dirty_time = rustix::fs::Timespec {
+        tv_sec: 1_900_000_000,
+        tv_nsec: 0,
+    };
+    rustix::fs::utimensat(
+        rustix::fs::CWD,
+        &ro_path,
+        &rustix::fs::Timestamps {
+            last_access: dirty_time,
+            last_modification: dirty_time,
+        },
+        rustix::fs::AtFlags::empty(),
+    )
+    .expect("simulate dirty DAX page writeback updating mtime");
+
+    let unmap_ro = UnmapWindowRequest::new(page, page);
+    assert_eq!(
+        status_of_request(&mut device, &server, 1, 15, ro_node, &unmap_ro),
+        0
+    );
+    assert_eq!(
+        virtio_get_mode(&mut device, &server, 16, ro_node),
+        0o0444,
+        "RW DAX unmap must refresh fingerprint so virtual_mode survives DAX writeback"
+    );
+}

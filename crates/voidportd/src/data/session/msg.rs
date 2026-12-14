@@ -20,7 +20,6 @@ use super::conn::NoticeAck;
 use super::{CancelTarget, OpenHandle, RequestOutcome};
 use crate::data::descriptor_budget::DescriptorBudget;
 use crate::data::ids::IdSpace;
-use crate::data::metadata::PrivilegedMap;
 use crate::data::node::{
     GivenName, NamespaceReconcile, NodeBacking, NodeEntry, NodeKey, NodeMove, NodeSnapshot,
 };
@@ -59,7 +58,6 @@ pub struct SessionInit {
     pub name: NamespaceName,
     pub subpath: NamespacePath,
     pub namespace: Arc<Namespace>,
-    pub privileged_rx: watch::Receiver<Arc<PrivilegedMap>>,
     pub removed_names: RemovedNames,
     pub mutability: Mutability,
     pub root: NodeEntry,

@@ -14,8 +14,8 @@ pub mod vsock;
 pub mod wire;
 
 pub use callback::{
-    FrameOutcome, HelloAccepted, HelloLimits, HelloOutcome, Peer, ReadPlan, RequestHandler,
-    SharedFd, StreamRoute, TransferFd, WritePlan,
+    DeferredWrite, FrameOutcome, HelloAccepted, HelloLimits, HelloOutcome, Peer, ReadPlan,
+    RequestHandler, SharedFd, StreamRoute, TransferFd, WriteCommit, WritePlan, WriteTarget,
 };
 pub use endpoint::{
     BoundListener, BoundSocket, Endpoint, HandedUnixSocket, HeldId, HeldListener, ListenerError,

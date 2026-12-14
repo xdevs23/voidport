@@ -10,13 +10,13 @@ use voidport_actor::{
     Actor, ActorContext, Control, IoPool, PressureLevel, Reply as ActorReply, try_reserve_deque,
 };
 use voidport_control::{ControlError, ErrorCode, NamespaceName, NamespaceSummary, Reply, Response};
-use voidport_host::RecordHome;
 use voidport_rules::NamespacePath;
 
 use crate::bridge::{NamespaceChange, RuntimeBridge, RuntimeEvent};
 use crate::changes::ControlChanges;
 use crate::document::{StateDocument, render_error};
 use crate::load::LoadedState;
+use crate::metadata::remove_owned_sqlite_if_replaced;
 use crate::mutations::{
     BuiltChange, CommittedMutation, DocumentEdit, MutateOp, MutationOutcome, NamespaceIoContext,
     ReadOp, internal, is_duplicate_listener, not_found, run_listener_add, run_listener_remove,
@@ -85,7 +85,6 @@ pub(crate) enum StateMsg {
 
 pub(crate) struct StateActor {
     config: StateConfig,
-    record_home: RecordHome,
     snapshot: Arc<Snapshot>,
     snapshot_tx: watch::Sender<Arc<Snapshot>>,
     changes: ControlChanges,
@@ -103,17 +102,15 @@ impl StateActor {
         io: IoPool,
         bridge: Arc<dyn RuntimeBridge>,
         changes: ControlChanges,
-    ) -> Result<(Self, watch::Receiver<Arc<Snapshot>>), voidport_host::MetadataError> {
-        let record_home = RecordHome::for_state_file(&config.state_file)?;
+    ) -> (Self, watch::Receiver<Arc<Snapshot>>) {
         let snapshot = Arc::new(Snapshot {
             document: loaded.document,
             registry: loaded.registry,
         });
         let (snapshot_tx, snapshot_rx) = watch::channel(Arc::clone(&snapshot));
-        Ok((
+        (
             Self {
                 config,
-                record_home,
                 snapshot,
                 snapshot_tx,
                 changes,
@@ -124,7 +121,7 @@ impl StateActor {
                 pending_mutations: VecDeque::new(),
             },
             snapshot_rx,
-        ))
+        )
     }
 
     fn publish_snapshot(&mut self, snapshot: Snapshot) {
@@ -312,18 +309,13 @@ impl StateActor {
                         return;
                     }
                 };
-                let (previous, validate_sidecar) = match &doc_edit {
-                    DocumentEdit::Upsert(name) => {
-                        let prev = self.snapshot.registry.get(name);
-                        let validate = prev.is_none().then(|| self.record_home.clone());
-                        (prev, validate)
-                    }
-                    DocumentEdit::Remove(_) => (None, None),
+                let previous = match &doc_edit {
+                    DocumentEdit::Upsert(name) => self.snapshot.registry.get(name),
+                    DocumentEdit::Remove(_) => None,
                 };
                 let io_ctx = NamespaceIoContext {
                     previous,
                     rule_child_ids: self.snapshot.registry.rule_child_ids().clone(),
-                    validate_sidecar,
                     environment: self.config.environment.clone(),
                     state_file,
                 };
@@ -358,7 +350,7 @@ impl StateActor {
         }));
     }
 
-    async fn finish_in_flight(&mut self, handle: InFlightHandle, ctx: &mut ActorContext<StateMsg>) {
+    async fn finish_in_flight(&mut self, handle: InFlightHandle) {
         let (outcome, reply) = match handle.await {
             Ok(pair) => pair,
             Err(error) => {
@@ -367,17 +359,12 @@ impl StateActor {
             }
         };
         match outcome {
-            Ok(committed) => self.apply_commit(*committed, reply, ctx),
+            Ok(committed) => self.apply_commit(*committed, reply).await,
             Err(error) => reply.send(Response::error(error)),
         }
     }
 
-    fn apply_commit(
-        &mut self,
-        committed: CommittedMutation,
-        reply: ActorReply<Response>,
-        ctx: &mut ActorContext<StateMsg>,
-    ) {
+    async fn apply_commit(&mut self, committed: CommittedMutation, reply: ActorReply<Response>) {
         if let Some((path, source)) = committed.warning {
             tracing::warn!(
                 directory = %path.display(),
@@ -386,14 +373,27 @@ impl StateActor {
             );
         }
         let mut registry = self.snapshot.registry.clone();
-        let mut deleted = None;
+        let mut deleted_name = None;
+        let mut owned_db_cleanup = None;
         let event_change = match committed.change {
             Some(BuiltChange::Upsert {
                 namespace,
                 next_ids,
             }) => {
                 let name = namespace.name().clone();
-                drop(registry.insert_numbered(*namespace, next_ids));
+                let previous = registry.insert_numbered(*namespace, next_ids);
+                if let Some(prev) = previous {
+                    let surviving = registry
+                        .get(&name)
+                        .map(|next| next.metadata_backend().clone());
+                    let removed = prev.metadata_backend().clone();
+                    if removed.owned_database_path().is_some()
+                        && surviving.as_ref() != Some(&removed)
+                    {
+                        owned_db_cleanup = Some((removed, surviving));
+                    }
+                    drop(prev);
+                }
                 registry
                     .get(&name)
                     .map(|published| NamespaceChange::Published {
@@ -402,8 +402,14 @@ impl StateActor {
                     })
             }
             Some(BuiltChange::Remove(name)) => {
-                drop(registry.remove(&name));
-                deleted = Some(name.clone());
+                if let Some(removed) = registry.remove(&name) {
+                    let removed_backend = removed.metadata_backend().clone();
+                    if removed_backend.owned_database_path().is_some() {
+                        owned_db_cleanup = Some((removed_backend, None));
+                    }
+                    drop(removed);
+                }
+                deleted_name = Some(name.clone());
                 Some(NamespaceChange::Removed { name })
             }
             None => None,
@@ -418,18 +424,18 @@ impl StateActor {
                 changes: vec![ns_change],
             });
         }
-        if let Some(name) = deleted {
-            self.bridge
-                .notify(RuntimeEvent::NamespaceDeleted(name.clone()));
-            let bridge = Arc::clone(&self.bridge);
-            let response = into_response(committed.reply);
-            ctx.spawn(async move {
-                bridge.retire_namespace(name).await;
-                reply.send(response);
-            });
-        } else {
-            reply.send(into_response(committed.reply));
+        if let Some(name) = deleted_name {
+            self.bridge.notify(RuntimeEvent::NamespaceDeleted(name));
         }
+        if let Some((removed, surviving)) = owned_db_cleanup
+            && let Err(err) = self
+                .io
+                .spawn(move || remove_owned_sqlite_if_replaced(&removed, surviving.as_ref()))
+                .await
+        {
+            tracing::warn!(%err, "failed to schedule owned metadata database removal");
+        }
+        reply.send(into_response(committed.reply));
     }
 
     fn notify_subscribers_for(&mut self, change: &NamespaceChange) {
@@ -461,7 +467,7 @@ impl StateActor {
     ) {
         let mut changes = Vec::new();
         for previous in self.snapshot.registry.iter() {
-            if !registry.contains(previous.name()) {
+            if registry.get(previous.name()).is_none() {
                 changes.push(NamespaceChange::Removed {
                     name: previous.name().clone(),
                 });
@@ -575,7 +581,7 @@ impl Actor for StateActor {
             }
             StateMsg::MutationReady => {
                 if let Some(handle) = self.in_flight.take() {
-                    self.finish_in_flight(handle, ctx).await;
+                    self.finish_in_flight(handle).await;
                     self.start_next_mutation(ctx);
                 }
             }
@@ -591,7 +597,7 @@ impl Actor for StateActor {
         std::future::ready(self.reclaim(level))
     }
 
-    async fn on_stop(&mut self, ctx: &mut ActorContext<Self::Message>) {
+    async fn on_stop(&mut self, _ctx: &mut ActorContext<Self::Message>) {
         while let Some(pending) = self.pending_mutations.pop_front() {
             pending.reply.send(Response::error(ControlError::new(
                 ErrorCode::ShuttingDown,
@@ -599,7 +605,7 @@ impl Actor for StateActor {
             )));
         }
         if let Some(handle) = self.in_flight.take() {
-            self.finish_in_flight(handle, ctx).await;
+            self.finish_in_flight(handle).await;
         }
     }
 }
@@ -641,7 +647,7 @@ mod tests {
             io.clone(),
             Arc::new(NoopBridge),
             ControlChanges::default(),
-        )?;
+        );
 
         let ns = NamespaceName::new("proj")?;
         let (closed_tx, closed_rx) = watch::channel(ShareSet::new());
@@ -677,6 +683,221 @@ mod tests {
         assert_eq!(actor.subscribers.len(), 1);
 
         drop(live_rx);
+        io.close().await;
+        Ok(())
+    }
+
+    fn sample_target() -> Result<voidport_meta::MetadataTarget<'static>, Box<dyn Error>> {
+        use voidport_meta::{FileFingerprint, FileKind, MetadataTarget, ObjectId, Timestamp};
+
+        Ok(MetadataTarget::new(
+            ObjectId::new(1, 2),
+            FileFingerprint::new(
+                FileKind::Regular,
+                10,
+                Timestamp::new(1_700_000_000, 0).ok_or("valid timestamp")?,
+                None,
+            ),
+        ))
+    }
+
+    fn spawn_test_actor(
+        dir: &TempDir,
+    ) -> Result<
+        (
+            voidport_actor::ActorHandle<super::StateMsg>,
+            voidport_actor::ActorRunner,
+            IoPool,
+        ),
+        Box<dyn Error>,
+    > {
+        let state_file = dir.path().join("state.toml");
+        std::fs::write(&state_file, "")?;
+        let env = Environment::new(1000, 100, dir.path());
+        let config = StateConfig::new(
+            &state_file,
+            dir.path().join("control.sock"),
+            env,
+            None,
+            "2.0.0-test",
+        );
+        let io = IoPool::new()?;
+        let (actor, _snapshot_rx) = StateActor::new(
+            config,
+            LoadedState::default(),
+            io.clone(),
+            Arc::new(NoopBridge),
+            crate::ControlChanges::default(),
+        );
+        let (handle, runner) = voidport_actor::spawn_actor(actor);
+        Ok((handle, runner, io))
+    }
+
+    async fn set_namespace_metadata(
+        handle: &voidport_actor::ActorHandle<super::StateMsg>,
+        name: &NamespaceName,
+        metadata: voidport_control::MetadataSpec,
+    ) -> Result<(), Box<dyn Error>> {
+        use voidport_control::{Reply, Response};
+
+        use super::StateMsg;
+        use crate::mutations::{DocumentEdit, MutateOp};
+
+        let target_name = name.clone();
+        let response = handle
+            .ask(|reply| StateMsg::Mutate {
+                op: MutateOp::Namespace(Box::new(move |doc| {
+                    let spec = doc
+                        .namespace_mut(&target_name)
+                        .ok_or_else(|| crate::mutations::not_found(&target_name))?;
+                    spec.metadata = metadata;
+                    Ok(DocumentEdit::Upsert(target_name))
+                })),
+                reply,
+            })
+            .await?;
+        assert_eq!(response, Response::ok(Reply::Done {}));
+        Ok(())
+    }
+
+    async fn create_default_namespace(
+        handle: &voidport_actor::ActorHandle<super::StateMsg>,
+        name: &NamespaceName,
+    ) -> Result<Arc<crate::namespace::Namespace>, Box<dyn Error>> {
+        use voidport_control::{NamespaceSpec, Reply, Response};
+
+        use super::StateMsg;
+        use crate::mutations::{DocumentEdit, MutateOp};
+
+        let create_name = name.clone();
+        let created = handle
+            .ask(|reply| StateMsg::Mutate {
+                op: MutateOp::Namespace(Box::new(move |doc| {
+                    doc.namespaces.push(NamespaceSpec::new(create_name.clone()));
+                    Ok(DocumentEdit::Upsert(create_name))
+                })),
+                reply,
+            })
+            .await?;
+        assert_eq!(created, Response::ok(Reply::Done {}));
+        let namespace = handle
+            .ask(|reply| StateMsg::Namespace {
+                name: name.clone(),
+                reply,
+            })
+            .await?
+            .ok_or("created namespace present")?;
+        Ok(namespace)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn switching_backend_away_from_owned_sqlite_unlinks_db_and_recreate_starts_empty()
+    -> Result<(), Box<dyn Error>> {
+        use voidport_control::MetadataSpec;
+        use voidport_meta::{PrivilegedBits, StoredMetadata};
+
+        use super::StateMsg;
+
+        let dir = TempDir::new()?;
+        let (handle, runner, io) = spawn_test_actor(&dir)?;
+        let name = NamespaceName::new("proj")?;
+        let original_ns = create_default_namespace(&handle, &name).await?;
+        let owned_db = dir.path().join("meta").join("proj.db");
+        assert!(owned_db.exists());
+        let target = sample_target()?;
+        original_ns.metadata().put(
+            &target,
+            &StoredMetadata {
+                privileged_bits: PrivilegedBits::of(0o4000),
+                ..StoredMetadata::default()
+            },
+        )?;
+
+        set_namespace_metadata(&handle, &name, MetadataSpec::None {}).await?;
+        assert!(
+            !owned_db.exists(),
+            "switching away from owned sqlite removes its database files"
+        );
+
+        original_ns.metadata().put(
+            &target,
+            &StoredMetadata {
+                privileged_bits: PrivilegedBits::of(0o2000),
+                ..StoredMetadata::default()
+            },
+        )?;
+        assert!(
+            !owned_db.exists(),
+            "writing to an unlinked sqlite handle does not recreate the database file"
+        );
+
+        let after_switch = handle
+            .ask(|reply| StateMsg::Namespace {
+                name: name.clone(),
+                reply,
+            })
+            .await?
+            .ok_or("switched namespace present")?;
+        assert!(after_switch.metadata().is_noop());
+
+        set_namespace_metadata(&handle, &name, MetadataSpec::Sqlite { path: None }).await?;
+        let fresh_ns = handle
+            .ask(|reply| StateMsg::Namespace { name, reply })
+            .await?
+            .ok_or("recreated sqlite namespace present")?;
+        assert_eq!(
+            fresh_ns.metadata().get(&target)?,
+            None,
+            "fresh owned sqlite starts empty without leaking deleted records"
+        );
+
+        drop(original_ns);
+        runner.stop().await?;
+        io.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn switching_owned_default_to_same_explicit_path_preserves_live_db()
+    -> Result<(), Box<dyn Error>> {
+        use voidport_control::MetadataSpec;
+        use voidport_meta::{PrivilegedBits, StoredMetadata};
+
+        use super::StateMsg;
+
+        let dir = TempDir::new()?;
+        let (handle, runner, io) = spawn_test_actor(&dir)?;
+        let name = NamespaceName::new("proj")?;
+        let original_ns = create_default_namespace(&handle, &name).await?;
+        let owned_db = dir.path().join("meta").join("proj.db");
+        let target = sample_target()?;
+        let expected = StoredMetadata {
+            privileged_bits: PrivilegedBits::of(0o4000),
+            ..StoredMetadata::default()
+        };
+        original_ns.metadata().put(&target, &expected)?;
+        assert!(owned_db.exists());
+
+        set_namespace_metadata(
+            &handle,
+            &name,
+            MetadataSpec::Sqlite {
+                path: Some(owned_db.to_string_lossy().into_owned()),
+            },
+        )
+        .await?;
+        assert!(
+            owned_db.exists(),
+            "switching owned default sqlite to the same explicit path preserves the live DB"
+        );
+
+        let after_switch = handle
+            .ask(|reply| StateMsg::Namespace { name, reply })
+            .await?
+            .ok_or("switched namespace present")?;
+        assert_eq!(after_switch.metadata().get(&target)?, Some(expected));
+
+        runner.stop().await?;
         io.close().await;
         Ok(())
     }

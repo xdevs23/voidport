@@ -4,25 +4,43 @@ use std::sync::Arc;
 
 use voidport_control::{AuthMode, HostDirectIo, NamespaceName, PermissionMode};
 use voidport_host::Grafts;
+use voidport_meta::MetadataStore;
 use voidport_rules::{Ownership, RuleChildIds, RuleTable, XattrRules};
+
+use crate::metadata::{NamespaceMetadata, ResolvedMetadataBackend};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PolicyModes {
     pub permission: PermissionMode,
     pub direct_io: HostDirectIo,
     pub auth: AuthMode,
+    pub privileged_bits: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Namespace {
     name: NamespaceName,
     modes: PolicyModes,
     ownership: Ownership,
     rules: RuleTable,
     xattr: XattrRules,
-    privileged_bits: bool,
     grafts: Arc<Grafts>,
+    metadata: Arc<NamespaceMetadata>,
 }
+
+impl PartialEq for Namespace {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.modes == other.modes
+            && self.ownership == other.ownership
+            && self.rules == other.rules
+            && self.xattr == other.xattr
+            && self.grafts == other.grafts
+            && self.metadata.backend() == other.metadata.backend()
+    }
+}
+
+impl Eq for Namespace {}
 
 impl Namespace {
     #[must_use]
@@ -32,8 +50,8 @@ impl Namespace {
         ownership: Ownership,
         rules: RuleTable,
         xattr: XattrRules,
-        privileged_bits: bool,
         grafts: Grafts,
+        metadata: Arc<NamespaceMetadata>,
     ) -> Self {
         Self {
             name,
@@ -41,14 +59,34 @@ impl Namespace {
             ownership,
             rules,
             xattr,
-            privileged_bits,
             grafts: Arc::new(grafts),
+            metadata,
         }
     }
 
     #[must_use]
+    pub fn metadata(&self) -> &dyn MetadataStore {
+        self.metadata.store()
+    }
+
+    #[must_use]
+    pub fn metadata_store(&self) -> Arc<dyn MetadataStore> {
+        self.metadata.store_arc()
+    }
+
+    #[must_use]
+    pub fn metadata_backend(&self) -> &ResolvedMetadataBackend {
+        self.metadata.backend()
+    }
+
+    #[must_use]
+    pub(crate) fn metadata_handle(&self) -> &Arc<NamespaceMetadata> {
+        &self.metadata
+    }
+
+    #[must_use]
     pub fn privileged_bits(&self) -> bool {
-        self.privileged_bits
+        self.modes.privileged_bits
     }
 
     #[must_use]

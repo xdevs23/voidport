@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -11,8 +13,7 @@ use voidport_actor::{
 use voidport_control::{
     AdmittedMode, ControlError, ErrorCode, NamespaceName, PathResolution, Reply, Request, Response,
 };
-use voidport_host::HostLocator;
-use voidport_rules::{EffectiveMode, NamespacePath, Resolution};
+use voidport_rules::{EffectiveMode, HostBacking, NamespacePath, Resolution};
 
 use crate::bridge::{BridgeError, NamespaceChange, RuntimeBridge};
 use crate::changes::ControlChanges;
@@ -88,16 +89,17 @@ pub struct StateService {
 }
 
 impl StateService {
+    #[must_use]
     pub fn spawn(
         config: StateConfig,
         loaded: LoadedState,
         io: IoPool,
         bridge: Arc<dyn RuntimeBridge>,
-    ) -> Result<(Self, ActorRunner), voidport_host::MetadataError> {
+    ) -> (Self, ActorRunner) {
         let changes = ControlChanges::default();
-        let (actor, snapshot_rx) = StateActor::new(config, loaded, io, bridge, changes.clone())?;
+        let (actor, snapshot_rx) = StateActor::new(config, loaded, io, bridge, changes.clone());
         let (handle, runner) = spawn_actor(actor);
-        Ok((
+        (
             Self {
                 handle,
                 snapshot_rx,
@@ -105,20 +107,21 @@ impl StateService {
                 memory: None,
             },
             runner,
-        ))
+        )
     }
 
+    #[must_use]
     pub fn spawn_with_memory(
         config: StateConfig,
         loaded: LoadedState,
         io: IoPool,
         bridge: Arc<dyn RuntimeBridge>,
         memory: &MemoryHandle,
-    ) -> Result<(Self, ActorRunner), voidport_host::MetadataError> {
+    ) -> (Self, ActorRunner) {
         let changes = ControlChanges::default();
-        let (actor, snapshot_rx) = StateActor::new(config, loaded, io, bridge, changes.clone())?;
+        let (actor, snapshot_rx) = StateActor::new(config, loaded, io, bridge, changes.clone());
         let (handle, runner) = spawn_actor_with_memory(actor, memory);
-        Ok((
+        (
             Self {
                 handle,
                 snapshot_rx,
@@ -126,7 +129,7 @@ impl StateService {
                 memory: Some(memory.clone()),
             },
             runner,
-        ))
+        )
     }
 
     #[must_use]
@@ -283,6 +286,14 @@ pub(crate) fn into_response(result: Result<Reply, ControlError>) -> Response {
     }
 }
 
+fn host_path_of(backing: &HostBacking) -> PathBuf {
+    let mut path = PathBuf::from(backing.graft().as_str());
+    for component in backing.relative() {
+        path.push(OsStr::from_bytes(component.as_bytes()));
+    }
+    path
+}
+
 pub(crate) fn path_resolution(resolution: Resolution) -> PathResolution {
     match resolution {
         Resolution::HostBacked { backing, mode } => PathResolution::Host {
@@ -291,8 +302,7 @@ pub(crate) fn path_resolution(resolution: Resolution) -> PathResolution {
                 EffectiveMode::Ro => AdmittedMode::Ro,
                 EffectiveMode::Immutable => AdmittedMode::Immutable,
             },
-            host_path: HostLocator::of(&backing)
-                .path()
+            host_path: host_path_of(&backing)
                 .components()
                 .collect::<PathBuf>()
                 .to_string_lossy()

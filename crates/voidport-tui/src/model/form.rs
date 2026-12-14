@@ -1,8 +1,8 @@
 use super::delete_last_character;
 use voidport_control::{
-    AuthMode, HostDirectIo, HostId, IdMapping, IdSentinel, NamespaceName, NamespaceNameError,
-    NamespaceSpec, OwnershipSpec, PermissionMode, Request, Rule, ShareMode, UnknownMode,
-    UnmappedPolicy,
+    AuthMode, HostDirectIo, HostId, IdMapping, IdSentinel, MetadataSpec, NamespaceName,
+    NamespaceNameError, NamespaceSpec, OwnershipSpec, PermissionMode, Request, Rule, ShareMode,
+    UnknownMode, UnmappedPolicy,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -298,6 +298,7 @@ impl Form {
                         auth,
                         ownership,
                         privileged_bits: true,
+                        metadata: MetadataSpec::default(),
                         rules: Vec::new(),
                         xattr: Vec::new(),
                     },

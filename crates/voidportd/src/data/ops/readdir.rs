@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 use voidport_actor::try_vec_with_capacity;
+use voidport_host::FileKind;
 use voidport_host::open::ImmutableFingerprint;
-use voidport_host::{FileKind, PresentOutcome};
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::dir::{EntryType, ReaddirplusRequest};
 use voidport_proto::piece::{self, Closing};
@@ -22,7 +22,7 @@ use super::readdir_scan::{
 };
 use crate::data::descriptor_budget::{PinSpec, Placement};
 use crate::data::ino::{InoHold, Numbered};
-use crate::data::metadata::PrivilegedView;
+use crate::data::metadata;
 use crate::data::node::{GivenName, NodeBacking, NodeKey, NodeSnapshot};
 use crate::data::session::{BatchInternItem, RevisitCandidate, SessionHandle};
 
@@ -130,7 +130,6 @@ fn defer_close_iter(ctx: &OpCtx<'_>, fds: impl Iterator<Item = OwnedFd>) {
 struct ReaddirView<'a> {
     ctx: &'a OpCtx<'a>,
     namespace: &'a Arc<Namespace>,
-    privileged: &'a PrivilegedView,
     parent: &'a ParentDir,
 }
 
@@ -155,11 +154,11 @@ async fn prepare_host_entries<'a>(
     let mut to_close = Vec::new();
     for (entry, hold) in entries.into_iter().zip(holds) {
         let identity = entry.attr.node_identity();
-        let PresentOutcome::Visible(wire_attr) = entry.attr.present(
+        let Ok(wire_attr) = metadata::present_attr(
+            &entry.attr,
             hold.ino(),
-            view.namespace.ownership(),
-            view.privileged.of(&identity),
-            entry.vmode,
+            view.namespace,
+            entry.stored.as_ref(),
         ) else {
             if let Some(fd) = entry.fd {
                 push_close_fd(view.ctx, &mut to_close, fd);
@@ -290,7 +289,7 @@ async fn pin_missing_entries(
             names.push(prepared[i].entry.name.clone());
         }
     }
-    let opened = pin_cold_entries(view.ctx, parent_fd, names).await?;
+    let opened = pin_cold_entries(view.ctx, view.namespace, parent_fd, names).await?;
     let mut extra_close = Vec::new();
     let truncated = opened.len() < to_pin.len();
     if truncated {
@@ -308,22 +307,19 @@ async fn pin_missing_entries(
             .await;
     }
     for (idx, pinned) in to_pin.into_iter().zip(opened) {
-        let Some((fd, attr, vmode)) = pinned else {
+        let Some((fd, attr, stored)) = pinned else {
             continue;
         };
         let item = &mut prepared[idx];
         let identity = item.entry.attr.node_identity();
         if identity.matches(&attr.node_identity())
             && let Some(ino) = item.hold.as_ref().map(InoHold::ino)
-            && let PresentOutcome::Visible(wire_attr) = attr.present(
-                ino,
-                view.namespace.ownership(),
-                view.privileged.of(&identity),
-                vmode,
-            )
+            && let Ok(wire_attr) =
+                metadata::present_attr(&attr, ino, view.namespace, stored.as_ref())
         {
             item.wire_attr = wire_attr;
             item.entry.attr = attr;
+            item.entry.stored = stored;
             item.entry.fd = Some(fd);
         } else {
             push_close_fd(view.ctx, &mut extra_close, fd);
@@ -403,15 +399,7 @@ async fn emit_rule_children(
         .rule_children_after(&view.parent.context, last_rule_child)
     {
         emit.rollback.reserve(1)?;
-        match admit_name(
-            view.ctx,
-            view.namespace,
-            view.privileged,
-            view.parent,
-            child.name(),
-        )
-        .await
-        {
+        match admit_name(view.ctx, view.namespace, view.parent, child.name()).await {
             Ok(resolved) => {
                 let needed = entry_wire_len(child.name());
                 if emit.used_bytes.saturating_add(needed) > emit.budget_bytes {
@@ -454,7 +442,6 @@ pub async fn readdirplus(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutc
 
     let budget_bytes = usize::try_from(req.body().size.get()).unwrap_or(usize::MAX);
     let namespace = ctx.session.namespace();
-    let privileged = ctx.session.privileged(&namespace);
     let parent = match namespace.rules().walk(&node.path) {
         Some(context)
             if context.backing() == dir_handle.host_path.as_ref()
@@ -472,7 +459,6 @@ pub async fn readdirplus(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutc
     let view = ReaddirView {
         ctx,
         namespace: &namespace,
-        privileged: &privileged,
         parent: &parent,
     };
     let mut emit = EmitState {

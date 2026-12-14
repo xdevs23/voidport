@@ -18,7 +18,6 @@ use voidport_rules::Name;
 use voidport_state::{NamespaceChange, StateService};
 
 use super::{AttachReply, ConnectionRoute, DisconnectDone, SessionsMsg};
-use crate::data::metadata::MetadataHandle;
 use crate::data::session::{AttachedConnection, SessionHandle, SessionInit};
 use crate::data::{ResultTraceExt as _, put_map, shrink_map_if_sparse};
 
@@ -37,7 +36,6 @@ pub(super) struct SessionsActor {
     coherence: Option<CoherenceHandle>,
     locks: Option<LockHandle>,
     state: Option<StateService>,
-    metadata: Option<MetadataHandle>,
     session_ended_tx: Option<mpsc::UnboundedSender<u64>>,
     in_flight_disconnects: usize,
     disconnect_waiters: Vec<Reply<Option<Vec<SessionSummary>>>>,
@@ -59,7 +57,6 @@ impl SessionsActor {
             coherence: None,
             locks: None,
             state: None,
-            metadata: None,
             session_ended_tx: None,
             in_flight_disconnects: 0,
             disconnect_waiters: Vec::new(),
@@ -349,9 +346,6 @@ impl SessionsActor {
                 .unsubscribe_shares(done.session_id)
                 .or_trace("unsubscribe_shares");
         }
-        if let Some(metadata) = &self.metadata {
-            metadata.flush_namespace(done.session.name().clone());
-        }
         let (coherence, locks, self_handle, ended_tx) = (
             self.coherence.clone(),
             self.locks.clone(),
@@ -489,9 +483,9 @@ impl Actor for SessionsActor {
         ctx: &mut ActorContext<Self::Message>,
     ) -> impl Future<Output = Control<Self::Message>> + Send {
         match msg {
-            SessionsMsg::AttachServices(coherence, locks, state, metadata) => {
-                (self.coherence, self.locks, self.state, self.metadata) =
-                    (Some(coherence), Some(locks), Some(state), Some(metadata));
+            SessionsMsg::AttachServices(coherence, locks, state) => {
+                (self.coherence, self.locks, self.state) =
+                    (Some(coherence), Some(locks), Some(state));
             }
             SessionsMsg::AttachSessionEnded(tx) => self.session_ended_tx = Some(tx),
             SessionsMsg::AllocateId(reply) => match self.next_session_id.checked_add(1) {
@@ -547,19 +541,18 @@ impl Actor for SessionsActor {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::fs::File;
     use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use tokio::sync::{Barrier, Notify, watch};
+    use tokio::sync::{Barrier, Notify};
     use voidport_actor::{IoPool, ManualPressure, MemoryCoordinator};
     use voidport_coherence::{
         CoherenceConfig, DaxMapRequest, DaxWindowBackend, spawn_coherence_actor_with_pool,
     };
     use voidport_control::NamespaceName;
-    use voidport_host::{HostAttr, RecordHome};
+    use voidport_host::HostAttr;
     use voidport_locks::{LinuxHostLockBackend, spawn_lock_actor_with_op_pool};
     use voidport_proto::ops::dax::WindowAccess;
     use voidport_proto::ops::handshake::{Mutability, RemovedNames};
@@ -575,7 +568,6 @@ mod tests {
     use crate::data::descriptor_budget::DescriptorBudget;
     use crate::data::ids::IdSpace;
     use crate::data::ino::InoHold;
-    use crate::data::metadata::MetadataHandle;
     use crate::data::node::{NodeBacking, NodeEntry, ROOT_NODE_ID};
     use crate::data::session::SessionInit;
     use crate::reclaim::ReleaseSignal;
@@ -619,7 +611,6 @@ mod tests {
         id: u64,
         name: &NamespaceName,
         namespace: Arc<voidport_state::Namespace>,
-        privileged_rx: watch::Receiver<Arc<crate::data::metadata::PrivilegedMap>>,
         ids: IdSpace,
         budget: DescriptorBudget,
         releases: ReleaseSignal,
@@ -631,7 +622,6 @@ mod tests {
             name: name.clone(),
             subpath: NamespacePath::root(),
             namespace,
-            privileged_rx,
             removed_names: RemovedNames::Ignored,
             mutability: Mutability::Mutable,
             root: NodeEntry {
@@ -715,8 +705,6 @@ mod tests {
         let (locks, locks_runner) =
             spawn_lock_actor_with_op_pool(Arc::new(LinuxHostLockBackend), io_pool.clone())?;
         let state_file = dir.path().join("state.toml");
-        let home = RecordHome::for_state_file(&state_file)?;
-        let (metadata, metadata_runner) = MetadataHandle::spawn(home, io_pool.clone(), &memory);
         let (state, state_runner) = StateService::spawn_with_memory(
             StateConfig::new(
                 &state_file,
@@ -729,8 +717,8 @@ mod tests {
             io_pool.clone(),
             Arc::new(NoopBridge),
             &memory,
-        )?;
-        sessions.attach_services(coherence.clone(), locks, state, metadata);
+        );
+        sessions.attach_services(coherence.clone(), locks, state);
 
         let ns_doc = StateDocument::from_toml("[[namespaces]]\nname = \"work\"\n")?;
         let spec = ns_doc
@@ -741,7 +729,6 @@ mod tests {
             spec,
             &Environment::for_state_file(&state_file),
         )?);
-        let (priv_tx, priv_rx) = watch::channel(Arc::new(HashMap::new()));
 
         let ids = IdSpace::seeded()?;
         let s1 = sessions.allocate_id().await?;
@@ -754,7 +741,6 @@ mod tests {
                             sid,
                             &spec.name,
                             Arc::clone(&ns),
-                            priv_rx.clone(),
                             ids,
                             budget.clone(),
                             releases.clone(),
@@ -778,10 +764,9 @@ mod tests {
         coherence_runner.stop().await?;
         state_runner.stop().await?;
         budget_runner.stop().await?;
-        metadata_runner.stop().await?;
         coord.stop().await;
         io_pool.close().await;
-        drop((pressure, rel_rx, priv_tx));
+        drop((pressure, rel_rx));
         Ok(())
     }
 }

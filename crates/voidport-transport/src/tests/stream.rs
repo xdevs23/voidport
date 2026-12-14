@@ -39,7 +39,7 @@ use super::{
 };
 use crate::callback::{
     FrameOutcome, HelloAccepted, HelloLimits, HelloOutcome, Peer, ReadPlan, RequestHandler,
-    SharedFd, StreamRoute, TransferFd, WritePlan,
+    SharedFd, StreamRoute, TransferFd, WritePlan, WriteTarget,
 };
 use crate::endpoint::Transport;
 use crate::holder::{Outgoing, PairEnd};
@@ -142,7 +142,7 @@ impl RequestHandler for StreamTestHandler {
     ) -> impl Future<Output = WritePlan> + Send {
         let plan = match FileOffset::try_from(request.offset.get()) {
             Ok(offset) => WritePlan::Streamed {
-                fd: Arc::clone(&self.file_fd),
+                target: WriteTarget::new(Arc::clone(&self.file_fd)),
                 transfer: self.transfer,
                 flags: self.write_flags,
                 offset,
@@ -1274,7 +1274,7 @@ impl RequestHandler for CollectedWriteHandler {
     ) -> impl Future<Output = WritePlan> + Send {
         let plan = match FileOffset::try_from(request.offset.get()) {
             Ok(offset) => WritePlan::Collected {
-                fd: Arc::clone(&self.file_fd),
+                target: WriteTarget::new(Arc::clone(&self.file_fd)),
                 transfer: self.transfer,
                 flags: ReadWriteFlags::empty(),
                 offset,

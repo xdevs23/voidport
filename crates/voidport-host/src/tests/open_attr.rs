@@ -10,6 +10,7 @@ use rustix::fs::{CWD, Mode, OFlags, StatxFlags, openat};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 use tempfile::TempDir;
+use voidport_meta::{PRIVILEGED_BITS, Privileged};
 use voidport_proto::attr::{Timespec, file_type};
 use voidport_rules::{
     HostTarget, IdMap, IdMapping, Name, Ownership, OwnershipMode, RuleSpec, RuleTable,
@@ -22,7 +23,6 @@ use crate::attr::{
     synthesized_attr,
 };
 use crate::direct::{FileOffset, pread};
-use crate::metadata::{PRIVILEGED_BITS, Privileged};
 use crate::open::{
     Grafts, IfExists, MadeEntry, PIN_FLAGS, create_or_pin, open_without_waiting,
     out_of_descriptors, pin_child, pin_relative, pin_relative_no_symlinks, reopen,

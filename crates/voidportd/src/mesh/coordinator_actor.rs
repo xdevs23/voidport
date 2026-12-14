@@ -21,9 +21,8 @@ use voidport_transport::{Outgoing, Peer};
 use super::coordinator::{CoordMsg, HandoffStreamArgs, MeshCoordinatorConfig, WorkerReservation};
 use super::coordinator_cuts::ActiveCut;
 use super::link::{WorkerOut, run_worker_link, spawn_worker_raw};
-use super::protocol::{ToWorker, WorkerId, encode_outgoing, encode_privileged_map, errno_to_i32};
+use super::protocol::{ToWorker, WorkerId, encode_outgoing, errno_to_i32};
 use crate::data::ino::{InoHandle, Numbered};
-use crate::data::metadata::{MetadataHandle, PrivilegedMap};
 use crate::data::sessions::SessionsHandle;
 use crate::data::{ResultTraceExt as _, del_set, put_map, put_set};
 
@@ -77,7 +76,6 @@ pub(super) struct MeshCoordinatorActor {
     pub(super) sessions: SessionsHandle,
     pub(super) coherence: CoherenceHandle,
     pub(super) ino: InoHandle,
-    pub(super) metadata: MetadataHandle,
     pub(super) signer: Arc<Signer>,
     pub(super) io_pool: IoPool,
     pub(super) synthesized_times: SynthesizedTimes,
@@ -114,7 +112,6 @@ impl MeshCoordinatorActor {
             sessions: config.sessions,
             coherence: config.coherence,
             ino: config.ino,
-            metadata: config.metadata,
             signer: config.signer,
             io_pool: config.io_pool,
             synthesized_times: config.synthesized_times,
@@ -629,23 +626,6 @@ impl MeshCoordinatorActor {
         self.broadcast_critical_update(&msg, "NamespaceDeleted");
     }
 
-    fn handle_broadcast_privileged(
-        &mut self,
-        namespace: NamespaceName,
-        version: u64,
-        map: &PrivilegedMap,
-    ) {
-        if self.workers.is_empty() {
-            return;
-        }
-        let msg = ToWorker::PrivilegedUpdated {
-            namespace,
-            version,
-            map: encode_privileged_map(map),
-        };
-        self.broadcast_critical_update(&msg, "PrivilegedUpdated");
-    }
-
     fn handle_aggregate_sessions(
         &mut self,
         mut local: Vec<SessionSummary>,
@@ -935,14 +915,12 @@ impl MeshCoordinatorActor {
         }
     }
 
-    fn send_batch_to_worker(&self, worker_id: WorkerId, outgoing: Vec<Outgoing>) {
+    fn send_outgoing_to_worker(&self, worker_id: WorkerId, outgoing: Outgoing) {
         if let Some(entry) = self.workers.get(&worker_id) {
-            for msg in outgoing {
-                entry
-                    .tx
-                    .send(WorkerOut::Msg(msg))
-                    .or_trace("worker channel closed before SendBatchToWorker");
-            }
+            entry
+                .tx
+                .send(WorkerOut::Msg(outgoing))
+                .or_trace("worker channel closed before SendToWorker");
         }
     }
 }
@@ -1006,11 +984,6 @@ impl Actor for MeshCoordinatorActor {
             CoordMsg::NotifyNamespaceDeleted { name } => {
                 self.handle_notify_namespace_deleted(&name);
             }
-            CoordMsg::BroadcastPrivilegedUpdated {
-                namespace,
-                version,
-                map,
-            } => self.handle_broadcast_privileged(namespace, version, &map),
             CoordMsg::AggregateSessions { local, reply } => {
                 self.handle_aggregate_sessions(local, reply);
             }
@@ -1036,12 +1009,7 @@ impl Actor for MeshCoordinatorActor {
             CoordMsg::SendToWorker {
                 worker_id,
                 outgoing,
-            } => self.send_batch_to_worker(worker_id, vec![outgoing]),
-            CoordMsg::SendBatchToWorker {
-                worker_id,
-                outgoing,
-            } => self.send_batch_to_worker(worker_id, outgoing),
-            CoordMsg::KillWorker { worker_id } => self.kill_worker(worker_id),
+            } => self.send_outgoing_to_worker(worker_id, outgoing),
             CoordMsg::FromWorker {
                 worker_id,
                 msg,

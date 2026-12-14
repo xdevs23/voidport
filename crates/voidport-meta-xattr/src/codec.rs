@@ -204,15 +204,6 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<StoredRecord, MetadataError> {
     })
 }
 
-pub(crate) fn decode_legacy_mode(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() || bytes.len() > 4 || !bytes.iter().all(|b| matches!(b, b'0'..=b'7')) {
-        return None;
-    }
-    let text = std::str::from_utf8(bytes).ok()?;
-    let parsed = u32::from_str_radix(text, 8).ok()?;
-    (parsed & !VIRTUAL_MODE_MASK == 0).then_some(parsed)
-}
-
 struct Reader<'a> {
     rest: &'a [u8],
 }
@@ -475,9 +466,9 @@ mod tests {
 
     #[test]
     fn decodes_legacy_octal_mode_and_treats_malformed_as_none() {
-        assert_eq!(decode_legacy_mode(b"0444"), Some(0o0444));
-        assert_eq!(decode_legacy_mode(b"1777"), Some(0o1777));
-        assert_eq!(decode_legacy_mode(b"0"), Some(0));
+        assert_eq!(voidport_meta::decode_legacy_mode(b"0444"), Some(0o0444));
+        assert_eq!(voidport_meta::decode_legacy_mode(b"1777"), Some(0o1777));
+        assert_eq!(voidport_meta::decode_legacy_mode(b"0"), Some(0));
         for bad in [
             b"".as_slice(),
             b"04444",
@@ -487,7 +478,7 @@ mod tests {
             b"2755",
             b"7777",
         ] {
-            assert_eq!(decode_legacy_mode(bad), None, "{bad:?}");
+            assert_eq!(voidport_meta::decode_legacy_mode(bad), None, "{bad:?}");
         }
     }
 }

@@ -2,8 +2,6 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::io;
-use std::path::PathBuf;
 
 use rustix::io::Errno;
 use tokio::sync::mpsc;
@@ -11,27 +9,12 @@ use voidport_actor::{
     Actor, ActorContext, ActorHandle, ActorRunner, Control, Reply, WeakActorHandle, spawn_actor,
 };
 use voidport_coherence::PeerCoherence;
-use voidport_control::NamespaceName;
-use voidport_host::{
-    HostIdentity, HostLocator, LeaseKind, MetadataError, NodeIdentity, PrivilegedBits, RecordMove,
-    StripReason,
-};
+use voidport_host::{HostIdentity, LeaseKind};
 use voidport_transport::Outgoing;
 
-use super::protocol::{
-    FromWorker, HostLocatorWire, MetadataErrorWire, NodeIdentityWire, NumberedWire, RecordMoveWire,
-    StripReasonWire, decode_privileged_map, encode_outgoing, errno_from_i32,
-};
+use super::protocol::{FromWorker, NumberedWire, encode_outgoing, errno_from_i32};
 use crate::data::ResultTraceExt as _;
 use crate::data::ino::{CountedInoBatchFuture, DeviceSlotFuture, DeviceSlotResolver, Numbered};
-use crate::data::metadata::{MetadataFuture, PrivilegedMap, RemoteMetadata};
-
-fn disconnected_metadata_error() -> MetadataError {
-    MetadataError::Io {
-        path: PathBuf::new(),
-        source: io::Error::from_raw_os_error(Errno::NODEV.raw_os_error()),
-    }
-}
 
 pub(super) enum WorkerReply {
     SessionAllocated {
@@ -53,14 +36,6 @@ pub(super) enum WorkerReply {
     CountedInoBatch {
         req_id: u64,
         results: Result<Vec<Result<u64, i32>>, i32>,
-    },
-    MetadataSubscribed {
-        req_id: u64,
-        result: Result<(u64, Vec<(NodeIdentityWire, u32)>), MetadataErrorWire>,
-    },
-    MetadataBool {
-        req_id: u64,
-        result: Result<bool, MetadataErrorWire>,
     },
     MeshCutGranted {
         req_id: u64,
@@ -88,25 +63,6 @@ enum ClientMsg {
         numbered: Vec<Numbered>,
         reply: Reply<Result<Vec<Result<u64, Errno>>, Errno>>,
     },
-    MetadataSubscribe {
-        namespace: NamespaceName,
-        reply: Reply<Result<(u64, PrivilegedMap), MetadataError>>,
-    },
-    MetadataSet {
-        namespace: NamespaceName,
-        identity: NodeIdentity,
-        locators: Vec<HostLocator>,
-        bits: PrivilegedBits,
-        reply: Reply<Result<bool, MetadataError>>,
-    },
-    MetadataStrip {
-        namespace: NamespaceName,
-        identity: NodeIdentity,
-        locators: Vec<HostLocator>,
-        reason: StripReason,
-        guest_mode: u32,
-        reply: Reply<Result<bool, MetadataError>>,
-    },
     BeginCut {
         file: HostIdentity,
         new_size: u64,
@@ -122,8 +78,6 @@ enum ClientMsg {
 type AllocReplyMap = HashMap<u64, Reply<Result<(u64, String), Errno>>>;
 type U64ReplyMap = HashMap<u64, Reply<Result<u64, Errno>>>;
 type CountedBatchReplyMap = HashMap<u64, Reply<Result<Vec<Result<u64, Errno>>, Errno>>>;
-type MetaSubscribeReplyMap = HashMap<u64, Reply<Result<(u64, PrivilegedMap), MetadataError>>>;
-type MetaBoolReplyMap = HashMap<u64, Reply<Result<bool, MetadataError>>>;
 
 struct WorkerClientActor {
     out_tx: mpsc::UnboundedSender<Outgoing>,
@@ -134,8 +88,6 @@ struct WorkerClientActor {
     device_slot: U64ReplyMap,
     counted_ino: U64ReplyMap,
     counted_ino_batch: CountedBatchReplyMap,
-    meta_subscribe: MetaSubscribeReplyMap,
-    meta_bool: MetaBoolReplyMap,
     cut_begin: U64ReplyMap,
 }
 
@@ -150,8 +102,6 @@ impl WorkerClientActor {
             device_slot: HashMap::new(),
             counted_ino: HashMap::new(),
             counted_ino_batch: HashMap::new(),
-            meta_subscribe: HashMap::new(),
-            meta_bool: HashMap::new(),
             cut_begin: HashMap::new(),
         }
     }
@@ -191,12 +141,6 @@ impl WorkerClientActor {
         }
         for (_, r) in self.counted_ino_batch.drain() {
             r.send(Err(Errno::NODEV));
-        }
-        for (_, r) in self.meta_subscribe.drain() {
-            r.send(Err(disconnected_metadata_error()));
-        }
-        for (_, r) in self.meta_bool.drain() {
-            r.send(Err(disconnected_metadata_error()));
         }
         for (_, r) in self.cut_begin.drain() {
             r.send(Err(Errno::NODEV));
@@ -243,20 +187,6 @@ impl WorkerClientActor {
                     waiter.send(decoded);
                 }
             }
-            WorkerReply::MetadataSubscribed { req_id, result } => {
-                if let Some(waiter) = self.meta_subscribe.remove(&req_id) {
-                    let decoded = match result {
-                        Ok((version, entries)) => Ok((version, decode_privileged_map(entries))),
-                        Err(err) => Err(MetadataError::from(err)),
-                    };
-                    waiter.send(decoded);
-                }
-            }
-            WorkerReply::MetadataBool { req_id, result } => {
-                if let Some(waiter) = self.meta_bool.remove(&req_id) {
-                    waiter.send(result.map_err(MetadataError::from));
-                }
-            }
             WorkerReply::MeshCutGranted { req_id, result } => {
                 if let Some(waiter) = self.cut_begin.remove(&req_id) {
                     waiter.send(result.map_err(errno_from_i32));
@@ -267,54 +197,6 @@ impl WorkerClientActor {
     fn fire(&self, msg: &FromWorker) {
         if !self.send(msg) {
             tracing::trace!("worker client channel closed before send");
-        }
-    }
-
-    fn handle_metadata_set(
-        &mut self,
-        namespace: NamespaceName,
-        identity: NodeIdentity,
-        locators: &[HostLocator],
-        bits: PrivilegedBits,
-        reply: Reply<Result<bool, MetadataError>>,
-    ) {
-        let req_id = self.alloc_req_id();
-        let msg = FromWorker::MetadataSet {
-            req_id,
-            namespace,
-            identity: NodeIdentityWire::from(identity),
-            locators: locators.iter().map(HostLocatorWire::from).collect(),
-            bits: bits.bits(),
-        };
-        if self.send(&msg) {
-            drop(self.meta_bool.insert(req_id, reply));
-        } else {
-            reply.send(Err(disconnected_metadata_error()));
-        }
-    }
-
-    fn handle_metadata_strip(
-        &mut self,
-        namespace: NamespaceName,
-        identity: NodeIdentity,
-        locators: &[HostLocator],
-        reason: StripReason,
-        guest_mode: u32,
-        reply: Reply<Result<bool, MetadataError>>,
-    ) {
-        let req_id = self.alloc_req_id();
-        let msg = FromWorker::MetadataStrip {
-            req_id,
-            namespace,
-            identity: NodeIdentityWire::from(identity),
-            locators: locators.iter().map(HostLocatorWire::from).collect(),
-            reason: StripReasonWire::from(reason),
-            guest_mode,
-        };
-        if self.send(&msg) {
-            drop(self.meta_bool.insert(req_id, reply));
-        } else {
-            reply.send(Err(disconnected_metadata_error()));
         }
     }
 }
@@ -374,30 +256,6 @@ impl Actor for WorkerClientActor {
                     reply.send(Err(Errno::NODEV));
                 }
             }
-            ClientMsg::MetadataSubscribe { namespace, reply } => {
-                let req_id = self.alloc_req_id();
-                if self.send(&FromWorker::MetadataSubscribe { req_id, namespace }) {
-                    drop(self.meta_subscribe.insert(req_id, reply));
-                } else {
-                    reply.send(Err(disconnected_metadata_error()));
-                }
-            }
-            ClientMsg::MetadataSet {
-                namespace,
-                identity,
-                locators,
-                bits,
-                reply,
-            } => self.handle_metadata_set(namespace, identity, &locators, bits, reply),
-            ClientMsg::MetadataStrip {
-                namespace,
-                identity,
-                locators,
-                reason,
-                guest_mode,
-                reply,
-            } => self
-                .handle_metadata_strip(namespace, identity, &locators, reason, guest_mode, reply),
             ClientMsg::BeginCut {
                 file,
                 new_size,
@@ -581,75 +439,6 @@ impl DeviceSlotResolver for WorkerMeshClient {
     fn release_counted_ino(&self, numbered: Numbered) {
         self.send_raw(&FromWorker::ReleaseCountedIno {
             numbered: NumberedWire::from(&numbered),
-        });
-    }
-}
-
-impl RemoteMetadata for WorkerMeshClient {
-    fn subscribe_namespace(
-        &self,
-        name: NamespaceName,
-    ) -> MetadataFuture<'_, Result<(u64, PrivilegedMap), MetadataError>> {
-        Box::pin(async move {
-            self.inner
-                .ask(|reply| ClientMsg::MetadataSubscribe {
-                    namespace: name,
-                    reply,
-                })
-                .await
-                .map_err(|_| disconnected_metadata_error())?
-        })
-    }
-
-    fn set_privileged(
-        &self,
-        name: NamespaceName,
-        identity: NodeIdentity,
-        locators: Vec<HostLocator>,
-        bits: PrivilegedBits,
-    ) -> MetadataFuture<'_, Result<bool, MetadataError>> {
-        Box::pin(async move {
-            self.inner
-                .ask(|reply| ClientMsg::MetadataSet {
-                    namespace: name,
-                    identity,
-                    locators,
-                    bits,
-                    reply,
-                })
-                .await
-                .map_err(|_| disconnected_metadata_error())?
-        })
-    }
-
-    fn strip_privileged(
-        &self,
-        name: NamespaceName,
-        identity: NodeIdentity,
-        locators: Vec<HostLocator>,
-        reason: StripReason,
-        guest_mode: u32,
-    ) -> MetadataFuture<'_, Result<bool, MetadataError>> {
-        Box::pin(async move {
-            self.inner
-                .ask(|reply| ClientMsg::MetadataStrip {
-                    namespace: name,
-                    identity,
-                    locators,
-                    reason,
-                    guest_mode,
-                    reply,
-                })
-                .await
-                .map_err(|_| disconnected_metadata_error())?
-        })
-    }
-
-    fn relocate_privileged(&self, name: NamespaceName, moves: Vec<RecordMove>) {
-        let wire_moves: Vec<RecordMoveWire> = moves.iter().map(RecordMoveWire::from).collect();
-        self.send_raw(&FromWorker::MetadataRelocate {
-            namespace: name,
-            moves: wire_moves,
         });
     }
 }

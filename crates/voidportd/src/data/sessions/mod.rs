@@ -19,7 +19,6 @@ use voidport_transport::subscribe::{RecallCovers, RecallNotice};
 
 use self::actor::SessionsActor;
 use crate::data::ResultTraceExt as _;
-use crate::data::metadata::MetadataHandle;
 use crate::data::node::NodeMove;
 use crate::data::session::{AttachedConnection, SessionHandle, SessionInit};
 
@@ -33,7 +32,7 @@ pub(super) struct DisconnectDone {
 }
 
 pub(super) enum SessionsMsg {
-    AttachServices(CoherenceHandle, LockHandle, StateService, MetadataHandle),
+    AttachServices(CoherenceHandle, LockHandle, StateService),
     AttachSessionEnded(mpsc::UnboundedSender<u64>),
     AllocateId(Reply<Result<u64, Errno>>),
     RegisterAndAttach(Box<SessionInit>, Option<ChannelId>, AttachReply),
@@ -100,7 +99,7 @@ impl SessionsHandle {
     }
 
     sessions_fire! {
-        pub fn attach_services(&self, coherence: CoherenceHandle, locks: LockHandle, state: StateService, metadata: MetadataHandle) => AttachServices;
+        pub fn attach_services(&self, coherence: CoherenceHandle, locks: LockHandle, state: StateService) => AttachServices;
         pub fn attach_session_ended(&self, tx: mpsc::UnboundedSender<u64>) => AttachSessionEnded;
         pub fn notify_namespaces_changed(&self, changes: Vec<NamespaceChange>) => NamespacesChanged;
         pub fn notify_removed_name(&self, remover: u64, parent_host: HostIdentity, name: Name, identity: Option<HostIdentity>) => NotifyRemovedName;

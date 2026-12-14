@@ -3,13 +3,11 @@
 #![forbid(unsafe_code)]
 
 pub use voidport_host::{
-    Birth, Closed, Closes, DirChunk, DirReadError, FileKind, FileOffset, GraftError, Grafts,
-    HostAttr, HostIdentity, HostLocator, IdentityMatch, IfExists, ImmutableFingerprint, MadeEntry,
-    MetadataError, MetadataStore, NodeIdentity, Opened, PresentOutcome, Privileged, PrivilegedBits,
-    PrivilegedRecord, RawDirEntry, RecordHome, RecordMove, RecordedKind, ReopenPolicy,
-    ReopenedBacking, SidecarDocument, SidecarMetadataStore, SidecarRow, StoredMetadata,
-    StripReason, SynthesizedTimes, Transfer, TransferError, WatchId, XattrMetadataStore, attr,
-    closes, dir, direct, metadata, open, sidecar, synthesized_attr, xattr,
+    Birth, ChildXattrIo, Closed, Closes, DirChunk, DirReadError, FdXattrIo, FileKind, FileOffset,
+    GraftError, Grafts, HostAttr, HostIdentity, IdentityMatch, IfExists, ImmutableFingerprint,
+    MadeEntry, NodeIdentity, Opened, PresentOutcome, RawDirEntry, ReopenPolicy, ReopenedBacking,
+    SynthesizedTimes, Transfer, TransferError, VolumeIds, WatchId, attr, closes, dir, direct,
+    metadata, open, synthesized_attr, xattr,
 };
 
 pub mod lease {

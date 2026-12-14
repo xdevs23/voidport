@@ -11,6 +11,7 @@ pub mod document;
 pub mod launch;
 pub mod load;
 pub mod lock;
+pub mod metadata;
 mod mutations;
 pub mod names_file;
 pub mod namespace;
@@ -30,7 +31,10 @@ pub use bridge::{
     AddListenerError, BridgeError, BridgeFuture, DescriptorCounts, NamespaceChange, NoopBridge,
     RuntimeBridge, RuntimeEvent,
 };
-pub use build::{NamespaceError, build_namespace, build_ownership, build_rules, build_xattr_rules};
+pub use build::{
+    NamespaceError, build_namespace, build_namespace_with_previous, build_ownership, build_rules,
+    build_xattr_rules,
+};
 pub use changes::ControlChanges;
 pub use control_listener::{FdEvictionFuture, FdEvictor, FdRecovery, serve};
 pub use document::{
@@ -43,6 +47,10 @@ pub use load::{
     validate,
 };
 pub use lock::{InstanceLock, LockError, lock_path};
+pub use metadata::{
+    MetadataBackendError, NamespaceMetadata, ResolvedMetadataBackend, default_sqlite_path,
+    remove_owned_sqlite_files,
+};
 pub use names_file::{NamesFileError, read_child_names};
 pub use namespace::{Namespace, PolicyModes};
 pub use persist::{PersistError, STATE_FILE_MODE, create_if_missing, persist, sweep_orphans};
@@ -56,4 +64,4 @@ pub use socket::{
 };
 pub use token::{KeyError, Refused, Signer, WorkerSeed};
 pub use voidport_control::Listener;
-pub use voidport_host::{GraftError, Grafts, HostLocator, RecordHome, SidecarMetadataStore};
+pub use voidport_host::{GraftError, Grafts};

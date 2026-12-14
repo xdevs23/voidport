@@ -149,6 +149,9 @@ pub enum NamespaceCommand {
         /// Its auth mode.
         #[arg(long, value_enum, default_value_t = AuthModeArg::None)]
         auth: AuthModeArg,
+        /// Where metadata a host file cannot store directly is kept.
+        #[command(flatten)]
+        metadata: MetadataArgs,
     },
     /// Delete a namespace. Sessions already mounted keep serving their
     /// snapshot; new mounts fail.
@@ -358,6 +361,27 @@ pub enum SessionCommand {
         #[arg(long)]
         once_disconnected: bool,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct MetadataArgs {
+    /// Metadata storage backend: sqlite (default), xattr, or none.
+    #[arg(long = "metadata", value_enum, value_name = "BACKEND")]
+    pub backend: Option<MetadataBackendArg>,
+    /// SQLite database path, absolute or relative to the state directory.
+    /// Applies only with `--metadata sqlite`.
+    #[arg(long = "metadata-path", value_name = "PATH")]
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum MetadataBackendArg {
+    /// Store metadata in a per-namespace SQLite WAL database.
+    Sqlite,
+    /// Store metadata in the `user.voidport.meta` extended attribute of each file.
+    Xattr,
+    /// Disable metadata storage.
+    None,
 }
 
 #[derive(Debug, Args)]

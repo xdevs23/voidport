@@ -1,6 +1,6 @@
 use voidport_control::{
-    IdMapping, ListenerInfo, NamespaceSpec, OwnershipSpec, PathResolution, Reply, Response, Rule,
-    SessionSummary, XattrRule, XattrVerdict,
+    IdMapping, ListenerInfo, MetadataSpec, NamespaceSpec, OwnershipSpec, PathResolution, Reply,
+    Response, Rule, SessionSummary, XattrRule, XattrVerdict,
 };
 
 #[must_use]
@@ -149,6 +149,7 @@ fn render_namespace(namespace: &NamespaceSpec) -> String {
                 "masked (chmod refuses them)"
             }
         ),
+        format!("metadata:   {}", render_metadata(&namespace.metadata)),
     ];
     lines.extend(render_ownership(&namespace.ownership));
     if namespace.rules.is_empty() {
@@ -176,6 +177,15 @@ fn render_xattr_rule(rule: &XattrRule) -> String {
         verdict(rule.read),
         verdict(rule.write)
     )
+}
+
+fn render_metadata(metadata: &MetadataSpec) -> String {
+    match metadata {
+        MetadataSpec::Sqlite { path: Some(path) } => format!("{} ({path})", metadata.backend()),
+        MetadataSpec::Sqlite { path: None } | MetadataSpec::Xattr {} | MetadataSpec::None {} => {
+            metadata.backend().to_string()
+        }
+    }
 }
 
 fn render_ownership(ownership: &OwnershipSpec) -> Vec<String> {
@@ -383,6 +393,9 @@ mod tests {
                     gid_map: Vec::new(),
                 },
                 privileged_bits: false,
+                metadata: MetadataSpec::Sqlite {
+                    path: Some("meta/project.db".to_owned()),
+                },
                 rules: vec![
                     Rule::new("/project", ShareMode::Rw).with_target("project"),
                     Rule::new("/project/*", ShareMode::Hidden),
@@ -400,6 +413,10 @@ mod tests {
         assert!(rendered.contains("ownership:  map"), "{rendered}");
         assert!(
             rendered.contains("setid bits: masked (chmod refuses them)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("metadata:   sqlite (meta/project.db)"),
             "{rendered}"
         );
         assert!(rendered.contains("unmapped: hide"), "{rendered}");
@@ -485,6 +502,7 @@ mod tests {
             "{passthrough}"
         );
         assert!(passthrough.contains("rules:      none"), "{passthrough}");
+        assert!(passthrough.contains("metadata:   sqlite"), "{passthrough}");
         assert!(
             passthrough.contains("attributes: none (read all, write user.*)"),
             "{passthrough}"
@@ -493,9 +511,19 @@ mod tests {
         let fixed = render(&Response::ok(Reply::Namespace {
             namespace: NamespaceSpec {
                 ownership: OwnershipSpec::Static { uid: 1, gid: 2 },
+                metadata: MetadataSpec::Xattr {},
                 ..NamespaceSpec::new(name("p"))
             },
         }));
         assert!(fixed.contains("static:   uid 1, gid 2"), "{fixed}");
+        assert!(fixed.contains("metadata:   xattr"), "{fixed}");
+
+        let unrecorded = render(&Response::ok(Reply::Namespace {
+            namespace: NamespaceSpec {
+                metadata: MetadataSpec::None {},
+                ..NamespaceSpec::new(name("p"))
+            },
+        }));
+        assert!(unrecorded.contains("metadata:   none"), "{unrecorded}");
     }
 }

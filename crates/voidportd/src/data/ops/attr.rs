@@ -9,11 +9,10 @@ use voidport_coherence::{
     CoherenceError, Coverage, DelegationGrant, DelegationGrantRequest, DirectMode, IoGuard,
     OpenFileRequest,
 };
-use voidport_host::metadata::{PrivilegedBits, StripReason, XattrMetadataStore};
 use voidport_host::{
-    FileKind, FileOffset, HostAttr, NodeIdentity, PresentOutcome, chown_fd, ftruncate,
-    synthesized_attr, utimens_fd,
+    FileKind, FileOffset, HostAttr, NodeIdentity, chown_fd, ftruncate, synthesized_attr, utimens_fd,
 };
+use voidport_meta::StripReason;
 use voidport_proto::attr::Attr;
 use voidport_proto::frame::Frame;
 use voidport_proto::ops::node::{
@@ -26,12 +25,10 @@ use voidport_state::Namespace;
 use voidport_transport::FrameOutcome;
 use zerocopy::byteorder::little_endian::U32;
 
-use super::dir::{record_locators_for, set_privileged_bits};
+use super::OpCtx;
 use super::node::session_can_deliver;
-use super::{OpCtx, apply_mode_with_floor, strip_privileged_bits};
 use crate::data::ResultTraceExt as _;
-use crate::data::descriptor_budget::PinId;
-use crate::data::metadata::PrivilegedView;
+use crate::data::metadata;
 use crate::data::node::NodeSnapshot;
 
 pub async fn forget(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<(), Errno> {
@@ -46,26 +43,21 @@ async fn stat_and_present(
     ctx: &OpCtx<'_>,
     fd: Arc<OwnedFd>,
     ino: u64,
-    namespace: &Namespace,
-    privileged: &PrivilegedView,
+    namespace: &Arc<Namespace>,
 ) -> Result<Attr, Errno> {
-    let host = HostAttr::of_io(&ctx.plane.host_io, Arc::clone(&fd)).await?;
-    let vmode = if XattrMetadataStore::needs_virtual_mode(&host) {
-        ctx.plane
-            .host_io
-            .pool()
-            .spawn(move || XattrMetadataStore::read_virtual_mode(fd.as_fd()))
-            .await
-            .map_err(|_| Errno::IO)??
-    } else {
-        None
-    };
-    let identity = host.node_identity();
-    match host.present(ino, namespace.ownership(), privileged.of(&identity), vmode) {
-        PresentOutcome::Visible(out) => Ok(out),
-        PresentOutcome::HiddenOwner => Err(Errno::NOENT),
-        PresentOutcome::DeviceNumberTooWide => Err(Errno::OVERFLOW),
-    }
+    let ns = Arc::clone(namespace);
+    let (host, stored) = ctx
+        .plane
+        .host_io
+        .pool()
+        .spawn(move || {
+            let host = HostAttr::of(fd.as_fd())?;
+            let stored = metadata::read_for_fd(&ns, fd.as_fd(), &host)?;
+            Ok::<_, Errno>((host, stored))
+        })
+        .await
+        .map_err(|_| Errno::IO)??;
+    metadata::present_attr(&host, ino, namespace, stored.as_ref())
 }
 
 async fn acquire_attr_grant(
@@ -105,24 +97,23 @@ async fn stat_host_with_grants(
     node: &NodeSnapshot,
     fd: Arc<OwnedFd>,
     namespace: Arc<Namespace>,
-    privileged: PrivilegedView,
 ) -> Result<(Attr, Grants), Errno> {
     if !matches!(node.kind, FileKind::Regular | FileKind::Directory) {
         return Ok((
-            stat_and_present(ctx, fd, node.ino, &namespace, &privileged).await?,
+            stat_and_present(ctx, fd, node.ino, &namespace).await?,
             Grants::NONE,
         ));
     }
     if node.mode.is_some_and(EffectiveMode::is_immutable) {
         let (attr, grants) = tokio::join!(
-            stat_and_present(ctx, Arc::clone(&fd), node.ino, &namespace, &privileged),
+            stat_and_present(ctx, Arc::clone(&fd), node.ino, &namespace),
             acquire_attr_grant(ctx, node, fd, Coverage::Immutable, &namespace),
         );
         return Ok((attr?, grants));
     }
     let grants =
         acquire_attr_grant(ctx, node, Arc::clone(&fd), Coverage::HostLease, &namespace).await;
-    let attr = stat_and_present(ctx, fd, node.ino, &namespace, &privileged).await?;
+    let attr = stat_and_present(ctx, fd, node.ino, &namespace).await?;
     Ok((attr, grants))
 }
 
@@ -144,7 +135,6 @@ pub async fn getattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
         ctx.session.node(node_id).await?
     };
     let namespace = ctx.session.namespace();
-    let privileged = ctx.session.privileged(&namespace);
     let (attr, grants) = match node.pin {
         None => {
             let attr =
@@ -164,7 +154,7 @@ pub async fn getattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
                 .budget
                 .descriptor(pin, Arc::clone(&namespace))
                 .await?;
-            stat_host_with_grants(ctx, &node, fd, namespace, privileged).await?
+            stat_host_with_grants(ctx, &node, fd, namespace).await?
         }
     };
     ctx.reply(&GetattrResponse {
@@ -177,11 +167,10 @@ pub async fn getattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
 type ChownIds = (Option<u32>, Option<u32>);
 
 struct SetattrTarget<'a> {
+    namespace: &'a Arc<Namespace>,
     node: &'a NodeSnapshot,
-    pin: PinId,
     fd: &'a Arc<OwnedFd>,
     identity: NodeIdentity,
-    privileged: &'a PrivilegedView,
 }
 
 enum TruncateFd {
@@ -288,6 +277,7 @@ async fn apply_truncate(
     new_size: FileOffset,
 ) -> Result<(), Errno> {
     let (trunc_fd, temp_cached) = open_truncate_fd(ctx, target, valid, handle_id).await?;
+    let ns = Arc::clone(target.namespace);
     let trunc_res = match ctx
         .plane
         .begin_cut(target.identity.host_identity(), new_size.get())
@@ -300,9 +290,19 @@ async fn apply_truncate(
                 .pool()
                 .spawn(move || {
                     let fd = trunc_fd.as_fd()?;
-                    let before = HostAttr::of(fd)?.host_mode();
+                    let before_attr = HostAttr::of(fd)?;
+                    let before_mode = before_attr.host_mode();
+                    let before_fp = metadata::fingerprint_before_mutation(&ns, &before_attr)?;
                     ftruncate(fd, new_size)?;
-                    Ok::<u32, Errno>(before)
+                    if let Some(previous) = before_fp {
+                        metadata::rekey_after_mutation(
+                            &ns,
+                            fd,
+                            previous,
+                            Some((StripReason::Truncate, before_mode)),
+                        )?;
+                    }
+                    Ok::<(), Errno>(())
                 })
                 .await
                 .map_err(|_| Errno::IO)
@@ -323,18 +323,7 @@ async fn apply_truncate(
             .await
             .or_trace("coherence stopped before close_handle after truncate");
     }
-    let host_mode_before = trunc_res?;
-    if !target.privileged.is_masked() {
-        strip_privileged_bits(
-            ctx,
-            target.pin,
-            target.identity,
-            StripReason::Truncate,
-            host_mode_before,
-        )
-        .await?;
-    }
-    Ok(())
+    trunc_res
 }
 
 async fn apply_mode(
@@ -342,23 +331,20 @@ async fn apply_mode(
     target: &SetattrTarget<'_>,
     delivered: u32,
 ) -> Result<(), Errno> {
-    let (fd_mode, kind) = (Arc::clone(target.fd), target.node.kind);
+    let (ns, fd_mode, kind) = (
+        Arc::clone(target.namespace),
+        Arc::clone(target.fd),
+        target.node.kind,
+    );
     ctx.plane
         .host_io
         .pool()
-        .spawn(move || apply_mode_with_floor(fd_mode.as_fd(), kind, delivered))
+        .spawn(move || {
+            metadata::apply_mode_and_metadata(&ns, fd_mode.as_fd(), kind, delivered, false)
+                .map(|_| ())
+        })
         .await
         .map_err(|_| Errno::IO)??;
-    if !target.privileged.is_masked() {
-        let locators = record_locators_for(ctx, target.pin, None).await;
-        set_privileged_bits(
-            ctx,
-            target.identity,
-            locators,
-            PrivilegedBits::of(delivered),
-        )
-        .await?;
-    }
     Ok(())
 }
 
@@ -367,35 +353,35 @@ async fn apply_chown(
     target: &SetattrTarget<'_>,
     (uid, gid): ChownIds,
 ) -> Result<(), Errno> {
-    let fd_chown = Arc::clone(target.fd);
-    let mode_before = ctx
-        .plane
+    let (ns, fd_chown, is_dir) = (
+        Arc::clone(target.namespace),
+        Arc::clone(target.fd),
+        target.node.is_directory(),
+    );
+    ctx.plane
         .host_io
         .pool()
         .spawn(move || {
-            let before = HostAttr::of(fd_chown.as_fd())?.host_mode();
+            let before_mode = HostAttr::of(fd_chown.as_fd())?.host_mode();
             chown_fd(fd_chown.as_fd(), uid, gid)?;
-            Ok::<u32, Errno>(before)
+            let after_attr = HostAttr::of(fd_chown.as_fd())?;
+            metadata::strip_privileged_in_place(
+                &ns,
+                fd_chown.as_fd(),
+                &after_attr,
+                StripReason::Chown { is_dir },
+                before_mode,
+            )
+            .map(|_| ())
         })
         .await
         .map_err(|_| Errno::IO)??;
-    if !target.privileged.is_masked() {
-        strip_privileged_bits(
-            ctx,
-            target.pin,
-            target.identity,
-            StripReason::Chown {
-                is_dir: target.node.is_directory(),
-            },
-            mode_before,
-        )
-        .await?;
-    }
     Ok(())
 }
 
 async fn apply_times(
     ctx: &OpCtx<'_>,
+    namespace: &Arc<Namespace>,
     fd: &Arc<OwnedFd>,
     valid: u32,
     body: &SetattrRequest,
@@ -425,11 +411,19 @@ async fn apply_times(
             body.mtime.nsec.get(),
         ),
     };
-    let fd_time = Arc::clone(fd);
+    let (ns, fd_time) = (Arc::clone(namespace), Arc::clone(fd));
     ctx.plane
         .host_io
         .pool()
-        .spawn(move || utimens_fd(fd_time.as_fd(), &times))
+        .spawn(move || {
+            let before_attr = HostAttr::of(fd_time.as_fd())?;
+            let before_fp = metadata::fingerprint_before_mutation(&ns, &before_attr)?;
+            utimens_fd(fd_time.as_fd(), &times)?;
+            if let Some(previous) = before_fp {
+                metadata::rekey_after_mutation(&ns, fd_time.as_fd(), previous, None)?;
+            }
+            Ok::<(), Errno>(())
+        })
         .await
         .map_err(|_| Errno::IO)??;
     Ok(())
@@ -474,12 +468,9 @@ pub async fn setattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
         .budget
         .descriptor(pin, Arc::clone(&namespace))
         .await?;
-    let privileged = ctx.session.privileged(&namespace);
     let mode = if valid & setattr_valid::MODE != 0 {
         let delivered = body.mode.get();
-        if privileged.is_masked() && !PrivilegedBits::of(delivered).is_empty() {
-            return Err(Errno::PERM);
-        }
+        metadata::check_privileged_writable(&namespace, node.kind, delivered, false)?;
         Some(delivered)
     } else {
         None
@@ -496,11 +487,10 @@ pub async fn setattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
         .await
         .map_err(CoherenceError::to_errno)?;
     let target = SetattrTarget {
+        namespace: &namespace,
         node: &node,
-        pin,
         fd: &fd,
         identity,
-        privileged: &privileged,
     };
     if let Some(new_size) = size {
         apply_truncate(ctx, &target, valid, body.handle.get(), new_size).await?;
@@ -511,9 +501,8 @@ pub async fn setattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
     if let Some(ids) = owner {
         apply_chown(ctx, &target, ids).await?;
     }
-    apply_times(ctx, &fd, valid, body).await?;
-    let priv_after = ctx.session.privileged(&namespace);
-    let attr = stat_and_present(ctx, fd, node.ino, &namespace, &priv_after).await?;
+    apply_times(ctx, &namespace, &fd, valid, body).await?;
+    let attr = stat_and_present(ctx, fd, node.ino, &namespace).await?;
     let reply = ctx.reply(&SetattrResponse { attr })?;
     own_change.commit();
     Ok(reply)

@@ -7,20 +7,16 @@ license = "AGPL-3.0-only"
 autotests = false
 
 [dependencies]
-hex = { workspace = true }
 libc = { workspace = true }
 linux-raw-sys = { workspace = true }
 rustix = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-sha2 = { workspace = true }
 signal-hook-registry = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-toml = { workspace = true }
 tracing = { workspace = true }
 voidport-actor = { workspace = true }
 voidport-linux-limits = { workspace = true }
+voidport-meta = { workspace = true }
 voidport-proto = { workspace = true }
 voidport-rules = { workspace = true }
 zerocopy = { workspace = true }

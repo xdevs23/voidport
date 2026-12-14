@@ -110,6 +110,24 @@ impl FileFingerprint {
     pub fn matches(&self, stored: &Self) -> bool {
         self == stored
     }
+
+    #[must_use]
+    pub fn rekey_target(&self, previous: &Self, candidate: &Self) -> Option<Self> {
+        if self.matches(previous) {
+            return Some(*candidate);
+        }
+        let concurrent_same_file = self.kind == candidate.kind
+            && self.kind == previous.kind
+            && self.birth == candidate.birth
+            && self.birth == previous.birth
+            && self.mtime >= previous.mtime;
+        if !concurrent_same_file {
+            return None;
+        }
+        let keep_stored = self.mtime > candidate.mtime
+            || (self.mtime == candidate.mtime && self.size > candidate.size);
+        Some(if keep_stored { *self } else { *candidate })
+    }
 }
 
 pub trait XattrIo: Sync {
@@ -227,5 +245,53 @@ mod tests {
         for kind in [FileKind::Symlink, FileKind::Regular, FileKind::Other] {
             assert!(!kind.is_directory(), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn rekey_target_handles_exact_concurrent_out_of_order_and_reborn_fingerprints() {
+        let birth = Some(ts(1_700_000_000, 1));
+        let f0 = FileFingerprint::new(FileKind::Regular, 100, ts(1_700_000_010, 0), birth);
+        let f1 = FileFingerprint::new(FileKind::Regular, 120, ts(1_700_000_011, 0), birth);
+        let f2 = FileFingerprint::new(FileKind::Regular, 140, ts(1_700_000_012, 0), birth);
+        let f1_larger_same_mtime =
+            FileFingerprint::new(FileKind::Regular, 200, ts(1_700_000_011, 0), birth);
+        let shrunk_same_mtime =
+            FileFingerprint::new(FileKind::Regular, 50, ts(1_700_000_010, 0), birth);
+        let backdated_mtime =
+            FileFingerprint::new(FileKind::Regular, 100, ts(1_700_000_005, 0), birth);
+
+        assert_eq!(
+            f0.rekey_target(&f0, &shrunk_same_mtime),
+            Some(shrunk_same_mtime)
+        );
+        assert_eq!(
+            f0.rekey_target(&f0, &backdated_mtime),
+            Some(backdated_mtime)
+        );
+
+        assert_eq!(f1.rekey_target(&f0, &f2), Some(f2));
+        assert_eq!(
+            f1.rekey_target(&f0, &f1_larger_same_mtime),
+            Some(f1_larger_same_mtime)
+        );
+
+        assert_eq!(f2.rekey_target(&f0, &f1), Some(f2));
+        assert_eq!(
+            f1_larger_same_mtime.rekey_target(&f0, &f1),
+            Some(f1_larger_same_mtime)
+        );
+
+        let reborn_birth = FileFingerprint::new(
+            FileKind::Regular,
+            140,
+            ts(1_700_000_012, 0),
+            Some(ts(1_700_000_009, 0)),
+        );
+        let different_kind =
+            FileFingerprint::new(FileKind::Directory, 0, ts(1_700_000_012, 0), birth);
+        assert_eq!(reborn_birth.rekey_target(&f0, &f2), None);
+        assert_eq!(reborn_birth.rekey_target(&f0, &reborn_birth), None);
+        assert_eq!(different_kind.rekey_target(&f0, &f2), None);
+        assert_eq!(backdated_mtime.rekey_target(&f0, &f2), None);
     }
 }

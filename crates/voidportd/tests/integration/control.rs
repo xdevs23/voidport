@@ -815,13 +815,11 @@ fn a_persist_failure_publishes_nothing() {
     let server = RunningServer::start(&config, &directory).expect("the server starts");
     let mut client = server.connect();
 
-    fs::remove_file(&state_file).expect("removable");
-    fs::remove_file(directory.join("state/state.toml.lock")).expect("removable");
-    fs::remove_dir(directory.join("state")).expect("removable");
+    fs::remove_dir_all(directory.join("state")).expect("removable");
 
-    let error = client.expect_error(&Request::NamespaceCreate {
-        namespace: NamespaceSpec::new(name("doomed")),
-    });
+    let mut doomed = NamespaceSpec::new(name("doomed"));
+    doomed.metadata = voidport_control::MetadataSpec::None {};
+    let error = client.expect_error(&Request::NamespaceCreate { namespace: doomed });
     assert_eq!(error.code, ErrorCode::PersistFailed);
 
     assert_eq!(

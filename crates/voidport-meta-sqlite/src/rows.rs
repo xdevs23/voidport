@@ -171,6 +171,19 @@ impl ObjectRow {
     }
 }
 
+pub(crate) fn has_object(connection: &Connection, id: ObjectId) -> Result<bool, MetadataError> {
+    let (volume_id, file_id) = id_params(id);
+    let found = connection
+        .query_row(
+            "SELECT 1 FROM objects WHERE volume_id = ?1 AND file_id = ?2 LIMIT 1",
+            params![volume_id.as_slice(), file_id.as_slice()],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(failed("check metadata object"))?;
+    Ok(found.is_some())
+}
+
 pub(crate) fn read_object(
     connection: &Connection,
     id: ObjectId,

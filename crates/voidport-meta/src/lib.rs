@@ -9,8 +9,8 @@ mod object;
 mod store;
 
 pub use bits::{
-    MODE_PERM_MASK, PRIVILEGED_BITS, Privileged, PrivilegedBits, StripReason, VIRTUAL_MODE_MASK,
-    host_mode,
+    LEGACY_MODE_XATTR_NAME, MODE_PERM_MASK, PRIVILEGED_BITS, Privileged, PrivilegedBits,
+    StripReason, VIRTUAL_MODE_MASK, decode_legacy_mode, host_mode,
 };
 pub use error::MetadataError;
 pub use metadata::{StoredMetadata, VirtualOwner};

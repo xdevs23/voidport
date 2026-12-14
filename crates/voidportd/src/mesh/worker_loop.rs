@@ -21,14 +21,11 @@ use voidport_transport::{
     serve_stream_after_hello, serve_vhost_user,
 };
 
-use super::protocol::{
-    FromWorker, MetadataErrorWire, ToWorker, decode_privileged_map, errno_to_i32,
-};
+use super::protocol::{FromWorker, ToWorker, errno_to_i32};
 use super::worker_client::{WorkerMeshClient, WorkerReply};
 use super::{count_open_fds, should_spill_local};
 use crate::data::dax::CoherenceWindowFiles;
 use crate::data::descriptor_budget::DescriptorBudget;
-use crate::data::metadata::MetadataHandle;
 use crate::data::plane::DataPlane;
 use crate::data::put_set;
 use crate::data::sessions::SessionsHandle;
@@ -100,7 +97,6 @@ pub(super) struct WorkerLoopState {
     pub(super) coherence: CoherenceHandle,
     pub(super) sessions: SessionsHandle,
     pub(super) budget: DescriptorBudget,
-    pub(super) metadata: MetadataHandle,
     pub(super) client: WorkerMeshClient,
     pub(super) host_io: HostIo,
     pub(super) memory: MemoryHandle,
@@ -201,13 +197,6 @@ impl WorkerLoopState {
             ToWorker::NamespaceDeleted { version, name } => {
                 self.send_ns_sync(NamespaceSyncOp::Deleted { version, name });
             }
-            ToWorker::PrivilegedUpdated {
-                namespace,
-                version,
-                map,
-            } => self
-                .metadata
-                .push_update(namespace, version, decode_privileged_map(map)),
             ToWorker::SessionAllocated { req_id, result } => {
                 self.client
                     .deliver(WorkerReply::SessionAllocated { req_id, result });
@@ -227,13 +216,6 @@ impl WorkerLoopState {
             ToWorker::CountedInoBatch { req_id, results } => {
                 self.client
                     .deliver(WorkerReply::CountedInoBatch { req_id, results });
-            }
-            ToWorker::MetadataSubscribed { req_id, result } => {
-                self.client
-                    .deliver(WorkerReply::MetadataSubscribed { req_id, result });
-            }
-            ToWorker::MetadataBool { req_id, result } => {
-                self.deliver_metadata_bool(req_id, result);
             }
             ToWorker::MeshCutBegin {
                 cut_id,
@@ -257,19 +239,6 @@ impl WorkerLoopState {
             } => self.handle_mesh_give_way(device, inode, write),
             ToWorker::QuerySessions { req_id } => self.spawn_query_sessions(req_id),
             ToWorker::QueryDescriptors { req_id } => self.spawn_query_descriptors(req_id),
-        }
-    }
-
-    fn deliver_metadata_bool(&mut self, req_id: u64, result: Result<bool, MetadataErrorWire>) {
-        if matches!(result, Ok(true)) {
-            let (metadata, client) = (self.metadata.clone(), self.client.clone());
-            drop(self.aux_tasks.spawn(async move {
-                metadata.flush_all().await;
-                client.deliver(WorkerReply::MetadataBool { req_id, result });
-            }));
-        } else {
-            self.client
-                .deliver(WorkerReply::MetadataBool { req_id, result });
         }
     }
 
@@ -438,7 +407,6 @@ pub(super) async fn run_namespace_sync(
     mut rx: mpsc::UnboundedReceiver<NamespaceSyncOp>,
     state: StateService,
     sessions: SessionsHandle,
-    metadata: MetadataHandle,
     io_pool: IoPool,
     environment: Environment,
     mut last_doc_version: u64,
@@ -462,11 +430,6 @@ pub(super) async fn run_namespace_sync(
                     Ok(Ok(registry)) => match state.apply_mirror(document, registry).await {
                         Ok(changes) => {
                             last_doc_version = version;
-                            for change in &changes {
-                                if let NamespaceChange::Removed { name } = change {
-                                    metadata.remove_namespace(name.clone());
-                                }
-                            }
                             if !changes.is_empty() {
                                 sessions.notify_namespaces_changed(changes);
                             }
@@ -491,14 +454,10 @@ pub(super) async fn run_namespace_sync(
                 match state.remove_mirror_namespace(name.clone()).await {
                     Ok(true) => {
                         last_doc_version = version;
-                        sessions.notify_namespaces_changed(vec![NamespaceChange::Removed {
-                            name: name.clone(),
-                        }]);
-                        metadata.remove_namespace(name);
+                        sessions.notify_namespaces_changed(vec![NamespaceChange::Removed { name }]);
                     }
                     Ok(false) => {
                         last_doc_version = version;
-                        metadata.remove_namespace(name);
                     }
                     Err(error) => {
                         tracing::warn!(
