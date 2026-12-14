@@ -45,7 +45,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0-beta20"
+version = "2.0.0-beta21"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/xdevs23/voidport"
