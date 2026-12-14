@@ -2,18 +2,19 @@
 
 use std::ffi::CString;
 use std::future::Future;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 use std::thread;
+use std::time::Duration;
 
 use rustix::fs::{AtFlags, Mode, OFlags, StatxFlags};
 use rustix::io::Errno;
 use tempfile::tempdir;
-use voidport_actor::{HealthSnapshot, IoPool, ManualHealth, PressureLevel};
+use voidport_actor::{FairKey, HealthSnapshot, IoPool, ManualHealth, PressureLevel, with_fair_key};
 use voidport_rules::Name;
 
 use super::TestResult;
@@ -540,5 +541,110 @@ async fn reactor_and_host_io_track_manual_health_transitions() -> TestResult {
     reactor.shutdown().await;
     io.shutdown().await;
     pool.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fair_queue_serves_other_key_without_starving_behind_reactor_backlog() -> TestResult {
+    let reactor = IoUringReactor::try_new()?;
+    let shards = reactor.shard_count();
+    let sq_entries = usize::try_from(reactor.sq_entries())?;
+
+    let dir = tempdir()?;
+    let dirfd = Arc::new(OwnedFd::from(std::fs::File::open(dir.path())?));
+    let fast_fd = Arc::new(
+        reactor
+            .openat(
+                Arc::clone(&dirfd),
+                CString::new("fast.bin")?,
+                OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )
+            .await?,
+    );
+    let payload = b"fair-key-2-payload".to_vec();
+    let (_, written) = reactor
+        .pwrite(Arc::clone(&fast_fd), 0, payload.clone())
+        .await?;
+    assert_eq!(written, payload.len());
+
+    let mut flood_reads = Vec::with_capacity(shards);
+    let mut flood_writes = Vec::with_capacity(shards);
+    for _ in 0..shards {
+        let (read_end, write_end) = UnixStream::pair()?;
+        flood_reads.push(Arc::new(OwnedFd::from(read_end)));
+        flood_writes.push(write_end);
+    }
+
+    let per_shard = sq_entries * 6;
+    let total_flood = per_shard * shards;
+    let mut noop_cx = Context::from_waker(Waker::noop());
+    let mut flood_futs = Vec::with_capacity(total_flood);
+    with_fair_key(FairKey::Session(1), async {
+        for idx in 0..total_flood {
+            let mut fut = Box::pin(reactor.pread(Arc::clone(&flood_reads[idx % shards]), 0, 1));
+            assert!(matches!(fut.as_mut().poll(&mut noop_cx), Poll::Pending));
+            flood_futs.push(fut);
+        }
+    })
+    .await;
+
+    let mut fast_futs = Vec::with_capacity(shards);
+    let mut fast_ready = Vec::with_capacity(shards);
+    with_fair_key(FairKey::Session(2), async {
+        for _ in 0..shards {
+            let mut fut = Box::pin(reactor.pread(Arc::clone(&fast_fd), 0, payload.len()));
+            match fut.as_mut().poll(&mut noop_cx) {
+                Poll::Ready(res) => fast_ready.push(res),
+                Poll::Pending => fast_futs.push(fut),
+            }
+        }
+    })
+    .await;
+
+    for write_end in &mut flood_writes {
+        write_end.write_all(&[0x42u8; 2])?;
+    }
+
+    for ready in fast_ready {
+        assert_eq!(ready?, payload);
+    }
+    let wait_limit = Duration::from_secs(5);
+    tokio::time::timeout(wait_limit, async {
+        for fut in fast_futs {
+            assert_eq!(fut.await?, payload);
+        }
+        Ok::<(), Errno>(())
+    })
+    .await??;
+
+    let mut bytes_read = 0usize;
+    let mut remaining_flood = Vec::with_capacity(total_flood);
+    for mut fut in flood_futs {
+        match fut.as_mut().poll(&mut noop_cx) {
+            Poll::Ready(res) => {
+                let data = res?;
+                assert_eq!(data, vec![0x42u8]);
+                bytes_read += data.len();
+            }
+            Poll::Pending => remaining_flood.push(fut),
+        }
+    }
+    assert!(remaining_flood.len() >= total_flood - shards * 2);
+
+    drop(flood_writes);
+    bytes_read += tokio::time::timeout(wait_limit, async {
+        let mut extra = 0usize;
+        for fut in remaining_flood {
+            let data = fut.await?;
+            assert!(data.len() <= 1);
+            extra += data.len();
+        }
+        Ok::<usize, Errno>(extra)
+    })
+    .await??;
+    assert_eq!(bytes_read, shards * 2);
+
+    tokio::time::timeout(wait_limit, reactor.shutdown()).await?;
     Ok(())
 }

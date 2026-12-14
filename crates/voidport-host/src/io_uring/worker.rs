@@ -18,7 +18,7 @@ use rustix::io_uring::{
 };
 use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
-use voidport_actor::HealthSnapshot;
+use voidport_actor::{FairKey, FairQueue, HealthSnapshot};
 
 use super::SharedFd;
 use super::ring::{UringRing, is_iowq_unsupported, log_iowq_unsupported_once};
@@ -169,7 +169,7 @@ impl Drop for RawStatx {
 }
 
 pub(super) enum UringMessage {
-    Op(UringOp),
+    Op { fair_key: FairKey, op: UringOp },
     Shutdown,
 }
 
@@ -216,6 +216,11 @@ pub(super) enum UringOp {
         fd: OwnedFd,
         reply: oneshot::Sender<Result<(), Errno>>,
     },
+}
+
+struct InFlightEntry {
+    fair_key: FairKey,
+    op: InFlightOp,
 }
 
 enum InFlightOp {
@@ -513,8 +518,9 @@ fn complete_openat(res: i32, reply: oneshot::Sender<Result<OwnedFd, Errno>>) {
     }
 }
 
-fn requeue_interrupted_op(op: InFlightOp, res: i32, pending: &mut VecDeque<UringOp>) {
-    match op {
+fn requeue_interrupted_op(entry: InFlightEntry, res: i32, pending: &mut FairQueue<UringOp>) {
+    let fair_key = entry.fair_key;
+    let requeued = match entry.op {
         InFlightOp::Pread {
             fd,
             raw_fd,
@@ -522,14 +528,14 @@ fn requeue_interrupted_op(op: InFlightOp, res: i32, pending: &mut VecDeque<Uring
             buf,
             range,
             reply,
-        } => pending.push_front(UringOp::Pread {
+        } => UringOp::Pread {
             fd,
             raw_fd,
             offset,
             buf: buf.into_vec(),
             range,
             reply,
-        }),
+        },
         InFlightOp::Pwrite {
             fd,
             raw_fd,
@@ -537,14 +543,14 @@ fn requeue_interrupted_op(op: InFlightOp, res: i32, pending: &mut VecDeque<Uring
             buf,
             range,
             reply,
-        } => pending.push_front(UringOp::Pwrite {
+        } => UringOp::Pwrite {
             fd,
             raw_fd,
             offset,
             buf: buf.into_vec(),
             range,
             reply,
-        }),
+        },
         InFlightOp::Statx {
             dirfd,
             raw_fd,
@@ -555,14 +561,14 @@ fn requeue_interrupted_op(op: InFlightOp, res: i32, pending: &mut VecDeque<Uring
             reply,
         } => {
             drop(out);
-            pending.push_front(UringOp::Statx {
+            UringOp::Statx {
                 dirfd,
                 raw_fd,
                 path: path.into_cstring(),
                 flags,
                 mask,
                 reply,
-            });
+            }
         }
         InFlightOp::Openat {
             dirfd,
@@ -571,36 +577,48 @@ fn requeue_interrupted_op(op: InFlightOp, res: i32, pending: &mut VecDeque<Uring
             flags,
             mode,
             reply,
-        } => pending.push_front(UringOp::Openat {
+        } => UringOp::Openat {
             dirfd,
             raw_fd,
             path: path.into_cstring(),
             flags,
             mode,
             reply,
-        }),
+        },
         InFlightOp::Fsync {
             fd,
             raw_fd,
             datasync,
             reply,
-        } => pending.push_front(UringOp::Fsync {
+        } => UringOp::Fsync {
             fd,
             raw_fd,
             datasync,
             reply,
-        }),
-        InFlightOp::Close { raw_fd: _, reply } => complete_unit(res, reply),
+        },
+        InFlightOp::Close { raw_fd: _, reply } => {
+            complete_unit(res, reply);
+            return;
+        }
+    };
+    if let Err((err, op)) = pending.try_push_front(fair_key, requeued) {
+        tracing::warn!(error = %err, "io_uring pending queue allocation failed");
+        fail_pending_op(op, Errno::NOMEM);
     }
 }
 
-fn complete_op(op: InFlightOp, res: i32, allow_retry: bool, pending: &mut VecDeque<UringOp>) {
+fn complete_op(
+    entry: InFlightEntry,
+    res: i32,
+    allow_retry: bool,
+    pending: &mut FairQueue<UringOp>,
+) {
     if allow_retry && res < 0 && cqe_errno(res) == Errno::INTR {
-        requeue_interrupted_op(op, res, pending);
+        requeue_interrupted_op(entry, res, pending);
         return;
     }
 
-    match op {
+    match entry.op {
         InFlightOp::Pread {
             buf, range, reply, ..
         }
@@ -646,9 +664,9 @@ fn fail_unsubmitted_op(op: InFlightOp, err: Errno) {
     }
 }
 
-fn abandon_in_flight(in_flight: HashMap<u64, InFlightOp>) {
-    for (_, op) in in_flight {
-        match op {
+fn abandon_in_flight(in_flight: HashMap<u64, InFlightEntry>) {
+    for (_, entry) in in_flight {
+        match entry.op {
             InFlightOp::Pread { fd, buf, reply, .. }
             | InFlightOp::Pwrite { fd, buf, reply, .. } => {
                 send_reply(reply, (Vec::new(), Err(Errno::CANCELED)));
@@ -687,16 +705,16 @@ fn abandon_in_flight(in_flight: HashMap<u64, InFlightOp>) {
 
 fn reap_map(
     ring: &mut UringRing,
-    in_flight: &mut HashMap<u64, InFlightOp>,
-    pending: &mut VecDeque<UringOp>,
+    in_flight: &mut HashMap<u64, InFlightEntry>,
+    pending: &mut FairQueue<UringOp>,
     allow_retry: bool,
 ) -> usize {
     let mut total = 0usize;
     let mut flushed_overflow = false;
     loop {
         let count = ring.reap_cqes(|user_data, res| {
-            if let Some(op) = in_flight.remove(&user_data) {
-                complete_op(op, res, allow_retry, pending);
+            if let Some(entry) = in_flight.remove(&user_data) {
+                complete_op(entry, res, allow_retry, pending);
             }
         });
         total += count;
@@ -717,8 +735,8 @@ fn reap_map(
     total
 }
 
-fn drain_off_executor(mut ring: UringRing, mut in_flight: HashMap<u64, InFlightOp>) {
-    let mut empty_pending = VecDeque::new();
+fn drain_off_executor(mut ring: UringRing, mut in_flight: HashMap<u64, InFlightEntry>) {
+    let mut empty_pending = FairQueue::new();
     if !in_flight.is_empty() && ring.has_sq_space() {
         let pushed = ring.push_sqe(build_async_cancel_all_sqe());
         debug_assert!(pushed);
@@ -758,7 +776,7 @@ fn drain_off_executor(mut ring: UringRing, mut in_flight: HashMap<u64, InFlightO
     }
 }
 
-struct DrainPayload(Option<(UringRing, HashMap<u64, InFlightOp>)>);
+struct DrainPayload(Option<(UringRing, HashMap<u64, InFlightEntry>)>);
 
 impl DrainPayload {
     fn run(mut self) {
@@ -778,8 +796,8 @@ impl Drop for DrainPayload {
 }
 
 struct RingState {
-    in_flight: HashMap<u64, InFlightOp>,
-    pending: VecDeque<UringOp>,
+    in_flight: HashMap<u64, InFlightEntry>,
+    pending: FairQueue<UringOp>,
     staged_ids: VecDeque<u64>,
     next_id: u64,
     ring: Option<UringRing>,
@@ -789,10 +807,17 @@ impl RingState {
     fn new(ring: UringRing) -> Self {
         Self {
             in_flight: HashMap::new(),
-            pending: VecDeque::new(),
+            pending: FairQueue::new(),
             staged_ids: VecDeque::new(),
             next_id: 1,
             ring: Some(ring),
+        }
+    }
+
+    fn enqueue_pending(&mut self, fair_key: FairKey, op: UringOp) {
+        if let Err((err, op)) = self.pending.try_push(fair_key, op) {
+            tracing::warn!(error = %err, "io_uring pending queue allocation failed");
+            fail_pending_op(op, Errno::NOMEM);
         }
     }
 
@@ -831,7 +856,7 @@ impl RingState {
             if !can_stage {
                 break;
             }
-            let Some(op) = self.pending.pop_front() else {
+            let Some((fair_key, op)) = self.pending.pop_front_with_key() else {
                 break;
             };
             let id = self.alloc_id();
@@ -842,7 +867,13 @@ impl RingState {
             };
             let pushed = ring.push_sqe(sqe);
             debug_assert!(pushed);
-            let replaced = self.in_flight.insert(id, inflight);
+            let replaced = self.in_flight.insert(
+                id,
+                InFlightEntry {
+                    fair_key,
+                    op: inflight,
+                },
+            );
             debug_assert!(replaced.is_none());
             self.staged_ids.push_back(id);
         }
@@ -874,9 +905,9 @@ impl RingState {
         for _ in 0..unconsumed {
             if let Some(id) = self.staged_ids.pop_front()
                 && id != CANCEL_USER_DATA
-                && let Some(op) = self.in_flight.remove(&id)
+                && let Some(entry) = self.in_flight.remove(&id)
             {
-                fail_unsubmitted_op(op, err);
+                fail_unsubmitted_op(entry.op, err);
             }
         }
         self.staged_ids.clear();
@@ -1051,6 +1082,35 @@ impl IowqLimitWatcher {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainOutcome {
+    Empty,
+    BatchLimitReached,
+    Shutdown,
+}
+
+fn drain_incoming(
+    rx: &mut mpsc::UnboundedReceiver<UringMessage>,
+    state: &mut RingState,
+) -> DrainOutcome {
+    let max_batch = state.ring.as_ref().map_or(1, UringRing::cq_entries);
+    let mut drained = 0usize;
+    while drained < max_batch {
+        match rx.try_recv() {
+            Ok(UringMessage::Op { fair_key, op }) => {
+                state.enqueue_pending(fair_key, op);
+                drained += 1;
+            }
+            Ok(UringMessage::Shutdown) => {
+                rx.close();
+                return DrainOutcome::Shutdown;
+            }
+            Err(_) => return DrainOutcome::Empty,
+        }
+    }
+    DrainOutcome::BatchLimitReached
+}
+
 pub(super) async fn ring_task(
     ring: UringRing,
     event_fd: AsyncFd<OwnedFd>,
@@ -1079,7 +1139,13 @@ pub(super) async fn ring_task(
                     Ok(mut guard) => {
                         drain_eventfd(&mut guard);
                         state.reap_all(true);
-                        needs_retry = state.flush_and_reap(true);
+                        let drain = drain_incoming(&mut rx, &mut state);
+                        explicit_shutdown = drain == DrainOutcome::Shutdown;
+                        needs_retry = state.flush_and_reap(!explicit_shutdown)
+                            || drain == DrainOutcome::BatchLimitReached;
+                        if explicit_shutdown {
+                            break;
+                        }
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "io_uring eventfd readable failed");
@@ -1094,19 +1160,12 @@ pub(super) async fn ring_task(
                         explicit_shutdown = true;
                         break;
                     }
-                    Some(UringMessage::Op(op)) => {
-                        state.pending.push_back(op);
-                        while let Ok(more) = rx.try_recv() {
-                            match more {
-                                UringMessage::Op(next_op) => state.pending.push_back(next_op),
-                                UringMessage::Shutdown => {
-                                    explicit_shutdown = true;
-                                    rx.close();
-                                    break;
-                                }
-                            }
-                        }
-                        needs_retry = state.flush_and_reap(!explicit_shutdown);
+                    Some(UringMessage::Op { fair_key, op }) => {
+                        state.enqueue_pending(fair_key, op);
+                        let drain = drain_incoming(&mut rx, &mut state);
+                        explicit_shutdown = drain == DrainOutcome::Shutdown;
+                        needs_retry = state.flush_and_reap(!explicit_shutdown)
+                            || drain == DrainOutcome::BatchLimitReached;
                         if explicit_shutdown {
                             break;
                         }
@@ -1115,7 +1174,13 @@ pub(super) async fn ring_task(
                 }
             }
             () = tokio::task::yield_now(), if needs_retry => {
-                needs_retry = state.flush_and_reap(true);
+                let drain = drain_incoming(&mut rx, &mut state);
+                explicit_shutdown = drain == DrainOutcome::Shutdown;
+                needs_retry = state.flush_and_reap(!explicit_shutdown)
+                    || drain == DrainOutcome::BatchLimitReached;
+                if explicit_shutdown {
+                    break;
+                }
             }
         }
     }
@@ -1149,4 +1214,186 @@ pub(super) async fn ring_task(
     drop(state);
     drop(event_fd);
     drop(exit_guard);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use rustix::io::Errno;
+    use tokio::sync::{mpsc, oneshot};
+    use voidport_actor::FairKey;
+
+    use super::{
+        DrainOutcome, InFlightEntry, InFlightOp, RingState, SharedFd, UringMessage, UringOp,
+        UringRing, complete_op, drain_incoming,
+    };
+
+    fn make_fsync_op(
+        fd: &SharedFd,
+        raw_fd: RawFd,
+    ) -> (UringOp, oneshot::Receiver<Result<(), Errno>>) {
+        let (reply, rx) = oneshot::channel();
+        let op = UringOp::Fsync {
+            fd: Arc::clone(fd),
+            raw_fd,
+            datasync: true,
+            reply,
+        };
+        (op, rx)
+    }
+
+    #[test]
+    fn ring_state_stages_pending_round_robin_and_preserves_key_on_eintr_requeue()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (ring, event_fd) = UringRing::setup_with_iowq_limits([1, 1])?;
+        let sq_entries = usize::try_from(ring.sq_entries())?;
+        let mut state = RingState::new(ring);
+
+        let (read_end, write_end) = UnixStream::pair()?;
+        let owned = OwnedFd::from(read_end);
+        let raw_fd = owned.as_raw_fd();
+        let fd: SharedFd = Arc::new(owned);
+
+        let flood_count = sq_entries * 2;
+        let mut receivers = Vec::with_capacity(flood_count + 2);
+        for _ in 0..flood_count {
+            let (op, rx) = make_fsync_op(&fd, raw_fd);
+            state.enqueue_pending(FairKey::Session(1), op);
+            receivers.push(rx);
+        }
+        for _ in 0..2 {
+            let (op, rx) = make_fsync_op(&fd, raw_fd);
+            state.enqueue_pending(FairKey::Session(2), op);
+            receivers.push(rx);
+        }
+
+        state.stage_pending();
+        assert_eq!(state.staged_ids.len(), sq_entries);
+
+        let staged_keys: Vec<FairKey> = state
+            .staged_ids
+            .iter()
+            .filter_map(|id| state.in_flight.get(id).map(|entry| entry.fair_key))
+            .collect();
+        assert_eq!(
+            &staged_keys[..4],
+            &[
+                FairKey::Session(1),
+                FairKey::Session(2),
+                FairKey::Session(1),
+                FairKey::Session(2),
+            ]
+        );
+
+        let (eintr_s1_reply, mut eintr_s1_rx) = oneshot::channel();
+        let interrupted_s1 = InFlightEntry {
+            fair_key: FairKey::Session(1),
+            op: InFlightOp::Fsync {
+                fd: Arc::clone(&fd),
+                raw_fd,
+                datasync: true,
+                reply: eintr_s1_reply,
+            },
+        };
+        complete_op(interrupted_s1, -libc::EINTR, true, &mut state.pending);
+        assert!(eintr_s1_rx.try_recv().is_err());
+
+        let (eintr_reply, mut eintr_rx) = oneshot::channel();
+        let interrupted = InFlightEntry {
+            fair_key: FairKey::Session(7),
+            op: InFlightOp::Fsync {
+                fd: Arc::clone(&fd),
+                raw_fd,
+                datasync: true,
+                reply: eintr_reply,
+            },
+        };
+        complete_op(interrupted, -libc::EINTR, true, &mut state.pending);
+        assert!(eintr_rx.try_recv().is_err());
+
+        let (first_key, first_op) = state
+            .pending
+            .pop_front_with_key()
+            .ok_or("expected requeued key 7 op")?;
+        assert_eq!(first_key, FairKey::Session(7));
+        super::fail_pending_op(first_op, Errno::CANCELED);
+        assert_eq!(eintr_rx.try_recv(), Ok(Err(Errno::CANCELED)));
+
+        let (second_key, second_op) = state
+            .pending
+            .pop_front_with_key()
+            .ok_or("expected requeued key 1 op ahead of queued key 1 ops")?;
+        assert_eq!(second_key, FairKey::Session(1));
+        assert!(eintr_s1_rx.try_recv().is_err());
+        super::fail_pending_op(second_op, Errno::CANCELED);
+        assert_eq!(eintr_s1_rx.try_recv(), Ok(Err(Errno::CANCELED)));
+        assert!(!state.pending.is_empty());
+
+        while let Some((key, op)) = state.pending.pop_front_with_key() {
+            assert_eq!(key, FairKey::Session(1));
+            super::fail_pending_op(op, Errno::CANCELED);
+        }
+
+        state.fail_unsubmitted_batch(Errno::CANCELED);
+        assert!(state.in_flight.is_empty());
+        assert!(state.pending.is_empty());
+
+        for mut rx in receivers {
+            assert_eq!(rx.try_recv(), Ok(Err(Errno::CANCELED)));
+        }
+
+        drop(state);
+        drop(event_fd);
+        drop(write_end);
+        Ok(())
+    }
+
+    #[test]
+    fn drain_incoming_caps_batch_at_cq_entries() -> Result<(), Box<dyn std::error::Error>> {
+        let (ring, event_fd) = UringRing::setup_with_iowq_limits([1, 1])?;
+        let cq_entries = ring.cq_entries();
+        let mut state = RingState::new(ring);
+
+        let (read_end, write_end) = UnixStream::pair()?;
+        let owned = OwnedFd::from(read_end);
+        let raw_fd = owned.as_raw_fd();
+        let fd: SharedFd = Arc::new(owned);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let overflow = 3usize;
+        let mut receivers = Vec::with_capacity(cq_entries + overflow);
+        for _ in 0..(cq_entries + overflow) {
+            let (op, reply_rx) = make_fsync_op(&fd, raw_fd);
+            tx.send(UringMessage::Op {
+                fair_key: FairKey::Session(1),
+                op,
+            })?;
+            receivers.push(reply_rx);
+        }
+
+        assert_eq!(
+            drain_incoming(&mut rx, &mut state),
+            DrainOutcome::BatchLimitReached
+        );
+        assert_eq!(state.pending.len(), cq_entries);
+
+        assert_eq!(drain_incoming(&mut rx, &mut state), DrainOutcome::Empty);
+        assert_eq!(state.pending.len(), cq_entries + overflow);
+
+        tx.send(UringMessage::Shutdown)?;
+        assert_eq!(drain_incoming(&mut rx, &mut state), DrainOutcome::Shutdown);
+
+        state.cancel_pending();
+        for mut reply_rx in receivers {
+            assert_eq!(reply_rx.try_recv(), Ok(Err(Errno::CANCELED)));
+        }
+
+        drop(state);
+        drop(event_fd);
+        drop(write_end);
+        Ok(())
+    }
 }

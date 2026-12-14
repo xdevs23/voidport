@@ -19,7 +19,9 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc, oneshot};
-use voidport_actor::{HostHealthHandle, IoPool, IoPoolError, try_vec_with_capacity};
+use voidport_actor::{
+    HostHealthHandle, IoPool, IoPoolError, current_fair_key, try_vec_with_capacity,
+};
 
 use self::ring::UringRing;
 use self::worker::{ShardExitGuard, UringMessage, UringOp, ring_task};
@@ -155,9 +157,10 @@ impl IoUringReactor {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(Errno::CANCELED);
         }
+        let fair_key = current_fair_key();
         let idx = self.inner.next_shard.fetch_add(1, Ordering::Relaxed) % self.inner.shards.len();
         self.inner.shards[idx]
-            .send(UringMessage::Op(op))
+            .send(UringMessage::Op { fair_key, op })
             .map_err(|_| Errno::CANCELED)
     }
 
