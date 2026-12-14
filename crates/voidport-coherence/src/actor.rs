@@ -14,6 +14,7 @@ use voidport_actor::{
 };
 use voidport_host::LeaseKind;
 
+use crate::actor_batch::BulkReleaseBatch;
 use crate::dax::DaxState;
 use crate::delegation::{DelegationEntry, DelegationStore};
 use crate::idle::{IdleIndex, IdleKey};
@@ -78,6 +79,7 @@ pub(crate) struct LingeringBatch {
 
 pub(crate) struct CoherenceActor<N: NoticeSink, D: DaxWindowBackend> {
     pub(crate) shard_id: usize,
+    pub(crate) shard_count: NonZeroUsize,
     pub(crate) coord: ActorHandle<CoordMsg>,
     pub(crate) sink: N,
     pub(crate) dax_backend: Arc<D>,
@@ -99,6 +101,7 @@ pub(crate) struct CoherenceActor<N: NoticeSink, D: DaxWindowBackend> {
     pub(crate) pending_evicts: HashMap<u64, PendingEvict>,
     pub(crate) next_linger_id: u64,
     pub(crate) lingering: HashMap<u64, LingeringBatch>,
+    pub(crate) bulk_releases: BulkReleaseBatch,
 }
 
 pub(crate) struct ShardWiring {
@@ -114,6 +117,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     pub(crate) fn new(wiring: ShardWiring, sink: N, dax_backend: Arc<D>, pool: IoPool) -> Self {
         Self {
             shard_id: wiring.shard_id,
+            shard_count: wiring.shard_count,
             sink,
             dax_backend,
             peer_coherence: Arc::new(NoopPeerCoherence),
@@ -135,6 +139,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             pending_evicts: HashMap::new(),
             next_linger_id: 0,
             lingering: HashMap::new(),
+            bulk_releases: BulkReleaseBatch::default(),
         }
     }
 
@@ -226,38 +231,6 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     {
         let (pool, weak) = (self.pool.clone(), ctx.weak_self());
         ctx.spawn(async move { send_to(&weak, into_msg(pool.spawn(job).await)) });
-    }
-
-    pub(crate) fn release_host_fd(
-        &mut self,
-        fd: SharedFd,
-        op: ReleaseOp,
-        notify: Option<ReleaseNotify>,
-        evict_id: Option<u64>,
-        ctx: &mut Ctx,
-    ) {
-        self.host_releases_in_flight += 1;
-        if let Some(ReleaseNotify::LeaseGiveUp(k)) = notify
-            && let Some(e) = self.lease_mut(k)
-        {
-            e.give_ups_in_flight += 1;
-        }
-        self.run_in_pool(
-            ctx,
-            move || {
-                if let Some(raw) = fd.borrow() {
-                    match op {
-                        ReleaseOp::CloseOnly => {}
-                        ReleaseOp::GiveUpLease | ReleaseOp::GiveUpLeaseKeepFd => {
-                            voidport_host::lease::give_up(raw);
-                        }
-                        ReleaseOp::Undelegate => voidport_host::lease::undelegate(raw),
-                    }
-                }
-                op != ReleaseOp::GiveUpLeaseKeepFd && DeferredFd::close_now(fd)
-            },
-            move |res| M::HostReleaseDone(notify, res.unwrap_or(false), evict_id),
-        );
     }
 
     pub(crate) fn dispatch(&mut self, msg: M, ctx: &mut Ctx) {
@@ -533,10 +506,12 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
             M::ProbeFinished(k, op, res) => self.handle_probe_finished(k, op, res, ctx),
             M::BreakChecked(target, fd, true) => self.trigger_host_break(target, fd, ctx),
+            M::BreakChecksBatch(results) => self.handle_break_checks_batch(results, ctx),
             M::DelegationAcquireFinished(k, op, res) => {
                 self.handle_delegation_acquire_finished(k, op, res, ctx);
             }
             M::HostReleaseDone(dn, cl, ev) => self.handle_host_release_done(dn, cl, ev, ctx),
+            M::HostReleasesBatchDone(items) => self.handle_host_releases_batch_done(items, ctx),
             M::EvictFlushed(id) => {
                 if let Some(ev) = self.pending_evicts.remove(&id) {
                     Self::finish_eviction(ev.closed_count, ev.recalled_count, ev.kind);

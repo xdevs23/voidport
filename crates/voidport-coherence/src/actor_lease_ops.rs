@@ -163,27 +163,29 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         ctx: &mut Ctx,
     ) {
         let sessions = self.leases.inner.sessions_on(file);
-        for session in sessions {
-            let key = (session, file);
-            let should_close = self.lease(key).is_some_and(|entry| {
-                !entry.closing_for_give_way
-                    && matches!(
-                        entry.state,
-                        Ls::Open {
-                            fd: Some(_),
-                            access,
-                        } | Ls::Waiting {
-                            fd: Some(_),
-                            access,
-                            ..
-                        } if kind == LeaseKind::Write
-                            || Access::of(access).kind() == LeaseKind::Write
-                    )
-            });
-            if should_close {
-                self.close_unleased_for_give_way(key, ctx);
+        self.with_bulk_releases(ctx, |actor, ctx| {
+            for session in sessions {
+                let key = (session, file);
+                let should_close = actor.lease(key).is_some_and(|entry| {
+                    !entry.closing_for_give_way
+                        && matches!(
+                            entry.state,
+                            Ls::Open {
+                                fd: Some(_),
+                                access,
+                            } | Ls::Waiting {
+                                fd: Some(_),
+                                access,
+                                ..
+                            } if kind == LeaseKind::Write
+                                || Access::of(access).kind() == LeaseKind::Write
+                        )
+                });
+                if should_close {
+                    actor.close_unleased_for_give_way(key, ctx);
+                }
             }
-        }
+        });
     }
 
     pub(crate) fn handle_give_way_closed(&mut self, k: Key, ctx: &mut Ctx) {
@@ -497,11 +499,13 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     }
 
     pub(crate) fn release_all_pending_watch_give_ups(&mut self, force_drop: bool, ctx: &mut Ctx) {
-        while let Some(id) = self.leases.pending_watch_give_ups.keys().next().copied() {
-            while let Some(params) = self.leases.pop_watch_give_up_on(id) {
-                self.release_deferred_watch_give_up(params, force_drop, ctx);
+        self.with_bulk_releases(ctx, |actor, ctx| {
+            while let Some(id) = actor.leases.pending_watch_give_ups.keys().next().copied() {
+                while let Some(params) = actor.leases.pop_watch_give_up_on(id) {
+                    actor.release_deferred_watch_give_up(params, force_drop, ctx);
+                }
             }
-        }
+        });
     }
 
     pub(crate) fn release_lease_fd_respecting_dax(

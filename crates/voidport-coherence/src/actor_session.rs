@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::os::fd::RawFd;
-use std::sync::Arc;
 use std::time::Instant;
 
 use rustix::io::Errno;
 use tokio::sync::oneshot;
-use voidport_actor::{IoPoolError, Reply, try_push_vec, try_reserve_map, try_reserve_vec};
+use voidport_actor::{Reply, try_push_vec, try_reserve_map, try_reserve_vec};
 use voidport_host::LeaseKind;
 use voidport_proto::ops::recall::Grants;
 
 use crate::actor::{
-    BridgePhase, CoherenceActor, EvictKind, LingeringBatch, PendingEvict, ReleaseNotify, StopPhase,
+    BridgePhase, CoherenceActor, EvictKind, LingeringBatch, PendingEvict, StopPhase,
 };
 use crate::delegation::DelegationState;
 use crate::idle::IdleKey;
@@ -60,24 +59,28 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     pub(crate) fn handle_breaks_lost(&mut self, ctx: &mut Ctx) {
         self.bridge = BridgePhase::Lost;
         self.drain_startup(ctx);
-        self.release_all_pending_watch_give_ups(false, ctx);
-        self.leases
-            .inner
-            .for_each_mut(|_, e| e.cancel_close_retry());
-        for k in self.leases.inner.all_keys().unwrap_or_default() {
-            if self.lease(k).is_some_and(|e| {
-                e.coverage == Coverage::HostLease && matches!(e.state, LeaseState::Held { .. })
-            }) {
-                self.start_lease_recall(k, ctx);
+        self.with_bulk_releases(ctx, |actor, ctx| {
+            actor.release_all_pending_watch_give_ups(false, ctx);
+            actor
+                .leases
+                .inner
+                .for_each_mut(|_, e| e.cancel_close_retry());
+            for k in actor.leases.inner.all_keys().unwrap_or_default() {
+                if actor.lease(k).is_some_and(|e| {
+                    e.coverage == Coverage::HostLease && matches!(e.state, LeaseState::Held { .. })
+                }) {
+                    actor.start_lease_recall(k, ctx);
+                }
             }
-        }
-        for k in self.delegations.inner.all_keys().unwrap_or_default() {
-            if self.deleg(k).is_some_and(|e| {
-                e.coverage == Coverage::HostLease && matches!(e.state, DelegationState::Held { .. })
-            }) {
-                self.start_delegation_recall(k, None, ctx);
+            for k in actor.delegations.inner.all_keys().unwrap_or_default() {
+                if actor.deleg(k).is_some_and(|e| {
+                    e.coverage == Coverage::HostLease
+                        && matches!(e.state, DelegationState::Held { .. })
+                }) {
+                    actor.start_delegation_recall(k, None, ctx);
+                }
             }
-        }
+        });
     }
 
     fn teardown_tracked_item(
@@ -108,23 +111,25 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             Err(oom) => return reply.send(Err(CoherenceError::Oom(oom))),
         };
         let evict_id = self.next_evict_id();
-        let mut remaining = 0usize;
-        for item in items {
-            remaining += usize::from(self.teardown_tracked_item(s, item, Some(evict_id), ctx));
-        }
-        for id in self.leases.inner.identities_of(s) {
-            self.release_pending_watch_give_ups_for_key((s, id), false, ctx);
-            if let Some(e) = self.lease_mut((s, id)) {
-                e.cancel_close_retry();
-                if let LeaseState::Waiting { failed, .. } = &mut e.state {
-                    *failed = Some(Errno::IO);
-                }
-                e.fail_cached_parked_io(CoherenceError::Errno(Errno::IO));
+        self.with_bulk_releases(ctx, |actor, ctx| {
+            let mut remaining = 0usize;
+            for item in items {
+                remaining += usize::from(actor.teardown_tracked_item(s, item, Some(evict_id), ctx));
             }
-            self.drain_parked_io((s, id), ctx);
-        }
-        self.fail_session_parked_dax_maps(s, CoherenceError::Errno(Errno::NODEV));
-        self.park_evict(evict_id, remaining, 0, EvictKind::Relinquish(reply));
+            for id in actor.leases.inner.identities_of(s) {
+                actor.release_pending_watch_give_ups_for_key((s, id), false, ctx);
+                if let Some(e) = actor.lease_mut((s, id)) {
+                    e.cancel_close_retry();
+                    if let LeaseState::Waiting { failed, .. } = &mut e.state {
+                        *failed = Some(Errno::IO);
+                    }
+                    e.fail_cached_parked_io(CoherenceError::Errno(Errno::IO));
+                }
+                actor.drain_parked_io((s, id), ctx);
+            }
+            actor.fail_session_parked_dax_maps(s, CoherenceError::Errno(Errno::NODEV));
+            actor.park_evict(evict_id, remaining, 0, EvictKind::Relinquish(reply));
+        });
         self.advance_stop(ctx);
     }
 
@@ -172,9 +177,11 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
 
     fn flush_linger_batch(&mut self, batch: LingeringBatch, ctx: &mut Ctx) {
         drop(batch.cancel);
-        for (k, kind, fd) in batch.leases {
-            self.release_lingering_lease(k, kind, fd, ctx);
-        }
+        self.with_bulk_releases(ctx, |actor, ctx| {
+            for (k, kind, fd) in batch.leases {
+                actor.release_lingering_lease(k, kind, fd, ctx);
+            }
+        });
     }
 
     pub(crate) fn handle_linger_expired(&mut self, id: u64, ctx: &mut Ctx) {
@@ -238,27 +245,30 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
         }
         let linger_deadline = linger_until.filter(|_| !self.is_stopping());
-        let mut lingering = Vec::new();
-        for id in self.leases.inner.identities_of(s) {
-            let k = (s, id);
-            if let Some((kind, fd)) = self.disconnect_lease(k, linger_deadline.is_some(), ctx) {
-                if try_reserve_vec(&mut lingering, 1).is_ok() {
-                    lingering.push((k, kind, fd));
-                } else {
-                    self.release_lingering_lease(k, kind, fd, ctx);
+        self.with_bulk_releases(ctx, |actor, ctx| {
+            let mut lingering = Vec::new();
+            for id in actor.leases.inner.identities_of(s) {
+                let k = (s, id);
+                if let Some((kind, fd)) = actor.disconnect_lease(k, linger_deadline.is_some(), ctx)
+                {
+                    if try_reserve_vec(&mut lingering, 1).is_ok() {
+                        lingering.push((k, kind, fd));
+                    } else {
+                        actor.release_lingering_lease(k, kind, fd, ctx);
+                    }
                 }
             }
-        }
-        if let Some(deadline) = linger_deadline
-            && !lingering.is_empty()
-        {
-            self.park_lingering_leases(lingering, deadline, ctx);
-        }
-        for id in self.delegations.inner.identities_of(s) {
-            self.disconnect_delegation((s, id), ctx);
-        }
-        self.fail_session_parked_dax_maps(s, CoherenceError::Stopping);
-        self.unmap_matching(|slot| slot.key.0 == s, ctx);
+            if let Some(deadline) = linger_deadline
+                && !lingering.is_empty()
+            {
+                actor.park_lingering_leases(lingering, deadline, ctx);
+            }
+            for id in actor.delegations.inner.identities_of(s) {
+                actor.disconnect_delegation((s, id), ctx);
+            }
+            actor.fail_session_parked_dax_maps(s, CoherenceError::Stopping);
+            actor.unmap_matching(|slot| slot.key.0 == s, ctx);
+        });
     }
 
     pub(crate) fn handle_session_disconnected(
@@ -329,18 +339,20 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if self.coord.send(CoordMsg::MarkSessionLapsed(s)).is_err() {
             tracing::trace!("coherence coordinator stopped before lapse broadcast");
         }
-        match settled_target {
-            RecallTarget::Lease(k) | RecallTarget::StalePages(k) => {
-                ignore_bool(self.teardown_lease(k, true, None, ctx));
+        self.with_bulk_releases(ctx, |actor, ctx| {
+            match settled_target {
+                RecallTarget::Lease(k) | RecallTarget::StalePages(k) => {
+                    ignore_bool(actor.teardown_lease(k, true, None, ctx));
+                }
+                RecallTarget::Delegation(k) => actor.drop_delegation(k, ctx),
+                RecallTarget::Window(file) => actor.settle_window_recall_by_id(file, rid, ctx),
+                RecallTarget::Synthesized => {}
             }
-            RecallTarget::Delegation(k) => self.drop_delegation(k, ctx),
-            RecallTarget::Window(file) => self.settle_window_recall_by_id(file, rid, ctx),
-            RecallTarget::Synthesized => {}
-        }
-        for item in tracked {
-            ignore_bool(self.teardown_tracked_item(s, item, None, ctx));
-        }
-        self.fail_session_parked_dax_maps(s, CoherenceError::Errno(Errno::NODEV));
+            for item in tracked {
+                ignore_bool(actor.teardown_tracked_item(s, item, None, ctx));
+            }
+            actor.fail_session_parked_dax_maps(s, CoherenceError::Errno(Errno::NODEV));
+        });
         self.advance_stop(ctx);
     }
 
@@ -354,10 +366,12 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     ) {
         let tracked = self.recalls.apply_lapse(s, epoch, lapsed);
         if lapsed {
-            for item in tracked {
-                ignore_bool(self.teardown_tracked_item(s, item, None, ctx));
-            }
-            self.fail_session_parked_dax_maps(s, CoherenceError::Errno(Errno::NODEV));
+            self.with_bulk_releases(ctx, |actor, ctx| {
+                for item in tracked {
+                    ignore_bool(actor.teardown_tracked_item(s, item, None, ctx));
+                }
+                actor.fail_session_parked_dax_maps(s, CoherenceError::Errno(Errno::NODEV));
+            });
         }
         if let Some(reply) = reply {
             reply.send(());
@@ -391,61 +405,6 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
     }
 
-    pub(crate) fn handle_host_break_unknown(&mut self, ctx: &mut Ctx) {
-        let entries: Vec<_> = self.leases.by_fd.iter().map(|(&fd, &t)| (fd, t)).collect();
-        for (fd, target) in entries {
-            if let BreakTarget::Lease(k) = target
-                && let Some(LeaseState::Acquiring {
-                    registered_fd,
-                    needs_break_check,
-                    ..
-                }) = self.lease_mut(k).map(|e| &mut e.state)
-                && *registered_fd == Some(fd)
-            {
-                *needs_break_check = true;
-                continue;
-            }
-            self.dispatch_break_check(target, fd, ctx);
-        }
-    }
-
-    pub(crate) fn dispatch_break_check(&self, target: BreakTarget, fd: RawFd, ctx: &mut Ctx) {
-        let Some((shared, lease_kind)) = (match target {
-            BreakTarget::Lease(k) => match self.lease(k).map(|e| &e.state) {
-                Some(LeaseState::Held { lease, .. }) if lease.registered_fd == Some(fd) => lease
-                    .fd
-                    .as_ref()
-                    .map(|sh| (Arc::clone(sh), Some(lease.kind))),
-                _ => None,
-            },
-            BreakTarget::Delegation(k) => match self.deleg(k).map(|e| &e.state) {
-                Some(DelegationState::Held {
-                    fd: Some(sh),
-                    registered_fd: Some(raw),
-                    ..
-                }) if *raw == fd => Some((Arc::clone(sh), None)),
-                _ => None,
-            },
-        }) else {
-            return;
-        };
-        self.run_in_pool(
-            ctx,
-            move || {
-                shared.borrow().map_or(Ok(true), |r| match lease_kind {
-                    Some(k) => voidport_host::lease::is_broken(r, k),
-                    None => voidport_host::lease::is_undelegated(r),
-                })
-            },
-            move |res| {
-                let broken = res
-                    .and_then(|r| r.map_err(|_| IoPoolError::Closed))
-                    .unwrap_or(true);
-                CoherenceMsg::BreakChecked(target, fd, broken)
-            },
-        );
-    }
-
     pub(crate) fn start_eviction(
         &mut self,
         count: usize,
@@ -457,19 +416,21 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             return Self::finish_eviction(0, 0, kind);
         }
         let evict_id = self.next_evict_id();
-        let (mut remaining, mut recalled) = (0usize, 0usize);
-        for _ in 0..count {
-            let Some((key, _)) = self.idle.pop_oldest_up_to(max_kind) else {
-                break;
-            };
-            let (rel, rec) = match key {
-                IdleKey::Lease(k) => self.evict_idle_lease(k, Some(evict_id), ctx),
-                IdleKey::Delegation(k) => self.evict_idle_delegation(k, Some(evict_id), ctx),
-            };
-            remaining += usize::from(rel);
-            recalled += usize::from(rec);
-        }
-        self.park_evict(evict_id, remaining, recalled, kind);
+        self.with_bulk_releases(ctx, |actor, ctx| {
+            let (mut remaining, mut recalled) = (0usize, 0usize);
+            for _ in 0..count {
+                let Some((key, _)) = actor.idle.pop_oldest_up_to(max_kind) else {
+                    break;
+                };
+                let (rel, rec) = match key {
+                    IdleKey::Lease(k) => actor.evict_idle_lease(k, Some(evict_id), ctx),
+                    IdleKey::Delegation(k) => actor.evict_idle_delegation(k, Some(evict_id), ctx),
+                };
+                remaining += usize::from(rel);
+                recalled += usize::from(rec);
+            }
+            actor.park_evict(evict_id, remaining, recalled, kind);
+        });
     }
 
     fn spawn_flush(&self, done: CoherenceMsg, ctx: &mut Ctx) {
@@ -497,35 +458,6 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
     }
 
-    pub(crate) fn handle_host_release_done(
-        &mut self,
-        notify: Option<ReleaseNotify>,
-        closed: bool,
-        evict_id: Option<u64>,
-        ctx: &mut Ctx,
-    ) {
-        self.host_releases_in_flight = self.host_releases_in_flight.saturating_sub(1);
-        match notify {
-            Some(ReleaseNotify::Delegation(k)) => {
-                if let Some(e) = self.deleg_mut(k) {
-                    e.undelegating = e.undelegating.saturating_sub(1);
-                }
-                self.drain_own_change_waiters_on(k.1, ctx);
-                self.delegations.prune(k);
-            }
-            Some(ReleaseNotify::LeaseGiveUp(k)) => {
-                if let Some(e) = self.lease_mut(k) {
-                    e.give_ups_in_flight = e.give_ups_in_flight.saturating_sub(1);
-                }
-                self.leases.prune(k);
-                self.wake_give_up_waiters(k.1, ctx);
-            }
-            None => {}
-        }
-        self.complete_evict_release(evict_id, closed, ctx);
-        self.advance_stop(ctx);
-    }
-
     pub(crate) fn finish_eviction(closed_count: usize, recalled_count: usize, kind: EvictKind) {
         match kind {
             EvictKind::Explicit(reply) => reply.send(EvictCounts {
@@ -548,33 +480,35 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             self.stop = StopPhase::Draining;
             self.recalls.fail_all_on_stop();
             self.dax.fail_all_on_stop();
-            for (_, batch) in std::mem::take(&mut self.lingering) {
-                self.flush_linger_batch(batch, ctx);
-            }
-            self.release_all_pending_watch_give_ups(true, ctx);
-            for k in self.leases.inner.all_keys().unwrap_or_default() {
-                if let Some(e) = self.lease_mut(k) {
-                    e.cancel_close_retry();
-                    e.fail_parked(CoherenceError::Stopping);
+            self.with_bulk_releases(ctx, |actor, ctx| {
+                for (_, batch) in std::mem::take(&mut actor.lingering) {
+                    actor.flush_linger_batch(batch, ctx);
                 }
-                match self.lease(k).map(|e| &e.state) {
-                    Some(LeaseState::Held { .. }) => self.start_lease_recall(k, ctx),
-                    Some(
-                        LeaseState::Open { fd: Some(_), .. }
-                        | LeaseState::Waiting { fd: Some(_), .. },
-                    ) => {
-                        self.close_unleased_for_give_way(k, ctx);
+                actor.release_all_pending_watch_give_ups(true, ctx);
+                for k in actor.leases.inner.all_keys().unwrap_or_default() {
+                    if let Some(e) = actor.lease_mut(k) {
+                        e.cancel_close_retry();
+                        e.fail_parked(CoherenceError::Stopping);
                     }
-                    _ => {}
+                    match actor.lease(k).map(|e| &e.state) {
+                        Some(LeaseState::Held { .. }) => actor.start_lease_recall(k, ctx),
+                        Some(
+                            LeaseState::Open { fd: Some(_), .. }
+                            | LeaseState::Waiting { fd: Some(_), .. },
+                        ) => {
+                            actor.close_unleased_for_give_way(k, ctx);
+                        }
+                        _ => {}
+                    }
                 }
-            }
-            self.fail_all_delegations_on_stop();
-            for k in self.delegations.inner.all_keys().unwrap_or_default() {
-                self.start_delegation_recall(k, None, ctx);
-            }
-            for ((session, file), node_id) in self.dax.unique_file_sessions() {
-                self.open_window_recall(file, session, node_id, 0, ctx);
-            }
+                actor.fail_all_delegations_on_stop();
+                for k in actor.delegations.inner.all_keys().unwrap_or_default() {
+                    actor.start_delegation_recall(k, None, ctx);
+                }
+                for ((session, file), node_id) in actor.dax.unique_file_sessions() {
+                    actor.open_window_recall(file, session, node_id, 0, ctx);
+                }
+            });
         }
         self.advance_stop(ctx);
     }

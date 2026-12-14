@@ -706,32 +706,36 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     }
 
     fn wake_all_watch_waiters(&mut self, skip: &[HostIdentity], arm_retry: bool, ctx: &mut Ctx) {
-        if let Ok(mut ids) = try_vec_with_capacity::<HostIdentity>(self.leases.watch_waiters.len())
-        {
-            ids.extend(
-                self.leases
-                    .watch_waiters
-                    .keys()
-                    .copied()
-                    .filter(|id| !skip.contains(id)),
-            );
-            for id in ids {
-                self.wake_watch_waiters_on(id, arm_retry, ctx);
+        self.with_bulk_releases(ctx, |actor, ctx| {
+            if let Ok(mut ids) =
+                try_vec_with_capacity::<HostIdentity>(actor.leases.watch_waiters.len())
+            {
+                ids.extend(
+                    actor
+                        .leases
+                        .watch_waiters
+                        .keys()
+                        .copied()
+                        .filter(|id| !skip.contains(id)),
+                );
+                for id in ids {
+                    actor.wake_watch_waiters_on(id, arm_retry, ctx);
+                }
+                return;
             }
-            return;
-        }
-        let mut after = None;
-        while let Some(id) = self
-            .leases
-            .watch_waiters
-            .keys()
-            .copied()
-            .filter(|id| !skip.contains(id) && after.is_none_or(|prev| *id > prev))
-            .min()
-        {
-            after = Some(id);
-            self.wake_watch_waiters_on(id, arm_retry, ctx);
-        }
+            let mut after = None;
+            while let Some(id) = actor
+                .leases
+                .watch_waiters
+                .keys()
+                .copied()
+                .filter(|id| !skip.contains(id) && after.is_none_or(|prev| *id > prev))
+                .min()
+            {
+                after = Some(id);
+                actor.wake_watch_waiters_on(id, arm_retry, ctx);
+            }
+        });
     }
 
     fn reinstall_lost_watch(

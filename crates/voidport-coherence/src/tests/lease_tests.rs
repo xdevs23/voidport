@@ -15,8 +15,9 @@ use voidport_proto::ops::recall::Grants;
 use voidport_session::Window;
 
 use crate::tests::{
-    NoticeEvent, ack_next_recall, create_ext4_file, default_window, must, must_some, open_fd_count,
-    open_req, pin_existing_ro, recv_notice, start_harness, subscribe_with_window,
+    NoticeEvent, ack_next_recall, create_ext4_file, default_window, must, must_some,
+    open_fd_count_under, open_req, pin_existing_ro, recv_notice, start_harness,
+    subscribe_with_window,
 };
 use crate::{
     CoherenceConfig, CoherenceError, Coverage, DelegationGrant, Delivery, DirectMode,
@@ -128,6 +129,7 @@ async fn idle_lease_eviction_priority_and_emfile_renew_recovery() {
     let calls = Arc::new(AtomicUsize::new(0));
     let fds_before = Arc::new(AtomicUsize::new(0));
     let fds_after = Arc::new(AtomicUsize::new(0));
+    let watch_dir = dir.path().to_path_buf();
     let (calls_ref, before_ref, after_ref) = (
         Arc::clone(&calls),
         Arc::clone(&fds_before),
@@ -136,10 +138,10 @@ async fn idle_lease_eviction_priority_and_emfile_renew_recovery() {
     let config = CoherenceConfig {
         break_time_reader: Arc::new(move || {
             if calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
-                before_ref.store(open_fd_count(), Ordering::SeqCst);
+                before_ref.store(open_fd_count_under(&watch_dir), Ordering::SeqCst);
                 Err(io::Error::from(Errno::MFILE))
             } else {
-                after_ref.store(open_fd_count(), Ordering::SeqCst);
+                after_ref.store(open_fd_count_under(&watch_dir), Ordering::SeqCst);
                 Ok(Duration::from_secs(40))
             }
         }),

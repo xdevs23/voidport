@@ -175,9 +175,11 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     pub(crate) fn handle_mounts_changed(&mut self, ctx: &mut Ctx) {
         self.delegations.mount_generation = self.delegations.mount_generation.wrapping_add(1);
         let gen_id = self.delegations.mount_generation;
-        for k in self.delegations.inner.all_keys().unwrap_or_default() {
-            self.start_delegation_recall(k, Some(gen_id), ctx);
-        }
+        self.with_bulk_releases(ctx, |actor, ctx| {
+            for k in actor.delegations.inner.all_keys().unwrap_or_default() {
+                actor.start_delegation_recall(k, Some(gen_id), ctx);
+            }
+        });
     }
 
     pub(crate) fn fail_all_delegations_on_stop(&mut self) {

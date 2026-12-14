@@ -284,8 +284,7 @@ impl RetryHarness {
             self.handle.send(CoherenceMsg::HostBreakUnknown),
             "trigger break check",
         );
-        self.settle_round().await;
-        let recall_id = match must(self.notices.try_recv(), "expected break recall notice") {
+        let recall_id = match must_some(self.notices.recv().await, "expected break recall notice") {
             NoticeEvent::Recall {
                 session: s,
                 recall_id,
@@ -302,9 +301,8 @@ impl RetryHarness {
                 .ask(|reply| CoherenceMsg::AcknowledgeRecall(session, recall_id, reply))
                 .await
         });
-        self.settle_round().await;
         let (watch_pin, watch_kind, watch_reply) =
-            match must(self.watch_rx.try_recv(), "expected WatchCmd::Add") {
+            match must_some(self.watch_rx.recv().await, "expected WatchCmd::Add") {
                 WatchCmd::Add {
                     pin, kind, reply, ..
                 } => (pin, kind, reply),

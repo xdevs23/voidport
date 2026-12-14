@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+mod bulk_batch_tests;
 mod close_retry_tests;
 mod dax_deleg_tests;
 mod ext_break_tests;
@@ -55,8 +56,14 @@ pub(crate) fn page_size() -> u64 {
     )
 }
 
-pub(crate) fn open_fd_count() -> usize {
-    must(std::fs::read_dir("/proc/self/fd"), "read /proc/self/fd").count()
+pub(crate) fn open_fd_count_under(dir: &Path) -> usize {
+    let entries = must(std::fs::read_dir("/proc/self/fd"), "read /proc/self/fd");
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            std::fs::read_link(entry.path()).is_ok_and(|target| target.starts_with(dir))
+        })
+        .count()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
