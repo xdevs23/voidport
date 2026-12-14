@@ -522,3 +522,77 @@ async fn serve_aborts_immediately_when_holder_closes_pair_even_after_stop() -> T
     assert!(matches!(outcome, Err(HolderError::Gone)));
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn holder_closes_control_socket_before_delivering_stop() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let state_file = dir.path().join("state.toml");
+    let lock_file = std::fs::File::create(dir.path().join("state.toml.lock"))?;
+    let control_path = dir.path().join("control.sock");
+    let alias_path = dir.path().join("control.alias.sock");
+    let control = UnixSocket::bind(&control_path)?;
+    std::fs::hard_link(&control_path, &alias_path)?;
+
+    let mut held = Held::bind(
+        LockDescriptors::new(state_file.clone(), OwnedFd::from(lock_file), None),
+        control,
+        &[],
+    )?;
+
+    let (holder_end, worker_end) = channel::pair()?;
+    let (ended_tx, ended_rx) = oneshot::channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+
+    let holder_task = tokio::spawn(async move {
+        hold_in_process(
+            &mut held,
+            holder_end,
+            async move { drop(ended_rx.await) },
+            async move { drop(stop_rx.await) },
+        )
+        .await?;
+        Ok::<Held, PairError>(held)
+    });
+
+    let state_for_serve = state_file.clone();
+    let control_for_serve = control_path.clone();
+    let control_to_check = control_path.clone();
+    let alias_for_serve = alias_path.clone();
+    let worker_task = tokio::spawn(async move {
+        serve::<HolderError>(
+            worker_end,
+            &state_for_serve,
+            &control_for_serve,
+            async move |s| {
+                drop(s.handed);
+                s.ready.report().await?;
+
+                let before = std::os::unix::net::UnixStream::connect(&alias_for_serve);
+                assert!(before.is_ok(), "holder should still listen before stop");
+                drop(before);
+
+                assert!(stop_tx.send(()).is_ok());
+                s.stopped.asked().await?;
+
+                assert!(
+                    !control_to_check.exists(),
+                    "holder must unlink control socket before delivering stop"
+                );
+                let after = std::os::unix::net::UnixStream::connect(&alias_for_serve);
+                assert_eq!(
+                    after.err().map(|error| error.kind()),
+                    Some(io::ErrorKind::ConnectionRefused),
+                    "holder must close control listener fd before delivering stop"
+                );
+                Ok(())
+            },
+        )
+        .await
+    });
+
+    worker_task.await??;
+    assert!(ended_tx.send(()).is_ok());
+    let held = holder_task.await??;
+    assert_eq!(held.control_socket(), control_path.as_path());
+    Ok(())
+}

@@ -54,7 +54,8 @@ impl LockDescriptors {
 
 #[derive(Debug)]
 pub struct Held {
-    control: UnixSocket,
+    control_path: PathBuf,
+    control: Option<UnixSocket>,
     listeners: Vec<HeldSocket>,
     next_id: HeldId,
     lock: LockDescriptors,
@@ -96,8 +97,10 @@ impl Held {
         listeners: &[Listener],
     ) -> Result<Self, ListenerError> {
         let sockets = BoundSocket::bind_all(listeners)?;
+        let control_path = control.path().to_path_buf();
         let mut held = Self {
-            control,
+            control_path,
+            control: Some(control),
             listeners: Vec::with_capacity(sockets.len()),
             next_id: HeldId::FIRST,
             lock,
@@ -111,7 +114,7 @@ impl Held {
 
     #[must_use]
     pub fn control_socket(&self) -> &Path {
-        self.control.path()
+        &self.control_path
     }
 
     #[must_use]
@@ -133,10 +136,13 @@ impl Held {
                 Outgoing::new(&HandOver::Lock, self.lock.descriptors())?,
                 HandOverStep::Control,
             ),
-            HandOverStep::Control => (
-                Outgoing::new(&HandOver::Control, [self.control.as_fd()])?,
-                HandOverStep::Listener(0),
-            ),
+            HandOverStep::Control => {
+                let control = self.control.as_ref().ok_or(PairError::ControlClosed)?;
+                (
+                    Outgoing::new(&HandOver::Control, [control.as_fd()])?,
+                    HandOverStep::Listener(0),
+                )
+            }
             HandOverStep::Listener(index) => match self.listeners.get(index) {
                 Some(listener) => (
                     listener.message(HandOver::Listener)?,
@@ -182,6 +188,7 @@ impl Held {
     }
 
     pub(super) fn close_listeners(&mut self) {
+        self.control = None;
         self.listeners.clear();
     }
 

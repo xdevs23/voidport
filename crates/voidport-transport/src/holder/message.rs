@@ -288,6 +288,8 @@ pub enum PairError {
     Envelope(#[source] io::Error),
     #[error("a message included unexpected file descriptors")]
     UnexpectedDescriptors,
+    #[error("the control socket was already closed")]
+    ControlClosed,
     #[error("the socket could not be shut down")]
     ShutDown(#[source] io::Error),
 }

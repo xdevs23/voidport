@@ -63,6 +63,16 @@ impl FdRecovery {
     }
 }
 
+trait ControlAcceptor: Send {
+    fn accept(&mut self) -> impl Future<Output = io::Result<UnixStream>> + Send;
+}
+
+impl ControlAcceptor for tokio::net::UnixListener {
+    async fn accept(&mut self) -> io::Result<UnixStream> {
+        Self::accept(self).await.map(|(stream, _)| stream)
+    }
+}
+
 pub async fn serve(
     socket: HandedUnixSocket,
     service: StateService,
@@ -72,22 +82,15 @@ pub async fn serve(
     let std_listener = socket.into_listener();
     std_listener.set_nonblocking(true)?;
     let listener = tokio::net::UnixListener::from_std(std_listener)?;
-    serve_with_acceptor(service, fd_recovery, shutdown, || async {
-        listener.accept().await.map(|(stream, _)| stream)
-    })
-    .await
+    serve_with_acceptor(service, fd_recovery, shutdown, listener).await
 }
 
-async fn serve_with_acceptor<F, Fut>(
+async fn serve_with_acceptor(
     service: StateService,
     fd_recovery: FdRecovery,
     shutdown: impl Future<Output = ()> + Send,
-    mut accept_once: F,
-) -> io::Result<()>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = io::Result<UnixStream>>,
-{
+    mut acceptor: impl ControlAcceptor,
+) -> io::Result<()> {
     let mut connections = JoinSet::new();
     let mut shutdown = std::pin::pin!(shutdown);
     let (stop, stop_signal) = watch::channel(false);
@@ -99,7 +102,7 @@ where
         tokio::select! {
             biased;
             () = &mut shutdown => break,
-            accepted = accept_once() => match accepted {
+            accepted = acceptor.accept() => match accepted {
                 Ok(stream) => {
                     drop(connections.spawn(serve_connection(
                         stream,
@@ -126,6 +129,7 @@ where
         }
     }
 
+    drop(acceptor);
     stop.send_modify(|stopped| *stopped = true);
     while let Some(res) = connections.join_next().await {
         if let Err(error) = res {
@@ -421,6 +425,40 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    struct ScriptedAcceptor {
+        outcomes: VecDeque<io::Result<UnixStream>>,
+        notify_on_err: Option<Arc<Notify>>,
+    }
+
+    impl ScriptedAcceptor {
+        fn new(outcomes: impl IntoIterator<Item = io::Result<UnixStream>>) -> Self {
+            Self {
+                outcomes: outcomes.into_iter().collect(),
+                notify_on_err: None,
+            }
+        }
+
+        fn notify_on_err(mut self, released: Arc<Notify>) -> Self {
+            self.notify_on_err = Some(released);
+            self
+        }
+    }
+
+    impl ControlAcceptor for ScriptedAcceptor {
+        async fn accept(&mut self) -> io::Result<UnixStream> {
+            match self.outcomes.pop_front() {
+                Some(Err(err)) => {
+                    if let Some(released) = &self.notify_on_err {
+                        released.notify_waiters();
+                    }
+                    Err(err)
+                }
+                Some(Ok(stream)) => Ok(stream),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
     struct TestEvictor {
         freed: usize,
         calls: AtomicUsize,
@@ -481,7 +519,7 @@ mod tests {
         let dir = TempDir::new()?;
         let (service, runner, io) = spawn_test_service(&dir)?;
         let (server_end, mut client_end) = UnixStream::pair()?;
-        let mut outcomes = VecDeque::from([
+        let acceptor = ScriptedAcceptor::new([
             Err(io::Error::from_raw_os_error(Errno::MFILE.raw_os_error())),
             Ok(server_end),
         ]);
@@ -501,15 +539,7 @@ mod tests {
             async move {
                 drop(shutdown_rx.await);
             },
-            move || {
-                let next = outcomes.pop_front();
-                async move {
-                    match next {
-                        Some(res) => res,
-                        None => std::future::pending().await,
-                    }
-                }
-            },
+            acceptor,
         ));
 
         query_namespaces(&mut client_end).await?;
@@ -528,7 +558,7 @@ mod tests {
         let dir = TempDir::new()?;
         let (service, runner, io) = spawn_test_service(&dir)?;
         let (server_end, mut client_end) = UnixStream::pair()?;
-        let mut outcomes = VecDeque::from([
+        let acceptor = ScriptedAcceptor::new([
             Err(io::Error::from_raw_os_error(Errno::NFILE.raw_os_error())),
             Ok(server_end),
         ]);
@@ -547,15 +577,7 @@ mod tests {
             async move {
                 drop(shutdown_rx.await);
             },
-            move || {
-                let next = outcomes.pop_front();
-                async move {
-                    match next {
-                        Some(res) => res,
-                        None => std::future::pending().await,
-                    }
-                }
-            },
+            acceptor,
         ));
 
         assert_eq!(evict_rx.recv().await, Some(()));
@@ -576,7 +598,7 @@ mod tests {
         let (service, runner, io) = spawn_test_service(&dir)?;
         let (first_server, mut first_client) = UnixStream::pair()?;
         let (second_server, mut second_client) = UnixStream::pair()?;
-        let mut outcomes = VecDeque::from([
+        let acceptor = ScriptedAcceptor::new([
             Ok(first_server),
             Err(io::Error::from_raw_os_error(Errno::MFILE.raw_os_error())),
             Ok(second_server),
@@ -595,15 +617,7 @@ mod tests {
             async move {
                 drop(shutdown_rx.await);
             },
-            move || {
-                let next = outcomes.pop_front();
-                async move {
-                    match next {
-                        Some(res) => res,
-                        None => std::future::pending().await,
-                    }
-                }
-            },
+            acceptor,
         ));
 
         query_namespaces(&mut first_client).await?;
@@ -625,11 +639,11 @@ mod tests {
         let (service, runner, io) = spawn_test_service(&dir)?;
         let (server_end, mut client_end) = UnixStream::pair()?;
         let released = Arc::new(Notify::new());
-        let released_in_accept = Arc::clone(&released);
-        let mut outcomes = VecDeque::from([
+        let acceptor = ScriptedAcceptor::new([
             Err(io::Error::from_raw_os_error(Errno::MFILE.raw_os_error())),
             Ok(server_end),
-        ]);
+        ])
+        .notify_on_err(Arc::clone(&released));
         let evictor = Arc::new(TestEvictor {
             freed: 0,
             calls: AtomicUsize::new(0),
@@ -643,20 +657,7 @@ mod tests {
             async move {
                 drop(shutdown_rx.await);
             },
-            move || {
-                let next = outcomes.pop_front();
-                let released_now = Arc::clone(&released_in_accept);
-                async move {
-                    match next {
-                        Some(Err(err)) => {
-                            released_now.notify_waiters();
-                            Err(err)
-                        }
-                        Some(Ok(stream)) => Ok(stream),
-                        None => std::future::pending().await,
-                    }
-                }
-            },
+            acceptor,
         ));
 
         query_namespaces(&mut client_end).await?;
@@ -709,6 +710,44 @@ mod tests {
 
         drop(stop_tx);
         task.await?;
+        runner.stop().await?;
+        io.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_closes_control_listener_before_ending_active_connections() -> TestResult {
+        let dir = TempDir::new()?;
+        let (service, runner, io) = spawn_test_service(&dir)?;
+        let sock_path = dir.path().join("control.sock");
+        let std_listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
+        let handed = HandedUnixSocket::new(sock_path.clone(), std_listener);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(serve(
+            handed,
+            service,
+            FdRecovery::new(Arc::new(Notify::new())),
+            async move {
+                drop(shutdown_rx.await);
+            },
+        ));
+
+        let mut client = UnixStream::connect(&sock_path).await?;
+        query_namespaces(&mut client).await?;
+
+        assert!(shutdown_tx.send(()).is_ok());
+
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        assert_eq!(reader.read_line(&mut line).await?, 0);
+
+        let reconnect = UnixStream::connect(&sock_path).await;
+        assert_eq!(
+            reconnect.err().map(|error| error.kind()),
+            Some(io::ErrorKind::ConnectionRefused)
+        );
+
+        server_task.await??;
         runner.stop().await?;
         io.close().await;
         Ok(())
