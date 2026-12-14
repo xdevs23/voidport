@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, c_char, c_void};
+use std::future;
 use std::mem::{self, ManuallyDrop, MaybeUninit};
 use std::ops::Range;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
@@ -16,10 +17,11 @@ use rustix::io_uring::{
     io_uring_user_data,
 };
 use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use voidport_actor::HealthSnapshot;
 
 use super::SharedFd;
-use super::ring::UringRing;
+use super::ring::{UringRing, is_iowq_unsupported, log_iowq_unsupported_once};
 
 const CANCEL_USER_DATA: u64 = 0;
 
@@ -986,19 +988,92 @@ impl Drop for ShardExitGuard {
     }
 }
 
+struct IowqLimitWatcher {
+    rx: Option<watch::Receiver<HealthSnapshot>>,
+    last_workers: [u32; 2],
+}
+
+impl IowqLimitWatcher {
+    fn new(rx: Option<watch::Receiver<HealthSnapshot>>, initial_workers: [u32; 2]) -> Self {
+        Self {
+            rx,
+            last_workers: initial_workers,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    async fn next_snapshot(&mut self) -> Option<HealthSnapshot> {
+        match self.rx.as_mut() {
+            Some(rx) => match rx.changed().await {
+                Ok(()) => Some(*rx.borrow_and_update()),
+                Err(_) => None,
+            },
+            None => future::pending().await,
+        }
+    }
+
+    fn apply_snapshot(&mut self, ring: &UringRing, snapshot: Option<HealthSnapshot>) {
+        let Some(snapshot) = snapshot else {
+            self.rx = None;
+            return;
+        };
+        let next = snapshot.io_wq_max_workers();
+        if next == self.last_workers {
+            return;
+        }
+        match ring.set_iowq_max_workers(next) {
+            Ok(previous) => {
+                tracing::trace!(
+                    previous_bounded = previous[0],
+                    previous_unbound = previous[1],
+                    bounded = next[0],
+                    unbound = next[1],
+                    "updated io_uring io-wq max workers"
+                );
+                self.last_workers = next;
+            }
+            Err(err) if is_iowq_unsupported(err) => {
+                log_iowq_unsupported_once(err);
+                self.rx = None;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    bounded = next[0],
+                    unbound = next[1],
+                    "failed to update io_uring io-wq worker limit"
+                );
+            }
+        }
+    }
+}
+
 pub(super) async fn ring_task(
     ring: UringRing,
     event_fd: AsyncFd<OwnedFd>,
     mut rx: mpsc::UnboundedReceiver<UringMessage>,
     exit_guard: ShardExitGuard,
+    health_rx: Option<watch::Receiver<HealthSnapshot>>,
+    initial_iowq_workers: [u32; 2],
 ) {
     let mut state = RingState::new(ring);
+    let mut iowq_watcher = IowqLimitWatcher::new(health_rx, initial_iowq_workers);
     let mut explicit_shutdown = false;
     let mut needs_retry = false;
 
     loop {
         tokio::select! {
             biased;
+            maybe_snapshot = iowq_watcher.next_snapshot(),
+                if iowq_watcher.is_active() && state.ring.is_some() =>
+            {
+                if let Some(ring) = state.ring.as_ref() {
+                    iowq_watcher.apply_snapshot(ring, maybe_snapshot);
+                }
+            }
             readable = event_fd.readable(), if !state.in_flight.is_empty() => {
                 match readable {
                     Ok(mut guard) => {

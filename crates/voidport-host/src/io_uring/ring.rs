@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::ptr::{self, NonNull};
+use std::sync::Once;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustix::event::{EventfdFlags, eventfd};
@@ -84,6 +85,30 @@ fn aligned_offset<T>(raw: u32) -> Result<usize, Errno> {
         return Err(Errno::INVAL);
     }
     Ok(offset)
+}
+
+pub(super) fn is_iowq_unsupported(err: Errno) -> bool {
+    matches!(err, Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)
+}
+
+pub(super) fn log_iowq_unsupported_once(err: Errno) {
+    static LOGGED: Once = Once::new();
+    LOGGED.call_once(|| {
+        tracing::debug!(
+            error = %err,
+            "IORING_REGISTER_IOWQ_MAX_WORKERS unsupported by kernel; continuing without worker cap"
+        );
+    });
+}
+
+fn log_iowq_register_failed_once(err: Errno) {
+    static LOGGED: Once = Once::new();
+    LOGGED.call_once(|| {
+        tracing::warn!(
+            error = %err,
+            "IORING_REGISTER_IOWQ_MAX_WORKERS failed during setup; continuing without worker cap"
+        );
+    });
 }
 
 fn setup_ring_fd() -> Result<(OwnedFd, io_uring_params), Errno> {
@@ -208,6 +233,7 @@ pub(super) struct UringRing {
     cq_cqes_off: usize,
     cq_mask: u32,
     cq_head_local: u32,
+    iowq_supported: bool,
 }
 
 // SAFETY: Unavoidable because `UringRing` holds `NonNull<c_void>` ring mappings
@@ -217,7 +243,9 @@ pub(super) struct UringRing {
 unsafe impl Send for UringRing {}
 
 impl UringRing {
-    pub(super) fn setup() -> Result<(Self, OwnedFd), Errno> {
+    pub(super) fn setup_with_iowq_limits(
+        initial_max_workers: [u32; 2],
+    ) -> Result<(Self, OwnedFd), Errno> {
         let (ring_fd, params) = setup_ring_fd()?;
         let (sq_ring_map, cq_ring_map, sqes_map) = map_ring_regions(ring_fd.as_fd(), &params)?;
 
@@ -277,7 +305,7 @@ impl UringRing {
             (mask, head_local)
         };
 
-        let ring = Self {
+        let mut ring = Self {
             sqes_map,
             cq_ring_map,
             sq_ring_map,
@@ -296,8 +324,53 @@ impl UringRing {
             cq_cqes_off,
             cq_mask,
             cq_head_local,
+            iowq_supported: true,
         };
+        match ring.set_iowq_max_workers(initial_max_workers) {
+            Ok(previous) => {
+                tracing::trace!(
+                    previous_bounded = previous[0],
+                    previous_unbound = previous[1],
+                    bounded = initial_max_workers[0],
+                    unbound = initial_max_workers[1],
+                    "registered io_uring io-wq max workers"
+                );
+            }
+            Err(err) if is_iowq_unsupported(err) => {
+                ring.iowq_supported = false;
+                log_iowq_unsupported_once(err);
+            }
+            Err(err) => {
+                ring.iowq_supported = false;
+                log_iowq_register_failed_once(err);
+            }
+        }
         Ok((ring, event_fd))
+    }
+
+    pub(super) fn iowq_supported(&self) -> bool {
+        self.iowq_supported
+    }
+
+    pub(super) fn set_iowq_max_workers(&self, max_workers: [u32; 2]) -> Result<[u32; 2], Errno> {
+        let mut arg = max_workers;
+        // SAFETY: Unavoidable because `io_uring_register_with(RegisterIowqMaxWorkers)`
+        // is the raw kernel syscall for `IORING_REGISTER_IOWQ_MAX_WORKERS`. `self.ring_fd`
+        // is a valid open io_uring descriptor and `arg` points to a valid writable
+        // `[u32; 2]` buffer of `nr_args = 2`; the kernel reads `[bounded, unbounded]`
+        // and writes back the previous limits (or `[0, 0]` if the calling task has no
+        // `io_uring` task context yet).
+        let reg_res = retry_eintr(|| unsafe {
+            io_uring_register_with(
+                &self.ring_fd,
+                IoringRegisterOp::RegisterIowqMaxWorkers,
+                IoringRegisterFlags::empty(),
+                (&raw mut arg).cast::<c_void>(),
+                2,
+            )
+        })?;
+        debug_assert_eq!(reg_res, 0);
+        Ok(arg)
     }
 
     fn sq_base(&self) -> *mut c_void {
@@ -482,5 +555,75 @@ impl UringRing {
             }
         }
         reaped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
+    use rustix::io::Errno;
+    use rustix::io_uring::io_uring_sqe;
+
+    use super::UringRing;
+
+    fn submit_nop(ring: &mut UringRing) -> Result<(), Errno> {
+        let mut sqe = io_uring_sqe::default();
+        sqe.user_data.u64_ = 1;
+        assert!(ring.push_sqe(sqe));
+        assert_eq!(ring.enter_getevents(1)?, 1);
+        let mut reaped = 0usize;
+        let count = ring.reap_cqes(|user_data, res| {
+            assert_eq!(user_data, 1);
+            assert_eq!(res, 0);
+            reaped += 1;
+        });
+        assert_eq!(count, 1);
+        assert_eq!(reaped, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn independent_rings_register_and_dynamically_update_iowq_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let initial = [4, 4];
+        let (ring0, event_fd0) = UringRing::setup_with_iowq_limits(initial)?;
+        let (ring1, event_fd1) = UringRing::setup_with_iowq_limits(initial)?;
+        assert!(ring0.iowq_supported());
+        assert!(ring1.iowq_supported());
+
+        let barrier = Barrier::new(2);
+        let run_ring = |mut ring: UringRing,
+                        event_fd: std::os::fd::OwnedFd,
+                        elevated: [u32; 2]|
+         -> Result<(bool, bool), Errno> {
+            submit_nop(&mut ring)?;
+            assert_eq!(ring.set_iowq_max_workers([0, 0])?, initial);
+
+            assert_eq!(ring.set_iowq_max_workers(elevated)?, initial);
+            let first_leader = barrier.wait().is_leader();
+            assert_eq!(ring.set_iowq_max_workers([0, 0])?, elevated);
+
+            assert_eq!(ring.set_iowq_max_workers([1, 1])?, elevated);
+            let second_leader = barrier.wait().is_leader();
+            assert_eq!(ring.set_iowq_max_workers([0, 0])?, [1, 1]);
+
+            assert_eq!(ring.set_iowq_max_workers(initial)?, [1, 1]);
+            assert_eq!(ring.set_iowq_max_workers([0, 0])?, initial);
+
+            drop((ring, event_fd));
+            Ok((first_leader, second_leader))
+        };
+
+        thread::scope(|scope| {
+            let h0 = scope.spawn(|| run_ring(ring0, event_fd0, [2, 3]));
+            let h1 = scope.spawn(|| run_ring(ring1, event_fd1, [3, 2]));
+            let (first0, second0) = h0.join().map_err(|_| "ring0 thread panicked")??;
+            let (first1, second1) = h1.join().map_err(|_| "ring1 thread panicked")??;
+            assert!(first0 ^ first1);
+            assert!(second0 ^ second1);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
     }
 }

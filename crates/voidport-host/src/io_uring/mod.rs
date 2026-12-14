@@ -3,6 +3,7 @@
 mod ring;
 mod worker;
 
+use std::borrow::Borrow;
 use std::ffi::CString;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -18,7 +19,7 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc, oneshot};
-use voidport_actor::{IoPool, IoPoolError, try_vec_with_capacity};
+use voidport_actor::{HostHealthHandle, IoPool, IoPoolError, try_vec_with_capacity};
 
 use self::ring::UringRing;
 use self::worker::{ShardExitGuard, UringMessage, UringOp, ring_task};
@@ -87,12 +88,18 @@ impl fmt::Debug for IoUringReactor {
 
 impl IoUringReactor {
     pub fn try_new() -> Result<Self, Errno> {
+        Self::try_new_with_health(&HostHealthHandle::local_host())
+    }
+
+    pub fn try_new_with_health(health: &HostHealthHandle) -> Result<Self, Errno> {
         let handle = Handle::try_current().map_err(|_| Errno::NOTSUP)?;
         let shard_count = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        let health_sub = health.subscribe();
+        let initial_max_workers = health.sample_now().io_wq_max_workers();
 
         let mut prepared = Vec::with_capacity(shard_count);
         for _ in 0..shard_count {
-            let (ring, raw_event_fd) = UringRing::setup()?;
+            let (ring, raw_event_fd) = UringRing::setup_with_iowq_limits(initial_max_workers)?;
             let async_efd =
                 AsyncFd::with_interest(raw_event_fd, Interest::READABLE).map_err(|err| {
                     err.raw_os_error()
@@ -111,7 +118,15 @@ impl IoUringReactor {
             senders.push(tx);
             let exit_guard =
                 ShardExitGuard::new(Arc::clone(&remaining_shards), Arc::clone(&all_stopped));
-            drop(handle.spawn(ring_task(ring, async_efd, rx, exit_guard)));
+            let ring_health_rx = ring.iowq_supported().then(|| health_sub.clone());
+            drop(handle.spawn(ring_task(
+                ring,
+                async_efd,
+                rx,
+                exit_guard,
+                ring_health_rx,
+                initial_max_workers,
+            )));
         }
 
         Ok(Self {
@@ -343,7 +358,12 @@ impl fmt::Debug for HostIo {
 impl HostIo {
     #[must_use]
     pub fn new(pool: IoPool) -> Self {
-        let ring = match IoUringReactor::try_new() {
+        Self::with_health(pool, HostHealthHandle::local_host())
+    }
+
+    #[must_use]
+    pub fn with_health(pool: IoPool, health: impl Borrow<HostHealthHandle>) -> Self {
+        let ring = match IoUringReactor::try_new_with_health(health.borrow()) {
             Ok(reactor) => {
                 tracing::debug!(
                     shards = reactor.shard_count(),

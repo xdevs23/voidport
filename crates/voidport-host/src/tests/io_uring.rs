@@ -13,7 +13,7 @@ use std::thread;
 use rustix::fs::{AtFlags, Mode, OFlags, StatxFlags};
 use rustix::io::Errno;
 use tempfile::tempdir;
-use voidport_actor::IoPool;
+use voidport_actor::{HealthSnapshot, IoPool, ManualHealth, PressureLevel};
 use voidport_rules::Name;
 
 use super::TestResult;
@@ -433,6 +433,111 @@ async fn host_io_range_reopen_and_attr_match_sync_ops() -> TestResult {
     assert_eq!(attr_fd.node_identity(), attr_child.node_identity());
     assert_eq!(attr_fd.size(), 11);
 
+    io.shutdown().await;
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reactor_and_host_io_track_manual_health_transitions() -> TestResult {
+    let initial = HealthSnapshot {
+        online_cpus: 4,
+        cpu_pressure: PressureLevel::Normal,
+        memory_pressure: PressureLevel::Normal,
+        io_pressure: PressureLevel::Normal,
+        runnable_tasks: Some(1),
+        system_threads: Some(64),
+        process_threads: Some(8),
+        task_headroom: Some(1024),
+    };
+    let (health, manual) = ManualHealth::new(initial);
+    assert_eq!(health.sample_now().io_wq_max_workers(), [4, 4]);
+
+    let pool = IoPool::new()?;
+    let io = HostIo::with_health(pool.clone(), &health);
+    assert!(io.is_io_uring());
+    let reactor = IoUringReactor::try_new_with_health(&health)?;
+
+    let dir = tempdir()?;
+    let dirfd = Arc::new(OwnedFd::from(std::fs::File::open(dir.path())?));
+    let file_name = CString::new("health-transitions.bin")?;
+    let fd = Arc::new(
+        io.openat(
+            Arc::clone(&dirfd),
+            file_name.clone(),
+            OFlags::CREATE | OFlags::RDWR | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )
+        .await?,
+    );
+
+    let stages: [(PressureLevel, [u32; 2], &[u8]); 4] = [
+        (PressureLevel::Normal, [4, 4], b"stage-0-normal  "),
+        (PressureLevel::Elevated, [2, 2], b"stage-1-elevated"),
+        (PressureLevel::Critical, [1, 1], b"stage-2-critical"),
+        (PressureLevel::Normal, [4, 4], b"stage-3-restored"),
+    ];
+    let ops_per_stage = reactor.shard_count() * 2;
+
+    for (idx, (level, expected_workers, chunk)) in stages.iter().enumerate() {
+        manual.update(|snapshot| {
+            snapshot.cpu_pressure = *level;
+        });
+        assert_eq!(health.sample_now().io_wq_max_workers(), *expected_workers);
+
+        let stage_base = idx * ops_per_stage * chunk.len();
+        let mut writes = Vec::with_capacity(ops_per_stage);
+        for op_idx in 0..ops_per_stage {
+            let io_clone = io.clone();
+            let fd_clone = Arc::clone(&fd);
+            let offset = u64::try_from(stage_base + op_idx * chunk.len())?;
+            let payload = chunk.to_vec();
+            writes.push(tokio::spawn(async move {
+                let (_, written) = io_clone.pwrite(fd_clone, offset, payload).await?;
+                Ok::<usize, Errno>(written)
+            }));
+        }
+        for task in writes {
+            assert_eq!(task.await??, chunk.len());
+        }
+        io.fsync(Arc::clone(&fd), true).await?;
+
+        let expected_size = u64::try_from((idx + 1) * ops_per_stage * chunk.len())?;
+        let mut reads = Vec::with_capacity(ops_per_stage);
+        for op_idx in 0..ops_per_stage {
+            let io_clone = io.clone();
+            let reactor_clone = reactor.clone();
+            let fd_clone = Arc::clone(&fd);
+            let dirfd_clone = Arc::clone(&dirfd);
+            let name_clone = file_name.clone();
+            let offset = u64::try_from(stage_base + op_idx * chunk.len())?;
+            let len = chunk.len();
+            reads.push(tokio::spawn(async move {
+                let via_io = io_clone.pread(Arc::clone(&fd_clone), offset, len).await?;
+                let via_reactor = reactor_clone.pread(fd_clone, offset, len).await?;
+                let st = reactor_clone
+                    .statx(
+                        dirfd_clone,
+                        name_clone,
+                        AtFlags::SYMLINK_NOFOLLOW,
+                        StatxFlags::SIZE,
+                    )
+                    .await?;
+                Ok::<(Vec<u8>, Vec<u8>, u64), Errno>((via_io, via_reactor, st.stx_size))
+            }));
+        }
+        for task in reads {
+            let (via_io, via_reactor, size) = task.await??;
+            assert_eq!(via_io.as_slice(), *chunk);
+            assert_eq!(via_reactor.as_slice(), *chunk);
+            assert_eq!(size, expected_size);
+        }
+    }
+
+    let owned_fd = Arc::into_inner(fd).ok_or("single fd owner")?;
+    io.close(owned_fd).await?;
+
+    reactor.shutdown().await;
     io.shutdown().await;
     pool.close().await;
     Ok(())
