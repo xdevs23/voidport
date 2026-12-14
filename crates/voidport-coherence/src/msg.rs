@@ -12,6 +12,7 @@ use voidport_host::{Closed, HostIdentity, LeaseError, LeaseKind, Transfer, Watch
 use voidport_proto::ops::recall::Grants;
 use voidport_session::Window;
 
+use crate::actor::ReleaseNotify;
 use crate::actor_lease_watch::WaitingRetry;
 use crate::delegation::OwnChangeWait;
 use crate::lease::BreakTarget;
@@ -324,7 +325,7 @@ pub(crate) enum CoherenceMsg {
         u64,
         Result<Result<DelegOpenDone, LeaseError>, IoPoolError>,
     ),
-    HostReleaseDone(Option<Key>, bool, Option<u64>),
+    HostReleaseDone(Option<ReleaseNotify>, bool, Option<u64>),
     EvictFlushed(u64),
     DaxMapFinished(DaxMapDone),
     DaxUnmapFinished(SlotKey, u64, u64, Key, Result<(), Errno>),

@@ -69,6 +69,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 self.try_recover_waiting(k, ctx);
             } else if self.lease(k).is_some_and(FileEntry::has_page_fill_waiters)
                 && self.wants_lease(k)
+                && !self.has_pending_give_up(k.1)
                 && let Some((fd, acc)) = self.lease(k).and_then(|e| match &e.state {
                     Ls::Open {
                         fd: Some(fd),
@@ -368,6 +369,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         ctx: &mut Ctx,
     ) {
         del_set(&mut self.leases.watch_installing, &k.1);
+        self.release_pending_watch_give_ups_on(k.1, ctx);
         let watch = match result {
             Ok(watch) => watch,
             Err(errno) => {
@@ -437,6 +439,91 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
     }
 
+    fn has_give_up_in_flight(&self, id: HostIdentity) -> bool {
+        self.leases.inner.sessions_slice(id).iter().any(|&s| {
+            self.leases.pending_write_give_ups.contains_key(&(s, id))
+                || self
+                    .lease((s, id))
+                    .is_some_and(|e| e.give_ups_in_flight > 0)
+        })
+    }
+
+    pub(crate) fn has_pending_give_up(&self, id: HostIdentity) -> bool {
+        self.leases.pending_watch_give_ups.contains_key(&id) || self.has_give_up_in_flight(id)
+    }
+
+    fn wake_retry_waiting(&mut self, id: HostIdentity, ctx: &mut Ctx) {
+        if self.is_stopping() {
+            return;
+        }
+        while !self.has_pending_give_up(id) {
+            let Some(session) = self
+                .leases
+                .inner
+                .sessions_slice(id)
+                .iter()
+                .copied()
+                .find(|&s| {
+                    self.lease((s, id)).is_some_and(|e| {
+                        e.retry_waiting && matches!(e.state, Ls::Waiting { failed: None, .. })
+                    })
+                })
+            else {
+                break;
+            };
+            let k = (session, id);
+            if let Some(e) = self.lease_mut(k) {
+                e.retry_waiting = false;
+            }
+            self.try_recover_waiting(k, ctx);
+        }
+    }
+
+    pub(crate) fn wake_give_up_waiters(&mut self, id: HostIdentity, ctx: &mut Ctx) {
+        self.wake_retry_waiting(id, ctx);
+        let mut after = None;
+        while !self.is_stopping() && !self.has_pending_give_up(id) {
+            let Some(session) = self
+                .leases
+                .inner
+                .sessions_slice(id)
+                .iter()
+                .copied()
+                .filter(|&s| after.is_none_or(|prev| s > prev))
+                .min()
+            else {
+                break;
+            };
+            after = Some(session);
+            let k = (session, id);
+            if self
+                .lease(k)
+                .is_some_and(|e| matches!(e.state, Ls::Open { .. }) && !e.pending_opens.is_empty())
+            {
+                self.drain_pending_opens(k, ctx);
+            }
+            if !self.is_stopping()
+                && !self.has_pending_give_up(id)
+                && self.wants_lease(k)
+                && let Some((fd, access)) = self.lease(k).and_then(|e| {
+                    if !e.has_page_fill_waiters() {
+                        return None;
+                    }
+                    match &e.state {
+                        Ls::Open {
+                            fd: Some(fd),
+                            access,
+                        } => Some((Arc::clone(fd), *access)),
+                        _ => None,
+                    }
+                })
+                && !self.need_sibling_give_way(k, Access::of(access).kind(), Need::Lease, ctx)
+            {
+                self.try_take_lease(k, fd, access, None, ctx);
+            }
+        }
+    }
+
     pub(crate) fn try_recover_waiting(&mut self, k: Key, ctx: &mut Ctx) {
         if self.is_stopping() || !self.wants_lease(k) {
             return;
@@ -475,6 +562,12 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 })
         };
         if blocked {
+            return;
+        }
+        if self.has_pending_give_up(k.1) {
+            if let Some(e) = self.lease_mut(k) {
+                e.retry_waiting = true;
+            }
             return;
         }
         match fd_opt {
@@ -568,7 +661,8 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         }
     }
 
-    pub(crate) fn handle_inotify_lost(&mut self, ctx: &Ctx) {
+    pub(crate) fn handle_inotify_lost(&mut self, ctx: &mut Ctx) {
+        self.release_all_pending_watch_give_ups(false, ctx);
         self.leases.inner.for_each_mut(|k, e| {
             if let Ls::Waiting { failed, .. } = &mut e.state {
                 *failed = Some(Errno::IO);

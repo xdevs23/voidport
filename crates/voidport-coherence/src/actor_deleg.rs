@@ -8,7 +8,7 @@ use voidport_actor::{IoPoolError, Reply, try_reserve_map, try_reserve_vec};
 use voidport_host::{HostIdentity, LeaseError, LeaseKind, open_without_waiting};
 use voidport_proto::ops::recall::Grants;
 
-use crate::actor::{CoherenceActor, ReleaseOp};
+use crate::actor::{CoherenceActor, ReleaseNotify, ReleaseOp};
 use crate::delegation::{DelegationEntry, DelegationState as Ds, OwnChangeWait, OwnChangeWaiter};
 use crate::idle::IdleKey;
 use crate::lease::{BreakTarget, LeaseState as Ls};
@@ -339,7 +339,13 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if let Some(e) = self.deleg_mut(k) {
             e.undelegating += 1;
         }
-        self.release_host_fd(fd, ReleaseOp::Undelegate, Some(k), None, ctx);
+        self.release_host_fd(
+            fd,
+            ReleaseOp::Undelegate,
+            Some(ReleaseNotify::Delegation(k)),
+            None,
+            ctx,
+        );
         reply.send_none();
         self.drain_own_change_waiters_on(k.1, ctx);
         self.delegations.prune(k);

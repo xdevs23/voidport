@@ -207,6 +207,10 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
             return None;
         };
+        if take_lease && self.has_pending_give_up(k.1) {
+            self.park_open(k, req, reply);
+            return None;
+        }
         self.close_created(&mut req);
         if take_lease && let Some(fd) = fd_opt {
             self.try_take_lease(k, fd, access, Some((transfer, reply)), ctx);
@@ -569,6 +573,16 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         reply.send(Err(CoherenceError::Errno(Errno::BADF)));
     }
 
+    pub(crate) fn drain_pending_opens(&mut self, k: Key, ctx: &mut Ctx) {
+        let pending = self
+            .lease_mut(k)
+            .map(|e| std::mem::take(&mut e.pending_opens))
+            .unwrap_or_default();
+        for (req, reply) in pending {
+            self.handle_open_file(req, reply, ctx);
+        }
+    }
+
     pub(crate) fn wake_identity(&mut self, identity: HostIdentity, ctx: &mut Ctx) {
         self.wake_identity_except(identity, None, ctx);
     }
@@ -582,13 +596,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         self.try_complete_server_writes(id, ctx);
         let sessions = self.leases.inner.sessions_on(id);
         for &s in &sessions {
-            let pending = self
-                .lease_mut((s, id))
-                .map(|e| std::mem::take(&mut e.pending_opens))
-                .unwrap_or_default();
-            for (req, reply) in pending {
-                self.handle_open_file(req, reply, ctx);
-            }
+            self.drain_pending_opens((s, id), ctx);
         }
         for s in sessions {
             let k = (s, id);
@@ -634,7 +642,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     _,
                     true,
                     _,
-                )) if self.wants_lease(k) => {
+                )) if self.wants_lease(k) && !self.has_pending_give_up(id) => {
                     let (fd, access) = (Arc::clone(fd), *access);
                     if !self.need_sibling_give_way(k, Access::of(access).kind(), Need::Lease, ctx) {
                         self.try_take_lease(k, fd, access, None, ctx);

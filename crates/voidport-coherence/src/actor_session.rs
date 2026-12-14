@@ -11,12 +11,11 @@ use voidport_host::LeaseKind;
 use voidport_proto::ops::recall::Grants;
 
 use crate::actor::{
-    BridgePhase, CoherenceActor, EvictKind, LingeringBatch, PendingEvict, StopPhase,
+    BridgePhase, CoherenceActor, EvictKind, LingeringBatch, PendingEvict, ReleaseNotify, StopPhase,
 };
-use crate::actor_lease_ops::LeaseReleaseParams;
 use crate::delegation::DelegationState;
 use crate::idle::IdleKey;
-use crate::lease::{BreakTarget, LeaseState};
+use crate::lease::{BreakTarget, LeaseReleaseParams, LeaseState};
 use crate::msg::{BridgeReadyInfo, CoherenceMsg, Ctx, EvictCounts, Key, send_to};
 use crate::recalls::{OpenRecallError, RecallCovers, RecallSpec, RecallTarget, TrackedItem};
 use crate::shard::CoordMsg;
@@ -61,6 +60,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     pub(crate) fn handle_breaks_lost(&mut self, ctx: &mut Ctx) {
         self.bridge = BridgePhase::Lost;
         self.drain_startup(ctx);
+        self.release_all_pending_watch_give_ups(false, ctx);
         for k in self.leases.inner.all_keys().unwrap_or_default() {
             if self.lease(k).is_some_and(|e| {
                 e.coverage == Coverage::HostLease && matches!(e.state, LeaseState::Held { .. })
@@ -110,6 +110,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             remaining += usize::from(self.teardown_tracked_item(s, item, Some(evict_id), ctx));
         }
         for id in self.leases.inner.identities_of(s) {
+            self.release_pending_watch_give_ups_for_key((s, id), false, ctx);
             if let Some(e) = self.lease_mut((s, id)) {
                 if let LeaseState::Waiting { failed, .. } = &mut e.state {
                     *failed = Some(Errno::IO);
@@ -475,21 +476,12 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         });
     }
 
-    pub(crate) fn handle_host_release_done(
+    pub(crate) fn complete_evict_release(
         &mut self,
-        deleg_notify: Option<Key>,
-        closed: bool,
         evict_id: Option<u64>,
+        closed: bool,
         ctx: &mut Ctx,
     ) {
-        self.host_releases_in_flight = self.host_releases_in_flight.saturating_sub(1);
-        if let Some(k) = deleg_notify {
-            if let Some(e) = self.deleg_mut(k) {
-                e.undelegating = e.undelegating.saturating_sub(1);
-            }
-            self.drain_own_change_waiters_on(k.1, ctx);
-            self.delegations.prune(k);
-        }
         if let Some(evict_id) = evict_id
             && let Some(ev) = self.pending_evicts.get_mut(&evict_id)
         {
@@ -499,6 +491,34 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 self.spawn_flush(CoherenceMsg::EvictFlushed(evict_id), ctx);
             }
         }
+    }
+
+    pub(crate) fn handle_host_release_done(
+        &mut self,
+        notify: Option<ReleaseNotify>,
+        closed: bool,
+        evict_id: Option<u64>,
+        ctx: &mut Ctx,
+    ) {
+        self.host_releases_in_flight = self.host_releases_in_flight.saturating_sub(1);
+        match notify {
+            Some(ReleaseNotify::Delegation(k)) => {
+                if let Some(e) = self.deleg_mut(k) {
+                    e.undelegating = e.undelegating.saturating_sub(1);
+                }
+                self.drain_own_change_waiters_on(k.1, ctx);
+                self.delegations.prune(k);
+            }
+            Some(ReleaseNotify::LeaseGiveUp(k)) => {
+                if let Some(e) = self.lease_mut(k) {
+                    e.give_ups_in_flight = e.give_ups_in_flight.saturating_sub(1);
+                }
+                self.leases.prune(k);
+                self.wake_give_up_waiters(k.1, ctx);
+            }
+            None => {}
+        }
+        self.complete_evict_release(evict_id, closed, ctx);
         self.advance_stop(ctx);
     }
 
@@ -527,6 +547,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             for (_, batch) in std::mem::take(&mut self.lingering) {
                 self.flush_linger_batch(batch, ctx);
             }
+            self.release_all_pending_watch_give_ups(true, ctx);
             for k in self.leases.inner.all_keys().unwrap_or_default() {
                 if let Some(e) = self.lease_mut(k) {
                     e.fail_parked(CoherenceError::Stopping);
@@ -560,6 +581,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         let busy = self.dax.unmaps_in_flight > 0
             || self.break_opens_in_flight > 0
             || self.host_releases_in_flight > 0
+            || !self.leases.pending_watch_give_ups.is_empty()
             || !self.lingering.is_empty()
             || self.leases.acquiring_count() > 0
             || self.delegations.acquiring_count() > 0

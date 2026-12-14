@@ -8,7 +8,7 @@ use rustix::io::Errno;
 use voidport_actor::{IoPoolError, OomError, Reply, try_reserve_vec};
 use voidport_host::{LeaseError, LeaseKind};
 
-use crate::actor::{CoherenceActor, ReleaseOp};
+use crate::actor::{CoherenceActor, ReleaseNotify, ReleaseOp};
 use crate::actor_lease_watch::WaitingRetry;
 use crate::lease::{
     BreakTarget, FdDirect, FileEntry, HeldLease, LeaseState as Ls, OpeningPrev, ParkedIo,
@@ -190,7 +190,13 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     ) {
         if self.is_stopping() {
             self.leases.unregister_fd(registered_fd);
-            self.release_host_fd(fd, ReleaseOp::GiveUpLease, None, None, ctx);
+            self.release_host_fd(
+                fd,
+                ReleaseOp::GiveUpLease,
+                Some(ReleaseNotify::LeaseGiveUp(k)),
+                None,
+                ctx,
+            );
             if let Some((_, reply)) = pending {
                 reply.send(Err(CoherenceError::Stopping));
             }
@@ -203,12 +209,24 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             || self.lease(k).is_some_and(|e| e.unleased.is_some());
         if degraded {
             self.leases.unregister_fd(registered_fd);
-            self.release_host_fd(Arc::clone(&fd), ReleaseOp::GiveUpLease, None, None, ctx);
+            self.release_host_fd(
+                Arc::clone(&fd),
+                ReleaseOp::GiveUpLease,
+                Some(ReleaseNotify::LeaseGiveUp(k)),
+                None,
+                ctx,
+            );
             return self.finish_unleased_open(k, fd, access, pending, ctx);
         }
         if let Err(oom) = self.recalls.track(k.0, TrackedItem::Lease(k.1)) {
             self.leases.unregister_fd(registered_fd);
-            self.release_host_fd(Arc::clone(&fd), ReleaseOp::GiveUpLease, None, None, ctx);
+            self.release_host_fd(
+                Arc::clone(&fd),
+                ReleaseOp::GiveUpLease,
+                Some(ReleaseNotify::LeaseGiveUp(k)),
+                None,
+                ctx,
+            );
             return self.abort_lease_oom(k, fd, access, pending, oom, ctx);
         }
         let lease = HeldLease {
@@ -415,7 +433,9 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         match action {
             ParkedIoAction::Reopen(access) => self.spawn_reopen_io(k, access, ctx),
             ParkedIoAction::TakeLease(fd, access) => {
-                if !self.need_sibling_give_way(k, Access::of(access).kind(), Need::Lease, ctx) {
+                if !self.has_pending_give_up(k.1)
+                    && !self.need_sibling_give_way(k, Access::of(access).kind(), Need::Lease, ctx)
+                {
                     self.try_take_lease(k, fd, access, None, ctx);
                 }
             }

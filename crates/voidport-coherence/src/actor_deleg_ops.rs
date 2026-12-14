@@ -2,7 +2,7 @@
 
 use voidport_host::HostIdentity;
 
-use crate::actor::{CoherenceActor, ReleaseOp};
+use crate::actor::{CoherenceActor, ReleaseNotify, ReleaseOp};
 use crate::delegation::{DelegationEntry, DelegationState};
 use crate::idle::IdleKey;
 use crate::msg::{Ctx, Key, deliver_slot};
@@ -120,7 +120,13 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             if let Some(e) = self.deleg_mut(k) {
                 e.undelegating += 1;
             }
-            self.release_host_fd(fd, ReleaseOp::Undelegate, Some(k), evict_id, ctx);
+            self.release_host_fd(
+                fd,
+                ReleaseOp::Undelegate,
+                Some(ReleaseNotify::Delegation(k)),
+                evict_id,
+                ctx,
+            );
             true
         } else {
             false

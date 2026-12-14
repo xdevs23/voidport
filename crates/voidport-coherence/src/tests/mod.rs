@@ -7,6 +7,7 @@ mod race_and_teardown_tests;
 mod regression_tests;
 mod scale_and_store_tests;
 mod sharding_tests;
+mod watch_give_up_tests;
 
 use std::fmt::Debug;
 use std::fs::{File, OpenOptions};

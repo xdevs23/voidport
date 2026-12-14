@@ -52,6 +52,12 @@ pub(crate) enum ReleaseOp {
     Undelegate,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ReleaseNotify {
+    Delegation(Key),
+    LeaseGiveUp(Key),
+}
+
 pub(crate) enum EvictKind {
     Explicit(Reply<EvictCounts>),
     Ack(Reply<()>),
@@ -226,11 +232,16 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         &mut self,
         fd: SharedFd,
         op: ReleaseOp,
-        deleg_notify: Option<Key>,
+        notify: Option<ReleaseNotify>,
         evict_id: Option<u64>,
         ctx: &mut Ctx,
     ) {
         self.host_releases_in_flight += 1;
+        if let Some(ReleaseNotify::LeaseGiveUp(k)) = notify
+            && let Some(e) = self.lease_mut(k)
+        {
+            e.give_ups_in_flight += 1;
+        }
         self.run_in_pool(
             ctx,
             move || {
@@ -245,7 +256,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 }
                 op != ReleaseOp::GiveUpLeaseKeepFd && DeferredFd::close_now(fd)
             },
-            move |res| M::HostReleaseDone(deleg_notify, res.unwrap_or(false), evict_id),
+            move |res| M::HostReleaseDone(notify, res.unwrap_or(false), evict_id),
         );
     }
 

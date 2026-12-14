@@ -9,36 +9,16 @@ use voidport_host::{HostIdentity, LeaseKind};
 use voidport_proto::ops::dax::WindowAccess;
 use voidport_proto::ops::recall::Grants;
 
-use crate::actor::{CoherenceActor, ReleaseOp};
+use crate::actor::{CoherenceActor, ReleaseNotify, ReleaseOp};
 use crate::actor_lease_watch::WaitingRetry;
 use crate::idle::IdleKey;
-use crate::lease::LeaseState as Ls;
+use crate::lease::{LeaseReleaseParams, LeaseState as Ls};
 use crate::msg::{Ctx, Key};
 use crate::recalls::{RecallCovers, RecallSpec, RecallTarget, TrackedItem};
 use crate::store::{SharedFd, ignore_bool, push_map_vec};
 use crate::types::{
     Access, CoherenceError, Coverage, DaxWindowBackend, Need, NoticeSink, SessionId,
 };
-
-pub(crate) struct LeaseReleaseParams {
-    pub(crate) key: Key,
-    pub(crate) kind: LeaseKind,
-    pub(crate) fd: SharedFd,
-    pub(crate) keep_fd: bool,
-    pub(crate) evict_id: Option<u64>,
-}
-
-impl LeaseReleaseParams {
-    pub(crate) fn drop_now(key: Key, kind: LeaseKind, fd: SharedFd) -> Self {
-        Self {
-            key,
-            kind,
-            fd,
-            keep_fd: false,
-            evict_id: None,
-        }
-    }
-}
 
 impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
     pub(crate) fn has_sibling_waiters(&self, identity: HostIdentity, except: SessionId) -> bool {
@@ -52,6 +32,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     sib != except
                         && self.lease((sib, identity)).is_some_and(|e| {
                             !e.pending_opens.is_empty()
+                                || (!e.parked_io.is_empty() && e.current_fd().is_none())
                                 || matches!(e.state, Ls::Waiting { failed: None, .. })
                         })
                 })
@@ -97,6 +78,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                     self.arm_close_fd(k, fd, ctx);
                 }
             }
+            self.release_pending_watch_give_ups_for_key(k, false, ctx);
             self.drain_parked_io(k, ctx);
             self.maybe_start_direct_flip(k, ctx);
         } else if release_idle
@@ -351,7 +333,8 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                         ctx,
                     );
                 }
-                released = self.release_lease_fd_respecting_dax(
+                released = self.release_or_defer_for_watch(
+                    will_wait && keep_fd,
                     LeaseReleaseParams {
                         key: k,
                         kind: lease.kind,
@@ -389,6 +372,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         ctx: &mut Ctx,
     ) -> Option<(LeaseKind, SharedFd)> {
         self.drop_waiting_watch(k);
+        self.release_pending_watch_give_ups_for_key(k, true, ctx);
         self.idle.remove(IdleKey::Lease(k));
         self.recalls.untrack(k.0, TrackedItem::Lease(k.1));
         let e = self.lease_mut(k)?;
@@ -453,6 +437,73 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         lingering
     }
 
+    fn release_or_defer_for_watch(
+        &mut self,
+        defer_for_watch: bool,
+        params: LeaseReleaseParams,
+        ctx: &mut Ctx,
+    ) -> bool {
+        if defer_for_watch && self.leases.watch_installing.contains(&params.key.1) {
+            match self.leases.push_watch_give_up(params.key.1, params) {
+                Ok(()) => true,
+                Err(params) => {
+                    tracing::error!("OOM deferring lease give_up until inotify watch installs");
+                    self.release_lease_fd_respecting_dax(params, ctx)
+                }
+            }
+        } else {
+            self.release_lease_fd_respecting_dax(params, ctx)
+        }
+    }
+
+    fn release_deferred_watch_give_up(
+        &mut self,
+        mut params: LeaseReleaseParams,
+        force_drop: bool,
+        ctx: &mut Ctx,
+    ) {
+        if force_drop {
+            params.keep_fd = false;
+            params.fd.arm_give_way();
+        } else if params.keep_fd
+            && !self.lease(params.key).is_some_and(|e| {
+                e.current_fd()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &params.fd))
+            })
+        {
+            params.keep_fd = false;
+        }
+        let evict_id = params.evict_id;
+        if !self.release_lease_fd_respecting_dax(params, ctx) {
+            self.complete_evict_release(evict_id, false, ctx);
+        }
+    }
+
+    pub(crate) fn release_pending_watch_give_ups_on(&mut self, id: HostIdentity, ctx: &mut Ctx) {
+        while let Some(params) = self.leases.pop_watch_give_up_on(id) {
+            self.release_deferred_watch_give_up(params, false, ctx);
+        }
+    }
+
+    pub(crate) fn release_pending_watch_give_ups_for_key(
+        &mut self,
+        k: Key,
+        force_drop: bool,
+        ctx: &mut Ctx,
+    ) {
+        while let Some(params) = self.leases.pop_watch_give_up_for_key(k) {
+            self.release_deferred_watch_give_up(params, force_drop, ctx);
+        }
+    }
+
+    pub(crate) fn release_all_pending_watch_give_ups(&mut self, force_drop: bool, ctx: &mut Ctx) {
+        while let Some(id) = self.leases.pending_watch_give_ups.keys().next().copied() {
+            while let Some(params) = self.leases.pop_watch_give_up_on(id) {
+                self.release_deferred_watch_give_up(params, force_drop, ctx);
+            }
+        }
+    }
+
     pub(crate) fn release_lease_fd_respecting_dax(
         &mut self,
         params: LeaseReleaseParams,
@@ -481,7 +532,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         } else {
             ReleaseOp::GiveUpLease
         };
-        self.release_host_fd(fd, op, None, evict_id, ctx);
+        self.release_host_fd(fd, op, Some(ReleaseNotify::LeaseGiveUp(k)), evict_id, ctx);
         true
     }
 }

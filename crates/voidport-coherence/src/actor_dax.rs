@@ -10,7 +10,7 @@ use voidport_actor::{ActorError, IoPool, Reply, try_reserve_deque, try_reserve_m
 use voidport_host::{HostAttr, HostIdentity, LeaseKind};
 use voidport_proto::ops::dax::WindowAccess;
 
-use crate::actor::{CoherenceActor, ReleaseOp};
+use crate::actor::{CoherenceActor, ReleaseNotify, ReleaseOp};
 use crate::dax::{SlotStage, WindowSlot};
 use crate::lease::LeaseState;
 use crate::msg::{CoherenceMsg, Ctx, DaxMapDone, Key, OrphanUnmapGuard, SlotKey, send_to};
@@ -586,8 +586,16 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 .remove(&key)
                 .unwrap_or_default()
             {
-                self.release_host_fd(fd, ReleaseOp::GiveUpLease, None, None, ctx);
+                self.release_host_fd(
+                    fd,
+                    ReleaseOp::GiveUpLease,
+                    Some(ReleaseNotify::LeaseGiveUp(key)),
+                    None,
+                    ctx,
+                );
             }
+            self.leases.prune(key);
+            self.wake_give_up_waiters(key.1, ctx);
         }
     }
 

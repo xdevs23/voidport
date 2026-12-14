@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use tokio::sync::mpsc;
-use voidport_actor::{OomError, Reply, try_reserve_map};
+use voidport_actor::{OomError, Reply, try_reserve_map, try_reserve_vec};
 use voidport_host::{HostIdentity, LeaseKind, Transfer, WatchId, open_without_waiting, reopen};
 
 use crate::msg::Key;
@@ -43,6 +43,26 @@ pub(crate) struct HeldLease {
     pub(crate) registered_fd: Option<RawFd>,
     pub(crate) access: OFlags,
     pub(crate) kind: LeaseKind,
+}
+
+pub(crate) struct LeaseReleaseParams {
+    pub(crate) key: Key,
+    pub(crate) kind: LeaseKind,
+    pub(crate) fd: SharedFd,
+    pub(crate) keep_fd: bool,
+    pub(crate) evict_id: Option<u64>,
+}
+
+impl LeaseReleaseParams {
+    pub(crate) fn drop_now(key: Key, kind: LeaseKind, fd: SharedFd) -> Self {
+        Self {
+            key,
+            kind,
+            fd,
+            keep_fd: false,
+            evict_id: None,
+        }
+    }
 }
 
 pub(crate) enum OpeningPrev {
@@ -164,6 +184,7 @@ pub(crate) struct FileEntry {
     pub(crate) probed_fd: Option<(OwnedFd, OFlags)>,
     pub(crate) probe_op: Option<u64>,
     pub(crate) reopen_op: Option<u64>,
+    pub(crate) give_ups_in_flight: usize,
     pub(crate) retry_waiting: bool,
     pub(crate) pending_opens: Vec<ParkedOpen>,
     pub(crate) parked_io: Vec<ParkedIo>,
@@ -306,6 +327,7 @@ impl FileEntry {
             && self.parked_io.is_empty()
             && self.probe_op.is_none()
             && self.reopen_op.is_none()
+            && self.give_ups_in_flight == 0
             && self.unleased.is_none()
             && matches!(self.state, Ls::Closed)
     }
@@ -375,6 +397,7 @@ pub(crate) struct LeaseStore {
     pub(crate) watch_of: HashMap<HostIdentity, (WatchId, LeaseKind)>,
     pub(crate) watch_installing: HashSet<HostIdentity>,
     pub(crate) watch_waiters: HashMap<HostIdentity, SessionSet>,
+    pub(crate) pending_watch_give_ups: HashMap<HostIdentity, Vec<LeaseReleaseParams>>,
     pub(crate) pending_write_give_ups: HashMap<Key, Vec<SharedFd>>,
 }
 
@@ -389,6 +412,7 @@ impl LeaseStore {
             watch_of: HashMap::new(),
             watch_installing: HashSet::new(),
             watch_waiters: HashMap::new(),
+            pending_watch_give_ups: HashMap::new(),
             pending_write_give_ups: HashMap::new(),
         }
     }
@@ -459,8 +483,50 @@ impl LeaseStore {
             .count()
     }
 
+    pub(crate) fn push_watch_give_up(
+        &mut self,
+        id: HostIdentity,
+        params: LeaseReleaseParams,
+    ) -> Result<(), LeaseReleaseParams> {
+        if !self.pending_watch_give_ups.contains_key(&id)
+            && try_reserve_map(&mut self.pending_watch_give_ups, 1).is_err()
+        {
+            return Err(params);
+        }
+        let slot = self.pending_watch_give_ups.entry(id).or_default();
+        if try_reserve_vec(slot, 1).is_err() {
+            if slot.is_empty() {
+                del_map(&mut self.pending_watch_give_ups, &id);
+            }
+            return Err(params);
+        }
+        slot.push(params);
+        Ok(())
+    }
+
+    pub(crate) fn pop_watch_give_up_on(&mut self, id: HostIdentity) -> Option<LeaseReleaseParams> {
+        let list = self.pending_watch_give_ups.get_mut(&id)?;
+        let params = list.pop()?;
+        if list.is_empty() {
+            del_map(&mut self.pending_watch_give_ups, &id);
+        }
+        Some(params)
+    }
+
+    pub(crate) fn pop_watch_give_up_for_key(&mut self, k: Key) -> Option<LeaseReleaseParams> {
+        let list = self.pending_watch_give_ups.get_mut(&k.1)?;
+        let pos = list.iter().position(|p| p.key == k)?;
+        let params = list.swap_remove(pos);
+        if list.is_empty() {
+            del_map(&mut self.pending_watch_give_ups, &k.1);
+        }
+        Some(params)
+    }
+
     pub(crate) fn prune(&mut self, k: Key) {
-        self.inner.prune_if(k, FileEntry::can_prune);
+        if !self.pending_write_give_ups.contains_key(&k) {
+            self.inner.prune_if(k, FileEntry::can_prune);
+        }
     }
 
     pub(crate) fn shrink_if_sparse(&mut self) {
@@ -470,6 +536,7 @@ impl LeaseStore {
         shrink_map_if_sparse(&mut self.watch_of);
         shrink_set_if_sparse(&mut self.watch_installing);
         shrink_map_if_sparse(&mut self.watch_waiters);
+        shrink_map_if_sparse(&mut self.pending_watch_give_ups);
         shrink_map_if_sparse(&mut self.pending_write_give_ups);
     }
 }
