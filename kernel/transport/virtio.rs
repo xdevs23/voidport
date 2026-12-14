@@ -18,6 +18,7 @@ use voidport_bindings as generated;
 use voidport_proto::chain::{ChainId, ChainKind, ChannelNumber};
 
 mod chain;
+mod fair;
 mod queue;
 mod shm;
 mod vdev;
@@ -30,6 +31,7 @@ pub use shm::{
 };
 
 use chain::Mailbox;
+use fair::FairScheduler;
 use queue::Queue;
 use vdev::{config_u32, VirtioDevice};
 use crate::workqueue::OwnedWorkqueue;
@@ -298,6 +300,7 @@ pub(crate) struct Device {
     tag: Tag,
     queues: KVec<Arc<Queue>>,
     request_queues: NonZeroUsize,
+    fair: Arc<FairScheduler>,
     longest: usize,
     indirect: bool,
     channels: Atomic<u64>,
@@ -330,14 +333,16 @@ impl Device {
 
     pub(crate) fn open(self: &Arc<Self>) -> Result<Channel> {
         let number = ChannelNumber(self.channels.fetch_add(1, Relaxed) + 1);
-        let channel = Channel {
+        let mailbox = Mailbox::new(number, self.shm.clone())?;
+        let (id, spare) = mailbox.next_chain(ChainKind::Close);
+        let close = Chain::new(id, number, ChainKind::Close, &[], 0, spare)?;
+        mailbox.keep_close(close);
+        self.fair.register_channel(number, mailbox.clone())?;
+        Ok(Channel {
             device: self.clone(),
             number,
-            mailbox: Mailbox::new(number, self.shm.clone())?,
-        };
-        let close = channel.new_chain(ChainKind::Close, &[], 0)?;
-        channel.mailbox.keep_close(close);
-        Ok(channel)
+            mailbox,
+        })
     }
 
     fn slots(&self, descriptors: usize) -> usize {
@@ -402,13 +407,16 @@ impl Device {
             .and_then(NonZeroUsize::new)
             .or_else(|| NonZeroUsize::new(bound.vqs.len()))
             .ok_or(EINVAL)?;
+        let fair = FairScheduler::new()?;
+        let first_request = bound.vqs.len() - request_queues.get();
         let mut queues = KVec::with_capacity(bound.vqs.len(), GFP_KERNEL)?;
         let mut longest = usize::MAX;
-        for &vq in &bound.vqs {
+        for (index, &vq) in bound.vqs.iter().enumerate() {
             // SAFETY: the queue was found on the device.
             let size = unsafe { generated::virtqueue_get_vring_size(vq) } as usize;
             longest = longest.min(size);
-            queues.push(Queue::new(vq, workqueue.clone())?, GFP_KERNEL)?;
+            let queue_fair = (index >= first_request).then(|| fair.clone());
+            queues.push(Queue::new(vq, workqueue.clone(), queue_fair)?, GFP_KERNEL)?;
         }
         // SAFETY: `bound.vdev` is the live device being probed.
         let indirect = unsafe { bound.vdev.as_ref() }
@@ -426,6 +434,7 @@ impl Device {
                 tag,
                 queues,
                 request_queues,
+                fair,
                 longest,
                 indirect,
                 channels: Atomic::new(0),
@@ -488,6 +497,7 @@ impl Device {
         for queue in &self.queues {
             queue.retire();
         }
+        self.fair.retire();
         if let Some(window) = &self.shm {
             window.revoke();
         }
@@ -559,13 +569,38 @@ impl Channel {
             return Err(EIO);
         }
         let slots = self.device.slots(descriptors);
-        let (here, queues) = self.device.request_queues_from_here();
-        for queue in queues {
-            if let Some(room) = queue.free_room(&self.mailbox, ChainKind::Frame, slots, wait)? {
+        if !self.device.fair.has_waiters() {
+            if let Some(room) = self.try_request_queues(slots, wait)? {
                 return Ok(room);
             }
         }
-        here.room(&self.mailbox, ChainKind::Frame, slots, wait)
+        self.fair_room(slots, wait)
+    }
+
+    fn try_request_queues(&self, slots: usize, wait: Wait) -> Result<Option<Room<'_>>> {
+        let (_, queues) = self.device.request_queues_from_here();
+        for queue in queues {
+            if let Some(room) = queue.free_room(&self.mailbox, ChainKind::Frame, slots, wait)? {
+                return Ok(Some(room));
+            }
+        }
+        Ok(None)
+    }
+
+    fn fair_room(&self, slots: usize, wait: Wait) -> Result<Room<'_>> {
+        let mut ticket = self.device.fair.enter(self.number, &self.mailbox)?;
+        loop {
+            let seen_epoch = ticket.acquire_turn(wait)?;
+            match self.try_request_queues(slots, wait)? {
+                Some(room) => {
+                    let turn = ticket.into_room_turn(seen_epoch);
+                    return Ok(room.with_turn(turn));
+                }
+                None => {
+                    ticket.yield_empty(seen_epoch, slots == 1);
+                }
+            }
+        }
     }
 
     pub fn listen_room(&self, descriptors: usize, wait: Wait) -> Result<Room<'_>> {
@@ -608,6 +643,7 @@ impl Channel {
 
     pub fn shut(&self) {
         let close = self.mailbox.shut();
+        self.device.fair.channel_shut(self.number);
         for queue in &self.device.queues {
             queue.wake();
         }
@@ -628,5 +664,6 @@ impl Channel {
 impl Drop for Channel {
     fn drop(&mut self) {
         self.shut();
+        self.device.fair.unregister_channel(self.number);
     }
 }

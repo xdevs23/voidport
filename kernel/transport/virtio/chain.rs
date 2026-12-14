@@ -8,7 +8,8 @@ use kernel::bindings;
 use kernel::page::{Page, PAGE_SIZE};
 use kernel::prelude::*;
 use kernel::static_assert;
-use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
+use kernel::sync::atomic::{Acquire, Atomic, Release};
+use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex, MutexGuard};
 use voidport_proto::chain::{ChainHead, ChainId, ChainKind, ChannelNumber, CHAIN_HEAD_LEN};
 
 use super::shm::{ChannelWindow, ShmWindow, WindowExtent};
@@ -40,6 +41,7 @@ pub(super) struct Flight {
     readable: KVec<Named>,
     writable: KVec<Named>,
     sg: KVec<bindings::scatterlist>,
+    pub(super) request_slots: usize,
     pub(super) written: u32,
     pub(super) next: Option<KBox<Flight>>,
 }
@@ -175,6 +177,7 @@ impl Chain {
                     readable: KVec::new(),
                     writable: KVec::new(),
                     sg: KVec::new(),
+                    request_slots: 0,
                     written: 0,
                     next: None,
                 },
@@ -186,6 +189,7 @@ impl Chain {
         flight.kind = kind;
         flight.sent = sent;
         flight.reply_len = reply_len;
+        flight.request_slots = 0;
         flight.written = 0;
         flight.next = None;
         flight.held.clear();
@@ -407,10 +411,14 @@ impl Source for Reply<'_> {
 pub(super) struct Mailbox {
     number: ChannelNumber,
     window: Option<Arc<ShmWindow>>,
+    in_flight_slots: Atomic<usize>,
+    shut: Atomic<bool>,
     #[pin]
     post: Mutex<Post>,
     #[pin]
     changed: CondVar,
+    #[pin]
+    room_turn: CondVar,
 }
 
 struct ReturnedQueue {
@@ -518,6 +526,8 @@ impl Mailbox {
             pin_init!(Self {
                 number,
                 window,
+                in_flight_slots: Atomic::new(0),
+                shut: Atomic::new(false),
                 post <- new_mutex!(Post {
                     returned: ReturnedQueue::new(),
                     spare: None,
@@ -530,9 +540,44 @@ impl Mailbox {
                     closed: false,
                 }, "voidport::mailbox"),
                 changed <- new_condvar!("voidport::returned"),
+                room_turn <- new_condvar!("voidport::room_turn"),
             }),
             GFP_KERNEL,
         )
+    }
+
+    pub(super) fn acquire_request_slots(&self, slots: usize) {
+        self.in_flight_slots.fetch_add(slots, Release);
+    }
+
+    pub(super) fn release_request_slots(&self, slots: usize) {
+        self.in_flight_slots.fetch_sub(slots, Release);
+    }
+
+    pub(super) fn in_flight_slots(&self) -> usize {
+        self.in_flight_slots.load(Acquire)
+    }
+
+    pub(super) fn is_shut(&self) -> bool {
+        self.shut.load(Acquire)
+    }
+
+    pub(super) fn wait_room_turn<T>(&self, guard: &mut MutexGuard<'_, T>, wait: Wait) -> bool {
+        match wait {
+            Wait::Interruptible => self.room_turn.wait_interruptible(guard),
+            Wait::Always => {
+                self.room_turn.wait(guard);
+                false
+            }
+        }
+    }
+
+    pub(super) fn wake_one_room_waiter(&self) {
+        self.room_turn.notify_one();
+    }
+
+    pub(super) fn wake_all_room_waiters(&self) {
+        self.room_turn.notify_all();
     }
 
     fn pop_ready(self: &Arc<Self>, post: &mut Post) -> Option<Next> {
@@ -691,6 +736,7 @@ impl Mailbox {
     pub(super) fn shut(&self) -> Option<Chain> {
         let mut post = self.post.lock();
         post.shut = true;
+        self.shut.store(true, Release);
         let direct = post.take_direct_if_done();
         let spare = post.spare.take();
         let due = post.due();

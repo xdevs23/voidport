@@ -12,6 +12,7 @@ use voidport_bindings as generated;
 use voidport_proto::chain::ChainKind;
 
 use super::chain::{Chain, DirectReturn, Flight, Mailbox};
+use super::fair::{FairScheduler, FairTurn};
 use super::Wait;
 use crate::workqueue::OwnedWorkqueue;
 
@@ -35,6 +36,7 @@ pub(super) struct Queue {
     #[pin]
     vq: Revocable<Virtqueue>,
     workqueue: Arc<OwnedWorkqueue>,
+    fair: Option<Arc<FairScheduler>>,
     #[pin]
     access: Mutex<Access>,
     #[pin]
@@ -55,6 +57,7 @@ struct Access {
 
 struct AddEffects {
     kick: bool,
+    unreserved: bool,
     wake: Option<Arc<dyn DirectReturn>>,
 }
 
@@ -62,6 +65,7 @@ impl AddEffects {
     fn new() -> Self {
         Self {
             kick: false,
+            unreserved: false,
             wake: None,
         }
     }
@@ -81,6 +85,12 @@ impl Reaped {
     }
 
     fn push(&mut self, mut flight: KBox<Flight>) {
+        if flight.request_slots != 0 {
+            if let Some(mailbox) = flight.mailbox.as_deref() {
+                mailbox.release_request_slots(flight.request_slots);
+            }
+            flight.request_slots = 0;
+        }
         flight.next = self.head.take();
         self.head = Some(flight);
         self.count += 1;
@@ -108,12 +118,14 @@ impl Queue {
     pub(super) fn new(
         vq: *mut generated::virtqueue,
         workqueue: Arc<OwnedWorkqueue>,
+        fair: Option<Arc<FairScheduler>>,
     ) -> Result<Arc<Self>> {
         let vq = Virtqueue(NonNull::new(vq).ok_or(EINVAL)?);
         Arc::pin_init(
             pin_init!(Self {
                 vq <- Revocable::new(vq),
                 workqueue,
+                fair,
                 access <- new_mutex!(Access {
                     reserved: false,
                     waiters: 0,
@@ -139,7 +151,9 @@ impl Queue {
             queue: self,
             mailbox,
             held,
+            slots,
             wait,
+            turn: None,
         })
     }
 
@@ -164,8 +178,21 @@ impl Queue {
             queue: self,
             mailbox,
             held,
+            slots,
             wait,
+            turn: None,
         }))
+    }
+
+    fn has_free(&self, held: &Access) -> bool {
+        if held.reserved || !held.pending_closes.is_empty() {
+            return false;
+        }
+        let Some(vq) = self.vq.try_access() else {
+            return false;
+        };
+        // SAFETY: `self.access` is held and `vq` is live while the guard is held.
+        unsafe { (*vq.as_raw()).num_free > 0 }
     }
 
     fn wait_free(
@@ -206,20 +233,21 @@ impl Queue {
         held: &mut MutexGuard<'_, Access>,
         mailbox: &Arc<Mailbox>,
         mut chain: Chain,
+        mut slots: usize,
         wait: Wait,
         effects: &mut AddEffects,
     ) -> Result {
         let added = loop {
-            match self.try_add(held, mailbox, chain, effects) {
+            match self.try_add(held, mailbox, chain, slots, effects) {
                 Ok(()) => break Ok(()),
                 Err((error, refused)) if error == ENOSPC => {
                     held.reserved = true;
-                    let need = Need::Direct {
-                        descriptors: refused.descriptors(),
-                    };
+                    let descriptors = refused.descriptors();
+                    let need = Need::Direct { descriptors };
                     if let Err(error) = self.wait_free(held, mailbox, refused.kind(), need, wait) {
                         break Err(error);
                     }
+                    slots = descriptors;
                     chain = refused;
                 }
                 Err((error, _)) => break Err(error),
@@ -227,6 +255,7 @@ impl Queue {
         };
         if held.reserved {
             held.reserved = false;
+            effects.unreserved = true;
             if held.waiters > 0 {
                 self.room.notify_all();
             }
@@ -239,6 +268,7 @@ impl Queue {
         held: &mut MutexGuard<'_, Access>,
         mailbox: &Arc<Mailbox>,
         chain: Chain,
+        slots: usize,
         effects: &mut AddEffects,
     ) -> core::result::Result<(), (Error, Chain)> {
         let Some(vq) = self.vq.try_access().map(|vq| vq.as_raw()) else {
@@ -247,8 +277,14 @@ impl Queue {
         if let Err(error) = mailbox.count(&chain) {
             return Err((error, chain));
         }
+        let tracked_slots = if self.fair.is_some() && chain.kind() == ChainKind::Frame {
+            slots
+        } else {
+            0
+        };
         let Chain(mut flight) = chain;
         flight.mailbox = Some(mailbox.clone());
+        flight.request_slots = tracked_slots;
         let (mut lists, writable) = flight.scatter();
         let token = KBox::into_raw(flight);
         let flags = generated::GFP_NOIO;
@@ -265,6 +301,7 @@ impl Queue {
             // made above.
             let mut flight = unsafe { KBox::from_raw(token) };
             flight.mailbox = None;
+            flight.request_slots = 0;
             let uncounted = mailbox.uncount(&flight);
             if let Some(wake) = uncounted.wake {
                 effects.wake = Some(wake);
@@ -273,6 +310,9 @@ impl Queue {
                 self.add_close(held, mailbox, close, effects);
             }
             return Err((error, Chain(flight)));
+        }
+        if tracked_slots != 0 {
+            mailbox.acquire_request_slots(tracked_slots);
         }
         if let Some(vq) = self.vq.try_access() {
             // SAFETY: `self.access` is held and `vq` is live while the guard is held.
@@ -292,6 +332,11 @@ impl Queue {
                 unsafe { generated::virtqueue_notify(vq.as_raw()) };
             }
         }
+        if effects.unreserved {
+            if let Some(fair) = &self.fair {
+                fair.notify_slots_available(1);
+            }
+        }
         if let Some(wake) = effects.wake {
             wake.on_deferred();
         }
@@ -308,7 +353,7 @@ impl Queue {
         close: Chain,
         effects: &mut AddEffects,
     ) -> Option<Chain> {
-        match self.try_add(held, mailbox, close, effects) {
+        match self.try_add(held, mailbox, close, 0, effects) {
             Ok(()) => None,
             Err((error, close)) if error == ENOSPC && !self.is_revoked() => Some(close),
             Err((error, _)) => {
@@ -512,6 +557,11 @@ impl WorkItem for Queue {
         if notify {
             queue.room.notify_all();
         }
+        if reaped.count > 0 {
+            if let Some(fair) = &queue.fair {
+                fair.notify_slots_available(reaped.count);
+            }
+        }
         queue.deliver_reaped(reaped.head, true);
     }
 }
@@ -520,16 +570,33 @@ pub struct Room<'a> {
     queue: &'a Queue,
     mailbox: &'a Arc<Mailbox>,
     held: MutexGuard<'a, Access>,
+    slots: usize,
     wait: Wait,
+    turn: Option<FairTurn<'a>>,
 }
 
-impl Room<'_> {
-    pub fn make_available(mut self, chain: Chain) -> Result {
+impl<'a> Room<'a> {
+    pub(super) fn with_turn(mut self, turn: FairTurn<'a>) -> Self {
+        self.turn = Some(turn);
+        self
+    }
+
+    pub fn make_available(self, chain: Chain) -> Result {
+        let Self {
+            queue,
+            mailbox,
+            mut held,
+            slots,
+            wait,
+            turn,
+        } = self;
         let mut effects = AddEffects::new();
-        let added = self
-            .queue
-            .add(&mut self.held, self.mailbox, chain, self.wait, &mut effects);
-        self.queue.finish_add(self.held, effects);
+        let added = queue.add(&mut held, mailbox, chain, slots, wait, &mut effects);
+        let queue_has_free = queue.has_free(&held);
+        queue.finish_add(held, effects);
+        if let Some(turn) = turn {
+            turn.finish(queue_has_free);
+        }
         added
     }
 }
