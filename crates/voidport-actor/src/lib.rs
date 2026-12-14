@@ -4,6 +4,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod actor;
+pub mod health;
 pub mod io_pool;
 pub mod oom;
 pub mod pressure;
@@ -12,6 +13,7 @@ pub use actor::{
     Actor, ActorContext, ActorError, ActorHandle, ActorJoinError, ActorRunner, Control, Reply,
     WeakActorHandle, spawn_actor, spawn_actor_with_memory,
 };
+pub use health::{HealthSnapshot, HostHealthHandle, HostHealthMonitor, ManualHealth};
 pub use io_pool::{CloseBatcher, IoPool, IoPoolError};
 pub use oom::{
     MemoryCoordinator, MemoryHandle, OomError, ReclaimSubscription, try_box_slice, try_clone_slice,

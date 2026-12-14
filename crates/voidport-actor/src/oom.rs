@@ -164,6 +164,40 @@ impl MemoryHandle {
             seen_reclaim_gen,
         }
     }
+
+    #[must_use]
+    pub(crate) fn watch_pressure(&self) -> MemoryPressureWatch {
+        let mut state_rx = self.state_rx.clone();
+        let last_pressure = state_rx.borrow_and_update().pressure;
+        MemoryPressureWatch {
+            state_rx,
+            last_pressure,
+        }
+    }
+}
+
+pub(crate) struct MemoryPressureWatch {
+    state_rx: watch::Receiver<MemoryState>,
+    last_pressure: PressureLevel,
+}
+
+impl MemoryPressureWatch {
+    pub(crate) const fn current(&self) -> PressureLevel {
+        self.last_pressure
+    }
+
+    pub(crate) async fn next_change(&mut self) -> Option<PressureLevel> {
+        loop {
+            let current = self.state_rx.borrow_and_update().pressure;
+            if current != self.last_pressure {
+                self.last_pressure = current;
+                return Some(current);
+            }
+            if self.state_rx.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -340,7 +374,9 @@ async fn run_coordinator<P: PressureSource>(
                             if new_level < prev {
                                 state.available_gen = state.available_gen.wrapping_add(1);
                             }
-                            if new_level > PressureLevel::Normal && new_level >= prev {
+                            if new_level > PressureLevel::Normal
+                                && (new_level > prev || new_level == PressureLevel::Critical)
+                            {
                                 state.reclaim_gen = state.reclaim_gen.wrapping_add(1);
                                 state.reclaim_level = new_level;
                             }

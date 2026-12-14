@@ -7,13 +7,14 @@ use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread::{self, JoinHandle, ThreadId};
 
 use thiserror::Error;
 use tokio::sync::{Notify, oneshot};
 
 use crate::actor::Reply;
+use crate::health::{HealthListener, HealthSnapshot, HostHealthHandle};
 use crate::oom::OomError;
 
 type BoxedJob = Box<dyn FnOnce() + Send + 'static>;
@@ -120,9 +121,12 @@ impl Shard {
 
 struct Lifecycle {
     state: PoolState,
-    pending_spawns: usize,
+    spawn_wake: bool,
+    spawn_deferred: bool,
+    health_dirty: bool,
     spawning_now: usize,
     exiting_threads: usize,
+    os_spawn_ceiling: Option<usize>,
     workers: Vec<JoinHandle<()>>,
     exited_ids: Vec<ThreadId>,
     spawner: Option<JoinHandle<()>>,
@@ -159,6 +163,9 @@ struct PoolShared {
     retire_budget: AtomicUsize,
     state: AtomicU8,
     shards_closed: AtomicBool,
+    spawn_deferred_flag: AtomicBool,
+    close_pending: AtomicBool,
+    blocking_waits: bool,
     current_epoch: AtomicU64,
     epoch_end_lock: Mutex<()>,
     lifecycle: Mutex<Lifecycle>,
@@ -167,11 +174,37 @@ struct PoolShared {
     earliest_ended: Notify,
     shrink_notify: Notify,
     close_queue: Mutex<CloseQueue>,
+    health: HostHealthHandle,
 }
 
 impl PoolShared {
     fn state(&self) -> PoolState {
         PoolState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    fn may_grow(&self, snapshot: HealthSnapshot, live: usize) -> bool {
+        if self.blocking_waits {
+            snapshot.may_grow_blocking_waiters(live)
+        } else {
+            snapshot.may_grow_threads(live)
+        }
+    }
+
+    fn clear_spawn_deferred_if_set(&self) {
+        if self.spawn_deferred_flag.load(Ordering::Acquire)
+            && self.spawn_deferred_flag.swap(false, Ordering::AcqRel)
+        {
+            self.lock_lifecycle().spawn_deferred = false;
+        }
+    }
+
+    fn shrink_settled(&self, lc: &Lifecycle) -> bool {
+        if lc.exiting_threads != 0 || lc.spawning_now != 0 {
+            return false;
+        }
+        let total = self.total_threads.load(Ordering::Acquire);
+        let busy = self.busy_threads.load(Ordering::Acquire);
+        self.retire_budget.load(Ordering::Acquire) == 0 || total <= 1 || total <= busy
     }
 
     fn lock_lifecycle(&self) -> MutexGuard<'_, Lifecycle> {
@@ -229,6 +262,33 @@ impl PoolShared {
         }
     }
 
+    fn wake_for_retire(&self, count: usize) {
+        let mut remaining = count;
+        if remaining == 0 || self.total_unnotified.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let len = self.shards.len();
+        let start = self.next_shard.load(Ordering::Relaxed) % len;
+        for offset in 0..len {
+            if remaining == 0 {
+                break;
+            }
+            let shard = &self.shards[(start + offset) % len];
+            if shard.unnotified.load(Ordering::SeqCst) == 0 {
+                continue;
+            }
+            let mut sq = shard.lock();
+            while remaining > 0 && sq.waiting > sq.pending_wakeups {
+                sq.pending_wakeups += 1;
+                let prev_shard = shard.unnotified.fetch_sub(1, Ordering::SeqCst);
+                let prev_total = self.total_unnotified.fetch_sub(1, Ordering::SeqCst);
+                debug_assert!(prev_shard > 0 && prev_total > 0);
+                shard.cv.notify_one();
+                remaining -= 1;
+            }
+        }
+    }
+
     fn all_epochs_past(&self, ended: u64) -> bool {
         let current = self.current_epoch.load(Ordering::Acquire);
         self.shards
@@ -244,13 +304,10 @@ impl PoolShared {
             }
             lc.state = PoolState::Closing;
             self.state.store(PoolState::Closing as u8, Ordering::SeqCst);
-            let cancelled = lc.pending_spawns;
-            lc.pending_spawns = 0;
-            if cancelled > 0 {
-                let prev = self.total_threads.fetch_sub(cancelled, Ordering::AcqRel);
-                debug_assert!(prev >= cancelled);
-            }
-            self.retire_budget.store(0, Ordering::Release);
+            lc.spawn_wake = false;
+            lc.spawn_deferred = false;
+            self.spawn_deferred_flag.store(false, Ordering::Release);
+            self.retire_budget.store(0, Ordering::SeqCst);
             self.spawner_cv.notify_all();
             lc.spawner.take()
         };
@@ -260,12 +317,32 @@ impl PoolShared {
     }
 }
 
+struct PoolHealthListener {
+    shared: Weak<PoolShared>,
+}
+
+impl HealthListener for PoolHealthListener {
+    fn on_health_change(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            let mut lc = shared.lock_lifecycle();
+            if lc.state == PoolState::Open {
+                lc.health_dirty = true;
+                lc.spawn_deferred = false;
+                shared.spawn_deferred_flag.store(false, Ordering::Release);
+                shared.spawner_cv.notify_one();
+            }
+        }
+    }
+}
+
 struct PoolHandle {
     shared: Arc<PoolShared>,
+    health_listener: Option<Arc<dyn HealthListener>>,
 }
 
 impl Drop for PoolHandle {
     fn drop(&mut self) {
+        drop(self.health_listener.take());
         let spawner = self.shared.begin_shutdown();
         drop(spawner);
     }
@@ -299,6 +376,18 @@ impl fmt::Debug for IoPool {
 
 impl IoPool {
     pub fn new() -> io::Result<Self> {
+        Self::with_health(HostHealthHandle::local_host())
+    }
+
+    pub fn with_health(health: HostHealthHandle) -> io::Result<Self> {
+        Self::with_health_mode(health, false)
+    }
+
+    pub fn with_health_blocking(health: HostHealthHandle) -> io::Result<Self> {
+        Self::with_health_mode(health, true)
+    }
+
+    fn with_health_mode(health: HostHealthHandle, blocking_waits: bool) -> io::Result<Self> {
         let shard_count = thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let shards: Box<[Shard]> = (0..shard_count).map(|_| Shard::new()).collect();
 
@@ -314,13 +403,19 @@ impl IoPool {
             retire_budget: AtomicUsize::new(0),
             state: AtomicU8::new(PoolState::Open as u8),
             shards_closed: AtomicBool::new(false),
+            spawn_deferred_flag: AtomicBool::new(false),
+            close_pending: AtomicBool::new(false),
+            blocking_waits,
             current_epoch: AtomicU64::new(0),
             epoch_end_lock: Mutex::new(()),
             lifecycle: Mutex::new(Lifecycle {
                 state: PoolState::Open,
-                pending_spawns: 0,
+                spawn_wake: false,
+                spawn_deferred: false,
+                health_dirty: false,
                 spawning_now: 0,
                 exiting_threads: 0,
+                os_spawn_ceiling: None,
                 workers: Vec::new(),
                 exited_ids: Vec::new(),
                 spawner: None,
@@ -337,6 +432,7 @@ impl IoPool {
                 waiters: Vec::new(),
                 scheduled: false,
             }),
+            health,
         });
 
         let initial_worker = spawn_worker_thread(Arc::clone(&shared), 0)?;
@@ -352,8 +448,18 @@ impl IoPool {
             }
         }
 
+        let health_listener: Arc<dyn HealthListener> = Arc::new(PoolHealthListener {
+            shared: Arc::downgrade(&shared),
+        });
+        shared
+            .health
+            .register_listener(Arc::downgrade(&health_listener));
+
         Ok(Self {
-            handle: Arc::new(PoolHandle { shared }),
+            handle: Arc::new(PoolHandle {
+                shared,
+                health_listener: Some(health_listener),
+            }),
         })
     }
 
@@ -411,49 +517,46 @@ impl IoPool {
 
     pub async fn shrink_idle(&self) {
         let shared = &self.handle.shared;
-        let (reaped, should_notify_shards) = {
+        let (reaped, wake_count) = {
             let mut lc = shared.lock_lifecycle();
             let reaped = take_exited_handles(&mut lc);
-            let mut should_notify = false;
+            let mut wake_count = 0usize;
             if lc.state == PoolState::Open {
                 let active = shared.active_jobs.load(Ordering::Acquire);
-                if lc.pending_spawns > 0 {
-                    let total = shared.total_threads.load(Ordering::Acquire);
-                    let cancelable = total.saturating_sub(active.max(1)).min(lc.pending_spawns);
-                    if cancelable > 0 {
-                        lc.pending_spawns -= cancelable;
-                        let prev = shared.total_threads.fetch_sub(cancelable, Ordering::AcqRel);
-                        debug_assert!(prev >= cancelable);
-                    }
-                }
-                let total = shared.total_threads.load(Ordering::Acquire);
-                let idle = total.saturating_sub(active);
-                let excess = total.saturating_sub(1).min(idle);
+                let live = shared
+                    .total_threads
+                    .load(Ordering::Acquire)
+                    .saturating_sub(lc.spawning_now);
+                let idle = live.saturating_sub(active);
+                let excess = live.saturating_sub(1).min(idle);
                 if excess > 0 {
                     let cur = shared.retire_budget.load(Ordering::Acquire);
                     if excess > cur {
-                        shared.retire_budget.store(excess, Ordering::Release);
+                        shared.retire_budget.store(excess, Ordering::SeqCst);
                     }
-                    should_notify = true;
+                    wake_count = excess;
                 }
             }
-            (reaped, should_notify)
+            (reaped, wake_count)
         };
-        if should_notify_shards {
-            shared.notify_all_shards();
+        if wake_count > 0 {
+            shared.wake_for_retire(wake_count);
         }
-        join_handles(reaped);
+        reap_handles_async(reaped).await;
 
         loop {
             let mut notified = std::pin::pin!(shared.shrink_notify.notified());
             let notified_already = notified.as_mut().enable();
             let done = {
                 let lc = shared.lock_lifecycle();
-                lc.state != PoolState::Open
-                    || (shared.retire_budget.load(Ordering::Acquire) == 0
-                        && lc.exiting_threads == 0
-                        && lc.pending_spawns == 0
-                        && lc.spawning_now == 0)
+                if lc.state != PoolState::Open {
+                    true
+                } else if shared.shrink_settled(&lc) {
+                    shared.retire_budget.store(0, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
             };
             if done {
                 break;
@@ -463,11 +566,47 @@ impl IoPool {
             }
         }
 
-        let reaped = {
+        let (reaped, wake_spawner) = {
             let mut lc = shared.lock_lifecycle();
-            take_exited_handles(&mut lc)
+            lc.os_spawn_ceiling = None;
+            lc.spawn_deferred = false;
+            shared.spawn_deferred_flag.store(false, Ordering::Release);
+            let wake =
+                lc.state == PoolState::Open && shared.total_queued.load(Ordering::SeqCst) > 0;
+            (take_exited_handles(&mut lc), wake)
         };
-        join_handles(reaped);
+        if wake_spawner {
+            shared.spawner_cv.notify_one();
+        }
+        reap_handles_async(reaped).await;
+    }
+
+    pub fn apply_health(&self, snapshot: HealthSnapshot) {
+        let shared = &self.handle.shared;
+        let wake_retire = {
+            let mut lc = shared.lock_lifecycle();
+            let wake_retire = apply_health_locked(shared, &mut lc, snapshot);
+            if lc.state == PoolState::Open {
+                lc.health_dirty = true;
+                lc.spawn_deferred = false;
+                shared.spawn_deferred_flag.store(false, Ordering::Release);
+                let queued = shared.total_queued.load(Ordering::SeqCst);
+                let active = shared.active_jobs.load(Ordering::Acquire);
+                let live = shared.total_threads.load(Ordering::Acquire);
+                if queued > 0
+                    && active > live
+                    && lc.os_spawn_ceiling.is_none_or(|cap| live < cap)
+                    && shared.may_grow(snapshot, live)
+                {
+                    lc.spawn_wake = true;
+                }
+                shared.spawner_cv.notify_one();
+            }
+            wake_retire
+        };
+        if wake_retire > 0 {
+            shared.wake_for_retire(wake_retire);
+        }
     }
 
     pub fn defer_close(&self, fd: OwnedFd) {
@@ -491,6 +630,10 @@ impl IoPool {
                 push_close_notify(&mut cq.notifies, notify);
             }
             cq.submitted_seq = cq.submitted_seq.saturating_add(1);
+            self.handle
+                .shared
+                .close_pending
+                .store(true, Ordering::SeqCst);
             if cq.scheduled {
                 false
             } else {
@@ -527,6 +670,10 @@ impl IoPool {
                 push_close_notify(&mut cq.notifies, notify);
             }
             cq.submitted_seq = cq.submitted_seq.saturating_add(1);
+            self.handle
+                .shared
+                .close_pending
+                .store(true, Ordering::SeqCst);
             if cq.scheduled {
                 false
             } else {
@@ -572,6 +719,10 @@ impl IoPool {
     }
 
     fn schedule_closer(&self) {
+        self.handle
+            .shared
+            .close_pending
+            .store(true, Ordering::SeqCst);
         let shared = Arc::clone(&self.handle.shared);
         if self
             .submit_raw(Box::new(move || drain_close_queue(&shared)))
@@ -582,7 +733,11 @@ impl IoPool {
                 .name("voidport-close".to_owned())
                 .spawn(move || drain_close_queue(&fallback));
             if let Err(err) = spawned {
-                tracing::error!(error = %err, "failed to spawn fallback closer thread");
+                tracing::warn!(
+                    error = %err,
+                    "failed to spawn fallback closer thread, draining close queue inline"
+                );
+                drain_close_queue(&self.handle.shared);
             }
         }
     }
@@ -650,10 +805,15 @@ impl IoPool {
             shared.wake_one_other_shard(shard_idx);
         }
 
-        if shared.retire_budget.swap(0, Ordering::AcqRel) > 0 {
+        let cur_total = shared.total_threads.load(Ordering::Acquire);
+        if shared.retire_budget.load(Ordering::Acquire) > 0
+            && needed >= cur_total
+            && shared.may_grow(shared.health.latest(), cur_total)
+            && shared.retire_budget.swap(0, Ordering::SeqCst) > 0
+        {
             let notify_shrink = {
                 let lc = shared.lock_lifecycle();
-                lc.exiting_threads == 0 && lc.pending_spawns == 0 && lc.spawning_now == 0
+                shared.shrink_settled(&lc)
             };
             if notify_shrink {
                 shared.shrink_notify.notify_waiters();
@@ -662,14 +822,12 @@ impl IoPool {
 
         if needed > shared.total_threads.load(Ordering::Acquire) {
             let mut lc = shared.lock_lifecycle();
-            if lc.state == PoolState::Open {
-                let live_needed = shared.active_jobs.load(Ordering::Acquire);
+            if lc.state == PoolState::Open && !lc.spawn_wake && !lc.spawn_deferred {
                 let cur_total = shared.total_threads.load(Ordering::Acquire);
-                if live_needed > cur_total {
-                    let add = live_needed - cur_total;
-                    let prev = shared.total_threads.fetch_add(add, Ordering::AcqRel);
-                    debug_assert!(prev < usize::MAX);
-                    lc.pending_spawns += add;
+                let live_needed = shared.active_jobs.load(Ordering::Acquire);
+                if live_needed > cur_total && lc.os_spawn_ceiling.is_none_or(|cap| cur_total < cap)
+                {
+                    lc.spawn_wake = true;
                     shared.spawner_cv.notify_one();
                 }
             }
@@ -706,6 +864,15 @@ fn join_handles(handles: Vec<JoinHandle<()>>) {
     }
 }
 
+async fn reap_handles_async(handles: Vec<JoinHandle<()>>) {
+    if handles.is_empty() {
+        return;
+    }
+    if let Err(err) = tokio::task::spawn_blocking(move || join_handles(handles)).await {
+        tracing::error!(error = %err, "io_pool handle reaper task failed");
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CloseBatcher {
     pool: IoPool,
@@ -737,88 +904,158 @@ fn spawn_spawner_thread(shared: Arc<PoolShared>) -> io::Result<JoinHandle<()>> {
         .spawn(move || spawner_loop(&shared))
 }
 
-fn spawner_loop(shared: &Arc<PoolShared>) {
+fn apply_health_locked(shared: &PoolShared, lc: &mut Lifecycle, snapshot: HealthSnapshot) -> usize {
+    if lc.state != PoolState::Open {
+        return 0;
+    }
+    if !snapshot.is_pressured() {
+        lc.os_spawn_ceiling = None;
+    }
+    let live = shared
+        .total_threads
+        .load(Ordering::Acquire)
+        .saturating_sub(lc.spawning_now);
+    let target = snapshot.target_idle_threads(live);
+    let excess = live.saturating_sub(target);
+    if excess > 0 {
+        let cur = shared.retire_budget.load(Ordering::Acquire);
+        if excess > cur {
+            shared.retire_budget.store(excess, Ordering::SeqCst);
+        }
+        return excess;
+    }
+    0
+}
+
+enum SpawnerStep {
+    Exit,
+    Reap(Vec<JoinHandle<()>>),
+    WakeRetire(usize),
+    CheckHealth { observed_live: usize },
+}
+
+fn next_spawner_step(shared: &PoolShared) -> SpawnerStep {
+    let mut lc = shared.lock_lifecycle();
     loop {
-        let should_spawn = {
-            let mut lc = shared.lock_lifecycle();
-            loop {
-                if lc.state != PoolState::Open {
-                    return;
-                }
-                if lc.pending_spawns > 0 {
-                    lc.pending_spawns -= 1;
-                    lc.spawning_now += 1;
-                    break true;
-                }
-                lc = shared
-                    .spawner_cv
-                    .wait(lc)
-                    .unwrap_or_else(PoisonError::into_inner);
+        if lc.state != PoolState::Open {
+            return SpawnerStep::Exit;
+        }
+        if !lc.exited_ids.is_empty() {
+            return SpawnerStep::Reap(take_exited_handles(&mut lc));
+        }
+        if lc.health_dirty {
+            lc.health_dirty = false;
+            let snapshot = shared.health.latest();
+            let wake_retire = apply_health_locked(shared, &mut lc, snapshot);
+            if wake_retire > 0 {
+                return SpawnerStep::WakeRetire(wake_retire);
             }
-        };
-        if !should_spawn {
-            return;
         }
 
-        let home_shard =
-            shared.next_worker_home.fetch_add(1, Ordering::Relaxed) % shared.shards.len();
-        match spawn_worker_thread(Arc::clone(shared), home_shard) {
-            Ok(handle) => {
-                let notify_shrink = {
-                    let mut lc = shared.lock_lifecycle();
-                    lc.workers.push(handle);
-                    lc.spawning_now -= 1;
-                    lc.pending_spawns == 0
-                        && lc.spawning_now == 0
-                        && lc.exiting_threads == 0
-                        && shared.retire_budget.load(Ordering::Acquire) == 0
-                };
-                if notify_shrink {
-                    shared.shrink_notify.notify_waiters();
-                }
+        let queued = shared.total_queued.load(Ordering::SeqCst);
+        let active = shared.active_jobs.load(Ordering::Acquire);
+        let live = shared.total_threads.load(Ordering::Acquire);
+        let under_os_cap = lc.os_spawn_ceiling.is_none_or(|cap| live < cap);
+
+        lc.spawn_wake = false;
+        if queued > 0 && active > live && under_os_cap {
+            return SpawnerStep::CheckHealth {
+                observed_live: live,
+            };
+        }
+
+        lc = shared
+            .spawner_cv
+            .wait(lc)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+fn reserve_spawn_slot(shared: &PoolShared, observed_live: usize) -> Option<bool> {
+    let snapshot = shared.health.sample_now();
+    let mut lc = shared.lock_lifecycle();
+    if lc.state != PoolState::Open {
+        return None;
+    }
+    let queued = shared.total_queued.load(Ordering::SeqCst);
+    let active = shared.active_jobs.load(Ordering::Acquire);
+    let live = shared.total_threads.load(Ordering::Acquire);
+    let under_os_cap = lc.os_spawn_ceiling.is_none_or(|cap| live < cap);
+
+    if queued > 0 && active > live && under_os_cap && shared.may_grow(snapshot, live) {
+        let prev = shared.total_threads.fetch_add(1, Ordering::AcqRel);
+        debug_assert!(prev < usize::MAX);
+        lc.spawning_now += 1;
+        return Some(true);
+    }
+
+    if !lc.health_dirty
+        && lc.exited_ids.is_empty()
+        && live == observed_live
+        && queued > 0
+        && active > live
+        && under_os_cap
+    {
+        lc.spawn_wake = false;
+        lc.spawn_deferred = true;
+        shared.spawn_deferred_flag.store(true, Ordering::Release);
+        let mut guard = shared
+            .spawner_cv
+            .wait(lc)
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.spawn_deferred = false;
+        shared.spawn_deferred_flag.store(false, Ordering::Release);
+    }
+    Some(false)
+}
+
+fn finish_worker_spawn(shared: &Arc<PoolShared>) {
+    let home_shard = shared.next_worker_home.fetch_add(1, Ordering::Relaxed) % shared.shards.len();
+    let notify_shrink = match spawn_worker_thread(Arc::clone(shared), home_shard) {
+        Ok(handle) => {
+            let mut lc = shared.lock_lifecycle();
+            lc.workers.push(handle);
+            lc.spawning_now -= 1;
+            shared.shrink_settled(&lc)
+        }
+        Err(err) => {
+            let mut lc = shared.lock_lifecycle();
+            let prev_total = shared.total_threads.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev_total > 0);
+            let live = prev_total.saturating_sub(1);
+            lc.spawning_now -= 1;
+            if lc.os_spawn_ceiling != Some(live) {
+                tracing::warn!(
+                    error = %err,
+                    live_threads = live,
+                    "OS refused additional io_pool worker thread; holding ceiling until pool shrinks or health recovers"
+                );
+                lc.os_spawn_ceiling = Some(live);
             }
-            Err(err) => {
-                tracing::debug!(error = %err, "failed to spawn additional io_pool thread");
-                let (notify_shrink, retry_yield) = {
-                    let mut lc = shared.lock_lifecycle();
-                    let prev_total = shared.total_threads.fetch_sub(1, Ordering::AcqRel);
-                    debug_assert!(prev_total > 0);
-                    let new_total = prev_total.saturating_sub(1);
-                    lc.spawning_now -= 1;
+            let max_retire = live.saturating_sub(1);
+            let cur_budget = shared.retire_budget.load(Ordering::Acquire);
+            if cur_budget > max_retire {
+                shared.retire_budget.store(max_retire, Ordering::SeqCst);
+            }
+            shared.shrink_settled(&lc)
+        }
+    };
+    if notify_shrink {
+        shared.shrink_notify.notify_waiters();
+    }
+}
 
-                    let active = shared.active_jobs.load(Ordering::Acquire);
-                    let in_flight_spawns = lc.pending_spawns.saturating_add(lc.spawning_now);
-                    let live_threads = new_total.saturating_sub(in_flight_spawns);
-                    let need_retry = lc.state == PoolState::Open
-                        && active > 0
-                        && (live_threads == 0 || (active > new_total && lc.pending_spawns == 0));
-                    let effective_total = if need_retry {
-                        let prev = shared.total_threads.fetch_add(1, Ordering::AcqRel);
-                        debug_assert!(prev < usize::MAX);
-                        lc.pending_spawns += 1;
-                        new_total.saturating_add(1)
-                    } else {
-                        new_total
-                    };
-
-                    let effective_live = effective_total
-                        .saturating_sub(lc.pending_spawns.saturating_add(lc.spawning_now));
-                    let max_retire = effective_live.saturating_sub(1);
-                    let cur_budget = shared.retire_budget.load(Ordering::Acquire);
-                    if cur_budget > max_retire {
-                        shared.retire_budget.store(max_retire, Ordering::Release);
-                    }
-                    let done_shrinking = lc.pending_spawns == 0
-                        && lc.spawning_now == 0
-                        && lc.exiting_threads == 0
-                        && shared.retire_budget.load(Ordering::Acquire) == 0;
-                    (done_shrinking, need_retry)
-                };
-                if notify_shrink {
-                    shared.shrink_notify.notify_waiters();
-                }
-                if retry_yield {
-                    thread::yield_now();
+fn spawner_loop(shared: &Arc<PoolShared>) {
+    loop {
+        match next_spawner_step(shared) {
+            SpawnerStep::Exit => return,
+            SpawnerStep::Reap(handles) => join_handles(handles),
+            SpawnerStep::WakeRetire(count) => shared.wake_for_retire(count),
+            SpawnerStep::CheckHealth { observed_live } => {
+                match reserve_spawn_slot(shared, observed_live) {
+                    Some(true) => finish_worker_spawn(shared),
+                    Some(false) => {}
+                    None => return,
                 }
             }
         }
@@ -832,12 +1069,18 @@ enum LoopAction {
 }
 
 fn pop_from_shard(shared: &PoolShared, target: &Shard) -> Option<QueuedJob> {
-    let mut sq = target.lock();
-    let job = sq.jobs.pop_front()?;
-    let prev_queued = shared.total_queued.fetch_sub(1, Ordering::SeqCst);
-    debug_assert!(prev_queued > 0);
-    let prev_busy = shared.busy_threads.fetch_add(1, Ordering::AcqRel);
-    debug_assert!(prev_busy < usize::MAX);
+    let (job, drained) = {
+        let mut sq = target.lock();
+        let job = sq.jobs.pop_front()?;
+        let prev_queued = shared.total_queued.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(prev_queued > 0);
+        let prev_busy = shared.busy_threads.fetch_add(1, Ordering::AcqRel);
+        debug_assert!(prev_busy < usize::MAX);
+        (job, prev_queued == 1)
+    };
+    if drained {
+        shared.clear_spawn_deferred_if_set();
+    }
     Some(job)
 }
 
@@ -853,27 +1096,154 @@ fn try_steal_other_shards(shared: &PoolShared, home_shard: usize) -> Option<Queu
 }
 
 fn try_claim_retire(shared: &PoolShared) -> bool {
-    if shared.retire_budget.load(Ordering::Acquire) == 0 {
-        return false;
+    let has_budget = shared.retire_budget.load(Ordering::Acquire) > 0;
+    if !has_budget {
+        let live = shared.total_threads.load(Ordering::Acquire);
+        if live <= 1 || shared.health.latest().target_idle_threads(live) >= live {
+            return false;
+        }
     }
     let mut lc = shared.lock_lifecycle();
     if lc.state != PoolState::Open || shared.total_queued.load(Ordering::SeqCst) > 0 {
         return false;
     }
     let budget = shared.retire_budget.load(Ordering::Acquire);
-    let in_flight_spawns = lc.spawning_now.saturating_add(lc.pending_spawns);
     let live_threads = shared
         .total_threads
         .load(Ordering::Acquire)
-        .saturating_sub(in_flight_spawns);
-    if budget > 0 && live_threads > 1 {
-        shared.retire_budget.store(budget - 1, Ordering::Release);
+        .saturating_sub(lc.spawning_now);
+    let over_health_target =
+        live_threads > shared.health.latest().target_idle_threads(live_threads);
+    if live_threads > 1 && (budget > 0 || over_health_target) {
+        if budget > 0 {
+            shared.retire_budget.store(budget - 1, Ordering::SeqCst);
+        }
         let prev = shared.total_threads.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 1);
         lc.exiting_threads += 1;
         true
     } else {
+        if budget > 0 && live_threads <= 1 {
+            shared.retire_budget.store(0, Ordering::SeqCst);
+            if shared.shrink_settled(&lc) {
+                drop(lc);
+                shared.shrink_notify.notify_waiters();
+            }
+        }
         false
+    }
+}
+
+fn next_worker_action(shared: &PoolShared, home: &Shard, home_shard: usize) -> LoopAction {
+    loop {
+        if shared.close_pending.swap(false, Ordering::AcqRel) {
+            drain_close_queue(shared);
+        }
+
+        if shared.total_queued.load(Ordering::Acquire) > 0 {
+            if let Some(queued) = pop_from_shard(shared, home) {
+                return LoopAction::Run(queued);
+            }
+            if let Some(queued) = try_steal_other_shards(shared, home_shard) {
+                return LoopAction::Run(queued);
+            }
+        }
+
+        if shared.shards_closed.load(Ordering::SeqCst)
+            && shared.total_queued.load(Ordering::SeqCst) == 0
+        {
+            let prev = shared.total_threads.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0);
+            return LoopAction::ExitClosing;
+        }
+
+        if try_claim_retire(shared) {
+            return LoopAction::ExitRetiring;
+        }
+
+        let mut sq = home.lock();
+        if let Some(queued) = sq.jobs.pop_front() {
+            let prev_queued = shared.total_queued.fetch_sub(1, Ordering::SeqCst);
+            debug_assert!(prev_queued > 0);
+            let prev_busy = shared.busy_threads.fetch_add(1, Ordering::AcqRel);
+            debug_assert!(prev_busy < usize::MAX);
+            drop(sq);
+            if prev_queued == 1 {
+                shared.clear_spawn_deferred_if_set();
+            }
+            return LoopAction::Run(queued);
+        }
+
+        sq.waiting += 1;
+        let prev_shard = home.unnotified.fetch_add(1, Ordering::SeqCst);
+        let prev_total = shared.total_unnotified.fetch_add(1, Ordering::SeqCst);
+        debug_assert!(prev_shard < usize::MAX && prev_total < usize::MAX);
+
+        let abort_sleep = shared.close_pending.load(Ordering::SeqCst)
+            || shared.total_queued.load(Ordering::SeqCst) > 0
+            || shared.shards_closed.load(Ordering::SeqCst)
+            || shared.retire_budget.load(Ordering::SeqCst) > 0;
+        if abort_sleep {
+            sq.waiting -= 1;
+            let prev_s = home.unnotified.fetch_sub(1, Ordering::SeqCst);
+            let prev_t = shared.total_unnotified.fetch_sub(1, Ordering::SeqCst);
+            debug_assert!(prev_s > 0 && prev_t > 0);
+            continue;
+        }
+
+        sq = home.cv.wait(sq).unwrap_or_else(PoisonError::into_inner);
+        sq.waiting -= 1;
+        if sq.pending_wakeups > 0 {
+            sq.pending_wakeups -= 1;
+        } else {
+            let prev_s = home.unnotified.fetch_sub(1, Ordering::SeqCst);
+            let prev_t = shared.total_unnotified.fetch_sub(1, Ordering::SeqCst);
+            debug_assert!(prev_s > 0 && prev_t > 0);
+        }
+    }
+}
+
+fn adjust_retire_budget_on_job_start(shared: &PoolShared) {
+    if shared.retire_budget.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let decremented =
+        shared
+            .retire_budget
+            .try_update(Ordering::SeqCst, Ordering::Acquire, |budget| {
+                budget.checked_sub(1)
+            });
+    if decremented == Ok(1)
+        || shared.total_threads.load(Ordering::Acquire)
+            <= shared.busy_threads.load(Ordering::Acquire)
+    {
+        let notify_shrink = {
+            let lc = shared.lock_lifecycle();
+            shared.shrink_settled(&lc)
+        };
+        if notify_shrink {
+            shared.shrink_notify.notify_waiters();
+        }
+    }
+}
+
+fn finish_worker_retire(shared: &PoolShared) {
+    let (notify_shrink, wake_spawner) = {
+        let mut lc = shared.lock_lifecycle();
+        lc.exited_ids.push(thread::current().id());
+        lc.exiting_threads = lc.exiting_threads.saturating_sub(1);
+        lc.os_spawn_ceiling = None;
+        lc.spawn_deferred = false;
+        shared.spawn_deferred_flag.store(false, Ordering::Release);
+        let done = shared.shrink_settled(&lc);
+        let open = lc.state == PoolState::Open;
+        (done, open)
+    };
+    if wake_spawner {
+        shared.spawner_cv.notify_one();
+    }
+    if notify_shrink {
+        shared.shrink_notify.notify_waiters();
     }
 }
 
@@ -892,64 +1262,9 @@ fn worker_loop(shared: &PoolShared, home_shard: usize) {
             }
         }
 
-        let action = loop {
-            if let Some(queued) = pop_from_shard(shared, home) {
-                break LoopAction::Run(queued);
-            }
-            if let Some(queued) = try_steal_other_shards(shared, home_shard) {
-                break LoopAction::Run(queued);
-            }
-
-            if shared.shards_closed.load(Ordering::SeqCst)
-                && shared.total_queued.load(Ordering::SeqCst) == 0
-            {
-                let prev = shared.total_threads.fetch_sub(1, Ordering::AcqRel);
-                debug_assert!(prev > 0);
-                break LoopAction::ExitClosing;
-            }
-
-            if try_claim_retire(shared) {
-                break LoopAction::ExitRetiring;
-            }
-
-            let mut sq = home.lock();
-            if let Some(queued) = sq.jobs.pop_front() {
-                let prev_queued = shared.total_queued.fetch_sub(1, Ordering::SeqCst);
-                debug_assert!(prev_queued > 0);
-                let prev_busy = shared.busy_threads.fetch_add(1, Ordering::AcqRel);
-                debug_assert!(prev_busy < usize::MAX);
-                break LoopAction::Run(queued);
-            }
-
-            sq.waiting += 1;
-            let prev_shard = home.unnotified.fetch_add(1, Ordering::SeqCst);
-            let prev_total = shared.total_unnotified.fetch_add(1, Ordering::SeqCst);
-            debug_assert!(prev_shard < usize::MAX && prev_total < usize::MAX);
-
-            let abort_sleep = shared.total_queued.load(Ordering::SeqCst) > 0
-                || shared.shards_closed.load(Ordering::SeqCst)
-                || shared.retire_budget.load(Ordering::Acquire) > 0;
-            if abort_sleep {
-                sq.waiting -= 1;
-                let prev_s = home.unnotified.fetch_sub(1, Ordering::SeqCst);
-                let prev_t = shared.total_unnotified.fetch_sub(1, Ordering::SeqCst);
-                debug_assert!(prev_s > 0 && prev_t > 0);
-                continue;
-            }
-
-            sq = home.cv.wait(sq).unwrap_or_else(PoisonError::into_inner);
-            sq.waiting -= 1;
-            if sq.pending_wakeups > 0 {
-                sq.pending_wakeups -= 1;
-            } else {
-                let prev_s = home.unnotified.fetch_sub(1, Ordering::SeqCst);
-                let prev_t = shared.total_unnotified.fetch_sub(1, Ordering::SeqCst);
-                debug_assert!(prev_s > 0 && prev_t > 0);
-            }
-        };
-
-        match action {
+        match next_worker_action(shared, home, home_shard) {
             LoopAction::Run(queued) => {
+                adjust_retire_budget_on_job_start(shared);
                 if panic::catch_unwind(AssertUnwindSafe(queued.job)).is_err() {
                     tracing::error!("io_pool worker job panicked");
                 }
@@ -957,18 +1272,7 @@ fn worker_loop(shared: &PoolShared, home_shard: usize) {
             }
             LoopAction::ExitClosing => break,
             LoopAction::ExitRetiring => {
-                let notify_shrink = {
-                    let mut lc = shared.lock_lifecycle();
-                    lc.exited_ids.push(thread::current().id());
-                    lc.exiting_threads = lc.exiting_threads.saturating_sub(1);
-                    shared.retire_budget.load(Ordering::Acquire) == 0
-                        && lc.exiting_threads == 0
-                        && lc.pending_spawns == 0
-                        && lc.spawning_now == 0
-                };
-                if notify_shrink {
-                    shared.shrink_notify.notify_waiters();
-                }
+                finish_worker_retire(shared);
                 break;
             }
         }
@@ -994,13 +1298,10 @@ fn close_blocking(shared: &PoolShared) {
                 shared
                     .state
                     .store(PoolState::Closing as u8, Ordering::SeqCst);
-                let cancelled = lc.pending_spawns;
-                lc.pending_spawns = 0;
-                if cancelled > 0 {
-                    let prev = shared.total_threads.fetch_sub(cancelled, Ordering::AcqRel);
-                    debug_assert!(prev >= cancelled);
-                }
-                shared.retire_budget.store(0, Ordering::Release);
+                lc.spawn_wake = false;
+                lc.spawn_deferred = false;
+                shared.spawn_deferred_flag.store(false, Ordering::Release);
+                shared.retire_budget.store(0, Ordering::SeqCst);
                 shared.spawner_cv.notify_all();
                 lc.spawner.take()
             }
@@ -1040,6 +1341,7 @@ fn drain_close_queue(shared: &PoolShared) {
             let mut cq = shared.lock_close_queue();
             if cq.fds.is_empty() {
                 cq.scheduled = false;
+                shared.close_pending.store(false, Ordering::Release);
                 let leftover = std::mem::take(&mut cq.notifies);
                 drop(cq);
                 for notify in leftover {

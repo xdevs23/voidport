@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use rustix::process::{Resource, getrlimit};
+use tokio::time::timeout;
 
 use crate::{
-    ManualPressure, PressureClosed, PressureLevel, PressureSource, PsiPressureSource,
-    raise_nofile_to_os_maximum, try_box_slice, try_clone_slice, try_push_vec, try_reserve_deque,
-    try_reserve_map, try_reserve_vec, try_vec_with_capacity,
+    ManualPressure, MemoryCoordinator, PressureClosed, PressureLevel, PressureSource,
+    PsiPressureSource, raise_nofile_to_os_maximum, try_box_slice, try_clone_slice, try_push_vec,
+    try_reserve_deque, try_reserve_map, try_reserve_vec, try_vec_with_capacity,
 };
 
 #[test]
@@ -90,4 +94,44 @@ fn fallible_allocation_helpers_handle_success_and_oom() {
     assert!(try_reserve_deque(&mut deque, huge).is_err());
     assert!(try_reserve_map(&mut map, huge).is_err());
     assert!(try_box_slice::<u64>(huge, 0).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeat_elevated_pressure_does_not_spam_reclaim_gen() {
+    let (pressure_tx, pressure_rx) = ManualPressure::new();
+    let (memory, coord) = MemoryCoordinator::start(pressure_rx);
+    let mut reclaim = memory.subscribe_reclaim();
+
+    assert_eq!(pressure_tx.set(PressureLevel::Elevated), Ok(()));
+    assert_eq!(reclaim.next_reclaim().await, Some(PressureLevel::Elevated));
+
+    assert_eq!(pressure_tx.set(PressureLevel::Elevated), Ok(()));
+    tokio::task::yield_now().await;
+    {
+        let mut next = std::pin::pin!(reclaim.next_reclaim());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(next.as_mut().poll(&mut cx), Poll::Pending));
+    }
+
+    assert_eq!(pressure_tx.set(PressureLevel::Critical), Ok(()));
+    assert_eq!(reclaim.next_reclaim().await, Some(PressureLevel::Critical));
+
+    assert_eq!(pressure_tx.set(PressureLevel::Critical), Ok(()));
+    assert_eq!(reclaim.next_reclaim().await, Some(PressureLevel::Critical));
+
+    assert_eq!(pressure_tx.set(PressureLevel::Normal), Ok(()));
+    assert!(
+        timeout(Duration::from_secs(5), async {
+            while memory.pressure() != PressureLevel::Normal {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    );
+
+    assert_eq!(pressure_tx.set(PressureLevel::Elevated), Ok(()));
+    assert_eq!(reclaim.next_reclaim().await, Some(PressureLevel::Elevated));
+
+    coord.stop().await;
 }

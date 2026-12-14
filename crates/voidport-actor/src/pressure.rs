@@ -20,6 +20,40 @@ const PSI_MEMORY_PATH: &str = "/proc/pressure/memory";
 const NR_OPEN_PATH: &str = "/proc/sys/fs/nr_open";
 const PSI_MIN_WINDOW_US: u32 = 500_000;
 const PSI_WINDOW_STEP_US: u32 = 1_000_000;
+const PSI_CRITICAL_AVG10: f64 = 50.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PsiKind {
+    Some,
+    Full,
+}
+
+impl PsiKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Some => "some",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PsiTriggerThreshold {
+    AnyStall,
+    Sustained,
+}
+
+impl PsiTriggerThreshold {
+    const fn stall_us(self, window: u32) -> u32 {
+        match self {
+            Self::AnyStall => 1,
+            Self::Sustained => {
+                let quarter = window / 4;
+                if quarter == 0 { 1 } else { quarter }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PressureLevel {
@@ -58,11 +92,7 @@ pub trait PressureSource: Send + 'static {
 
 enum PsiState {
     Unarmed(PathBuf),
-    Armed {
-        async_fd: AsyncFd<OwnedFd>,
-        window: Duration,
-        elevated_until: Option<Instant>,
-    },
+    Armed(PsiWatcher),
     Disabled,
 }
 
@@ -84,13 +114,13 @@ impl PsiPressureSource {
     }
 
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let (async_fd, window) = arm_psi_trigger(path.as_ref())?;
+        let watcher = PsiWatcher::open(
+            path.as_ref().to_path_buf(),
+            PsiKind::Full,
+            PsiTriggerThreshold::AnyStall,
+        )?;
         Ok(Self {
-            state: PsiState::Armed {
-                async_fd,
-                window,
-                elevated_until: None,
-            },
+            state: PsiState::Armed(watcher),
         })
     }
 }
@@ -137,8 +167,8 @@ fn find_smallest_window<T, E>(
     Ok((upper, best))
 }
 
-fn write_psi_trigger(fd: &OwnedFd, window: u32) -> io::Result<bool> {
-    let payload = format!("full 1 {window}\0");
+fn write_psi_trigger(fd: &OwnedFd, kind: PsiKind, stall_us: u32, window: u32) -> io::Result<bool> {
+    let payload = format!("{} {stall_us} {window}\0", kind.as_str());
     let bytes = payload.as_bytes();
     loop {
         match write(fd, bytes) {
@@ -146,7 +176,7 @@ fn write_psi_trigger(fd: &OwnedFd, window: u32) -> io::Result<bool> {
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
-                    "short write of PSI memory trigger",
+                    "short write of PSI trigger",
                 ));
             }
             Err(Errno::INTR) => {}
@@ -165,14 +195,18 @@ fn open_psi_fd(path: &Path) -> io::Result<OwnedFd> {
     .map_err(io::Error::from)
 }
 
-fn arm_psi_trigger(path: &Path) -> io::Result<(AsyncFd<OwnedFd>, Duration)> {
+fn arm_psi_trigger(
+    path: &Path,
+    kind: PsiKind,
+    threshold: PsiTriggerThreshold,
+) -> io::Result<(AsyncFd<OwnedFd>, Duration)> {
     let mut spare: Option<OwnedFd> = None;
     let (window, fd) = find_smallest_window(|window| {
         let fd = match spare.take() {
             Some(fd) => fd,
             None => open_psi_fd(path)?,
         };
-        if write_psi_trigger(&fd, window)? {
+        if write_psi_trigger(&fd, kind, threshold.stall_us(window), window)? {
             Ok(WindowAnswer::Accepted(fd))
         } else {
             spare = Some(fd);
@@ -189,6 +223,66 @@ fn arm_psi_trigger(path: &Path) -> io::Result<(AsyncFd<OwnedFd>, Duration)> {
 
     AsyncFd::with_interest(fd, Interest::PRIORITY)
         .map(|async_fd| (async_fd, Duration::from_micros(u64::from(window))))
+}
+
+fn parse_psi_avg10(content: &str, kind: PsiKind) -> Option<f64> {
+    let prefix = kind.as_str();
+    content.lines().find_map(|line| {
+        let mut tokens = line.split_whitespace();
+        if tokens.next()? != prefix {
+            return None;
+        }
+        tokens
+            .find_map(|tok| tok.strip_prefix("avg10="))?
+            .parse::<f64>()
+            .ok()
+    })
+}
+
+fn classify_psi_file(path: &Path, kind: PsiKind) -> PressureLevel {
+    let severe = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|content| parse_psi_avg10(&content, kind))
+        .is_some_and(|avg| avg >= PSI_CRITICAL_AVG10);
+    if severe {
+        PressureLevel::Critical
+    } else {
+        PressureLevel::Elevated
+    }
+}
+
+pub(crate) struct PsiWatcher {
+    path: PathBuf,
+    kind: PsiKind,
+    async_fd: AsyncFd<OwnedFd>,
+    window: Duration,
+    elevated_until: Option<Instant>,
+}
+
+impl PsiWatcher {
+    pub(crate) fn open(
+        path: PathBuf,
+        kind: PsiKind,
+        threshold: PsiTriggerThreshold,
+    ) -> io::Result<Self> {
+        let (async_fd, window) = arm_psi_trigger(&path, kind, threshold)?;
+        Ok(Self {
+            path,
+            kind,
+            async_fd,
+            window,
+            elevated_until: None,
+        })
+    }
+
+    pub(crate) async fn next_step(&mut self) -> PsiStep {
+        match wait_next_psi_step(self.window, &mut self.elevated_until, &mut self.async_fd).await {
+            PsiStep::Emit(PressureLevel::Elevated) => {
+                PsiStep::Emit(classify_psi_file(&self.path, self.kind))
+            }
+            step => step,
+        }
+    }
 }
 
 enum PsiEvent {
@@ -222,7 +316,7 @@ impl PsiEventSource for AsyncFd<OwnedFd> {
     }
 }
 
-enum PsiStep {
+pub(crate) enum PsiStep {
     Emit(PressureLevel),
     Disable(Option<PressureLevel>),
 }
@@ -272,13 +366,9 @@ async fn wait_next_psi_step<S: PsiEventSource>(
 impl PressureSource for PsiPressureSource {
     async fn next_pressure(&mut self) -> Option<PressureLevel> {
         if let PsiState::Unarmed(path) = &self.state {
-            match arm_psi_trigger(path) {
-                Ok((async_fd, window)) => {
-                    self.state = PsiState::Armed {
-                        async_fd,
-                        window,
-                        elevated_until: None,
-                    };
+            match PsiWatcher::open(path.clone(), PsiKind::Full, PsiTriggerThreshold::AnyStall) {
+                Ok(watcher) => {
+                    self.state = PsiState::Armed(watcher);
                 }
                 Err(err) => {
                     tracing::info!(
@@ -292,17 +382,11 @@ impl PressureSource for PsiPressureSource {
             }
         }
 
-        let PsiState::Armed {
-            async_fd,
-            window,
-            elevated_until,
-        } = &mut self.state
-        else {
+        let PsiState::Armed(watcher) = &mut self.state else {
             return None;
         };
 
-        let window = *window;
-        match wait_next_psi_step(window, elevated_until, async_fd).await {
+        match watcher.next_step().await {
             PsiStep::Emit(level) => Some(level),
             PsiStep::Disable(final_level) => {
                 self.state = PsiState::Disabled;
@@ -429,8 +513,9 @@ mod tests {
     use tokio::time::Instant;
 
     use super::{
-        PSI_MIN_WINDOW_US, PressureLevel, PsiEvent, PsiEventSource, PsiStep, WindowAnswer,
-        WindowSearchError, find_smallest_window, wait_next_psi_step,
+        PSI_MIN_WINDOW_US, PressureLevel, PsiEvent, PsiEventSource, PsiKind, PsiStep,
+        PsiTriggerThreshold, WindowAnswer, WindowSearchError, find_smallest_window,
+        parse_psi_avg10, wait_next_psi_step,
     };
 
     struct ChannelEvents(mpsc::UnboundedReceiver<PsiEvent>);
@@ -533,5 +618,42 @@ mod tests {
         );
         let err_norm = wait_next_psi_step(window, &mut elevated_until, &mut events).await;
         assert!(matches!(err_norm, PsiStep::Disable(None)));
+    }
+
+    #[test]
+    fn parse_psi_avg10_reads_matching_kind() {
+        let sample = "\
+some avg10=12.50 avg60=4.00 avg300=1.00 total=100
+full avg10=63.25 avg60=10.00 avg300=2.00 total=50
+";
+        assert_eq!(parse_psi_avg10(sample, PsiKind::Some), Some(12.50));
+        assert_eq!(parse_psi_avg10(sample, PsiKind::Full), Some(63.25));
+        assert_eq!(
+            parse_psi_avg10("some avg10=notanumber", PsiKind::Some),
+            None
+        );
+        assert_eq!(parse_psi_avg10("", PsiKind::Full), None);
+    }
+
+    #[test]
+    fn psi_trigger_threshold_scales_sustained_stall_with_window() {
+        for window in [0, 1, 3, 4, PSI_MIN_WINDOW_US, 2_000_000, u32::MAX] {
+            assert_eq!(PsiTriggerThreshold::AnyStall.stall_us(window), 1);
+        }
+
+        assert_eq!(PsiTriggerThreshold::Sustained.stall_us(0), 1);
+        assert_eq!(PsiTriggerThreshold::Sustained.stall_us(1), 1);
+        assert_eq!(PsiTriggerThreshold::Sustained.stall_us(3), 1);
+        assert_eq!(PsiTriggerThreshold::Sustained.stall_us(4), 1);
+        assert_eq!(PsiTriggerThreshold::Sustained.stall_us(8), 2);
+        assert_eq!(
+            PsiTriggerThreshold::Sustained.stall_us(PSI_MIN_WINDOW_US),
+            125_000
+        );
+        assert_eq!(PsiTriggerThreshold::Sustained.stall_us(2_000_000), 500_000);
+        assert_eq!(
+            PsiTriggerThreshold::Sustained.stall_us(u32::MAX),
+            u32::MAX / 4
+        );
     }
 }
