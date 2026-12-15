@@ -1,7 +1,16 @@
+use alloc::collections::BTreeMap;
+
 use super::RuleTable;
 use crate::mode::ShareMode;
 use crate::path::NamespacePath;
 use crate::resolve::DirState;
+
+fn subtree_entries<'a, V>(
+    map: &'a BTreeMap<NamespacePath, V>,
+    path: &'a NamespacePath,
+) -> impl Iterator<Item = (&'a NamespacePath, &'a V)> {
+    map.range(path..).take_while(|(key, _)| key.is_within(path))
+}
 
 impl RuleTable {
     #[must_use]
@@ -19,29 +28,26 @@ impl RuleTable {
                 .all(|mode| matches!(mode, ShareMode::Immutable | ShareMode::Hidden))
     }
 
+    #[must_use]
+    pub fn subtree_unchanged(&self, other: &Self, path: &NamespacePath) -> bool {
+        self.walk(path) == other.walk(path)
+            && subtree_entries(&self.literals, path)
+                .filter(|(key, _)| *key != path)
+                .eq(subtree_entries(&other.literals, path).filter(|(key, _)| *key != path))
+            && subtree_entries(&self.wildcards, path).eq(subtree_entries(&other.wildcards, path))
+            && subtree_entries(&self.patterns, path).eq(subtree_entries(&other.patterns, path))
+            && subtree_entries(&self.allowlists, path).eq(subtree_entries(&other.allowlists, path))
+    }
+
     fn modes_at_or_below<'a>(
         &'a self,
         path: &'a NamespacePath,
     ) -> impl Iterator<Item = ShareMode> + 'a {
-        let literals = self
-            .literals
-            .range(path..)
-            .take_while(|(key, _)| key.is_within(path))
-            .map(|(_, rule)| rule.mode);
-        let wildcards = self
-            .wildcards
-            .range(path..)
-            .take_while(|(key, _)| key.is_within(path))
-            .map(|(_, mode)| *mode);
-        let patterns = self
-            .patterns
-            .range(path..)
-            .take_while(|(key, _)| key.is_within(path))
+        let literals = subtree_entries(&self.literals, path).map(|(_, rule)| rule.mode);
+        let wildcards = subtree_entries(&self.wildcards, path).map(|(_, mode)| *mode);
+        let patterns = subtree_entries(&self.patterns, path)
             .flat_map(|(_, at_level)| at_level.values().copied());
-        let allowlists = self
-            .allowlists
-            .range(path..)
-            .take_while(|(key, _)| key.is_within(path))
+        let allowlists = subtree_entries(&self.allowlists, path)
             .map(|(_, allowlist)| ShareMode::from(allowlist.mode()));
         literals.chain(wildcards).chain(patterns).chain(allowlists)
     }
@@ -139,5 +145,134 @@ mod tests {
         let rules = table([RuleSpec::new("/data", ShareMode::Ro).with_target("/srv/data")]);
         assert!(!rules.is_immutable_at(&path("/data")));
         assert!(!rules.is_immutable_at(&path("/elsewhere")));
+    }
+
+    #[test]
+    fn subtree_unchanged_ignores_unrelated_siblings_and_prefix_matches() {
+        let base = table([
+            RuleSpec::new("/tree", ShareMode::Rw).with_target("/srv/tree"),
+            RuleSpec::new("/tree/sub", ShareMode::Immutable),
+        ]);
+        let with_siblings = table([
+            RuleSpec::new("/tree", ShareMode::Rw).with_target("/srv/tree"),
+            RuleSpec::new("/tree/sub", ShareMode::Immutable),
+            RuleSpec::new("/tree/sub2", ShareMode::Rw).with_target("/srv/sub2"),
+            RuleSpec::new("/other", ShareMode::Rw).with_target("/srv/other"),
+        ]);
+        assert!(base.subtree_unchanged(&with_siblings, &path("/tree/sub")));
+        assert!(with_siblings.subtree_unchanged(&base, &path("/tree/sub")));
+        assert!(base.subtree_unchanged(&with_siblings, &path("/tree/sub/deep")));
+        assert!(!base.subtree_unchanged(&with_siblings, &path("/tree")));
+        assert!(!base.subtree_unchanged(&with_siblings, &path("/")));
+    }
+
+    #[test]
+    fn subtree_unchanged_detects_ancestor_backing_or_mode_changes_affecting_path() {
+        let base = table([
+            RuleSpec::new("/tree", ShareMode::Rw).with_target("/srv/tree"),
+            RuleSpec::new("/tree/sub", ShareMode::Immutable),
+        ]);
+        let parent_mode_changed = table([
+            RuleSpec::new("/tree", ShareMode::Ro).with_target("/srv/tree"),
+            RuleSpec::new("/tree/sub", ShareMode::Immutable),
+        ]);
+        assert!(
+            base.subtree_unchanged(&parent_mode_changed, &path("/tree/sub")),
+            "parent mode change does not alter literal child with identical mode and backing"
+        );
+
+        let parent_target_changed = table([
+            RuleSpec::new("/tree", ShareMode::Rw).with_target("/srv/tree-v2"),
+            RuleSpec::new("/tree/sub", ShareMode::Immutable),
+        ]);
+        assert!(
+            !base.subtree_unchanged(&parent_target_changed, &path("/tree/sub")),
+            "derived backing of /tree/sub changed when enclosing graft target changed"
+        );
+
+        let inherited =
+            table([RuleSpec::new("/tree", ShareMode::Immutable).with_target("/srv/tree")]);
+        let inherited_mode_changed =
+            table([RuleSpec::new("/tree", ShareMode::Ro).with_target("/srv/tree")]);
+        assert!(!inherited.subtree_unchanged(&inherited_mode_changed, &path("/tree/sub")));
+
+        let self_hidden = table([
+            RuleSpec::new("/tree", ShareMode::Rw).with_target("/srv/tree"),
+            RuleSpec::new("/tree/sub", ShareMode::Hidden),
+        ]);
+        assert!(!base.subtree_unchanged(&self_hidden, &path("/tree/sub")));
+    }
+
+    #[test]
+    fn subtree_unchanged_detects_every_kind_of_rule_change_at_or_below_path() {
+        let base = table([store()]);
+
+        let child_hidden = table([store(), RuleSpec::new("/store/secret", ShareMode::Hidden)]);
+        assert!(!base.subtree_unchanged(&child_hidden, &path("/store")));
+
+        let child_retarget = table([
+            store(),
+            RuleSpec::new("/store/nested", ShareMode::Immutable).with_target("/srv/other"),
+        ]);
+        assert!(!base.subtree_unchanged(&child_retarget, &path("/store")));
+
+        let with_wildcard = table([store(), RuleSpec::new("/store/*", ShareMode::Immutable)]);
+        assert!(!base.subtree_unchanged(&with_wildcard, &path("/store")));
+
+        let deep_wildcard = table([store(), RuleSpec::new("/store/sub/*", ShareMode::Ro)]);
+        assert!(!base.subtree_unchanged(&deep_wildcard, &path("/store")));
+        assert!(base.subtree_unchanged(&deep_wildcard, &path("/store/other")));
+
+        let with_pattern = table([
+            store(),
+            RuleSpec::new("/store", ShareMode::Hidden).with_match("*.tmp"),
+        ]);
+        assert!(!base.subtree_unchanged(&with_pattern, &path("/store")));
+
+        let deep_pattern = table([
+            store(),
+            RuleSpec::new("/store/sub", ShareMode::Hidden).with_match("*.tmp"),
+        ]);
+        assert!(!base.subtree_unchanged(&deep_pattern, &path("/store")));
+        assert!(base.subtree_unchanged(&deep_pattern, &path("/store/other")));
+    }
+
+    #[test]
+    fn subtree_unchanged_handles_allowlists_and_synthesized_directories() {
+        let allow_one = table([RuleSpec::new("/closure", ShareMode::Immutable)
+            .with_target("/srv/store")
+            .with_names([name("kept")])]);
+        let allow_two = table([RuleSpec::new("/closure", ShareMode::Immutable)
+            .with_target("/srv/store")
+            .with_names([name("kept"), name("extra")])]);
+        let allow_removed = table([RuleSpec::new("/closure", ShareMode::Immutable)
+            .with_target("/srv/store")
+            .with_names([name("extra")])]);
+
+        assert!(
+            !allow_one.subtree_unchanged(&allow_two, &path("/closure")),
+            "adding an allowlisted child changes the directory at /closure"
+        );
+        assert!(
+            allow_one.subtree_unchanged(&allow_two, &path("/closure/kept")),
+            "an unrelated allowlist sibling leaves /closure/kept unchanged"
+        );
+        assert!(
+            !allow_one.subtree_unchanged(&allow_removed, &path("/closure/kept")),
+            "removing /closure/kept from the allowlist changes its resolution"
+        );
+
+        let synth_base =
+            table([RuleSpec::new("/group/a", ShareMode::Immutable).with_target("/srv/a")]);
+        let synth_with_outside = table([
+            RuleSpec::new("/group/a", ShareMode::Immutable).with_target("/srv/a"),
+            RuleSpec::new("/outside", ShareMode::Rw).with_target("/srv/outside"),
+        ]);
+        let synth_with_child = table([
+            RuleSpec::new("/group/a", ShareMode::Immutable).with_target("/srv/a"),
+            RuleSpec::new("/group/b", ShareMode::Immutable).with_target("/srv/b"),
+        ]);
+        assert!(synth_base.subtree_unchanged(&synth_with_outside, &path("/group")));
+        assert!(!synth_base.subtree_unchanged(&synth_with_child, &path("/group")));
     }
 }

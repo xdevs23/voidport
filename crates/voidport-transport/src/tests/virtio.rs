@@ -1704,3 +1704,127 @@ async fn virtio_channel_ops_carry_channel_and_session_fair_keys() -> TestResult 
     io_pool.close().await;
     Ok(())
 }
+
+fn encode_large_lookup_request(
+    request_id: u64,
+    name_len: usize,
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    use voidport_linux_limits::LIMITS;
+    use voidport_proto::fixed::FixedFrame;
+    use voidport_proto::frame::FrameWriter;
+    use voidport_proto::message::RequestHead;
+    use voidport_proto::ops::node::LookupRequest;
+
+    let long_name = vec![b'a'; name_len];
+    let mut lookup_buf = vec![0u8; 256 + long_name.len()];
+    let mut writer = FrameWriter::request(
+        &mut lookup_buf,
+        &LIMITS,
+        request_id,
+        &RequestHead::new(1, 0, 0, 0),
+        &LookupRequest {
+            name_len: U32::new(u32::try_from(long_name.len())?),
+        },
+    )?;
+    writer
+        .payload_buf(long_name.len())?
+        .copy_from_slice(&long_name);
+    let lookup_len = writer.finish()?.len();
+    assert!(
+        lookup_len > size_of::<FixedFrame>(),
+        "lookup frame must exceed FixedFrame to exercise Parsed::Need path"
+    );
+    lookup_buf.truncate(lookup_len);
+    Ok(lookup_buf)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn virtio_dispatch_serves_large_frame_and_stops_on_invalid_frame() -> TestResult {
+    let io_pool = IoPool::new()?;
+    let (drain_tx, draining) = watch::channel(false);
+    let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+
+    let (dax, dax_runner) = DaxShmemBackend::spawn(io_pool.clone());
+    let handler = Arc::new(VirtioTestHandler {
+        next_conn: AtomicU64::new(1),
+        connected_tx,
+        events_tx,
+        dax: dax.clone(),
+        hold_hello_tx: None,
+    });
+    let (channels, channels_runner) = ChannelsHandle::spawn(
+        handler,
+        Peer::new(Transport::VhostUser, "vhost-user"),
+        io_pool.clone(),
+        dax,
+        draining,
+    );
+
+    let channel = ChannelNumber(9);
+    let (hello_chain, mut hello_finish, mw1) =
+        build_frame_chain(channel, &encode_hello_request(1, b"ns")?)?;
+    channels.serve(hello_chain);
+    let conn = connected_rx.recv().await.ok_or("channel never opened")?;
+    assert!(
+        hello_finish
+            .recv()
+            .await
+            .ok_or("hello reply missing")?
+            .written
+            > 0
+    );
+
+    let lookup_buf = encode_large_lookup_request(2, 200)?;
+    let (lookup_chain, mut lookup_finish, mw2) = build_frame_chain(channel, &lookup_buf)?;
+    channels.serve(lookup_chain);
+    assert!(
+        lookup_finish
+            .recv()
+            .await
+            .ok_or("lookup reply missing")?
+            .written
+            > 0,
+        "large frame should be answered without closing the channel"
+    );
+
+    let (ping_chain, mut ping_finish, mw3) = build_frame_chain(channel, &encode_ping_request(3)?)?;
+    channels.serve(ping_chain);
+    assert!(
+        ping_finish
+            .recv()
+            .await
+            .ok_or("ping reply missing")?
+            .written
+            > 0
+    );
+
+    let (bad_hello, mut bad_finish, mw4) =
+        build_frame_chain(channel, &encode_hello_request(4, b"ns")?)?;
+    channels.serve(bad_hello);
+    assert_eq!(
+        bad_finish
+            .recv()
+            .await
+            .ok_or("bad hello completion missing")?
+            .written,
+        0
+    );
+    assert_eq!(
+        events_rx.recv().await,
+        Some(LifecycleEvent::UnmapDax {
+            conn,
+            dax_attached: false,
+        })
+    );
+    assert_eq!(
+        events_rx.recv().await,
+        Some(LifecycleEvent::Disconnect { conn })
+    );
+
+    channels_runner.stop().await?;
+    dax_runner.stop().await?;
+    io_pool.close().await;
+    drop((drain_tx, mw1, mw2, mw3, mw4));
+    Ok(())
+}

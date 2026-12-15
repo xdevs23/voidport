@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rustix::io::Errno;
 use tokio::sync::watch;
@@ -14,7 +14,7 @@ use voidport_proto::chain::{CHAIN_HEAD_LEN, ChannelNumber};
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::{Frame, FrameHeader, FrameKind, FrameWriter, Parsed};
 use voidport_proto::length::wire_len;
-use voidport_proto::opcode::{Opcode, values};
+use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::{CancelRequest, PingResponse};
 use voidport_proto::ops::file::{ReadRequest, ReadResponse, WriteRequest, WriteResponse};
 use zerocopy::byteorder::little_endian::U32;
@@ -23,7 +23,9 @@ use super::chain_io::{
     ChainAnswer, ChainReader, Framed, ListensHandle, answer_framed, read_file_into_chain,
     write_file_from_chain,
 };
-use super::channels::{ChannelsMsg, InFlightGuard, InFlightTasks, OpenChannel, OpenSlot};
+use super::channels::{
+    ChannelStopReason, ChannelsMsg, InFlightGuard, InFlightTasks, OpenChannel, OpenSlot,
+};
 use super::guest::{Chain, Unreached};
 use crate::callback::{
     FrameOutcome, HelloAccepted, HelloLimits, ReadPlan, RequestHandler, WritePlan,
@@ -48,16 +50,18 @@ pub(super) async fn run_open_channel<H: RequestHandler>(
         let (listens, listens_runner) = ListensHandle::spawn();
         let (gone_tx, gone_rx) = watch::channel(false);
         let in_flight = InFlightTasks::new();
+        let open_channel = Arc::new(OpenChannel {
+            id: hello_id,
+            connection_id: accepted.connection_id,
+            session_id: accepted.session_id,
+            listens: listens.clone(),
+            stop_tx,
+            stopped: stopped.clone(),
+            gone: gone_rx,
+            oom_warned: AtomicBool::new(false),
+        });
         let open = OpenSlot {
-            channel: Arc::new(OpenChannel {
-                id: hello_id,
-                connection_id: accepted.connection_id,
-                session_id: accepted.session_id,
-                listens: listens.clone(),
-                stop_tx: Arc::clone(&stop_tx),
-                stopped: stopped.clone(),
-                gone: gone_rx,
-            }),
+            channel: Arc::clone(&open_channel),
             in_flight: in_flight.clone(),
             slow_pending: Arc::new(AtomicUsize::new(0)),
         };
@@ -88,15 +92,13 @@ pub(super) async fn run_open_channel<H: RequestHandler>(
                 fair_key,
                 queue,
                 provider,
-                listens.clone(),
-                Arc::clone(&stop_tx),
-                stopped.clone(),
+                Arc::clone(&open_channel),
                 draining,
             )
         });
 
-        if answer_framed(&framed, &accepted.reply_bytes).is_err() {
-            stop_tx.send_modify(|flag| *flag = true);
+        if let Err(err) = answer_framed(&framed, &accepted.reply_bytes) {
+            open_channel.trigger_stop_with_error(ChannelStopReason::HelloReplyFailed, &err);
         }
         drop(framed);
 
@@ -111,7 +113,7 @@ pub(super) async fn run_open_channel<H: RequestHandler>(
                 }
                 res = close_rx.wait_for(|flag| *flag) => {
                     if res.is_ok() {
-                        stop_tx.send_modify(|flag| *flag = true);
+                        open_channel.trigger_stop(ChannelStopReason::SessionClose);
                     }
                 }
             }
@@ -144,18 +146,22 @@ fn spawn_notify_task(
     fair_key: FairKey,
     queue: NotificationQueue,
     provider: Arc<dyn NoticeProvider>,
-    listens: ListensHandle,
-    stop_tx: Arc<watch::Sender<bool>>,
-    stopped: watch::Receiver<bool>,
+    open: Arc<OpenChannel>,
     draining: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(with_fair_key(fair_key, async move {
-        let res = pump_notifications(&queue, &listens, provider.as_ref(), stopped, draining).await;
+        let res = pump_notifications(
+            &queue,
+            &open.listens,
+            provider.as_ref(),
+            open.stopped.clone(),
+            draining,
+        )
+        .await;
         if let Err(err) = res
             && !matches!(err, NoticeError::Stopping)
         {
-            tracing::debug!(error = %err, "poisoning virtio channel after notification error");
-            stop_tx.send_modify(|flag| *flag = true);
+            open.trigger_stop_with_error(ChannelStopReason::NotificationError, &err);
         }
     }))
 }
@@ -208,7 +214,21 @@ fn refuse_or_stop(
     errno: Errno,
 ) {
     if !refuse_chain(framed, request_id, opcode, errno) {
-        open.trigger_stop();
+        open.trigger_stop(ChannelStopReason::RefusalReplyFailed);
+    }
+}
+
+enum DispatchStop {
+    AlreadyStopped,
+    Stop(ChannelStopReason),
+}
+
+impl From<Unreached> for DispatchStop {
+    fn from(unreached: Unreached) -> Self {
+        match unreached {
+            Unreached::Stopped => Self::AlreadyStopped,
+            Unreached::Outside => Self::Stop(ChannelStopReason::GuestMemoryOutside),
+        }
     }
 }
 
@@ -241,52 +261,104 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
     ) {
         let (open, handler) = (Arc::clone(&self.slot.channel), Arc::clone(self.handler));
         self.spawn(guard, async move {
-            let ok = match handler
+            match handler
                 .on_frame(open.connection_id, id, opcode, bytes)
                 .await
             {
-                FrameOutcome::Reply(reply) => answer_framed(&framed, &reply).is_ok(),
-                FrameOutcome::Fixed(frame) => answer_framed(&framed, &frame).is_ok(),
-                FrameOutcome::FixedThen(frame, on_queued) => {
-                    let sent = answer_framed(&framed, &frame).is_ok();
-                    if sent && on_queued.send(()).is_err() {
-                        tracing::trace!(request_id = id, "post-write waiter already dropped");
+                FrameOutcome::Reply(reply) => {
+                    if let Err(err) = answer_framed(&framed, &reply) {
+                        open.trigger_stop_with_error(ChannelStopReason::FrameReplyFailed, &err);
                     }
-                    sent
                 }
-                FrameOutcome::Silent => true,
-                FrameOutcome::Error(errno) => refuse_chain(&framed, id, opcode, errno),
-            };
-            if !ok {
-                open.trigger_stop();
+                FrameOutcome::Fixed(frame) => {
+                    if let Err(err) = answer_framed(&framed, &frame) {
+                        open.trigger_stop_with_error(ChannelStopReason::FrameReplyFailed, &err);
+                    }
+                }
+                FrameOutcome::FixedThen(frame, on_queued) => match answer_framed(&framed, &frame) {
+                    Ok(()) => {
+                        if on_queued.send(()).is_err() {
+                            tracing::trace!(request_id = id, "post-write waiter already dropped");
+                        }
+                    }
+                    Err(err) => {
+                        open.trigger_stop_with_error(ChannelStopReason::FrameReplyFailed, &err);
+                    }
+                },
+                FrameOutcome::Silent => {}
+                FrameOutcome::Error(errno) => refuse_or_stop(&open, &framed, id, opcode, errno),
             }
         });
     }
 
-    fn run(&self, guard: InFlightGuard, framed: Framed) -> Result<Option<()>, Unreached> {
+    fn refuse_oom(
+        &self,
+        guard: InFlightGuard,
+        framed: &Framed,
+        request_id: u64,
+        opcode: Opcode,
+        needed: usize,
+    ) {
+        if self.slot.channel.oom_warned.swap(true, Ordering::Relaxed) {
+            tracing::debug!(
+                connection_id = self.slot.channel.connection_id,
+                session_id = self.slot.channel.session_id,
+                request_id,
+                ?opcode,
+                needed,
+                "refusing virtio request with ENOMEM after frame allocation failure"
+            );
+        } else {
+            tracing::warn!(
+                connection_id = self.slot.channel.connection_id,
+                session_id = self.slot.channel.session_id,
+                request_id,
+                ?opcode,
+                needed,
+                "refusing virtio request with ENOMEM after frame allocation failure"
+            );
+        }
+        refuse_or_stop(&self.slot.channel, framed, request_id, opcode, Errno::NOMEM);
+        drop(guard);
+    }
+
+    fn run(&self, guard: InFlightGuard, framed: Framed) -> Result<(), DispatchStop> {
         let readable = framed.chain.readable();
         let Some(available) = readable.len().checked_sub(CHAIN_HEAD_LEN) else {
-            return Ok(None);
+            return Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame));
         };
         let mut fixed = [0u8; size_of::<FixedFrame>()];
         let initial = available.min(fixed.len());
         framed
             .chain
             .copy_out_at(readable, CHAIN_HEAD_LEN, &mut fixed[..initial])?;
-        if !FrameHeader::parse(&fixed[..initial])
-            .is_ok_and(|h| h.kind() == FrameKind::Request && h.opcode.get() != values::HELLO)
-        {
-            return Ok(None);
+        let Ok(header) = FrameHeader::parse(&fixed[..initial]) else {
+            return Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame));
+        };
+        if header.kind() != FrameKind::Request {
+            return Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame));
         }
+        let Ok(opcode) = header.opcode() else {
+            return Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame));
+        };
+        if opcode == Opcode::Hello {
+            return Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame));
+        }
+        let request_id = header.request_id.get();
         match Frame::parse_prefix(&fixed[..initial], &LIMITS) {
             Ok(Parsed::Frame(frame)) => {
                 let len = frame.len();
-                Ok(self.inline(guard, framed, frame, &fixed[..len], available - len))
+                self.inline(guard, framed, frame, opcode, &fixed[..len], available - len)
             }
             Ok(Parsed::Need(needed)) if needed == available => {
+                if opcode == Opcode::Write {
+                    return Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame));
+                }
                 let Ok(mut bytes) = try_vec_with_capacity::<u8>(needed) else {
-                    return Ok(None);
+                    self.refuse_oom(guard, &framed, request_id, opcode, needed);
+                    return Ok(());
                 };
+                self.slot.channel.oom_warned.store(false, Ordering::Relaxed);
                 bytes.extend_from_slice(&fixed[..initial]);
                 bytes.resize(needed, 0);
                 framed.chain.copy_out_at(
@@ -295,15 +367,14 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
                     &mut bytes[initial..],
                 )?;
                 let Ok(frame) = Frame::parse(&bytes, &LIMITS) else {
-                    return Ok(None);
-                };
-                let Some(opcode) = frame.opcode().ok().filter(|&op| op != Opcode::Write) else {
-                    return Ok(None);
+                    return Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame));
                 };
                 self.spawn_other(guard, framed, frame.request_id(), opcode, bytes);
-                Ok(Some(()))
+                Ok(())
             }
-            Ok(Parsed::Need(_)) | Err(_) => Ok(None),
+            Ok(Parsed::Need(_)) | Err(_) => {
+                Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame))
+            }
         }
     }
 
@@ -312,12 +383,13 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
         guard: InFlightGuard,
         framed: Framed,
         frame: Frame<'_>,
+        opcode: Opcode,
         slice: &[u8],
         payload: usize,
-    ) -> Option<()> {
-        let (id, opcode) = (frame.request_id(), frame.opcode().ok()?);
+    ) -> Result<(), DispatchStop> {
+        let id = frame.request_id();
         if opcode != Opcode::Write && payload != 0 {
-            return None;
+            return Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame));
         }
         let ctx = || {
             (
@@ -328,9 +400,13 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
         };
         match opcode {
             Opcode::Write => {
-                let parsed = frame.request::<WriteRequest>().ok()?;
+                let Ok(parsed) = frame.request::<WriteRequest>() else {
+                    return Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame));
+                };
                 let req = *parsed.body();
-                (wire_len(payload) == Ok(req.data_len.get())).then_some(())?;
+                if wire_len(payload) != Ok(req.data_len.get()) {
+                    return Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame));
+                }
                 let write = ChainWrite {
                     framed,
                     request_id: id,
@@ -344,7 +420,10 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
                 });
             }
             Opcode::Read => {
-                let req = *frame.request::<ReadRequest>().ok()?.body();
+                let Ok(parsed) = frame.request::<ReadRequest>() else {
+                    return Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame));
+                };
+                let req = *parsed.body();
                 let (open, handler, io_pool) = ctx();
                 self.spawn(guard, async move {
                     serve_chain_read(&open, &handler, &io_pool, framed, id, req).await;
@@ -355,18 +434,19 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
                 if let Ok(reply) =
                     FrameWriter::response(&mut buf, &LIMITS, id, &PingResponse::new())
                         .and_then(FrameWriter::finish)
+                    && let Err(err) = answer_framed(&framed, reply)
                 {
-                    answer_framed(&framed, reply).ok()?;
+                    self.slot
+                        .channel
+                        .trigger_stop_with_error(ChannelStopReason::PingReplyFailed, &err);
                 }
                 drop(guard);
             }
             Opcode::Cancel => {
-                let target = frame
-                    .request::<CancelRequest>()
-                    .ok()?
-                    .body()
-                    .request_id
-                    .get();
+                let Ok(parsed) = frame.request::<CancelRequest>() else {
+                    return Err(DispatchStop::Stop(ChannelStopReason::InvalidFrame));
+                };
+                let target = parsed.body().request_id.get();
                 let (conn, handler) = (self.slot.channel.connection_id, Arc::clone(self.handler));
                 self.spawn(guard, async move {
                     handler.on_cancel(conn, target).await;
@@ -374,12 +454,16 @@ impl<H: RequestHandler> FrameDispatch<'_, H> {
                 });
             }
             _ => {
-                let mut bytes = try_vec_with_capacity::<u8>(slice.len()).ok()?;
+                let Ok(mut bytes) = try_vec_with_capacity::<u8>(slice.len()) else {
+                    self.refuse_oom(guard, &framed, id, opcode, slice.len());
+                    return Ok(());
+                };
+                self.slot.channel.oom_warned.store(false, Ordering::Relaxed);
                 bytes.extend_from_slice(slice);
                 self.spawn_other(guard, framed, id, opcode, bytes);
             }
         }
-        Some(())
+        Ok(())
     }
 }
 
@@ -396,8 +480,8 @@ pub(super) fn dispatch_open_frame_tracked<H: RequestHandler>(
         slot,
     };
     match dispatch.run(guard, framed) {
-        Ok(Some(())) | Err(Unreached::Stopped) => {}
-        Ok(None) | Err(Unreached::Outside) => slot.channel.trigger_stop(),
+        Ok(()) | Err(DispatchStop::AlreadyStopped) => {}
+        Err(DispatchStop::Stop(reason)) => slot.channel.trigger_stop(reason),
     }
 }
 
@@ -467,18 +551,26 @@ async fn serve_chain_read<H: RequestHandler>(
     let carried = match result {
         Ok(Ok(carried)) => carried,
         Ok(Err(Unreached::Stopped)) => return,
-        Ok(Err(Unreached::Outside)) => return open.trigger_stop(),
+        Ok(Err(Unreached::Outside)) => {
+            return open.trigger_stop(ChannelStopReason::GuestMemoryOutside);
+        }
         Err(_) => return refuse_or_stop(open, &framed, request_id, Opcode::Read, Errno::IO),
     };
     let mut answer = ChainAnswer::new(&framed);
-    let Ok(mut sink) = ReplySink::new::<ReadResponse>(&mut answer, request_id) else {
-        return open.trigger_stop();
+    let mut sink = match ReplySink::new::<ReadResponse>(&mut answer, request_id) {
+        Ok(sink) => sink,
+        Err(err) => {
+            return open.trigger_stop_with_error(ChannelStopReason::ReadReplyInitFailed, &err);
+        }
     };
     let Ok(moved) = usize::try_from(carried.moved) else {
-        return open.trigger_stop();
+        return open.trigger_stop(ChannelStopReason::ReadCountOverflow);
     };
-    if sink.finish_placed(moved, carried.ending).await.is_err() || answer.flush().await.is_err() {
-        open.trigger_stop();
+    if let Err(err) = sink.finish_placed(moved, carried.ending).await {
+        return open.trigger_stop_with_error(ChannelStopReason::ReadReplyWriteFailed, &err);
+    }
+    if let Err(err) = answer.flush().await {
+        open.trigger_stop_with_error(ChannelStopReason::ReadReplyWriteFailed, &err);
     }
 }
 
@@ -567,17 +659,19 @@ async fn serve_chain_write<H: RequestHandler>(
     let outcome = match res {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(Unreached::Stopped)) => return,
-        Ok(Err(Unreached::Outside)) => return open.trigger_stop(),
+        Ok(Err(Unreached::Outside)) => {
+            return open.trigger_stop(ChannelStopReason::GuestMemoryOutside);
+        }
         Err(_) => Err(Errno::IO),
     };
     let Some(reply) = encode_write_reply(request_id, outcome) else {
-        return open.trigger_stop();
+        return open.trigger_stop(ChannelStopReason::WriteReplyEncodeFailed);
     };
     handler
         .on_store_write_reply(open.connection_id, request_id, reply.to_vec())
         .await;
-    if answer_framed(&framed, &reply).is_err() {
-        open.trigger_stop();
+    if let Err(err) = answer_framed(&framed, &reply) {
+        open.trigger_stop_with_error(ChannelStopReason::WriteReplyWriteFailed, &err);
     }
 }
 

@@ -13,6 +13,7 @@ use voidport_coherence::CoherenceHandle;
 use voidport_control::SessionSummary;
 use voidport_locks::{LockHandle, SessionId};
 use voidport_proto::ops::handshake::{Mutability, RemovedNames};
+use voidport_rules::NamespacePath;
 use voidport_state::{ControlChanges, Namespace, ShareSubscription};
 use voidport_transport::subscribe::{NotificationQueue, namespace_removed_frame};
 
@@ -28,8 +29,44 @@ use crate::data::node::{NamespaceReconcile, NodeSnapshot, NodeTable};
 use crate::data::{ResultTraceExt as _, put_map, shrink_map_if_sparse, shrink_set_if_sparse};
 use crate::reclaim::ReleaseSignal;
 
+#[derive(Clone, Copy, Debug)]
+enum ImmutableCloseReason {
+    NamespaceRemoved,
+    PreviouslyRemoved,
+    NoLongerImmutable,
+    SubtreeOrPolicyChanged,
+}
+
+impl ImmutableCloseReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::NamespaceRemoved => "namespace removed",
+            Self::PreviouslyRemoved => "namespace was previously removed",
+            Self::NoLongerImmutable => "subpath is no longer immutable",
+            Self::SubtreeOrPolicyChanged => "namespace policy or rules affecting subpath changed",
+        }
+    }
+}
+
+fn immutable_subtree_unchanged(
+    previous: &Namespace,
+    next: &Namespace,
+    subpath: &NamespacePath,
+) -> bool {
+    previous.name() == next.name()
+        && previous.permission() == next.permission()
+        && previous.direct_io() == next.direct_io()
+        && previous.auth() == next.auth()
+        && previous.privileged_bits() == next.privileged_bits()
+        && previous.ownership() == next.ownership()
+        && previous.xattr() == next.xattr()
+        && previous.metadata_backend() == next.metadata_backend()
+        && previous.rules().subtree_unchanged(next.rules(), subpath)
+}
+
 pub(super) struct SessionActor {
     summary: SessionSummary,
+    subpath: NamespacePath,
     current_ns: Option<Arc<Namespace>>,
     ns_tx: watch::Sender<Arc<Namespace>>,
     tombstoned_tx: watch::Sender<bool>,
@@ -82,6 +119,7 @@ impl SessionActor {
         Ok((
             Self {
                 summary,
+                subpath: init.subpath,
                 current_ns: Some(init.namespace),
                 ns_tx,
                 tombstoned_tx,
@@ -397,9 +435,9 @@ impl SessionActor {
             return NamespaceReconcile::default();
         }
         let old = self.current_ns.replace(Arc::clone(next));
-        let mut reconciled = match old {
+        let mut reconciled = match &old {
             Some(previous) => {
-                let res = self.nodes.reconcile_namespace(&previous, next);
+                let res = self.nodes.reconcile_namespace(previous, next);
                 self.read_writer.sync_from_node_table(&self.nodes);
                 res
             }
@@ -407,8 +445,20 @@ impl SessionActor {
         };
         drop(self.ns_tx.send_replace(Arc::clone(next)));
         if self.mutability == Mutability::Immutable {
-            self.close_all_immutable();
-            reconciled.recall_synthesized.clear();
+            let reason = match old.as_deref() {
+                None => Some(ImmutableCloseReason::PreviouslyRemoved),
+                Some(_) if !next.rules().is_immutable_at(&self.subpath) => {
+                    Some(ImmutableCloseReason::NoLongerImmutable)
+                }
+                Some(previous) if !immutable_subtree_unchanged(previous, next, &self.subpath) => {
+                    Some(ImmutableCloseReason::SubtreeOrPolicyChanged)
+                }
+                Some(_) => None,
+            };
+            if let Some(reason) = reason {
+                self.close_all_immutable(reason);
+                reconciled.recall_synthesized.clear();
+            }
         }
         reconciled
     }
@@ -417,7 +467,7 @@ impl SessionActor {
         self.current_ns = None;
         self.tombstoned_tx.send_modify(|v| *v = true);
         if self.mutability == Mutability::Immutable {
-            self.close_all_immutable();
+            self.close_all_immutable(ImmutableCloseReason::NamespaceRemoved);
         }
         if let Some(cid) = self.subscriber_conn.take() {
             self.subscribe_ready = false;
@@ -429,7 +479,14 @@ impl SessionActor {
         self.notify_if_viewed_changed();
     }
 
-    fn close_all_immutable(&mut self) {
+    fn close_all_immutable(&mut self, reason: ImmutableCloseReason) {
+        tracing::warn!(
+            session_id = self.summary.id,
+            namespace = %self.summary.namespace,
+            subpath = %self.summary.subpath,
+            reason = reason.as_str(),
+            "closing immutable session connections"
+        );
         self.ended = true;
         for slot in self.connections.values() {
             if slot.open {
@@ -879,6 +936,269 @@ mod tests {
         mut_handle.teardown(None, None).await;
         immut_runner.stop().await?;
         mut_runner.stop().await?;
+        budget_runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        drop((pressure, rel_rx));
+        Ok(())
+    }
+
+    fn build_ns_toml(dir: &Path, toml: &str) -> Result<Arc<Namespace>, Box<dyn std::error::Error>> {
+        let doc = StateDocument::from_toml(toml)?;
+        let spec = doc
+            .namespaces
+            .first()
+            .ok_or("missing namespace in test document")?;
+        Ok(Arc::new(build_namespace(
+            spec,
+            &Environment::for_state_file(&dir.join("state.toml")),
+        )?))
+    }
+
+    struct ImmutableUpdateNamespaces {
+        initial: Arc<Namespace>,
+        unrelated: Arc<Namespace>,
+        closing: Vec<Arc<Namespace>>,
+    }
+
+    fn build_immutable_update_namespaces(
+        root: &Path,
+        tree_dir: &Path,
+        alt_tree_dir: &Path,
+        other_dir: &Path,
+    ) -> Result<ImmutableUpdateNamespaces, Box<dyn std::error::Error>> {
+        let tree_str = tree_dir.to_string_lossy();
+        let alt_tree_str = alt_tree_dir.to_string_lossy();
+        let other_str = other_dir.to_string_lossy();
+        let rules_toml = format!(
+            "[[namespaces.rules]]\npath = \"/tree\"\ntarget = {tree_str:?}\nmode = \"rw\"\n\n\
+             [[namespaces.rules]]\npath = \"/tree/sub\"\nmode = \"immutable\"\n"
+        );
+        let base_toml = format!("[[namespaces]]\nname = \"plain\"\n\n{rules_toml}");
+        let unrelated_toml = format!(
+            "{base_toml}\n\
+             [[namespaces.rules]]\npath = \"/other\"\ntarget = {other_str:?}\nmode = \"rw\"\n\n\
+             [[namespaces.rules]]\npath = \"/tree/sibling\"\nmode = \"rw\"\n"
+        );
+        let closing_tomls = [
+            format!(
+                "{unrelated_toml}\n\
+                 [[namespaces.rules]]\npath = \"/tree/sub/secret\"\nmode = \"hidden\"\n"
+            ),
+            format!(
+                "{unrelated_toml}\n\
+                 [[namespaces.rules]]\npath = \"/tree/sub\"\nmatch = \"*.tmp\"\nmode = \"hidden\"\n"
+            ),
+            format!(
+                "{unrelated_toml}\n\
+                 [[namespaces.xattr]]\nmatch = \"user.secret\"\nread = \"deny\"\n"
+            ),
+            format!("[[namespaces]]\nname = \"plain\"\ndirect_io = \"always\"\n\n{rules_toml}"),
+            format!("[[namespaces]]\nname = \"plain\"\nprivileged_bits = false\n\n{rules_toml}"),
+            format!(
+                "[[namespaces]]\nname = \"plain\"\n\n\
+                 [namespaces.ownership]\nmode = \"static\"\nuid = 1000\ngid = 1000\n\n\
+                 {rules_toml}"
+            ),
+            format!(
+                "[[namespaces]]\nname = \"plain\"\n\n\
+                 [namespaces.metadata]\nbackend = \"none\"\n\n\
+                 {rules_toml}"
+            ),
+            format!(
+                "[[namespaces]]\nname = \"plain\"\n\n\
+                 [[namespaces.rules]]\npath = \"/tree\"\ntarget = {alt_tree_str:?}\nmode = \"rw\"\n\n\
+                 [[namespaces.rules]]\npath = \"/tree/sub\"\nmode = \"immutable\"\n"
+            ),
+            format!("[[namespaces]]\nname = \"renamed\"\n\n{rules_toml}"),
+        ];
+        let closing = closing_tomls
+            .iter()
+            .map(|toml| build_ns_toml(root, toml))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ImmutableUpdateNamespaces {
+            initial: build_ns_toml(root, &base_toml)?,
+            unrelated: build_ns_toml(root, &unrelated_toml)?,
+            closing,
+        })
+    }
+
+    async fn assert_immutable_preserved_then_closed(
+        session_id: u64,
+        subpath: &NamespacePath,
+        inner_file: &Path,
+        env: &TestSessionEnv,
+        unrelated: &Arc<Namespace>,
+        closing: Arc<Namespace>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (handle, runner, conn) =
+            spawn_test_session(session_id, Mutability::Immutable, subpath, env)?;
+        let (interned, _) = intern_test_file(
+            &handle,
+            &env.budget,
+            &env.namespace,
+            NamespacePath::parse("/tree/sub/inner.txt")?,
+            inner_file,
+        )
+        .await?;
+        assert_eq!(interned.mode, Some(EffectiveMode::Immutable));
+
+        let rec = handle
+            .enqueue_namespace_updated(Arc::clone(unrelated))
+            .await?;
+        assert_eq!(rec.retire_immutable, Vec::new());
+        assert_eq!(rec.retire_delegations, Vec::new());
+        assert_eq!(rec.recall_synthesized, Vec::new());
+        assert!(!*conn.close.borrow());
+        let extra = handle.attach_connection().await?;
+        assert!(!handle.detach_connection(extra.connection_id).await);
+
+        let closed_rec = handle.enqueue_namespace_updated(closing).await?;
+        assert_eq!(closed_rec.recall_synthesized, Vec::new());
+        assert!(*conn.close.borrow());
+        assert_eq!(handle.attach_connection().await.err(), Some(Errno::NOENT));
+
+        handle.teardown(None, None).await;
+        runner.stop().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unrelated_rule_update_preserves_immutable_session_while_subtree_or_policy_change_closes_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("session-immut-subtree");
+        let tree_dir = dir.path().join("tree");
+        let sub_dir = tree_dir.join("sub");
+        let alt_tree_dir = dir.path().join("alt-tree");
+        let alt_sub_dir = alt_tree_dir.join("sub");
+        let other_dir = dir.path().join("other");
+        std::fs::create_dir_all(&sub_dir)?;
+        std::fs::create_dir_all(&alt_sub_dir)?;
+        std::fs::create_dir_all(&other_dir)?;
+        let inner_file = sub_dir.join("inner.txt");
+        drop(File::create(&inner_file)?);
+        let namespaces =
+            build_immutable_update_namespaces(dir.path(), &tree_dir, &alt_tree_dir, &other_dir)?;
+
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (releases, rel_rx) = ReleaseSignal::new();
+        let (budget, budget_runner) = DescriptorBudget::spawn(
+            None,
+            io_pool.clone(),
+            &memory,
+            releases.clone(),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let subpath = NamespacePath::parse("/tree/sub")?;
+        let env = TestSessionEnv {
+            namespace: Arc::clone(&namespaces.initial),
+            ids: IdSpace::seeded()?,
+            budget,
+            releases,
+            memory,
+        };
+
+        for (index, closing_ns) in namespaces.closing.into_iter().enumerate() {
+            assert_immutable_preserved_then_closed(
+                10 + u64::try_from(index)?,
+                &subpath,
+                &inner_file,
+                &env,
+                &namespaces.unrelated,
+                closing_ns,
+            )
+            .await?;
+        }
+
+        budget_runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        drop((pressure, rel_rx));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inherited_ancestor_rule_change_closes_immutable_session()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("session-immut-ancestor");
+        let tree_dir = dir.path().join("tree");
+        let sub_dir = tree_dir.join("sub");
+        let alt_tree_dir = dir.path().join("alt-tree");
+        let alt_sub_dir = alt_tree_dir.join("sub");
+        let other_dir = dir.path().join("other");
+        std::fs::create_dir_all(&sub_dir)?;
+        std::fs::create_dir_all(&alt_sub_dir)?;
+        std::fs::create_dir_all(&other_dir)?;
+        let inner_file = sub_dir.join("inner.txt");
+        drop(File::create(&inner_file)?);
+
+        let tree_str = tree_dir.to_string_lossy();
+        let alt_tree_str = alt_tree_dir.to_string_lossy();
+        let other_str = other_dir.to_string_lossy();
+        let initial = build_ns_toml(
+            dir.path(),
+            &format!(
+                "[[namespaces]]\nname = \"plain\"\n\n\
+                 [[namespaces.rules]]\npath = \"/tree\"\ntarget = {tree_str:?}\nmode = \"immutable\"\n"
+            ),
+        )?;
+        let unrelated = build_ns_toml(
+            dir.path(),
+            &format!(
+                "[[namespaces]]\nname = \"plain\"\n\n\
+                 [[namespaces.rules]]\npath = \"/tree\"\ntarget = {tree_str:?}\nmode = \"immutable\"\n\n\
+                 [[namespaces.rules]]\npath = \"/other\"\ntarget = {other_str:?}\nmode = \"rw\"\n"
+            ),
+        )?;
+        let mode_changed = build_ns_toml(
+            dir.path(),
+            &format!(
+                "[[namespaces]]\nname = \"plain\"\n\n\
+                 [[namespaces.rules]]\npath = \"/tree\"\ntarget = {tree_str:?}\nmode = \"ro\"\n"
+            ),
+        )?;
+        let target_changed = build_ns_toml(
+            dir.path(),
+            &format!(
+                "[[namespaces]]\nname = \"plain\"\n\n\
+                 [[namespaces.rules]]\npath = \"/tree\"\ntarget = {alt_tree_str:?}\nmode = \"immutable\"\n"
+            ),
+        )?;
+
+        let io_pool = IoPool::new()?;
+        let (pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (releases, rel_rx) = ReleaseSignal::new();
+        let (budget, budget_runner) = DescriptorBudget::spawn(
+            None,
+            io_pool.clone(),
+            &memory,
+            releases.clone(),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let subpath = NamespacePath::parse("/tree/sub")?;
+        let env = TestSessionEnv {
+            namespace: initial,
+            ids: IdSpace::seeded()?,
+            budget,
+            releases,
+            memory,
+        };
+
+        for (session_id, closing_ns) in [(30, mode_changed), (31, target_changed)] {
+            assert_immutable_preserved_then_closed(
+                session_id,
+                &subpath,
+                &inner_file,
+                &env,
+                &unrelated,
+                closing_ns,
+            )
+            .await?;
+        }
+
         budget_runner.stop().await?;
         coord.stop().await;
         io_pool.close().await;

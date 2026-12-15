@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use tokio::sync::{Notify, watch};
 use voidport_actor::{
@@ -24,6 +24,62 @@ use super::guest::Chain;
 use crate::callback::{HelloOutcome, Peer, RequestHandler};
 use crate::stream::ReadHello;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChannelStopReason {
+    ClientClose,
+    GuestReset,
+    DeviceReset,
+    SessionClose,
+    MalformedFrameChain,
+    MalformedListenChain,
+    UnknownChainKind,
+    HelloReplyFailed,
+    NotificationError,
+    RefusalReplyFailed,
+    FrameReplyFailed,
+    InvalidFrame,
+    PingReplyFailed,
+    GuestMemoryOutside,
+    ReadReplyInitFailed,
+    ReadCountOverflow,
+    ReadReplyWriteFailed,
+    WriteReplyEncodeFailed,
+    WriteReplyWriteFailed,
+}
+
+impl ChannelStopReason {
+    const fn is_expected(self) -> bool {
+        matches!(
+            self,
+            Self::ClientClose | Self::GuestReset | Self::DeviceReset | Self::SessionClose
+        )
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClientClose => "client closed channel",
+            Self::GuestReset => "guest reset virtio device",
+            Self::DeviceReset => "host reset virtio device",
+            Self::SessionClose => "session requested close",
+            Self::MalformedFrameChain => "malformed frame descriptor chain",
+            Self::MalformedListenChain => "malformed listen descriptor chain",
+            Self::UnknownChainKind => "unknown chain kind",
+            Self::HelloReplyFailed => "failed to write hello reply",
+            Self::NotificationError => "notification pump error",
+            Self::RefusalReplyFailed => "failed to write error refusal reply",
+            Self::FrameReplyFailed => "failed to write frame reply",
+            Self::InvalidFrame => "invalid request frame",
+            Self::PingReplyFailed => "failed to write ping reply",
+            Self::GuestMemoryOutside => "guest memory outside mapped region",
+            Self::ReadReplyInitFailed => "failed to initialize read reply sink",
+            Self::ReadCountOverflow => "read byte count overflow",
+            Self::ReadReplyWriteFailed => "failed to write read reply",
+            Self::WriteReplyEncodeFailed => "failed to encode write reply",
+            Self::WriteReplyWriteFailed => "failed to write write reply",
+        }
+    }
+}
+
 pub(super) struct OpenChannel {
     pub(super) id: u64,
     pub(super) connection_id: u64,
@@ -32,6 +88,7 @@ pub(super) struct OpenChannel {
     pub(super) stop_tx: Arc<watch::Sender<bool>>,
     pub(super) stopped: watch::Receiver<bool>,
     pub(super) gone: watch::Receiver<bool>,
+    pub(super) oom_warned: AtomicBool,
 }
 
 impl OpenChannel {
@@ -39,8 +96,53 @@ impl OpenChannel {
         FairKey::Session(self.session_id)
     }
 
-    pub(super) fn trigger_stop(&self) {
-        self.stop_tx.send_modify(|flag| *flag = true);
+    fn mark_stopped(&self) -> bool {
+        let mut first = false;
+        self.stop_tx.send_modify(|flag| {
+            if !*flag {
+                *flag = true;
+                first = true;
+            }
+        });
+        first
+    }
+
+    pub(super) fn trigger_stop(&self, reason: ChannelStopReason) {
+        if !self.mark_stopped() {
+            return;
+        }
+        if reason.is_expected() {
+            tracing::debug!(
+                connection_id = self.connection_id,
+                session_id = self.session_id,
+                reason = reason.as_str(),
+                "stopping virtio channel"
+            );
+        } else {
+            tracing::warn!(
+                connection_id = self.connection_id,
+                session_id = self.session_id,
+                reason = reason.as_str(),
+                "stopping virtio channel"
+            );
+        }
+    }
+
+    pub(super) fn trigger_stop_with_error(
+        &self,
+        reason: ChannelStopReason,
+        error: &dyn fmt::Display,
+    ) {
+        if !self.mark_stopped() {
+            return;
+        }
+        tracing::warn!(
+            connection_id = self.connection_id,
+            session_id = self.session_id,
+            reason = reason.as_str(),
+            %error,
+            "stopping virtio channel"
+        );
     }
 }
 
@@ -228,23 +330,25 @@ impl<H: RequestHandler> ChannelsActor<H> {
         match head.kind() {
             Ok(ChainKind::Frame) => match Framed::split(chain, head.reply_len.get()) {
                 Some(framed) => self.handle_frame_chain(channel, framed, ctx),
-                None => self.stop_channel(channel),
+                None => self.stop_channel(channel, ChannelStopReason::MalformedFrameChain),
             },
             Ok(ChainKind::Listen) => match Framed::listen(chain, head.reply_len.get()) {
                 Some(framed) => self.handle_listen_chain(channel, framed),
-                None => self.stop_channel(channel),
+                None => self.stop_channel(channel, ChannelStopReason::MalformedListenChain),
             },
             Ok(ChainKind::Close) => {
-                if let Some(gone) = self.stop_channel_returning_gone(channel) {
+                if let Some(gone) =
+                    self.stop_channel_returning_gone(channel, ChannelStopReason::ClientClose)
+                {
                     ctx.spawn(async move {
                         wait_gone(gone).await;
                         drop(chain);
                     });
                 }
             }
-            Err(_) => self.stop_channel(channel),
+            Err(_) => self.stop_channel(channel, ChannelStopReason::UnknownChainKind),
             Ok(ChainKind::Reset) => {
-                let gone_list = self.drain_all_slots();
+                let gone_list = self.drain_all_slots(ChannelStopReason::GuestReset);
                 ctx.spawn(async move {
                     for gone in gone_list {
                         wait_gone(gone).await;
@@ -379,7 +483,9 @@ impl<H: RequestHandler> Actor for ChannelsActor<H> {
                 }
                 reply.send(());
             }
-            ChannelsMsg::Reset(reply) => reply.send(self.drain_all_slots()),
+            ChannelsMsg::Reset(reply) => {
+                reply.send(self.drain_all_slots(ChannelStopReason::DeviceReset));
+            }
         }
         std::future::ready(Control::Continue)
     }
@@ -405,36 +511,53 @@ impl<H> ChannelsActor<H> {
         drop(self.open_slots_tx.send_replace(Arc::new(snapshot)));
     }
 
-    fn stop_channel(&mut self, channel: ChannelNumber) {
-        drop(self.stop_channel_returning_gone(channel));
+    fn stop_channel(&mut self, channel: ChannelNumber, reason: ChannelStopReason) {
+        drop(self.stop_channel_returning_gone(channel, reason));
     }
 
     fn stop_channel_returning_gone(
         &mut self,
         channel: ChannelNumber,
+        reason: ChannelStopReason,
     ) -> Option<watch::Receiver<bool>> {
         match self.slots.get(&channel) {
             Some(Slot::Open(slot)) => {
                 slot.in_flight.close();
-                slot.channel.trigger_stop();
+                slot.channel.trigger_stop(reason);
                 let gone = slot.channel.gone.clone();
                 self.publish_open_slots();
                 Some(gone)
             }
             Some(Slot::Opening(_)) => {
+                if !reason.is_expected() {
+                    tracing::debug!(
+                        channel = channel.0,
+                        reason = reason.as_str(),
+                        "stopping opening virtio channel"
+                    );
+                }
                 drop(self.slots.remove(&channel));
                 None
             }
-            None => None,
+            None => {
+                if !reason.is_expected() {
+                    tracing::debug!(
+                        channel = channel.0,
+                        reason = reason.as_str(),
+                        "ignoring invalid chain on inactive virtio channel"
+                    );
+                }
+                None
+            }
         }
     }
 
-    fn drain_all_slots(&mut self) -> Vec<watch::Receiver<bool>> {
+    fn drain_all_slots(&mut self, reason: ChannelStopReason) -> Vec<watch::Receiver<bool>> {
         let mut waiting = Vec::new();
         for (_, slot) in self.slots.drain() {
             if let Slot::Open(slot) = slot {
                 slot.in_flight.close();
-                slot.channel.trigger_stop();
+                slot.channel.trigger_stop(reason);
                 waiting.push(slot.channel.gone.clone());
             }
         }
