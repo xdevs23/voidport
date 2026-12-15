@@ -2856,7 +2856,7 @@ dependencies = [
 
 [[package]]
 name = "voidport"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "anyhow",
  "clap",
@@ -2900,7 +2900,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-actor"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "rustix",
  "thiserror 2.0.20",
@@ -2910,7 +2910,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-backend"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "bitflags 2.13.1",
  "thiserror 2.0.20",
@@ -2919,7 +2919,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-backend-posix"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "rustix",
  "tempfile",
@@ -2932,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-bench"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "anyhow",
  "clap",
@@ -2944,7 +2944,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-coherence"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "rustix",
  "tempfile",
@@ -2959,7 +2959,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-control"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "serde",
  "serde_json",
@@ -2969,7 +2969,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-ctl"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "anyhow",
  "clap",
@@ -2989,7 +2989,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-fuse"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "bitflags 2.13.1",
  "linux-raw-sys",
@@ -3006,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-host"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "libc",
  "linux-raw-sys",
@@ -3027,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-inotify"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "libc",
  "rustix",
@@ -3038,7 +3038,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-keeper"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "anyhow",
  "clap",
@@ -3060,7 +3060,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-linux-limits"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "linux-raw-sys",
  "voidport-proto",
@@ -3068,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-lkml"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "clap",
  "clap_mangen",
@@ -3095,14 +3095,14 @@ dependencies = [
 
 [[package]]
 name = "voidport-lkml-cli"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "clap",
 ]
 
 [[package]]
 name = "voidport-locks"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "rustix",
  "tempfile",
@@ -3116,7 +3116,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-memory"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "libc",
  "procfs",
@@ -3130,14 +3130,14 @@ dependencies = [
 
 [[package]]
 name = "voidport-meta"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "voidport-meta-sqlite"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -3147,7 +3147,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-meta-xattr"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "rustix",
  "sha2",
@@ -3157,11 +3157,11 @@ dependencies = [
 
 [[package]]
 name = "voidport-mount-abi"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 
 [[package]]
 name = "voidport-proto"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "linux-raw-sys",
  "zerocopy",
@@ -3169,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-pty"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "rustix",
  "voidport-spawn",
@@ -3179,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-rules"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "memchr",
  "thiserror 2.0.20",
@@ -3187,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-session"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "voidport-proto",
  "zerocopy",
@@ -3195,7 +3195,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-socket"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "rustix",
  "thiserror 2.0.20",
@@ -3206,7 +3206,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-spawn"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "libc",
  "rustix",
@@ -3215,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-state"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "ed25519-dalek",
  "jsonwebtoken",
@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-tasks"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "tokio",
  "tracing",
@@ -3251,11 +3251,11 @@ dependencies = [
 
 [[package]]
 name = "voidport-test-alloc"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 
 [[package]]
 name = "voidport-test-client"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "libc",
  "percent-encoding",
@@ -3276,7 +3276,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-test-host"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "libc",
  "procfs",
@@ -3289,7 +3289,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-test-server"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "rustix",
  "voidport-control",
@@ -3303,7 +3303,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-test-support"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "rustix",
  "serde_json",
@@ -3319,7 +3319,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-torture"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "anyhow",
  "clap",
@@ -3340,7 +3340,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-transport"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "libc",
  "rustix",
@@ -3373,7 +3373,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-tui"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "crossterm",
  "futures-core",
@@ -3391,7 +3391,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-vhost"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "rustix",
  "thiserror 2.0.20",
@@ -3405,7 +3405,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-vsock"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "rustix",
  "thiserror 2.0.20",
@@ -3414,7 +3414,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-wire-census"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "clap",
  "rustix",
@@ -3428,7 +3428,7 @@ dependencies = [
 
 [[package]]
 name = "voidportd"
-version = "2.0.0-beta23"
+version = "2.0.0-beta24"
 dependencies = [
  "anyhow",
  "clap",
