@@ -232,10 +232,13 @@ impl RecordIndex {
         if emptied {
             drop(self.live.remove(&key));
         }
-        let session_emptied = self.sessions.get_mut(&generation).is_some_and(|identities| {
-            drop(identities.remove(&key));
-            identities.is_empty()
-        });
+        let session_emptied = self
+            .sessions
+            .get_mut(&generation)
+            .is_some_and(|identities| {
+                drop(identities.remove(&key));
+                identities.is_empty()
+            });
         if session_emptied {
             drop(self.sessions.remove(&generation));
         }
@@ -322,6 +325,7 @@ enum Ownership {
         listing: Listing,
     },
     Lock {
+        generation: Option<u64>,
         node_id: u64,
         unlock: SetlkRequest,
         placed: bool,
@@ -394,10 +398,16 @@ impl Cleanup {
         )
     }
 
-    pub(crate) fn lock(caller: Caller, node_id: u64, unlock: SetlkRequest) -> Result<KBox<Self>> {
+    pub(crate) fn lock(
+        caller: Caller,
+        node_id: u64,
+        unlock: SetlkRequest,
+        generation: Option<u64>,
+    ) -> Result<KBox<Self>> {
         Self::new(
             caller,
             Ownership::Lock {
+                generation,
                 node_id,
                 unlock,
                 placed: false,
@@ -405,6 +415,13 @@ impl Cleanup {
                 reply: Some(callerless_reply::<SetlkResponse>()?),
             },
         )
+    }
+
+    pub(crate) fn lock_generation(&self) -> Option<u64> {
+        match self.ownership {
+            Ownership::Lock { generation, .. } => generation,
+            _ => None,
+        }
     }
 
     pub(crate) fn mark_placed(&mut self) {
@@ -428,8 +445,9 @@ impl Cleanup {
         )
     }
 
-    pub(crate) fn unlock_request(&self) -> Option<(Through, SetlkRequest)> {
+    pub(crate) fn unlock_request(&self) -> Option<(u64, Through, SetlkRequest)> {
         let Ownership::Lock {
+            generation: Some(generation),
             node_id,
             unlock,
             placed: true,
@@ -443,24 +461,38 @@ impl Cleanup {
             node_id,
             handle: unlock.handle.get(),
         };
-        Some((through, unlock))
+        Some((generation, through, unlock))
     }
 
-    pub(crate) fn through(mut self: KBox<Self>, handle: Arc<Handle>) -> KBox<Self> {
-        match &mut self.ownership {
-            Ownership::Flush { flush, through, .. } => {
-                flush.handle = U64::new(handle.id());
+    pub(crate) fn through(mut self: KBox<Self>, handle: Arc<Handle>) -> (KBox<Self>, u64, u64) {
+        let binding = handle.live_binding();
+        let (handle_id, generation) = match &mut self.ownership {
+            Ownership::Flush {
+                node_id,
+                flush,
+                through,
+                ..
+            } => {
+                *node_id = binding.node_id;
+                flush.handle = U64::new(binding.handle_id);
                 *through = Some(handle);
+                (binding.handle_id, binding.generation)
             }
             Ownership::Lock {
-                unlock, through, ..
+                generation,
+                unlock,
+                through,
+                ..
             } => {
-                unlock.handle = U64::new(handle.id());
                 *through = Some(handle);
+                (
+                    unlock.handle.get(),
+                    generation.unwrap_or(binding.generation),
+                )
             }
-            _ => {}
-        }
-        self
+            _ => (binding.handle_id, binding.generation),
+        };
+        (self, handle_id, generation)
     }
 
     fn new(caller: Caller, ownership: Ownership) -> Result<KBox<Self>> {
@@ -675,7 +707,11 @@ impl Cleanup {
 }
 
 fn callerless_reply<R: ResponseBody>() -> Result<Arc<Reply>> {
-    Reply::new(voidport_transport::wire::reply_capacity::<R>(0), Pieces::None, None)
+    Reply::new(
+        voidport_transport::wire::reply_capacity::<R>(0),
+        Pieces::None,
+        None,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -830,10 +866,32 @@ impl Records {
     }
 
     pub(crate) fn release(&mut self, retiring: Retiring, caller: Caller) -> bool {
+        self.release_where(None, retiring, caller)
+    }
+
+    pub(crate) fn release_in(
+        &mut self,
+        generation: u64,
+        retiring: Retiring,
+        caller: Caller,
+    ) -> bool {
+        self.release_where(Some(generation), retiring, caller)
+    }
+
+    fn release_where(&mut self, target: Option<u64>, retiring: Retiring, caller: Caller) -> bool {
         let (key, count) = retiring.key_and_count();
         let mut retirement = Retirement::new(count);
         loop {
-            let generation = match retirement.next_charge(self.index.generations_of(key)) {
+            let charge = match target {
+                Some(generation) => retirement.next_charge(
+                    self.index
+                        .get(key, generation)
+                        .is_some()
+                        .then_some(generation),
+                ),
+                None => retirement.next_charge(self.index.generations_of(key)),
+            };
+            let generation = match charge {
                 Charge::Session(generation) => generation,
                 Charge::Done => return true,
                 Charge::Unmatched => return false,
@@ -1134,6 +1192,7 @@ fn discharge_notice(
     let caller = cleanup.caller;
     let (node_id, body, through, reply) = match &mut cleanup.ownership {
         Ownership::Lock {
+            generation: _,
             node_id,
             unlock,
             placed: true,

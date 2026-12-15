@@ -456,13 +456,8 @@ impl Session {
             };
             let source = lent.connection().clone();
             let once = replay::of(Q::OPCODE, request.body.open_flags()) == replay::Replay::Once;
-            let settled = self.settle_lost(
-                &pool,
-                &source,
-                generation,
-                lost,
-                request.fatal_only || once,
-            );
+            let settled =
+                self.settle_lost(&pool, &source, generation, lost, request.fatal_only || once);
             drop(lent);
             match settled {
                 LostOutcome::Answered(owned, body) => return Ok(Some((owned, body))),
@@ -692,9 +687,7 @@ impl Session {
         request: Request<'_, ReadRequest>,
     ) -> core::result::Result<Read, ExchangeError> {
         let _scope = voidport_transport::task::NoFsScope::enter();
-        let (owned, body) = self
-            .exchange(&request)?
-            .ok_or(ExchangeError::Failed(EIO))?;
+        let (owned, body) = self.exchange(&request)?.ok_or(ExchangeError::Failed(EIO))?;
         self.interpret(&owned, &body).map_err(ExchangeError::Failed)
     }
 
@@ -703,9 +696,7 @@ impl Session {
         request: Request<'_, ReadRequest>,
     ) -> core::result::Result<(Read, Option<AheadStream>), ExchangeError> {
         let _scope = voidport_transport::task::NoFsScope::enter();
-        let (mut owned, body) = self
-            .exchange(&request)?
-            .ok_or(ExchangeError::Failed(EIO))?;
+        let (mut owned, body) = self.exchange(&request)?.ok_or(ExchangeError::Failed(EIO))?;
         let read = self
             .interpret(&owned, &body)
             .map_err(ExchangeError::Failed)?;

@@ -157,19 +157,20 @@ impl Session {
         let Some(pool) = self.serving(generation) else {
             return Written::Ended;
         };
-        let mut cached = held.as_deref_mut().and_then(Option::take).and_then(
-            |(held_pool, member)| {
-                if Arc::ptr_eq(&held_pool, &pool)
-                    && member.connection.death().is_none()
-                    && pool.keeps_lending()
-                {
-                    Some(member)
-                } else {
-                    held_pool.give_back(&member);
-                    None
-                }
-            },
-        );
+        let mut cached =
+            held.as_deref_mut()
+                .and_then(Option::take)
+                .and_then(|(held_pool, member)| {
+                    if Arc::ptr_eq(&held_pool, &pool)
+                        && member.connection.death().is_none()
+                        && pool.keeps_lending()
+                    {
+                        Some(member)
+                    } else {
+                        held_pool.give_back(&member);
+                        None
+                    }
+                });
         loop {
             let lent = match cached.take() {
                 Some(member) => pool.lend(member),

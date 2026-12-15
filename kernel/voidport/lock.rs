@@ -65,11 +65,9 @@ unsafe fn record_lock(
         None => inode.mount().lock_owner(asked.owner),
     };
     let request = wire_lock(&asked, owner)?;
-    let through = Through {
-        caller: Caller::current(),
-        node_id: inode.id(),
-        handle: handle.id(),
-    };
+    // SAFETY: `file` is a live voidport file of `inode`.
+    let binding = unsafe { handle.ensure_live(inode, file, false)? };
+    let through = binding.through(Caller::current());
     if RecordLock::is_conflict_query(cmd) {
         let conflict = conflict(&asked, session.getlk(through, request)?)?;
         // SAFETY: `fl` is the lock of the call, which tests for a conflict.
@@ -81,7 +79,7 @@ unsafe fn record_lock(
     }
     let body = through.setlk(request, wait_of(&asked), LockDomain::Record);
     if let Some(handle) = description {
-        return set_description_lock(session, handle, through, body);
+        return set_description_lock(session, handle, binding.generation, through, body);
     }
     if session_owed::setlk_leaves_lock(body.lock.lock_type.get()) {
         inode.reserve_flush(through.caller, body.lock.owner.get())?;
@@ -92,16 +90,17 @@ unsafe fn record_lock(
 fn set_description_lock(
     session: &Session,
     handle: &Handle,
+    generation: u64,
     through: Through,
     body: SetlkRequest,
 ) -> Result {
     if !session_owed::setlk_leaves_lock(body.lock.lock_type.get()) {
         return session.setlk(through, body);
     }
-    handle.reserve_description_unlock(through, &body)?;
+    handle.reserve_description_unlock(generation, through, &body)?;
     let placed = session.setlk_telling(through, body);
     if !matches!(placed, Err(CallError::Unchanged(_))) {
-        handle.mark_description_lock_placed(body.domain());
+        handle.mark_description_lock_placed(body.domain(), generation);
     }
     placed.map_err(Error::from)
 }
@@ -131,17 +130,15 @@ unsafe fn flock_lock(file: *mut bindings::file, fl: *mut bindings::file_lock) ->
             RecordLock::read(fl),
         )
     };
-    let through = Through {
-        caller: Caller::current(),
-        node_id: inode.id(),
-        handle: handle.id(),
-    };
+    // SAFETY: `file` is a live voidport file of `inode`.
+    let binding = unsafe { handle.ensure_live(inode, file, false)? };
+    let through = binding.through(Caller::current());
     let body = through.setlk(
         wire_lock(&asked, handle.lock_owner())?,
         wait_of(&asked),
         LockDomain::Flock,
     );
-    set_description_lock(inode.session(), handle, through, body)
+    set_description_lock(inode.session(), handle, binding.generation, through, body)
 }
 
 fn wait_of(asked: &RecordLock) -> LockWait {

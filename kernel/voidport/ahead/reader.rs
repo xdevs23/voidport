@@ -2,7 +2,6 @@
 
 use kernel::prelude::*;
 use voidport_session::ahead::{Positioned, Read as StreamRead};
-use voidport_transport::wire::Caller;
 
 use super::streams::Returned;
 use super::Streams;
@@ -21,28 +20,11 @@ pub(crate) struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn new(inode: VoidportInode<'a>, caller: Caller, handle: u64) -> Self {
-        Self::with_mode(inode, caller, handle, false)
-    }
-
-    pub(crate) fn new_killable(inode: VoidportInode<'a>, caller: Caller, handle: u64) -> Self {
-        Self::with_mode(inode, caller, handle, true)
-    }
-
-    fn with_mode(
-        inode: VoidportInode<'a>,
-        caller: Caller,
-        handle: u64,
-        fatal_only: bool,
-    ) -> Self {
+    pub(crate) fn new(inode: VoidportInode<'a>, through: Through, fatal_only: bool) -> Self {
         Self {
             session: inode.session(),
             streams: inode.streams(),
-            through: Through {
-                caller,
-                node_id: inode.id(),
-                handle,
-            },
+            through,
             fatal_only,
         }
     }
@@ -99,7 +81,7 @@ impl<'a> Reader<'a> {
     ) -> core::result::Result<Read, ExchangeError> {
         let mut returning = self.returning();
         let next = offset.checked_add(range.remaining());
-        match stream.take(range) {
+        match stream.take(range, self.fatal_only) {
             Taken::Full { range, stream } => {
                 returning.returned = Returned::Stream(
                     stream

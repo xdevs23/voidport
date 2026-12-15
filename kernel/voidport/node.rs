@@ -53,6 +53,7 @@ pub(crate) enum Change {
 pub(crate) struct Node {
     pub(super) node_id: u64,
     generation: u64,
+    session_generation: u64,
     kind: SupportedKind,
     pub(super) lookup: Atomic<u64>,
     pub(super) written_at: Atomic<u64>,
@@ -79,10 +80,16 @@ pub(crate) struct Node {
 }
 
 impl Node {
-    pub(super) fn new(node_id: u64, generation: u64, kind: SupportedKind) -> impl PinInit<Self> {
+    pub(super) fn new(
+        node_id: u64,
+        generation: u64,
+        session_generation: u64,
+        kind: SupportedKind,
+    ) -> impl PinInit<Self> {
         pin_init!(Self {
             node_id,
             generation,
+            session_generation,
             kind,
             lookup: Atomic::new(0),
             written_at: Atomic::new(0),
@@ -189,6 +196,10 @@ impl<'a> VoidportInode<'a> {
         self.node().node_id
     }
 
+    pub(crate) fn session_generation(self) -> u64 {
+        self.node().session_generation
+    }
+
     pub(crate) fn kind(self) -> SupportedKind {
         self.node().kind
     }
@@ -254,7 +265,7 @@ impl<'a> VoidportInode<'a> {
 
     pub(crate) fn doubt_size(self) {
         let node = self.node();
-        if node.kind == SupportedKind::Regular {
+        if node.kind == SupportedKind::Regular && !self.mount().options().immutable {
             raise(&node.size_doubted_at, self.mount().count_event());
         }
     }

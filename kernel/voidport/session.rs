@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::prelude::*;
+use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::{
     new_condvar, new_mutex, new_spinlock, Arc, ArcBorrow, CondVar, Mutex, SpinLock,
 };
@@ -170,6 +171,7 @@ impl Drop for Runners {
 #[pin_data]
 pub(crate) struct Session {
     dialer: Arc<Dialer>,
+    serving_generation: Atomic<u64>,
     #[pin]
     fast: SpinLock<FastSession>,
     #[pin]
@@ -220,6 +222,7 @@ impl Session {
         Arc::pin_init(
             pin_init!(Session {
                 dialer,
+                serving_generation: Atomic::new(voidport_session::reconnect::FIRST_GENERATION),
                 fast <- new_spinlock!(fast, "voidport::session_fast"),
                 state <- new_mutex!(State {
                     machine,
@@ -259,11 +262,37 @@ impl Session {
 
     pub(super) fn sync_fast(&self, state: &State) {
         let next = FastSession::of(&state.machine);
+        let generation = match next.phase {
+            FastPhase::Serving { generation, .. } => generation,
+            FastPhase::Waiting | FastPhase::Closed => 0,
+        };
         let previous = {
             let mut fast = self.fast.lock();
+            self.serving_generation.store(generation, Release);
             core::mem::replace(&mut *fast, next)
         };
         drop(previous);
+    }
+
+    pub(crate) fn serving_generation(&self) -> Option<u64> {
+        let generation = self.serving_generation.load(Acquire);
+        (generation != 0).then_some(generation)
+    }
+
+    pub(crate) fn wait_connected(&self, since: Refusals, fatal_only: bool) -> Result<Arc<Pool>> {
+        if fatal_only {
+            self.connected_killable(since)
+        } else {
+            self.connected(since)
+        }
+    }
+
+    pub(crate) fn wait_replaced(&self, pool: &Arc<Pool>, fatal_only: bool) -> Result {
+        if fatal_only {
+            self.replaced_killable(pool)
+        } else {
+            self.replaced(pool)
+        }
     }
 
     pub(crate) fn namespace(&self) -> &[u8] {
@@ -344,12 +373,19 @@ impl Session {
         self.cleanup_ready.notify_one();
     }
 
+    pub(crate) fn retire_in(&self, generation: u64, retiring: Retiring, caller: Caller) {
+        if !self.records.lock().release_in(generation, retiring, caller) {
+            warn_limited!(Cleanup, "cleanup has no matching live reference");
+        }
+        self.cleanup_ready.notify_one();
+    }
+
     pub(crate) fn after_close(&self, record: KBox<Cleanup>, handle: &Arc<Handle>) {
-        let record = record.through(handle.clone());
+        let (record, handle_id, generation) = record.through(handle.clone());
         let unsent = self
             .records
             .lock()
-            .after_close(record, handle.id(), handle.generation());
+            .after_close(record, handle_id, generation);
         drop(unsent);
         self.cleanup_ready.notify_one();
     }

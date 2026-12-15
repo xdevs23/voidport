@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::bindings;
-use kernel::error::to_result;
+use kernel::error::{from_err_ptr, to_result};
+use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 use kernel::sync::atomic::{Atomic, Relaxed};
 use kernel::task::Task;
 pub(crate) use voidport_bindings as generated;
+use voidport_transport::task::NoFsScope;
 
 use crate::inode::Inode;
 
@@ -631,6 +633,48 @@ pub(crate) unsafe fn user_backed(iter: *const bindings::iov_iter) -> bool {
     // SAFETY: `iter` is live, as the caller ensures.
     let kind = u32::from(unsafe { (*iter).iter_type });
     kind == bindings::iter_type_ITER_UBUF || kind == bindings::iter_type_ITER_IOVEC
+}
+
+/// # Safety
+///
+/// `file` must be a live open file.
+pub(crate) unsafe fn file_relative_path(file: *const bindings::file) -> Result<KVVec<u8>> {
+    let _scope = NoFsScope::enter();
+    // SAFETY: `file` is a live open file, so its `f_path.dentry` is live for
+    // this call.
+    let dentry = unsafe { (*file).__bindgen_anon_1.f_path.dentry };
+    if dentry.is_null() {
+        return Err(EIO);
+    }
+    let too_long = voidport_transport::errno::enametoolong();
+    let mut cap = PAGE_SIZE;
+    loop {
+        let buflen = c_int::try_from(cap).map_err(|_| too_long)?;
+        let mut buf = KVVec::from_elem(0u8, cap, GFP_KERNEL)?;
+        // SAFETY: `dentry` is live and `buf` provides `buflen` writable bytes.
+        let ptr = unsafe { bindings::dentry_path_raw(dentry, buf.as_mut_ptr().cast(), buflen) };
+        match from_err_ptr(ptr) {
+            Ok(start) => {
+                let base = buf.as_ptr().cast::<c_char>();
+                // SAFETY: on success `dentry_path_raw` returns a pointer into
+                // `buf[..cap]`, so both pointers belong to the same allocation.
+                let offset = unsafe { start.cast_const().offset_from(base) };
+                let offset = usize::try_from(offset).map_err(|_| EIO)?;
+                if offset >= buf.len() {
+                    return Err(EIO);
+                }
+                let tail = &buf[offset..];
+                let len = tail.iter().position(|&byte| byte == 0).ok_or(EIO)?;
+                let mut path = KVVec::with_capacity(len, GFP_KERNEL)?;
+                path.extend_from_slice(&tail[..len], GFP_KERNEL)?;
+                return Ok(path);
+            }
+            Err(error) if error == too_long => {
+                cap = cap.checked_mul(2).ok_or(too_long)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// # Safety

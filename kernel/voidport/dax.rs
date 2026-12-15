@@ -33,7 +33,7 @@ use crate::session::window::{WindowWatch, WindowWatcher};
 use crate::session::Session;
 use crate::vfs::generated::PMD_SHIFT;
 use admission::RentLedger;
-use extents::{Extent, ExtentId, ExtentTable, LiveExtent, Scope, Walk};
+use extents::{Extent, ExtentId, ExtentTable, LiveExtent, Scope};
 
 const PMD_SIZE: u64 = 1 << PMD_SHIFT;
 
@@ -65,14 +65,13 @@ pub(crate) unsafe fn evicting(inode: *mut bindings::inode) {
         return;
     };
     // SAFETY: as above, and `i_private` is non-null.
-    let node_id = unsafe { VoidportInode::from_raw(inode) }.id();
-    dax.forget_file(node_id, mapping);
+    let inode = unsafe { VoidportInode::from_raw(inode) };
+    dax.forget_file(inode.id(), mapping);
 }
 
 pub(crate) fn writes_bypass_page_cache(inode: VoidportInode<'_>) -> bool {
-    inode.mount().dax().is_some_and(|dax| {
-        inode.shared_map_mode() == Some(SharedMapMode::Dax) || dax.has_writable_extent(inode.id())
-    })
+    inode.mount().dax().is_some()
+        && (inode.shared_map_mode() == Some(SharedMapMode::Dax) || inode.has_writable_dax_extent())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -121,9 +120,8 @@ impl InodeMapping {
         };
         // SAFETY: `mapping` lives for this call, and `first..=last` are the
         // page indices of `range`.
-        let failed = unsafe {
-            bindings::invalidate_inode_pages2_range(mapping.as_ptr(), first, last)
-        };
+        let failed =
+            unsafe { bindings::invalidate_inode_pages2_range(mapping.as_ptr(), first, last) };
         if failed != 0 && failed != ERESTARTSYS.to_errno() {
             mapping.set_error(EIO);
             crate::diag::warn_limited!(
@@ -165,6 +163,30 @@ impl InodeMapping {
             .node()
             .dax_extents()
             .clear();
+    }
+
+    /// # Safety
+    ///
+    /// The inode of the mapping is live and initialised.
+    unsafe fn remove_writable_dax_extent(self) {
+        // SAFETY: the caller promises a live, initialised inode, which owns
+        // the mapping.
+        unsafe { VoidportInode::from_raw((*self.0.as_ptr()).host) }.remove_writable_dax_extent();
+    }
+}
+
+/// # Safety
+///
+/// The caller holds `DaxMount::state`, so any `InodeMapping` stored in
+/// `extent.mapping` belongs to a live, initialised inode.
+unsafe fn detach_mapping(extent: &mut Extent) {
+    if let Some(mapping) = extent.mapping.take() {
+        if extent.writable_on_inode {
+            extent.writable_on_inode = false;
+            // SAFETY: the caller holds `DaxMount::state`, so `mapping`'s
+            // inode is live and initialised.
+            unsafe { mapping.remove_writable_dax_extent() };
+        }
     }
 }
 
@@ -231,7 +253,6 @@ pub(crate) struct DaxMount {
     page_size: Atomic<u64>,
     #[pin]
     copy_accum: SpinLock<CopyAccum>,
-    writable_vma_extents: Atomic<usize>,
     #[pin]
     state: Mutex<State>,
     #[pin]
@@ -336,7 +357,6 @@ impl DaxWindow {
                     },
                     "voidport::dax_copy_accum"
                 ),
-                writable_vma_extents: Atomic::new(0),
                 state <- new_mutex!(State {
                     window: owned_window,
                     geometry,
@@ -423,7 +443,12 @@ impl DaxMount {
 
     pub(crate) fn maps_or_covers(&self, node_id: u64, offset: u64, file_end: u64) -> bool {
         self.maps(offset, file_end)
-            || self.state.lock().extents.covering(node_id, offset).is_some()
+            || self
+                .state
+                .lock()
+                .extents
+                .covering(node_id, offset)
+                .is_some()
     }
 
     fn is_revoked(&self) -> bool {
@@ -453,29 +478,11 @@ impl DaxMount {
         access == WindowAccess::ReadWrite || self.state.lock().read_only_maps == ReadOnlyMaps::Work
     }
 
-    pub(crate) fn has_writable_extent(&self, node_id: u64) -> bool {
-        if self.writable_vma_extents.load(Acquire) == 0 {
-            return false;
-        }
-        let mut state = self.state.lock();
-        let mut walk = Walk::new(Scope::File(node_id));
-        while let Some(id) = state.extents.next(&mut walk) {
-            if state
-                .extents
-                .get(id)
-                .is_some_and(Extent::is_writable_vma)
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     fn remove_extent(&self, state: &mut State, id: ExtentId) -> Option<Extent> {
-        let removed = state.extents.remove(id)?;
-        if removed.is_writable_vma() {
-            self.writable_vma_extents.fetch_sub(1, Release);
-        }
+        let mut removed = state.extents.remove(id)?;
+        // SAFETY: the caller holds `self.state`, so any `InodeMapping` still
+        // attached to `removed` belongs to a live, initialised inode.
+        unsafe { detach_mapping(&mut removed) };
         Some(removed)
     }
 
@@ -564,7 +571,6 @@ impl DaxMount {
         // unmounted, and no file of it maps an extent any more.
         unsafe { bindings::flush_work(Work::raw_get(&self.take_back_idle)) };
         let mut extents = core::mem::replace(&mut self.state.lock().extents, ExtentTable::new());
-        self.writable_vma_extents.store(0, Release);
         while let Some(extent) = extents.pop_first() {
             if let Some(slot) = extent.slot {
                 // SAFETY: `Mount::teardown` closed `Session` first (draining

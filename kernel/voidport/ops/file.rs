@@ -146,7 +146,7 @@ impl Operation for SetlkRequest {
         if !owed::setlk_leaves_lock(self.lock.lock_type.get()) {
             return Ok(None);
         }
-        Cleanup::lock(caller, node_id, unlock_of(self)).map(Some)
+        Cleanup::lock(caller, node_id, unlock_of(self), None).map(Some)
     }
 
     fn extract(

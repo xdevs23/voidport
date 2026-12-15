@@ -13,8 +13,62 @@ use crate::ahead::Reader;
 use crate::buffer::Buffer;
 use crate::connection::{ReadPages, ReadRange};
 use crate::folio::flush_dcache_folio;
-use crate::handle::handle_of;
+use crate::handle::{file_handle, Handle, LiveBinding};
 use crate::node::VoidportInode;
+use crate::session::ExchangeError;
+
+struct LiveReader<'a> {
+    inode: VoidportInode<'a>,
+    file: *const bindings::file,
+    handle: &'a Handle,
+    caller: Caller,
+    fatal_only: bool,
+    binding: LiveBinding,
+    reader: Reader<'a>,
+}
+
+impl<'a> LiveReader<'a> {
+    /// # Safety
+    ///
+    /// `file` is a live voidport file of `inode` for `'a`.
+    unsafe fn new(
+        inode: VoidportInode<'a>,
+        file: *const bindings::file,
+        fatal_only: bool,
+    ) -> Result<Self> {
+        // SAFETY: the caller promises a live voidport file for `'a`.
+        let (handle, caller) = unsafe { (file_handle(file).ok_or(EIO)?, Caller::of_file(file)) };
+        // SAFETY: as above.
+        let binding = unsafe { handle.ensure_live(inode, file, fatal_only)? };
+        let reader = Reader::new(inode, binding.through(caller), fatal_only);
+        Ok(Self {
+            inode,
+            file,
+            handle,
+            caller,
+            fatal_only,
+            binding,
+            reader,
+        })
+    }
+
+    fn try_rebind(&mut self) -> Result<bool> {
+        if !self.inode.mount().options().immutable {
+            return Ok(false);
+        }
+        // SAFETY: `self.file` is live for `'a`, as guaranteed by `Self::new`.
+        let next = unsafe {
+            self.handle
+                .ensure_live(self.inode, self.file, self.fatal_only)?
+        };
+        if next.generation == self.binding.generation {
+            return Ok(false);
+        }
+        self.binding = next;
+        self.reader = Reader::new(self.inode, next.through(self.caller), self.fatal_only);
+        Ok(true)
+    }
+}
 
 /// # Safety
 ///
@@ -31,15 +85,11 @@ pub(crate) unsafe fn read(
     }
     // SAFETY: the request is on a live voidport file, whose inode is live and
     // initialised for this call.
-    let (inode, caller, handle) = unsafe {
+    let (inode, mut reader) = unsafe {
         let file = (*iocb).ki_filp;
-        (
-            VoidportInode::from_file(file),
-            Caller::of_file(file),
-            handle_of(file).ok_or(EIO)?,
-        )
+        let inode = VoidportInode::from_file(file);
+        (inode, LiveReader::new(inode, file, false)?)
     };
-    let reader = Reader::new(inode, caller, handle);
     // SAFETY: as above.
     let offset = u64::try_from(unsafe { (*iocb).ki_pos }).map_err(|_| EINVAL)?;
     // SAFETY: the request is live.
@@ -50,7 +100,7 @@ pub(crate) unsafe fn read(
         match unsafe { Buffer::take(to, length) } {
             // SAFETY: the destination is live, and the buffer holds its
             // pages.
-            Ok(buffer) => unsafe { read_in_place(&reader, offset, buffer, to)? },
+            Ok(buffer) => unsafe { read_in_place(&mut reader, offset, buffer, to)? },
             Err(error) if error == EFAULT => {
                 // SAFETY: the destination is live, and this task holds no
                 // lock that a fault on it could need.
@@ -58,13 +108,13 @@ pub(crate) unsafe fn read(
                     return Err(EFAULT);
                 }
                 // SAFETY: as above.
-                unsafe { read_bounced(inode, &reader, offset, length, to)? }
+                unsafe { read_bounced(inode, &mut reader, offset, length, to)? }
             }
             Err(error) => return Err(error),
         }
     } else {
         // SAFETY: the destination is live, and this task holds no lock.
-        unsafe { read_bounced(inode, &reader, offset, length, to)? }
+        unsafe { read_bounced(inode, &mut reader, offset, length, to)? }
     };
     // SAFETY: the request is live.
     unsafe { (*iocb).ki_pos += done as bindings::loff_t };
@@ -78,7 +128,7 @@ pub(crate) unsafe fn read(
 ///
 /// `to` is a live destination, whose pages `buffer` took.
 unsafe fn read_in_place(
-    reader: &Reader<'_>,
+    reader: &mut LiveReader<'_>,
     offset: u64,
     buffer: Buffer,
     to: *mut bindings::iov_iter,
@@ -97,7 +147,7 @@ unsafe fn read_in_place(
 /// it could need.
 unsafe fn read_bounced(
     inode: VoidportInode<'_>,
-    reader: &Reader<'_>,
+    reader: &mut LiveReader<'_>,
     offset: u64,
     length: usize,
     to: *mut bindings::iov_iter,
@@ -160,15 +210,15 @@ pub(crate) unsafe fn read_page(
     // as long, and holds no folio that the write-back could wait for.
     to_result(unsafe { bindings::filemap_write_and_wait_range((*file).f_mapping, start, end) })
         .map_err(|_| PageUnreadable::ReadFailed)?;
-    // SAFETY: `file` is a live voidport file.
-    let (caller, handle) = unsafe {
-        (
-            Caller::of_file(file),
-            handle_of(file).ok_or(PageUnreadable::ReadFailed)?,
-        )
-    };
-    let reader = Reader::new_killable(inode, caller, handle);
-    let fill = fill_buffer(&reader, &buffer, 0, offset);
+    // SAFETY: `file` is a live voidport file of `inode`.
+    let mut reader = unsafe { LiveReader::new(inode, file, true) }.map_err(|error| {
+        if error == ENOMEM {
+            PageUnreadable::OutOfMemory
+        } else {
+            PageUnreadable::ReadFailed
+        }
+    })?;
+    let fill = fill_buffer(&mut reader, &buffer, 0, offset);
     match fill.end {
         FillEnd::Failed(_) => return Err(PageUnreadable::ReadFailed),
         FillEnd::EndOfFile if fill.done == 0 => return Ok(None),
@@ -204,15 +254,25 @@ impl FillEnd {
     }
 }
 
-fn fill_buffer(reader: &Reader<'_>, buffer: &Arc<Buffer>, start: usize, offset: u64) -> Fill {
+fn fill_buffer(
+    reader: &mut LiveReader<'_>,
+    buffer: &Arc<Buffer>,
+    start: usize,
+    offset: u64,
+) -> Fill {
     let mut done = 0;
     let end = loop {
         if start + done == buffer.len() {
             break FillEnd::Full;
         }
         let range = ReadRange::new(ReadPages::Buffer(buffer.clone()), start + done);
-        let read = match reader.read(offset + done as u64, range) {
+        let read = match reader.reader.read(offset + done as u64, range) {
             Ok(read) => read,
+            Err(ExchangeError::Failed(error)) if error == EBADF => match reader.try_rebind() {
+                Ok(true) => continue,
+                Ok(false) => break FillEnd::Failed(error),
+                Err(rebind_error) => break FillEnd::Failed(rebind_error),
+            },
             Err(error) => break FillEnd::Failed(error.into_error()),
         };
         done += read.filled;

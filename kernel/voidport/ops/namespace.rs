@@ -12,8 +12,8 @@ use voidport_transport::wire::Caller;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::{
-    acknowledged_operations, decode_on_success, entry_operations, joined, len_of, Entry, OpenReply,
-    Opened, Operation, Request,
+    acknowledged_operations, decode_on_success, entry_operations, joined, len_of, Entry,
+    EntryReply, OpenReply, Opened, Operation, Request,
 };
 use crate::cleanup::DecodeId;
 use crate::connection::ReplyTail;
@@ -35,7 +35,7 @@ acknowledged_operations!(
 
 #[derive(Clone, Copy)]
 pub(crate) struct CreateReply {
-    entry: Entry,
+    entry: EntryReply,
     opened: OpenReply,
 }
 
@@ -58,7 +58,7 @@ impl Operation for CreateRequest {
         _: ReplyTail<'_>,
     ) -> core::result::Result<CreateReply, ExtractError> {
         Ok(CreateReply {
-            entry: Entry::of(&response.entry)?,
+            entry: EntryReply::of(&response.entry)?,
             opened: OpenReply::of(response.handle.get(), response.flags.get()),
         })
     }
@@ -84,6 +84,14 @@ pub(crate) fn rename_flags(flags: c_uint) -> Result<u32> {
 }
 
 impl Session {
+    fn call_entry<Q: Operation<Output = EntryReply>>(
+        &self,
+        request: Request<'_, Q>,
+    ) -> Result<Entry> {
+        let (entry, source) = self.call_from(request)?;
+        Ok(entry.in_generation(source.generation()))
+    }
+
     pub(crate) fn create(
         &self,
         caller: Caller,
@@ -101,7 +109,7 @@ impl Session {
         let (created, source) =
             self.call_telling(Request::new(caller, parent, body).payload(name))?;
         Ok(Created {
-            entry: created.entry,
+            entry: created.entry.in_generation(source.generation()),
             opened: self.opened(created.opened, &source),
         })
     }
@@ -119,7 +127,7 @@ impl Session {
             name_len: U32::new(len_of(name)?),
             reserved: U32::ZERO,
         };
-        self.call(Request::new(caller, parent, body).payload(name))
+        self.call_entry(Request::new(caller, parent, body).payload(name))
     }
 
     pub(crate) fn mknod(
@@ -135,7 +143,7 @@ impl Session {
             rdev: U32::ZERO,
             name_len: U32::new(len_of(name)?),
         };
-        self.call(Request::new(caller, parent, body).payload(name))
+        self.call_entry(Request::new(caller, parent, body).payload(name))
     }
 
     pub(crate) fn symlink(
@@ -150,7 +158,7 @@ impl Session {
             target_len: U32::new(len_of(target)?),
         };
         let payload = joined(name, target)?;
-        self.call(Request::new(caller, parent, body).payload(&payload))
+        self.call_entry(Request::new(caller, parent, body).payload(&payload))
     }
 
     pub(crate) fn link(
@@ -165,7 +173,7 @@ impl Session {
             name_len: U32::new(len_of(name)?),
             reserved: U32::ZERO,
         };
-        self.call(Request::new(caller, parent, body).payload(name))
+        self.call_entry(Request::new(caller, parent, body).payload(name))
     }
 
     pub(crate) fn unlink(&self, caller: Caller, parent: u64, name: &[u8]) -> Result {

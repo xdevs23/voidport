@@ -10,10 +10,7 @@ use crate::rwsem::{Exclusive, InodeLock, InvalidateLock};
 #[derive(Clone, Copy)]
 pub(crate) enum WriteExtent {
     WholeFile,
-    Bytes {
-        offset: u64,
-        len: u64,
-    },
+    Bytes { offset: u64, len: u64 },
 }
 
 #[must_use]

@@ -339,6 +339,7 @@ pub(super) struct Extent {
     pub(super) node_id: u64,
     pub(super) file: FileExtent,
     pub(super) mapping: Option<InodeMapping>,
+    pub(super) writable_on_inode: bool,
     pub(super) access: WindowAccess,
     pub(super) initial_cover: Cover,
     pub(super) phase: Phase,

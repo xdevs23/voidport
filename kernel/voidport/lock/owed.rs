@@ -7,69 +7,16 @@ use voidport_proto::ops::file::LockDomain;
 
 use crate::cleanup::Cleanup;
 
-trait OwedStore {
-    type Key: Copy;
-    type Entry;
-
-    fn has(&self, key: Self::Key) -> bool;
-    fn prepare(key: Self::Key, cleanup: KBox<Cleanup>) -> Result<Self::Entry>;
-    fn insert_if_absent(&mut self, entry: Self::Entry);
-}
-
-#[pin_data]
-struct OwedTable<S> {
-    #[pin]
-    store: Mutex<S>,
-}
-
-impl<S: OwedStore + Unpin> OwedTable<S> {
-    fn reserve(
-        &self,
-        key: S::Key,
-        make: impl FnOnce() -> Result<KBox<Cleanup>>,
-    ) -> Result {
-        if self.store.lock().has(key) {
-            return Ok(());
-        }
-        let entry = S::prepare(key, make()?)?;
-        self.store.lock().insert_if_absent(entry);
-        Ok(())
-    }
-}
-
-struct FlushStore(RBTree<u64, KBox<Cleanup>>);
-
-impl OwedStore for FlushStore {
-    type Key = u64;
-    type Entry = (u64, RBTreeNode<u64, KBox<Cleanup>>);
-
-    fn has(&self, key: u64) -> bool {
-        self.0.get(&key).is_some()
-    }
-
-    fn prepare(key: u64, cleanup: KBox<Cleanup>) -> Result<Self::Entry> {
-        Ok((key, RBTreeNode::new(key, cleanup, GFP_KERNEL)?))
-    }
-
-    fn insert_if_absent(&mut self, (key, entry): Self::Entry) {
-        if !self.has(key) {
-            drop(self.0.insert(entry));
-        }
-    }
-}
-
 #[pin_data]
 pub(crate) struct OwedFlushes {
     #[pin]
-    table: OwedTable<FlushStore>,
+    store: Mutex<RBTree<u64, KBox<Cleanup>>>,
 }
 
 impl OwedFlushes {
     pub(crate) fn new() -> impl PinInit<Self> {
         pin_init!(Self {
-            table <- pin_init!(OwedTable {
-                store <- new_mutex!(FlushStore(RBTree::new()), "voidport::flushes"),
-            }),
+            store <- new_mutex!(RBTree::new(), "voidport::flushes"),
         })
     }
 
@@ -78,19 +25,27 @@ impl OwedFlushes {
         lock_owner: u64,
         make: impl FnOnce() -> Result<KBox<Cleanup>>,
     ) -> Result {
-        self.table.reserve(lock_owner, make)
+        if self.store.lock().get(&lock_owner).is_some() {
+            return Ok(());
+        }
+        let entry = RBTreeNode::new(lock_owner, make()?, GFP_KERNEL)?;
+        let mut store = self.store.lock();
+        if store.get(&lock_owner).is_none() {
+            drop(store.insert(entry));
+        }
+        Ok(())
     }
 
     pub(crate) fn contains(&self, lock_owner: u64) -> bool {
-        self.table.store.lock().has(lock_owner)
+        self.store.lock().get(&lock_owner).is_some()
     }
 
     pub(crate) fn take(&self, lock_owner: u64) -> Option<KBox<Cleanup>> {
-        self.table.store.lock().0.remove(&lock_owner)
+        self.store.lock().remove(&lock_owner)
     }
 
     pub(crate) fn clear(&self) {
-        let dropped = core::mem::take(&mut self.table.store.lock().0);
+        let dropped = core::mem::take(&mut *self.store.lock());
         drop(dropped);
     }
 }
@@ -117,26 +72,6 @@ impl DomainSlots {
     }
 }
 
-impl OwedStore for DomainSlots {
-    type Key = LockDomain;
-    type Entry = (LockDomain, KBox<Cleanup>);
-
-    fn has(&self, key: LockDomain) -> bool {
-        self.slot(key).is_some()
-    }
-
-    fn prepare(key: LockDomain, cleanup: KBox<Cleanup>) -> Result<Self::Entry> {
-        Ok((key, cleanup))
-    }
-
-    fn insert_if_absent(&mut self, (key, entry): Self::Entry) {
-        let slot = self.slot_mut(key);
-        if slot.is_none() {
-            *slot = Some(entry);
-        }
-    }
-}
-
 pub(crate) struct TakenUnlocks {
     slots: DomainSlots,
 }
@@ -153,35 +88,58 @@ impl IntoIterator for TakenUnlocks {
 #[pin_data]
 pub(crate) struct DescriptionUnlocks {
     #[pin]
-    table: OwedTable<DomainSlots>,
+    store: Mutex<DomainSlots>,
 }
 
 impl DescriptionUnlocks {
     pub(crate) fn new() -> impl PinInit<Self> {
         pin_init!(Self {
-            table <- pin_init!(OwedTable {
-                store <- new_mutex!(DomainSlots::default(), "voidport::description_unlocks"),
-            }),
+            store <- new_mutex!(DomainSlots::default(), "voidport::description_unlocks"),
         })
     }
 
     pub(crate) fn reserve(
         &self,
         domain: LockDomain,
+        generation: u64,
         make: impl FnOnce() -> Result<KBox<Cleanup>>,
     ) -> Result {
-        self.table.reserve(domain, make)
+        if self
+            .store
+            .lock()
+            .slot(domain)
+            .as_ref()
+            .is_some_and(|unlock| unlock.lock_generation() == Some(generation))
+        {
+            return Ok(());
+        }
+        let entry = make()?;
+        let mut store = self.store.lock();
+        let slot = store.slot_mut(domain);
+        if slot
+            .as_ref()
+            .is_none_or(|unlock| unlock.lock_generation() != Some(generation))
+        {
+            *slot = Some(entry);
+        }
+        Ok(())
     }
 
-    pub(crate) fn mark_placed(&self, domain: LockDomain) {
-        if let Some(unlock) = self.table.store.lock().slot_mut(domain) {
+    pub(crate) fn mark_placed(&self, domain: LockDomain, generation: u64) {
+        if let Some(unlock) = self
+            .store
+            .lock()
+            .slot_mut(domain)
+            .as_deref_mut()
+            .filter(|unlock| unlock.lock_generation() == Some(generation))
+        {
             unlock.mark_placed();
         }
     }
 
     pub(crate) fn take_all(&self) -> TakenUnlocks {
         TakenUnlocks {
-            slots: core::mem::take(&mut *self.table.store.lock()),
+            slots: core::mem::take(&mut *self.store.lock()),
         }
     }
 }

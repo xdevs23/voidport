@@ -2,8 +2,8 @@
 
 use kernel::bindings;
 use kernel::error::from_err_ptr;
-use kernel::prelude::*;
 use kernel::prelude::c_char;
+use kernel::prelude::*;
 use voidport_proto::ops::recall::{Granted, Grants};
 use voidport_transport::wire::Caller;
 
@@ -119,7 +119,8 @@ unsafe fn resolve(dir: VoidportInode<'_>, dentry: *mut bindings::dentry) -> Resu
     let attr_snapshot = kept.attr_snapshot_for_lookup();
     let sent_at = mount.writes();
     // SAFETY: `dentry` is live, and its name is stable while it is resolved.
-    match dir.session().lookup(caller, dir.id(), unsafe { dentry_bytes(dentry) }) {
+    let name = unsafe { dentry_bytes(dentry) };
+    match dir.session().lookup(caller, dir.id(), name) {
         Ok(Granted {
             value: Some(entry),
             grants,
@@ -159,12 +160,16 @@ pub(crate) fn inode_of(
             (*dir.raw()).i_sb,
             node_id,
             entry.generation,
+            entry.session_generation,
             &entry.attr,
             sent_at,
             attr_grant,
         )
     }
-    .inspect_err(|_| dir.session().forget(caller, node_id, 1))
+    .inspect_err(|_| {
+        dir.session()
+            .forget_in(entry.session_generation, caller, node_id, 1)
+    })
 }
 
 unsafe extern "C" fn permission(idmap: Idmap, inode: *mut bindings::inode, mask: c_int) -> c_int {

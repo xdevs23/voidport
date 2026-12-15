@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::prelude::*;
-use kernel::sync::atomic::{Full, Release};
+use kernel::sync::atomic::Full;
 use kernel::sync::barrier::smp_mb;
 use kernel::sync::{Arc, MutexGuard};
 use voidport_proto::ops::dax::WindowAccess;
@@ -11,8 +11,8 @@ use voidport_transport::task::NoFsScope;
 use super::admission::nanos_since;
 use super::extents::{Extent, ExtentId, LiveExtent, Phase, SlotWaiter};
 use super::{
-    CopyMeasured, Cover, DaxFile, DaxMount, PendingExtent, Pinned, ReadOnlyMaps, State,
-    TruncationEpoch, Zap,
+    detach_mapping, CopyMeasured, Cover, DaxFile, DaxMount, PendingExtent, Pinned, ReadOnlyMaps,
+    State, TruncationEpoch, Zap,
 };
 use crate::node::VoidportInode;
 use crate::session::window::MapFailed;
@@ -219,6 +219,7 @@ impl DaxMount {
                 node_id: file.node_id,
                 file: range,
                 mapping: Some(file.mapping),
+                writable_on_inode: false,
                 access,
                 initial_cover: file.cover,
                 phase: Phase::Mapping,
@@ -387,10 +388,18 @@ impl DaxMount {
             return None;
         }
         slot.mark_referenced();
-        extent.mapping = Some(file.mapping);
+        if extent.mapping != Some(file.mapping) {
+            // SAFETY: caller holds `self.state`, so any previously attached
+            // mapping belongs to a live, initialised inode.
+            unsafe { detach_mapping(extent) };
+            extent.mapping = Some(file.mapping);
+        }
         if file.writable_vma && !slot.is_writable_vma() {
             slot.mark_writable_vma();
-            self.writable_vma_extents.fetch_add(1, Release);
+        }
+        if (file.writable_vma || slot.is_writable_vma()) && !extent.writable_on_inode {
+            extent.writable_on_inode = true;
+            inode.add_writable_dax_extent();
         }
         if file.cover == Cover::Lease && !slot.is_lease_covered() {
             slot.mark_lease_covered();
@@ -404,11 +413,7 @@ impl DaxMount {
         })
     }
 
-    pub(super) fn unpin(
-        self: &Arc<Self>,
-        slot: Arc<LiveExtent>,
-        copy: Option<CopyMeasured>,
-    ) {
+    pub(super) fn unpin(self: &Arc<Self>, slot: Arc<LiveExtent>, copy: Option<CopyMeasured>) {
         if let Some(copy) = copy {
             self.record_copy_fast(copy);
         }
@@ -422,12 +427,7 @@ impl DaxMount {
         }
         smp_mb(Full);
         let has_waiters = slot.has_waiters();
-        if !closing
-            && !has_waiters
-            && !self.is_revoked()
-            && lives
-            && slot.is_lease_covered()
-        {
+        if !closing && !has_waiters && !self.is_revoked() && lives && slot.is_lease_covered() {
             slot.window().report_idle();
             return;
         }

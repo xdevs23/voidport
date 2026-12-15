@@ -77,13 +77,20 @@ fn build(sb: *mut bindings::super_block, mount: KBox<Mount>) -> Result {
 
     let attr_snapshot = mount.kept().attr_snapshot_for_lookup();
     let sent_at = mount.writes();
-    let granted = mount.session().getattr(Caller::current(), ROOT_NODE_ID, None)?;
+    let granted = mount
+        .session()
+        .getattr(Caller::current(), ROOT_NODE_ID, None)?;
+    let session_generation = mount
+        .session()
+        .serving_generation()
+        .unwrap_or(voidport_session::reconnect::FIRST_GENERATION);
     // SAFETY: `sb` is live with its `s_fs_info` set, so `iget` can refresh.
     let root = unsafe {
         iget(
             sb,
             ROOT_NODE_ID,
             0,
+            session_generation,
             &granted.value,
             sent_at,
             Some((granted.grants, attr_snapshot)),
@@ -223,10 +230,10 @@ unsafe extern "C" fn d_revalidate(
             value: Some(entry),
             grants,
         }) => {
-            session.forget(caller, entry.node_id.get(), 1);
-            let Some(inode) = existing.filter(|inode| {
-                inode.matches_entry(entry.node_id.get(), entry.generation)
-            }) else {
+            session.forget_in(entry.session_generation, caller, entry.node_id.get(), 1);
+            let Some(inode) =
+                existing.filter(|inode| inode.matches_entry(entry.node_id.get(), entry.generation))
+            else {
                 return 0;
             };
             match inode.show_attr(&entry.attr, sent_at) {

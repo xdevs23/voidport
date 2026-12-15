@@ -59,7 +59,12 @@ impl<'a> Directory<'a> {
         // SAFETY: `dentry` is a live dentry of this directory.
         unsafe { keep_no_name(dentry) };
         if entry.attr.kind != kind {
-            self.session().forget(self.caller, entry.node_id.get(), 1);
+            self.session().forget_in(
+                entry.session_generation,
+                self.caller,
+                entry.node_id.get(),
+                1,
+            );
             return Err(EIO);
         }
         let inode = inode_of(self.inode, entry, self.sent_at, self.caller, None)?;
@@ -173,7 +178,15 @@ unsafe fn create_open(
         mode.into(),
     )?;
     // SAFETY: the open owns the file being opened.
-    let handle = unsafe { ServerHandle::of_file(mount, file, flags, created.opened) };
+    let handle = unsafe {
+        ServerHandle::of_file(
+            mount,
+            file,
+            created.entry.node_id.get(),
+            flags,
+            created.opened,
+        )
+    };
     let leased = handle.leased();
     // SAFETY: as above.
     unsafe { dir.instantiate_name(dentry, &created.entry, SupportedKind::Regular) }?;
@@ -214,7 +227,12 @@ pub(crate) unsafe extern "C" fn create(
     let flags = bindings::O_CREAT | bindings::O_EXCL;
     // SAFETY: the VFS passes a live, initialised directory and a negative
     // dentry of it, whose name cannot change while the directory is locked.
-    let (dir, name) = unsafe { (Directory::new(VoidportInode::from_raw(dir)), dentry_bytes(dentry)) };
+    let (dir, name) = unsafe {
+        (
+            Directory::new(VoidportInode::from_raw(dir)),
+            dentry_bytes(dentry),
+        )
+    };
     let created = dir
         .session()
         .create(dir.caller, dir.id(), name, flags, mode.into())
@@ -243,7 +261,12 @@ pub(crate) unsafe extern "C" fn mkdir(
 ) -> *mut bindings::dentry {
     // SAFETY: the VFS passes a live, initialised directory and a negative
     // dentry of it, whose name cannot change while the directory is locked.
-    let (dir, name) = unsafe { (Directory::new(VoidportInode::from_raw(dir)), dentry_bytes(dentry)) };
+    let (dir, name) = unsafe {
+        (
+            Directory::new(VoidportInode::from_raw(dir)),
+            dentry_bytes(dentry),
+        )
+    };
     dir.session()
         .mkdir(dir.caller, dir.id(), name, mode.into())
         // SAFETY: as above.
@@ -264,7 +287,12 @@ pub(crate) unsafe extern "C" fn mknod(
     };
     // SAFETY: the VFS passes a live, initialised directory and a negative
     // dentry of it, whose name cannot change while the directory is locked.
-    let (dir, name) = unsafe { (Directory::new(VoidportInode::from_raw(dir)), dentry_bytes(dentry)) };
+    let (dir, name) = unsafe {
+        (
+            Directory::new(VoidportInode::from_raw(dir)),
+            dentry_bytes(dentry),
+        )
+    };
     status(
         dir.session()
             .mknod(dir.caller, dir.id(), name, mode)
@@ -354,14 +382,16 @@ unsafe fn remove(
     let dir = Directory::new(dir_inode);
     // SAFETY: `dentry` is live with a stable name.
     let name = unsafe { dentry_bytes(dentry) };
-    status(request(dir.session(), dir.caller, dir.id(), name).map(|()| {
-        dir_inode.apply_change(Change::Attributes);
-        // SAFETY: `dentry` is a live positive dentry of `dir_inode`.
-        unsafe {
-            keep_no_name(dentry);
-            unlinked(VoidportInode::from_raw((*dentry).d_inode));
-        }
-    }))
+    status(
+        request(dir.session(), dir.caller, dir.id(), name).map(|()| {
+            dir_inode.apply_change(Change::Attributes);
+            // SAFETY: `dentry` is a live positive dentry of `dir_inode`.
+            unsafe {
+                keep_no_name(dentry);
+                unlinked(VoidportInode::from_raw((*dentry).d_inode));
+            }
+        }),
+    )
 }
 
 pub(crate) unsafe extern "C" fn rename(

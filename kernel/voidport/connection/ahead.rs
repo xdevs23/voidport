@@ -150,9 +150,9 @@ impl AheadStream {
         &self.handoff
     }
 
-    pub(crate) fn take(self, range: ReadRange) -> Taken {
+    pub(crate) fn take(self, range: ReadRange, fatal_only: bool) -> Taken {
         let left = range.pages().left();
-        let fatal_only = matches!(range.pages().interrupt(), Interrupt::Fatal);
+        let fatal_only = fatal_only || matches!(range.pages().interrupt(), Interrupt::Fatal);
         let mut state = self.handoff.state.lock();
         if state.reclaimed {
             drop(state);

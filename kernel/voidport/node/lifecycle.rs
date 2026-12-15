@@ -105,6 +105,7 @@ pub(crate) unsafe fn iget(
     sb: *mut bindings::super_block,
     node_id: u64,
     generation: u64,
+    session_generation: u64,
     attr: &ValidatedAttr,
     sent_at: u64,
     attr_grant: Option<(Grants, AttrSnapshot)>,
@@ -114,7 +115,7 @@ pub(crate) unsafe fn iget(
         node_id,
         generation,
         storage: Some(KBox::pin_init(
-            Node::new(node_id, generation, attr.kind),
+            Node::new(node_id, generation, session_generation, attr.kind),
             GFP_KERNEL,
         )?),
     };

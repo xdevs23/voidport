@@ -16,6 +16,26 @@ pub(crate) enum SharedMapMode {
     Dax,
 }
 
+const SHARED_MODE_NONE: u32 = 0;
+const SHARED_MODE_PAGE_CACHE: u32 = 1;
+const SHARED_MODE_DAX: u32 = 2;
+
+fn encode_shared_mode(mode: Option<SharedMapMode>) -> u32 {
+    match mode {
+        None => SHARED_MODE_NONE,
+        Some(SharedMapMode::PageCache) => SHARED_MODE_PAGE_CACHE,
+        Some(SharedMapMode::Dax) => SHARED_MODE_DAX,
+    }
+}
+
+fn decode_shared_mode(raw: u32) -> Option<SharedMapMode> {
+    match raw {
+        SHARED_MODE_PAGE_CACHE => Some(SharedMapMode::PageCache),
+        SHARED_MODE_DAX => Some(SharedMapMode::Dax),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IoPath {
     Direct,
@@ -134,6 +154,8 @@ impl UncachedMappings {
 pub(crate) struct NodeMappings {
     #[pin]
     shared: Mutex<SharedMaps>,
+    shared_mode: Atomic<u32>,
+    writable_dax_extents: Atomic<usize>,
     uncached: UncachedMappings,
 }
 
@@ -147,8 +169,15 @@ impl NodeMappings {
                 },
                 "voidport::shared_maps"
             ),
+            shared_mode: Atomic::new(SHARED_MODE_NONE),
+            writable_dax_extents: Atomic::new(0),
             uncached: UncachedMappings::new(),
         })
+    }
+
+    fn publish_shared_mode(&self, maps: &SharedMaps) {
+        self.shared_mode
+            .store(encode_shared_mode(maps.mode()), Release);
     }
 }
 
@@ -174,7 +203,25 @@ impl VoidportInode<'_> {
     }
 
     pub(crate) fn shared_map_mode(self) -> Option<SharedMapMode> {
-        self.node().mappings.shared.lock().mode()
+        decode_shared_mode(self.node().mappings.shared_mode.load(Acquire))
+    }
+
+    pub(crate) fn add_writable_dax_extent(self) {
+        self.node()
+            .mappings
+            .writable_dax_extents
+            .fetch_add(1, Release);
+    }
+
+    pub(crate) fn remove_writable_dax_extent(self) {
+        self.node()
+            .mappings
+            .writable_dax_extents
+            .fetch_sub(1, Release);
+    }
+
+    pub(crate) fn has_writable_dax_extent(self) -> bool {
+        self.node().mappings.writable_dax_extents.load(Acquire) > 0
     }
 
     pub(crate) fn enter_shared_mapping<P>(
@@ -182,7 +229,8 @@ impl VoidportInode<'_> {
         offer: DaxOffer,
         fallback: SharedFallback<impl FnOnce() -> Result<P>>,
     ) -> Result<SharedMapDecision<P>> {
-        let mut maps = self.node().mappings.shared.lock();
+        let mappings = &self.node().mappings;
+        let mut maps = mappings.shared.lock();
         let window = match offer {
             DaxOffer::Always => maps.pagecache == 0,
             DaxOffer::JoinExisting => maps.dax > 0,
@@ -200,19 +248,25 @@ impl VoidportInode<'_> {
             SharedMapDecision::PageCache(_) => *maps.count(SharedMapMode::PageCache) += 1,
             SharedMapDecision::UncachedReadOnly => {}
         }
+        mappings.publish_shared_mode(&maps);
         Ok(decision)
     }
 
     pub(crate) fn copy_shared(self, mode: SharedMapMode) {
-        let mut maps = self.node().mappings.shared.lock();
+        let mappings = &self.node().mappings;
+        let mut maps = mappings.shared.lock();
         *maps.count(mode) += 1;
+        mappings.publish_shared_mode(&maps);
     }
 
     pub(crate) fn leave_shared(self, mode: SharedMapMode) -> bool {
-        let mut maps = self.node().mappings.shared.lock();
+        let mappings = &self.node().mappings;
+        let mut maps = mappings.shared.lock();
         let count = maps.count(mode);
         *count -= 1;
-        *count == 0
+        let empty = *count == 0;
+        mappings.publish_shared_mode(&maps);
+        empty
     }
 
     pub(crate) fn enter_uncached_mapping(self) {

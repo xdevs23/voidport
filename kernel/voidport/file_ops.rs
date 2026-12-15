@@ -10,11 +10,11 @@ use voidport_transport::wire::Caller;
 
 use crate::dax::DaxFallback;
 use crate::dir::LISTING_START;
-use crate::handle::{attach, detach, file_handle, handle_of, shared_handle, ServerHandle};
+use crate::handle::{attach, detach, file_handle, reopen_immutable, shared_handle, ServerHandle};
 use crate::listing::Listing;
 use crate::mapping::Tag;
-use crate::node::{IoPath, SharedMapMode, Truncation, VoidportInode};
-use crate::ops::{SyncScope, Through};
+use crate::node::{IoPath, SharedMapMode, Truncation, VoidportInode, ROOT_NODE_ID};
+use crate::ops::SyncScope;
 use crate::rwsem::{Exclusive, InvalidateLock};
 use crate::vfs::{length, status};
 use crate::vtable::Table;
@@ -88,7 +88,8 @@ unsafe extern "C" fn read_iter(iocb: *mut bindings::kiocb, to: *mut bindings::io
             IoPath::Direct => length(crate::direct::read(iocb, to)),
             IoPath::Dax => length(read_on_dax_mount(inode, file, iocb, to)),
             IoPath::PageCache => length(
-                refresh_size(inode, file, false).map(|()| bindings::generic_file_read_iter(iocb, to)),
+                refresh_size(inode, file, false)
+                    .map(|()| bindings::generic_file_read_iter(iocb, to)),
             ),
         }
     }
@@ -199,7 +200,7 @@ pub(crate) unsafe fn refresh_size_with(
     always: bool,
     fatal_only: bool,
 ) -> Result {
-    if !always && !inode.size_doubted() {
+    if inode.mount().options().immutable || (!always && !inode.size_doubted()) {
         return Ok(());
     }
     let _scope = NoFsScope::enter();
@@ -252,11 +253,38 @@ unsafe fn open_handle<'a>(
     // SAFETY: `file` is live for the open.
     let flags = unsafe { (*file).f_flags };
     let lease_epoch = mount.gate().epoch();
-    let opened = mount
-        .session()
-        .open_handle(Caller::current(), inode.id(), flags)?;
+    let caller = Caller::current();
+    let (opened, owned_node) = if mount.options().immutable && inode.id() != ROOT_NODE_ID {
+        let estale = voidport_transport::errno::estale();
+        match mount.session().open_handle_in(
+            inode.session_generation(),
+            caller,
+            inode.id(),
+            flags,
+            false,
+        ) {
+            Ok(Some(opened)) => (opened, None),
+            Ok(None) => {
+                // SAFETY: `file` is live for the open on this immutable mount.
+                unsafe { reopen_immutable(inode, file, caller, flags, false)? }
+            }
+            Err(error) if error == estale || error == ENOENT => {
+                // SAFETY: `file` is live for the open on this immutable mount.
+                unsafe { reopen_immutable(inode, file, caller, flags, false)? }
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        (
+            mount.session().open_handle(caller, inode.id(), flags)?,
+            None,
+        )
+    };
     // SAFETY: as above.
-    let handle = prepare(unsafe { ServerHandle::of_file(mount, file, flags, opened) })?;
+    let handle = prepare(
+        unsafe { ServerHandle::of_file(mount, file, inode.id(), flags, opened) }
+            .with_owned_node(owned_node),
+    )?;
     let leased = handle.leased();
     settle_cache(inode, handle.pages(), invalidate)?;
     // SAFETY: as above.
@@ -304,11 +332,7 @@ unsafe extern "C" fn flush(file: *mut bindings::file, owner: bindings::fl_owner_
     let session = inode.session();
     let lock_owner = inode.mount().lock_owner(owner);
     let flushed = if inode.placed_locks(lock_owner) {
-        let through = Through {
-            caller: Caller::current(),
-            node_id: inode.id(),
-            handle: handle.id(),
-        };
+        let through = handle.live_binding().through(Caller::current());
         match session.flush(through, lock_owner) {
             Err(error) if error == ERESTARTSYS => {
                 if let Some(reserved) = inode.take_flush(lock_owner) {
@@ -337,21 +361,35 @@ unsafe extern "C" fn fsync(
         return written;
     }
     // SAFETY: as above.
-    let (inode, handle) = unsafe { (VoidportInode::from_file(file), handle_of(file)) };
+    let (inode, handle) = unsafe { (VoidportInode::from_file(file), file_handle(file)) };
     let Some(handle) = handle else {
         return EIO.to_errno();
     };
-    let through = Through {
-        caller: Caller::current(),
-        node_id: inode.id(),
-        handle,
+    // SAFETY: `file` is a live voidport file of `inode`.
+    let binding = match unsafe { handle.ensure_live(inode, file, false) } {
+        Ok(binding) => binding,
+        Err(error) => return error.to_errno(),
     };
+    let caller = Caller::current();
     let scope = if datasync != 0 {
         SyncScope::DataOnly
     } else {
         SyncScope::Full
     };
-    status(inode.session().fsync(through, scope))
+    let synced = match inode.session().fsync(binding.through(caller), scope) {
+        Err(error) if error == EBADF && inode.mount().options().immutable => {
+            // SAFETY: `file` is a live voidport file of `inode`.
+            match unsafe { handle.ensure_live(inode, file, false) } {
+                Ok(next) if next.generation != binding.generation => {
+                    inode.session().fsync(next.through(caller), scope)
+                }
+                Ok(_) => Err(error),
+                Err(reopen_error) => Err(reopen_error),
+            }
+        }
+        outcome => outcome,
+    };
+    status(synced)
 }
 
 unsafe extern "C" fn iterate(file: *mut bindings::file, ctx: *mut bindings::dir_context) -> c_int {
@@ -371,7 +409,12 @@ unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) 
     }
     // SAFETY: `file` is live for the call; its inode is live and initialised,
     // and its private data holds the handle of the directory.
-    let (inode, handle) = unsafe { (VoidportInode::from_file(file), file_handle(file).ok_or(EIO)?) };
+    let (inode, handle) = unsafe {
+        (
+            VoidportInode::from_file(file),
+            file_handle(file).ok_or(EIO)?,
+        )
+    };
     let mount = inode.mount();
     let cursors = handle.dir_cursors().ok_or(EIO)?;
     let caller = Caller::current();
@@ -386,13 +429,32 @@ unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) 
             return Err(ERESTARTSYS);
         }
         let requested_pages = cursors.budget_pages();
-        let batch = mount.session().readdirplus(
+        // SAFETY: `file` is a live voidport file of `inode`.
+        let binding = unsafe { handle.ensure_live(inode, file, false)? };
+        let batch = match mount.session().readdirplus(
             caller,
-            inode.id(),
-            handle.id(),
+            binding.node_id,
+            binding.handle_id,
             cursor,
             requested_pages.saturating_mul(PAGE_SIZE),
-        )?;
+        ) {
+            Ok(batch) => batch,
+            Err(error) if error == EBADF && mount.options().immutable => {
+                // SAFETY: `file` is a live voidport file of `inode`.
+                let next = unsafe { handle.ensure_live(inode, file, false)? };
+                if next.generation == binding.generation {
+                    return Err(error);
+                }
+                mount.session().readdirplus(
+                    caller,
+                    next.node_id,
+                    next.handle_id,
+                    cursor,
+                    requested_pages.saturating_mul(PAGE_SIZE),
+                )?
+            }
+            Err(error) => return Err(error),
+        };
         batches += 1;
         if batch.items.is_empty() && !batch.exhausted {
             return Err(EIO);
@@ -412,17 +474,13 @@ unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) 
             if !listing.emit(&item.name, item.ino, item.entry_type)? {
                 let fit_pages = emitted_bytes.div_ceil(PAGE_SIZE).max(1);
                 cursors.shrink_budget(fit_pages);
-                mount.note_dir_budget(
-                    requested_pages.min(batch.limit_pages),
-                    false,
-                    emitted_bytes,
-                );
+                mount.note_dir_budget(requested_pages.min(batch.limit_pages), false, emitted_bytes);
                 return Ok(());
             }
             listing.set_position(position);
             cursor = item.next_cookie;
-            emitted_bytes = emitted_bytes
-                .saturating_add(size_of::<DirEntryHeader>() + item.name.len());
+            emitted_bytes =
+                emitted_bytes.saturating_add(size_of::<DirEntryHeader>() + item.name.len());
         }
         if batch.exhausted {
             cursors.mark_exhausted(listing.position());

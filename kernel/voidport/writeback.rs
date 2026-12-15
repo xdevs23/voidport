@@ -145,7 +145,7 @@ unsafe fn submit_run<'a>(
             range: run.clone(),
         };
         match inode.session().try_submit_write(
-            writer.through(inode.id()),
+            writer.live_through(),
             run.start,
             &folios,
             !in_flight.is_empty(),
@@ -187,9 +187,7 @@ unsafe fn submit_run<'a>(
             PipelineSubmit::Failed(submit_error) => {
                 drop(session_write);
                 // SAFETY: every folio in `in_flight` is under writeback.
-                error = first_nonzero(error, unsafe {
-                    drain_all(in_flight, inode, mapping, wbc)
-                });
+                error = first_nonzero(error, unsafe { drain_all(in_flight, inode, mapping, wbc) });
                 record_writeback_error(inode, Err(submit_error));
                 // SAFETY: the promises of the caller hold.
                 unsafe { finish_run_folios(mapping, run, Err(submit_error), wbc) };
@@ -198,9 +196,7 @@ unsafe fn submit_run<'a>(
             PipelineSubmit::Fallback | PipelineSubmit::NeedDrain => {
                 drop(session_write);
                 // SAFETY: every folio in `in_flight` is under writeback.
-                error = first_nonzero(error, unsafe {
-                    drain_all(in_flight, inode, mapping, wbc)
-                });
+                error = first_nonzero(error, unsafe { drain_all(in_flight, inode, mapping, wbc) });
                 if fatal_signal_pending() {
                     // SAFETY: the promises of the caller hold.
                     unsafe { finish_run_folios(mapping, run, Err(ERESTARTSYS), wbc) };
@@ -447,7 +443,6 @@ unsafe fn send_through_in(
     session_write: SessionWrite<'_>,
 ) -> Result {
     let mapping = inode.mapping().as_ptr();
-    let node_id = inode.id();
     let length = range.end - range.start;
     let mut failure = EIO;
     let sent = send_until_written(length, |from| {
@@ -456,7 +451,7 @@ unsafe fn send_through_in(
             range: range.start + from..range.end,
         };
         writer
-            .write(node_id, rest.range.start, &rest, unserved)
+            .write(rest.range.start, &rest, unserved)
             .inspect_err(|&error| failure = error)
     });
     session_write.applied();

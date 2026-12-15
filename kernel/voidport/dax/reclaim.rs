@@ -8,7 +8,7 @@ use voidport_session::dax_admission::FileExtent;
 use voidport_transport::task::NoFsScope;
 
 use super::extents::{Extent, ExtentId, Phase, Scope, SlotWaiter, Walk};
-use super::{Cover, DaxMount, InodeMapping, State, Zap};
+use super::{detach_mapping, Cover, DaxMount, InodeMapping, State, Zap};
 use crate::mapping::PrivateCopies;
 use crate::node::VoidportInode;
 use crate::session::window::{Mapped, PendingUnmap};
@@ -188,7 +188,10 @@ impl DaxMount {
         let revoked = self.is_revoked();
         let mapped = state.extents.get_mut(id).and_then(|extent| {
             extent.phase = Phase::Unmapping;
-            extent.mapping = None;
+            // SAFETY: `extent.phase` was `Phase::Zapping` until now under
+            // `self.state`, so eviction waited and any attached mapping belongs
+            // to a live, initialised inode.
+            unsafe { detach_mapping(extent) };
             extent.slot.as_ref().and_then(|slot| {
                 // SAFETY: `CLOSING_BIT` was set with `active_count() == 0`
                 // before entering `Phase::Zapping`, and `self.state` is held.
@@ -275,7 +278,10 @@ impl DaxMount {
                 continue;
             };
             extent.phase = Phase::Unmapping;
-            extent.mapping = None;
+            // SAFETY: `extent.phase` was `Phase::Zapping` until now under
+            // `self.state`, so eviction waited and any attached mapping belongs
+            // to a live, initialised inode.
+            unsafe { detach_mapping(extent) };
             item.mapped = extent.slot.as_ref().and_then(|slot| {
                 // SAFETY: `CLOSING_BIT` was set with `active_count() == 0`
                 // before entering `Phase::Zapping`, and `self.state` is held.
@@ -522,7 +528,9 @@ impl DaxMount {
         while let Some(id) = state.extents.next(&mut walk) {
             if let Some(extent) = state.extents.get_mut(id) {
                 if extent.mapping == Some(mapping) {
-                    extent.mapping = None;
+                    // SAFETY: `mapping` belongs to the live, initialised inode
+                    // currently being evicted, and `self.state` is held.
+                    unsafe { detach_mapping(extent) };
                     if let Some(slot) = &extent.slot {
                         slot.clear_referenced();
                     }

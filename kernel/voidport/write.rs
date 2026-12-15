@@ -120,11 +120,7 @@ unsafe fn write_locked(
 ) -> Result<isize> {
     // SAFETY: the request is live.
     let offset = u64::try_from(unsafe { (*iocb).ki_pos }).map_err(|_| EINVAL)?;
-    let through = Through {
-        caller: Caller::current(),
-        node_id: inode.id(),
-        handle: handle.id(),
-    };
+    let through = handle.live_binding().through(Caller::current());
     // SAFETY: a check of the credentials of the current task.
     let privileged = if unsafe { bindings::capable(bindings::CAP_FSETID as c_int) } {
         Privileged::Keep

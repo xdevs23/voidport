@@ -206,14 +206,14 @@ impl EntryNodeId {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Entry {
+pub(crate) struct EntryReply {
     pub(crate) node_id: EntryNodeId,
     pub(crate) generation: u64,
     pub(crate) attr: ValidatedAttr,
 }
 
-impl Entry {
-    fn of(entry: &EntryOut) -> core::result::Result<Self, ExtractError> {
+impl EntryReply {
+    pub(crate) fn of(entry: &EntryOut) -> core::result::Result<Self, ExtractError> {
         let node_id = EntryNodeId::new(entry.node_id.get())?;
         let attr = ValidatedAttr::parse(&entry.attr)?;
         Ok(Self {
@@ -222,6 +222,23 @@ impl Entry {
             attr,
         })
     }
+
+    pub(crate) fn in_generation(self, session_generation: u64) -> Entry {
+        Entry {
+            node_id: self.node_id,
+            generation: self.generation,
+            session_generation,
+            attr: self.attr,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Entry {
+    pub(crate) node_id: EntryNodeId,
+    pub(crate) generation: u64,
+    pub(crate) session_generation: u64,
+    pub(crate) attr: ValidatedAttr,
 }
 
 pub(crate) struct DirItem {
@@ -270,7 +287,7 @@ macro_rules! entry_operations {
     ($($request:ty => $response:ty),+ $(,)?) => {$(
         impl Operation for $request {
             type Response = $response;
-            type Output = Entry;
+            type Output = $crate::ops::EntryReply;
             const NODE: Option<DecodeId> =
                 $crate::ops::decode_on_success!($response, entry.node_id);
 
@@ -279,8 +296,8 @@ macro_rules! entry_operations {
                 response: &$response,
                 _: &[u8],
                 _: ReplyTail<'_>,
-            ) -> core::result::Result<Entry, ExtractError> {
-                Entry::of(&response.entry)
+            ) -> core::result::Result<$crate::ops::EntryReply, ExtractError> {
+                $crate::ops::EntryReply::of(&response.entry)
             }
         }
     )+};
@@ -290,7 +307,7 @@ pub(crate) use entry_operations;
 
 impl Operation for LookupRequest {
     type Response = LookupResponse;
-    type Output = Granted<Option<Entry>>;
+    type Output = Granted<Option<EntryReply>>;
     const NODE: Option<DecodeId> = Some(|frame| match frame.response::<LookupResponse>()? {
         ResponseOutcome::Success(reply) => Ok(match reply.body().looked_up() {
             LookedUp::Entry(entry) => Some(entry.node_id.get()),
@@ -304,9 +321,9 @@ impl Operation for LookupRequest {
         response: &LookupResponse,
         _: &[u8],
         _: ReplyTail<'_>,
-    ) -> core::result::Result<Granted<Option<Entry>>, ExtractError> {
+    ) -> core::result::Result<Granted<Option<EntryReply>>, ExtractError> {
         let value = match response.looked_up() {
-            LookedUp::Entry(entry) => Some(Entry::of(entry)?),
+            LookedUp::Entry(entry) => Some(EntryReply::of(entry)?),
             LookedUp::Absent => None,
         };
         Ok(Granted {
@@ -625,7 +642,38 @@ impl Session {
         let body = LookupRequest {
             name_len: U32::new(len_of(name)?),
         };
-        self.call(Request::new(caller, parent, body).payload(name))
+        let (granted, source) = self.call_from(Request::new(caller, parent, body).payload(name))?;
+        let session_generation = source.generation();
+        Ok(Granted {
+            value: granted
+                .value
+                .map(|entry| entry.in_generation(session_generation)),
+            grants: granted.grants,
+        })
+    }
+
+    pub(crate) fn lookup_in(
+        &self,
+        generation: u64,
+        caller: Caller,
+        parent: u64,
+        name: &[u8],
+        fatal_only: bool,
+    ) -> Result<Option<Granted<Option<Entry>>>> {
+        let body = LookupRequest {
+            name_len: U32::new(len_of(name)?),
+        };
+        let mut request = Request::new(caller, parent, body).payload(name);
+        if fatal_only {
+            request = request.fatal_interrupt();
+        }
+        Ok(self
+            .call_in(generation, request)
+            .map_err(Error::from)?
+            .map(|granted| Granted {
+                value: granted.value.map(|entry| entry.in_generation(generation)),
+                grants: granted.grants,
+            }))
     }
 
     pub(crate) fn getattr(
@@ -696,6 +744,32 @@ impl Session {
         Ok(self.opened(reply, &source))
     }
 
+    pub(crate) fn open_handle_in(
+        &self,
+        generation: u64,
+        caller: Caller,
+        node_id: u64,
+        flags: u32,
+        fatal_only: bool,
+    ) -> Result<Option<Opened>> {
+        let body = OpenRequest {
+            flags: U32::new(flags),
+            reserved: U32::ZERO,
+        };
+        let mut request = Request::new(caller, node_id, body);
+        if fatal_only {
+            request = request.fatal_interrupt();
+        }
+        Ok(self
+            .call_in(generation, request)
+            .map_err(Error::from)?
+            .map(|reply| Opened {
+                handle: reply.handle,
+                pages: self.lease.pages(reply.pages),
+                generation,
+            }))
+    }
+
     pub(crate) fn read_into(
         &self,
         through: Through,
@@ -755,8 +829,36 @@ impl Session {
         );
     }
 
+    pub(crate) fn release_in(
+        &self,
+        generation: u64,
+        caller: Caller,
+        handle: u64,
+        closing: Closing,
+    ) {
+        self.retire_in(
+            generation,
+            Retiring::Handle {
+                id: handle,
+                closing,
+            },
+            caller,
+        );
+    }
+
     pub(crate) fn forget(&self, caller: Caller, node_id: u64, nlookup: u64) {
         self.retire(
+            Retiring::Nodes {
+                id: node_id,
+                count: nlookup,
+            },
+            caller,
+        );
+    }
+
+    pub(crate) fn forget_in(&self, generation: u64, caller: Caller, node_id: u64, nlookup: u64) {
+        self.retire_in(
+            generation,
             Retiring::Nodes {
                 id: node_id,
                 count: nlookup,

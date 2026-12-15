@@ -52,7 +52,7 @@ unsafe extern "C" fn read_folio(file: *mut bindings::file, folio: *mut bindings:
     let inode = unsafe { VoidportInode::from_file(file) };
     let mut filled = 0;
     // SAFETY: the read path passes a live file that authorizes the read.
-    match unsafe { fill(inode, file, &folios, &mut filled) } {
+    match unsafe { fill(inode, file, &folios, &mut filled, true) } {
         Ok(()) => {
             folios.end_reads(filled);
             0
@@ -95,7 +95,7 @@ unsafe extern "C" fn readahead(rac: *mut bindings::readahead_control) {
     let inode = unsafe { VoidportInode::from_file(file) };
     let mut filled = 0;
     // SAFETY: `file` authorizes the read.
-    match unsafe { fill(inode, file, &folios, &mut filled) } {
+    match unsafe { fill(inode, file, &folios, &mut filled, false) } {
         Ok(()) | Err(Unfilled::Failed(_) | Unfilled::Delayed(_)) => folios.end_reads(filled),
         Err(Unfilled::Handed) => folios.hand_over(),
     }
@@ -110,20 +110,23 @@ unsafe fn fill<'a>(
     file: *mut bindings::file,
     folios: &ReadFolios,
     filled: &mut usize,
+    fatal_only: bool,
 ) -> core::result::Result<(), Unfilled<'a>> {
     // SAFETY: `file` is live; its private data holds the wire handle the read
     // needs.
     let (handle, caller) = unsafe {
-        let handle = crate::handle::handle_of(file).ok_or(EIO)?;
+        let handle = crate::handle::file_handle(file).ok_or(EIO)?;
         (handle, Caller::of_file(file))
     };
     if !inode.mount().gate().may_fill(inode.id()) {
         return Err(Unfilled::Delayed(inode));
     }
-    let reader = Reader::new(inode, caller, handle);
+    let _scope = NoFsScope::enter();
+    // SAFETY: `file` is a live voidport file of `inode`.
+    let mut binding = unsafe { handle.ensure_live(inode, file, fatal_only)? };
+    let mut reader = Reader::new(inode, binding.through(caller), fatal_only);
     let run = folios.run();
     let (pos, size) = (run.position(), run.len());
-    let _scope = NoFsScope::enter();
     // SAFETY: the folios are locked by this caller until their reads end.
     let pages = ReadPages::Folio(unsafe { FolioPages::new(run) });
     while *filled < size {
@@ -134,6 +137,18 @@ unsafe fn fill<'a>(
         let read = match reader.read(offset, range) {
             Ok(read) => read,
             Err(ExchangeError::Handed) => return Err(Unfilled::Handed),
+            Err(ExchangeError::Failed(error))
+                if error == EBADF && inode.mount().options().immutable =>
+            {
+                // SAFETY: `file` is a live voidport file of `inode`.
+                let next = unsafe { handle.ensure_live(inode, file, fatal_only)? };
+                if next.generation != binding.generation {
+                    binding = next;
+                    reader = Reader::new(inode, binding.through(caller), fatal_only);
+                    continue;
+                }
+                return Err(error.into());
+            }
             Err(ExchangeError::Failed(error)) => return Err(error.into()),
         };
         if read.filled == 0 && !read.exhausted {
