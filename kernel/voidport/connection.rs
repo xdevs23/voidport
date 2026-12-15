@@ -59,10 +59,7 @@ pub(crate) enum Fault {
     RequestFromServer,
     Unrequested,
     MissingTail,
-    ReplyTooLong {
-        declared: usize,
-        allowed: usize,
-    },
+    ReplyTooLong { declared: usize, allowed: usize },
     Link(&'static str),
 }
 
@@ -103,7 +100,7 @@ struct State {
     death: Option<Death>,
     carried: bool,
     forgets: KVVec<Forgotten>,
-    owed: KVec<Owed>,
+    owed: KVVec<Owed>,
     left: Option<Owed>,
     stream: Option<Arc<StreamHandoff>>,
 }
@@ -124,12 +121,15 @@ impl State {
     }
 }
 
-fn push_owed(list: &mut KVec<Owed>, owed: Owed) -> Option<Owed> {
+fn push_owed(list: &mut KVVec<Owed>, owed: Owed) -> Option<Owed> {
     if list.len() == list.capacity() && list.reserve(1, GFP_KERNEL).is_err() {
         return Some(owed);
     }
     if list.push(owed, GFP_KERNEL).is_err() {
-        warn_limited!(Cleanup, "failed to store an owed request despite reserved capacity");
+        warn_limited!(
+            Cleanup,
+            "failed to store an owed request despite reserved capacity"
+        );
     }
     None
 }
@@ -391,10 +391,7 @@ pub(crate) struct Landing {
 enum Tail {
     Unclosed,
     Closed(Closing),
-    Streaming {
-        stream: AheadStream,
-        rest: u32,
-    },
+    Streaming { stream: AheadStream, rest: u32 },
 }
 
 impl Landing {
@@ -424,12 +421,13 @@ impl Landing {
                 },
                 None => ReplyTail::None,
             },
-            Pieces::None | Pieces::Drained { .. } | Pieces::Bytes { .. } | Pieces::Failed { .. } => {
-                match self.closing() {
-                    Some(closing) => ReplyTail::Closing(closing),
-                    None => ReplyTail::None,
-                }
-            }
+            Pieces::None
+            | Pieces::Drained { .. }
+            | Pieces::Bytes { .. }
+            | Pieces::Failed { .. } => match self.closing() {
+                Some(closing) => ReplyTail::Closing(closing),
+                None => ReplyTail::None,
+            },
         }
     }
 
@@ -842,7 +840,7 @@ impl Reply {
 pub(crate) enum Received {
     Taken,
     Dropped,
-    Notification(KBox<Notification>),
+    Notification(Notification),
     Callerless(Option<KBox<Cleanup>>),
 }
 
@@ -917,7 +915,6 @@ struct Carrying {
     opcode: Opcode,
     reply: Arc<Reply>,
     landing: Landing,
-    direct: bool,
 }
 
 impl Carrying {
@@ -985,7 +982,7 @@ impl Outbound<'_> {
 
 enum ArmMode {
     Wait,
-    Fill { direct: bool },
+    Fill,
 }
 
 enum ArmOutcome {
@@ -1167,7 +1164,11 @@ impl ChannelDriver {
                     && !self.connection.replied.load(Ordering::Acquire)
                     && !self.connection.replied.swap(true, Ordering::AcqRel);
                 match received {
-                    Received::Taken | Received::Dropped if !first_reply => None,
+                    Received::Taken | Received::Dropped | Received::Callerless(None)
+                        if !first_reply =>
+                    {
+                        None
+                    }
                     received => Some(received),
                 }
             }
@@ -1263,7 +1264,7 @@ impl Connection {
                     death: None,
                     carried: false,
                     forgets: KVVec::new(),
-                    owed: KVec::new(),
+                    owed: KVVec::new(),
                     left: None,
                     stream: None,
                 }, "voidport::connection"),
@@ -1345,7 +1346,7 @@ impl Connection {
         core::mem::take(&mut self.state.lock().forgets)
     }
 
-    pub(crate) fn take_owed(&self) -> KVec<Owed> {
+    pub(crate) fn take_owed(&self) -> KVVec<Owed> {
         core::mem::take(&mut self.state.lock().owed)
     }
 
@@ -1419,7 +1420,7 @@ impl Connection {
         }
         let outcome = match mode {
             ArmMode::Wait => ArmOutcome::Armed,
-            ArmMode::Fill { direct } => {
+            ArmMode::Fill => {
                 let Some(landing) = reply.begin_fill() else {
                     return ArmOutcome::LocalFault("a request lost its waiting storage");
                 };
@@ -1428,7 +1429,6 @@ impl Connection {
                     opcode: ticket.opcode(),
                     reply: reply.clone(),
                     landing,
-                    direct,
                 })
             }
         };
@@ -1540,6 +1540,17 @@ impl Connection {
             } if error == ERESTARTSYS => {
                 if self.unwind_unsent(carrying) {
                     Transmit::Cancelled
+                } else {
+                    Transmit::Dead
+                }
+            }
+            SendOutcome::NotAvailable {
+                carrying: Some(carrying),
+                ended: false,
+                error,
+            } if error == ENOMEM => {
+                if self.unwind_unsent(carrying) {
+                    Transmit::Failed(ENOMEM)
                 } else {
                     Transmit::Dead
                 }
@@ -1772,6 +1783,17 @@ impl Connection {
             }
             SendOutcome::NotAvailable {
                 carrying: Some(carrying),
+                ended: false,
+                error,
+            } if error == ENOMEM => {
+                if self.unwind_unsent(carrying) {
+                    Err(ENOMEM)
+                } else {
+                    Err(EIO)
+                }
+            }
+            SendOutcome::NotAvailable {
+                carrying: Some(carrying),
                 ended,
                 error,
             } => {
@@ -1935,8 +1957,6 @@ impl Connection {
         else {
             return Ok(Received::Dropped);
         };
-        let notification = KBox::new(notification, GFP_KERNEL)
-            .map_err(|_| Death::Local("a notification did not fit in memory"))?;
         Ok(Received::Notification(notification))
     }
 
@@ -2068,7 +2088,6 @@ impl Connection {
             opcode,
             reply,
             mut landing,
-            ..
         } = carrying;
         let mut arrival = Arrival::InPlace {
             room: data_area_len,
@@ -2394,7 +2413,15 @@ fn stream_pieces(
                     .receive_exact_before(&mut buffer[have..end], Behind::LengthWord)
                     .map_err(Death::Transport)?;
             }
-            (Pieces::Failed { kind: expected, room, .. }, kind, _) if *expected == kind => {
+            (
+                Pieces::Failed {
+                    kind: expected,
+                    room,
+                    ..
+                },
+                kind,
+                _,
+            ) if *expected == kind => {
                 piece::check(len, (*room).min(bound)).map_err(framing)?;
                 source.discard(len as usize).map_err(Death::Transport)?;
                 *room -= u64::from(len);

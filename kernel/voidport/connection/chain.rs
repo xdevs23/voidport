@@ -97,7 +97,6 @@ impl ChannelLink {
         &self,
         chain: Chain,
         wait: Wait,
-        direct: bool,
         subscribe: bool,
         arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
     ) -> SendOutcome {
@@ -119,7 +118,7 @@ impl ChannelLink {
                 Ok(ReserveRequest::NoRoom { .. }) => return SendOutcome::Failed(ENOMEM),
                 Err(_) => return SendOutcome::LocalFault("inconsistent flight table"),
             }
-            let carrying = match arm(ArmMode::Fill { direct }) {
+            let carrying = match arm(ArmMode::Fill) {
                 ArmOutcome::Carrying(carrying) => carrying,
                 ArmOutcome::Dead => return SendOutcome::Dead,
                 ArmOutcome::LocalFault(message) => return SendOutcome::LocalFault(message),
@@ -289,7 +288,10 @@ impl ChannelLink {
         arm: &mut dyn FnMut(ArmMode) -> ArmOutcome,
     ) -> SendOutcome {
         let (signalled, wait) = match interrupt {
-            Interrupt::Fatal => (voidport_transport::task::fatal_signal_pending(), Wait::Always),
+            Interrupt::Fatal => (
+                voidport_transport::task::fatal_signal_pending(),
+                Wait::Always,
+            ),
             Interrupt::Any | Interrupt::CancelAndWait => {
                 (kernel::current!().signal_pending(), Wait::Interruptible)
             }
@@ -301,7 +303,7 @@ impl ChannelLink {
             Ok(chain) => chain,
             Err(error) => return SendOutcome::Failed(error),
         };
-        self.carry(chain, wait, true, opcode == Opcode::Subscribe, arm)
+        self.carry(chain, wait, opcode == Opcode::Subscribe, arm)
     }
 
     pub(super) fn send_callerless(
@@ -314,7 +316,7 @@ impl ChannelLink {
             Ok(chain) => chain,
             Err(error) => return SendOutcome::Failed(error),
         };
-        self.carry(chain, Wait::Always, false, false, arm)
+        self.carry(chain, Wait::Always, false, arm)
     }
 
     pub(super) fn send_forget(&self, ops: &mut dyn ForgetOps) -> ForgetOutcome {
@@ -357,6 +359,9 @@ impl ChannelLink {
             let mut state = self.flights.lock();
             state.flights.cancel_forget(id);
             drop(state);
+            if error == ENOMEM {
+                return ForgetOutcome::Done(ops.withdraw(request_id, ENOMEM));
+            }
             return ForgetOutcome::Bury {
                 result: ops.withdraw(request_id, EIO),
                 error,
@@ -495,10 +500,7 @@ impl ChannelLink {
         {
             return DirectClaim::Defer(returned);
         }
-        match state
-            .flights
-            .take_request_if(returned.id().0, |carrying| carrying.direct)
-        {
+        match state.flights.take_request(returned.id().0) {
             Some(carrying) => {
                 state.claims_in_flight += 1;
                 DirectClaim::Complete { returned, carrying }
@@ -636,6 +638,8 @@ impl ChannelLink {
 fn unqueued(error: Error) -> SendOutcome {
     if error == ERESTARTSYS {
         SendOutcome::Cancelled
+    } else if error == ENOMEM {
+        SendOutcome::Failed(ENOMEM)
     } else {
         SendOutcome::Transport(error)
     }

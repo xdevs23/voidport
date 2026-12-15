@@ -5,11 +5,11 @@ use voidport_session::flights::{FlightSlot, FlightSlots, GrowFlightSlots};
 use voidport_session::pool::{Cell, Cells, GrowCells};
 use voidport_session::table::{AllocationRefused, GrowSlots, Slot, Slots};
 
-pub(crate) struct GrowVec<T>(KVec<T>);
+pub(crate) struct GrowVec<T>(KVVec<T>);
 
 impl<T> GrowVec<T> {
     pub(crate) fn new() -> Self {
-        Self(KVec::new())
+        Self(KVVec::new())
     }
 
     pub(crate) fn with_initial(len: usize) -> Result<Self>

@@ -31,9 +31,7 @@ impl Session {
         let pool = self.current().ok_or(EIO)?;
         let member = self.first.lock().take().ok_or(EIO)?;
         match member.connection.driver() {
-            ConnectionDriver::Channel(driver) => {
-                self.shared().start_channel(pool, member, driver)
-            }
+            ConnectionDriver::Channel(driver) => self.shared().start_channel(pool, member, driver),
             ConnectionDriver::Stream(driver) => self.spawn(
                 c"voidport-conn",
                 move |session| serve_stream(session, pool, member, driver),
@@ -247,9 +245,13 @@ impl Session {
             Death::Local(message) => {
                 warn_limited!(Transport, "the client failed: {message}");
             }
-            _ => warn_limited!(
+            Death::Transport(error) => warn_limited!(
                 Transport,
-                "the server connection ended; requests wait until it is back"
+                "the server connection ended ({error:?}); requests wait until it is back"
+            ),
+            Death::Closed => warn_limited!(
+                Transport,
+                "the server connection closed; requests wait until it is back"
             ),
         }
         self.lease.session_ended(generation);
@@ -662,7 +664,8 @@ fn serve_stream(session: Arc<Session>, pool: Arc<Pool>, member: Member, driver: 
     let death = loop {
         match driver.receive() {
             Ok(received) => {
-                if let Err(death) = handle_received(&session, &pool, &member, &mut replied, received)
+                if let Err(death) =
+                    handle_received(&session, &pool, &member, &mut replied, received)
                 {
                     break death;
                 }
